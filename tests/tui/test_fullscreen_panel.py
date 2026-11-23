@@ -140,3 +140,48 @@ async def test_the_panel_survives_a_resize(isolated, terminal, prompt_ready):
     await terminal.resize(110, 30)
     await asyncio.sleep(0.5)
     await terminal.write(CTRL_C)
+
+
+async def test_the_window_opens_over_the_panel_and_returns(isolated, terminal, prompt_ready):
+    """`o` suspends the panel for a ticket's window, and `q` brings it back.
+
+    The window is the one action that needs the whole terminal while the panel
+    is still alive, so the panel leaves the alternate screen, hands the terminal
+    over, and rebuilds every cell on the way back — the path a stale grid would
+    show up on.
+    """
+    await enter_panel(terminal, prompt_ready)
+
+    # A ticket has to exist for `o` to have anything to open.
+    await terminal.write(CTRL_C)
+    for _ in range(60):
+        if "➜" in await terminal.text():
+            break
+        await asyncio.sleep(0.1)
+    await terminal.submit(" /delegate reply with exactly WINDOWOK and nothing else")
+    # Give the ticket a moment to be recorded.
+    await asyncio.sleep(2.0)
+
+    await enter_panel(terminal, prompt_ready)
+    await terminal.write("o")
+    # The window paints its header; the panel's own chrome is gone meanwhile.
+    for _ in range(60):
+        text = await terminal.text()
+        if "tk-" in text and "MISSION" not in text:
+            break
+        await asyncio.sleep(0.1)
+    else:
+        raise AssertionError(f"window did not open; screen was:\n{await terminal.text()}")
+
+    await terminal.write("q")
+    # The panel repaints from scratch: its tabs must be back.
+    for _ in range(60):
+        text = await terminal.text()
+        if "MISSION" in text and "AGENTS" in text:
+            break
+        await asyncio.sleep(0.1)
+    else:
+        raise AssertionError(f"panel did not return; screen was:\n{await terminal.text()}")
+
+    await terminal.write(CTRL_C)
+    await asyncio.sleep(0.5)
