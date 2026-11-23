@@ -21,6 +21,7 @@ aish-skills.workspace = true
 aish-memory.workspace = true
 aish-ui.workspace = true
 aish-supervisor.workspace = true
+aish-supervisor-exec.workspace = true
 aish-tui.workspace = true
 aish-tools.workspace = true
 aish-prompts.workspace = true

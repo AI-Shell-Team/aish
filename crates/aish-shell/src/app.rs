@@ -36,15 +36,6 @@ use crate::security_panel::{build_security_panel, security_panel_rows, security_
 use crate::theme;
 use crate::types::ShellState;
 
-/// Recent worker output per ticket, newest last. Written by worker threads and
-/// read by the fullscreen panel; a bounded ring keeps a long task from growing
-/// without bound.
-type WorkerOutput =
-    std::sync::Arc<parking_lot::Mutex<HashMap<String, std::collections::VecDeque<String>>>>;
-
-/// How many lines of a ticket's window are retained per ticket.
-const WORKER_OUTPUT_LINES: usize = 200;
-
 /// How many lines the window routine pulls out of the ring at a time. The
 /// panel clips whatever it is handed to the space it has, so this is only an
 /// upper bound on the work done per frame.
@@ -55,27 +46,6 @@ const WINDOW_VISIBLE_LINES: usize = 60;
 const WINDOW_SYNC_BEGIN: &str = "\x1b[?2026h";
 const WINDOW_SYNC_END: &str = "\x1b[?2026l";
 
-/// Append `text` to a ticket's window buffer, stripping ANSI and blank lines.
-fn record_output(out: &WorkerOutput, ticket: &str, text: &str) {
-    let mut guard = out.lock();
-    let buf = guard.entry(ticket.to_string()).or_default();
-    for line in text.split('\n') {
-        let clean = aish_tui::strip_escapes(line).trim_end().to_string();
-        if clean.is_empty() {
-            continue;
-        }
-        buf.push_back(clean);
-        while buf.len() > WORKER_OUTPUT_LINES {
-            buf.pop_front();
-        }
-    }
-}
-
-/// The first line of a prompt, trimmed, for the window's start marker.
-fn first_line_of(text: &str) -> &str {
-    text.lines().next().unwrap_or("").trim()
-}
-
 /// Clip a line to `width` columns for display.
 ///
 /// The window is a log, not a layout: a coarse character count is enough, and
@@ -84,336 +54,12 @@ fn clip_line(text: &str, width: usize) -> String {
     text.chars().take(width).collect()
 }
 
-/// Runs detached workers: each call gets its own session, on its own thread.
-///
-/// Built once per panel session. `tools` is the main session's tool set
-/// captured up front, because `create_subsession` yields an empty registry; a
-/// worker without tools can only talk, which is not what a delegated task
-/// means.
-struct DetachedExecutor {
-    base: Arc<aish_llm::LlmSession>,
-    tools: Arc<Vec<Arc<dyn aish_llm::Tool>>>,
-    runtime: tokio::runtime::Handle,
-    work_root: Option<std::path::PathBuf>,
-    /// The external agents this machine has, in escalation order.
-    ///
-    /// Probed once when the executor is built: an agent appearing mid-session
-    /// is not worth a `PATH` scan on every pass.
-    agents: Arc<aish_supervisor::escalate::EscalatingExecutor>,
-    /// Agents each ticket has already used, so escalation never repeats one.
-    attempted: Arc<Mutex<HashMap<String, Vec<aish_supervisor::Agent>>>>,
-    /// The tools a check may use: read-only, so a check cannot become a repair.
-    check_tools: Arc<Vec<Arc<dyn aish_llm::Tool>>>,
-    /// Recent output per ticket, shown by the fullscreen window. Shared with the
-    /// shell so a window opened later still sees what a worker already printed.
-    output: WorkerOutput,
-}
-
-impl DetachedExecutor {
-    /// A PTY rooted at this ticket's directory.
-    ///
-    /// A worker must not inherit the shell's PTY: sharing one means its `cd`
-    /// moves the user's prompt and its relative paths land in the user's cwd.
-    fn worker_pty(&self, dir: Option<&std::path::Path>) -> Option<aish_tools::bash::PtySlot> {
-        let dir = dir?;
-        let pty = aish_pty::PersistentPty::start(&dir.to_string_lossy(), 24, 80).ok()?;
-        Some(Arc::new(std::sync::Mutex::new(Some(Arc::new(
-            std::sync::Mutex::new(pty),
-        )))))
-    }
-}
-
-impl aish_supervisor::Executor for DetachedExecutor {
-    fn run(&self, ticket_id: &str, prompt: &str) -> Result<aish_supervisor::Delivery, String> {
-        use aish_llm::PromptContext;
-
-        // Seed the window with what the ticket is about, then record how the
-        // turn ended. `spawn` exposes no per-token events, so the window
-        // updates per turn rather than per token.
-        record_output(
-            &self.output,
-            ticket_id,
-            &format!("[worker] start: {}", first_line_of(prompt)),
-        );
-
-        // The ticket's directory, created before anything runs: both the
-        // worker and the check that inspects the worker need it, and a check on
-        // a directory that does not exist yet would refute everything.
-        let dir = match self.work_root.as_ref() {
-            Some(root) => {
-                let dir = root.join(sanitize_ticket(ticket_id));
-                let _ = std::fs::create_dir_all(&dir);
-                Some(dir)
-            }
-            None => None,
-        };
-
-        // The supervisor dispatches; it does not do the work. Which worker
-        // gets this ticket is decided here, from the ticket text and what the
-        // ticket has already tried.
-        let attempted = self
-            .attempted
-            .lock()
-            .unwrap()
-            .get(ticket_id)
-            .cloned()
-            .unwrap_or_default();
-        match aish_supervisor::plan(prompt, &attempted, self.agents.installed()) {
-            aish_supervisor::Plan::External(first) => {
-                // Walk the ladder here rather than returning on the first
-                // refusal: `claude` may be logged out while `omp` on the same
-                // machine works, and making a person press retry to discover
-                // that is not dispatch, it is bookkeeping.
-                let mut tried = attempted;
-                let mut current = Some(first);
-                let mut failures = Vec::new();
-                while let Some(agent) = current {
-                    tried.push(agent);
-                    self.attempted
-                        .lock()
-                        .unwrap()
-                        .insert(ticket_id.to_string(), tried.clone());
-                    let report = self.agents.run_external(agent, ticket_id, prompt);
-                    if report.state == aish_supervisor::domain::ReportState::Failed {
-                        failures.push(format!("{}: {}", agent.label(), report.summary));
-                    } else if aish_supervisor::trust(agent.label())
-                        == aish_supervisor::Trust::Accepted
-                    {
-                        record_output(&self.output, ticket_id, &report.summary);
-                        return Ok(aish_supervisor::Delivery {
-                            report,
-                            worker: agent.label().to_string(),
-                        });
-                    } else {
-                        // An external agent hands back prose, so "done" is a
-                        // claim rather than a record. Ask a separate read-only
-                        // turn to confirm it before the ticket is reported to
-                        // the person as finished.
-                        let verdict = self.check(ticket_id, &report.summary, dir.as_deref());
-                        if verdict.is_confirmed() {
-                            record_output(&self.output, ticket_id, &report.summary);
-                            return Ok(aish_supervisor::Delivery {
-                                report,
-                                worker: agent.label().to_string(),
-                            });
-                        }
-                        let why = verdict
-                            .reason()
-                            .unwrap_or_else(|| "the check did not confirm it".to_string());
-                        failures.push(format!("{}: unconfirmed ({why})", agent.label()));
-                    }
-                    current = aish_supervisor::escalate(agent, &tried, self.agents.installed())
-                        .map(|choice| choice.agent);
-                }
-                let reason = failures.join(" | ");
-                record_output(&self.output, ticket_id, &reason);
-                return Err(reason);
-            }
-            aish_supervisor::Plan::GiveUp(reason) => {
-                record_output(&self.output, ticket_id, &reason);
-                return Err(reason);
-            }
-            aish_supervisor::Plan::BuiltIn => {}
-        }
-
-        // State the directory in the prompt: a session has no working
-        // directory of its own, the shell tool does.
-        let full_prompt = match &dir {
-            Some(dir) => format!("Work in this directory only: {}\n\n{prompt}", dir.display()),
-            None => prompt.to_string(),
-        };
-
-        // `spawn` is the supported path: it builds the sub-session, installs
-        // the tool set the parent allows, wires the cancellation cascade and
-        // the event proxy. Driving `run_tool_loop_until_done` directly skipped
-        // that setup, and the model answered with raw tool-call text instead of
-        // executing anything.
-        let config = aish_llm::SpawnConfig {
-            max_turns: 20,
-            // A `None` system message leaves the worker without the tool
-            // appendix, and the model then answers with tool-call *text*
-            // instead of calling anything. `spawn` normally supplies an agent
-            // prompt; a supervisor worker uses the main chat one.
-            system_message: Some(String::new()),
-            prompt_context: PromptContext::MainChat,
-            context_messages: Vec::new(),
-        };
-        let tools = Arc::clone(&self.tools);
-        // A worker must not inherit the shell's PTY: sharing one means its `cd`
-        // moves the user's prompt and its relative paths land in the user's cwd
-        // (observed: `touch RELATIVE.txt` created the file in both places).
-        let worker_pty = self.worker_pty(dir.as_deref());
-        // Recorded before the turn so a failure can escalate next time.
-        self.attempted
-            .lock()
-            .unwrap()
-            .entry(ticket_id.to_string())
-            .or_default()
-            .push(aish_supervisor::Agent::Aish);
-        let outcome = self.runtime.block_on(async {
-            aish_llm::spawn(&self.base, &full_prompt, config, |sub| {
-                for tool in tools.iter() {
-                    let registered = match (
-                        &worker_pty,
-                        needs_own_pty(tool.name(), worker_pty.is_some()),
-                    ) {
-                        (Some(slot), true) => {
-                            let mut fresh = aish_tools::bash::BashTool::new();
-                            fresh.set_pty_slot(Arc::clone(slot));
-                            std::sync::Arc::new(fresh) as std::sync::Arc<dyn aish_llm::Tool>
-                        }
-                        _ => tool
-                            .for_sub_session(sub)
-                            .unwrap_or_else(|| Arc::clone(tool)),
-                    };
-                    sub.register_shared_tool(registered);
-                }
-            })
-            .await
-        });
-        // A model that emits its tool call as text (`<bash>...</bash>`) did not
-        // execute anything. Reporting that as `ready` would tell the person the
-        // work is done when it never ran, so it is a failure the operator can
-        // retry.
-        //
-        // The turn text is the only output `spawn` yields, so it is recorded
-        // here before validation: a rejection below still leaves what the
-        // worker actually said in the window.
-        record_output(&self.output, ticket_id, &outcome.text);
-        if looks_like_unescaped_tool_call(&outcome.text) {
-            let reason = format!(
-                "the worker returned an unexecuted tool call instead of running it: {}",
-                truncate_for_report(&outcome.text)
-            );
-            record_output(&self.output, ticket_id, &reason);
-            return Err(reason);
-        }
-        if outcome.text.trim().is_empty() {
-            let reason = format!("worker ended with {:?}", outcome.status);
-            record_output(&self.output, ticket_id, &reason);
-            return Err(reason);
-        }
-        Ok(aish_supervisor::Delivery::built_in(
-            aish_supervisor::domain::Report {
-                state: aish_supervisor::domain::ReportState::Ready,
-                summary: outcome.text,
-                question: None,
-            },
-        ))
-    }
-}
-
-impl DetachedExecutor {
-    /// Ask an independent read-only turn whether `claim` is true of `dir`.
-    ///
-    /// This is the supervisor's other job. An external agent answers in prose,
-    /// and prose cannot be told apart from an accurate report by reading it, so
-    /// the claim is checked against the directory by a turn that cannot change
-    /// anything. Only the read-only tools are offered: a checker that could
-    /// write would repair the gap it found, and a repaired gap is no longer
-    /// evidence that the worker did the work.
-    ///
-    /// No directory means nothing to check against, which is reported as
-    /// unconfirmed rather than assumed true.
-    fn check(
-        &self,
-        ticket_id: &str,
-        claim: &str,
-        dir: Option<&std::path::Path>,
-    ) -> aish_supervisor::Verdict {
-        let Some(dir) = dir else {
-            return aish_supervisor::Verdict::Unreadable("no ticket directory".to_string());
-        };
-        let tools = Arc::clone(&self.check_tools);
-        let prompt = aish_supervisor::verify::prompt(claim, dir);
-        let config = aish_llm::SpawnConfig {
-            max_turns: 8,
-            system_message: Some(String::new()),
-            prompt_context: aish_llm::PromptContext::MainChat,
-            context_messages: Vec::new(),
-        };
-        let outcome = self.runtime.block_on(async {
-            aish_llm::spawn(&self.base, &prompt, config, |sub| {
-                for tool in tools.iter() {
-                    let registered = tool
-                        .for_sub_session(sub)
-                        .unwrap_or_else(|| Arc::clone(tool));
-                    sub.register_shared_tool(registered);
-                }
-            })
-            .await
-        });
-        let _ = ticket_id;
-        aish_supervisor::parse_verdict(&outcome.text)
-    }
-}
-
-/// Whether a worker's answer is really an unexecuted tool call.
-///
-/// Some models occasionally answer with the call as text (`<bash>ls</bash>`)
-/// instead of invoking the tool. Treating that as a successful result would
-/// claim work that never happened, so it is detected and fails the turn.
-/// Which tool a worker should run with, given its own PTY.
-///
-/// Split out from the executor so the decision is testable without starting a
-/// real bash process: a `bash` tool must be rebound to the worker's PTY,
-/// everything else keeps whatever the parent allowed.
-fn needs_own_pty(tool_name: &str, has_worker_pty: bool) -> bool {
-    has_worker_pty && tool_name == "bash"
-}
-
-pub fn looks_like_unescaped_tool_call(text: &str) -> bool {
-    let trimmed = text.trim_start();
-    // Named tools written as XML-ish tag text.
-    const MARKERS: [&str; 5] = ["<bash>", "<grep", "<read_file", "<edit_file", "<agent>"];
-    if MARKERS.iter().any(|marker| trimmed.starts_with(marker)) && !trimmed.contains("```") {
-        return true;
-    }
-    // Wrapper formats some models emit when they cannot reach the tool API:
-    // `<function_calls>`/`<invoke name=...>` and DeepSeek's `<｜｜DSML｜｜…>`
-    // envelope. These carry a call that never ran, so they must not be reported
-    // as an answer. Matched anywhere, not only at the start: the envelope is
-    // usually preceded by a sentence.
-    const ENVELOPES: [&str; 5] = [
-        "<function_calls>",
-        "<tool_calls>",
-        "<invoke name=",
-        // DeepSeek's call envelope, in either the ASCII or the full-width form.
-        "DSML",
-        "<｜｜DSML",
-    ];
-    ENVELOPES.iter().any(|marker| text.contains(marker))
-}
-
-/// Keep a failing report readable in one card row.
-fn truncate_for_report(text: &str) -> String {
-    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out: String = one_line.chars().take(160).collect();
-    if one_line.chars().count() > 160 {
-        out.push('…');
-    }
-    out
-}
-
-/// Make a ticket id safe as a single path component.
-fn sanitize_ticket(id: &str) -> String {
-    let cleaned: String = id
-        .chars()
-        .map(|ch| {
-            if ch.is_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('-').to_string();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        "ticket".to_string()
-    } else {
-        trimmed
-    }
-}
+// The detached worker executor moved to `aish-supervisor-exec` so the
+// resident daemon and the in-process supervisor share one implementation.
+pub use aish_supervisor_exec::{
+    first_line_of, looks_like_unescaped_tool_call, needs_own_pty, record_output, sanitize_ticket,
+    truncate_for_report, DetachedExecutor, WorkerOutput,
+};
 
 /// Build the trigger a `/delegate` invocation stands for.
 ///
@@ -2039,20 +1685,17 @@ impl AishShell {
         };
         // A detached executor owns its session, so the panel can start turns
         // without borrowing the shell's handler.
-        let executor: Arc<dyn aish_supervisor::Executor> = Arc::new(DetachedExecutor {
-            // The base carries the conversation config; tools are captured
-            // separately because a subsession starts empty.
-            base: Arc::new(self.ai_handler.worker_session()),
-            tools: Arc::new(self.ai_handler.worker_tools_for_ui()),
-            runtime: handle.clone(),
-            work_root: self.supervisor_work_root(),
-            agents: Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(
+        let executor: Arc<dyn aish_supervisor::Executor> = Arc::new(DetachedExecutor::new(
+            Arc::new(self.ai_handler.worker_session()),
+            Arc::new(self.ai_handler.worker_tools_for_ui()),
+            handle.clone(),
+            self.supervisor_work_root(),
+            Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(
                 self.supervisor_work_root(),
             )),
-            attempted: Arc::new(Mutex::new(HashMap::new())),
-            check_tools: Arc::new(self.ai_handler.read_only_tools()),
-            output: self.worker_output.clone(),
-        });
+            Arc::new(self.ai_handler.read_only_tools()),
+            self.worker_output.clone(),
+        ));
         let _ = &self.ai_handler;
         let hooks = Hooks {
             supervisor: std::sync::Arc::clone(&self.supervisor),
@@ -4176,18 +3819,17 @@ impl AishShell {
                 // Same executor as the panel: one code path means the
                 // unexecuted-tool-call check applies whether work was started
                 // from the prompt or from inside the fullscreen UI.
-                let executor: Arc<dyn aish_supervisor::Executor> = Arc::new(DetachedExecutor {
-                    base: Arc::new(self.ai_handler.worker_session()),
-                    tools: Arc::new(self.ai_handler.worker_tools_for_ui()),
-                    runtime: runtime.handle().clone(),
-                    work_root: self.supervisor_work_root(),
-                    agents: Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(
+                let executor: Arc<dyn aish_supervisor::Executor> = Arc::new(DetachedExecutor::new(
+                    Arc::new(self.ai_handler.worker_session()),
+                    Arc::new(self.ai_handler.worker_tools_for_ui()),
+                    runtime.handle().clone(),
+                    self.supervisor_work_root(),
+                    Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(
                         self.supervisor_work_root(),
                     )),
-                    attempted: Arc::new(Mutex::new(HashMap::new())),
-                    check_tools: Arc::new(self.ai_handler.read_only_tools()),
-                    output: self.worker_output.clone(),
-                });
+                    Arc::new(self.ai_handler.read_only_tools()),
+                    self.worker_output.clone(),
+                ));
                 supervisor_runtime.pass_detached(executor);
             }
             self.persist_supervisor();
@@ -17220,51 +16862,17 @@ mod audit_args_tests {
 
 #[cfg(test)]
 mod worker_text_tests {
-    use super::{looks_like_unescaped_tool_call, needs_own_pty, truncate_for_report};
+    use super::{first_line_of, looks_like_unescaped_tool_call, needs_own_pty};
 
+    // These functions moved to aish-supervisor-exec; their contract tests live
+    // there now (sanitize/unescaped-call/truncation/ring). What stays here is
+    // the re-export wiring: the shell must keep exposing them, because
+    // `aish --exec` (main.rs) rejects an unexecuted call through this path.
     #[test]
-    fn only_bash_is_rebound_to_the_workers_own_pty() {
-        // The regression: a worker shared the shell's PTY, so `touch x` in the
-        // worker created the file in the user's cwd as well.
-        assert!(needs_own_pty("bash", true));
-        assert!(
-            !needs_own_pty("bash", false),
-            "no PTY means nothing to bind"
-        );
-        for other in ["grep", "read_file", "edit_file", "agent"] {
-            assert!(!needs_own_pty(other, true), "{other} must not be rebound");
-        }
-    }
-
-    #[test]
-    fn a_raw_tool_call_is_not_a_result() {
-        // Reporting this as success would claim work that never ran.
-        assert!(looks_like_unescaped_tool_call("<bash>\necho hi\n</bash>"));
-        assert!(looks_like_unescaped_tool_call(
-            "  <bash>\ncd /tmp && ls\n</bash>"
-        ));
-        assert!(looks_like_unescaped_tool_call("<grep path=\"x\">"));
-    }
-
-    #[test]
-    fn ordinary_answers_are_results() {
-        assert!(!looks_like_unescaped_tool_call("DIAG"));
-        assert!(!looks_like_unescaped_tool_call(
-            "I ran the command; the output was 42."
-        ));
-        // An answer that *mentions* a tool in a fenced block is prose, not a call.
-        assert!(!looks_like_unescaped_tool_call(
-            "<bash> is how you call it\n```sh\nls\n```"
-        ));
-    }
-
-    #[test]
-    fn a_failure_report_is_one_bounded_line() {
-        let long = "x".repeat(400);
-        let out = truncate_for_report(&format!("line one\n{long}"));
-        assert!(!out.contains('\n'), "must stay one line: {out}");
-        assert!(out.chars().count() <= 161, "too long: {}", out.len());
-        assert!(out.ends_with('…'));
+    fn the_reexports_are_live() {
+        assert!(looks_like_unescaped_tool_call("<bash>ls</bash>"));
+        assert!(!needs_own_pty("read_file", true));
+        assert_eq!(first_line_of("one\ntwo"), "one");
     }
 }
 

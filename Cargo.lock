@@ -282,6 +282,7 @@ dependencies = [
  "aish-session",
  "aish-skills",
  "aish-supervisor",
+ "aish-supervisor-exec",
  "aish-tools",
  "aish-tui",
  "aish-ui",
@@ -348,6 +349,21 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "aish-supervisor-exec"
+version = "1.1.0"
+dependencies = [
+ "aish-config",
+ "aish-core",
+ "aish-llm",
+ "aish-pty",
+ "aish-supervisor",
+ "aish-tools",
+ "parking_lot",
+ "tokio",
  "tracing",
 ]
 

@@ -22,6 +22,7 @@ members = [
     "crates/aish-prompts",
     "crates/aish-tui",
     "crates/aish-supervisor",
+    "crates/aish-supervisor-exec",
 ]
 
 [workspace.package]
@@ -142,6 +143,7 @@ aish-ui = { path = "crates/aish-ui" }
 aish-tools = { path = "crates/aish-tools" }
 aish-shell = { path = "crates/aish-shell" }
 aish-scripts = { path = "crates/aish-scripts" }
+aish-supervisor-exec = { path = "crates/aish-supervisor-exec" }
 aish-prompts = { path = "crates/aish-prompts" }
 aish-tui = { path = "crates/aish-tui" }
 aish-supervisor = { path = "crates/aish-supervisor" }
