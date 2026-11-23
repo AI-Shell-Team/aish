@@ -258,7 +258,7 @@ sequenceDiagram
 ### 验证状态
 
 - `cargo test -p aish-tui --lib`：81 passed（布局为纯函数，含金标准行断言）。
-- 真实 PTY（`tests/tui/test_fullscreen_panel.py`，`tui-test` 驱动 110×30，**不依赖 tmux**）：
+- 真实 PTY（`crates/aish-cli/tests/fullscreen_panel.rs`，`libc::openpty` 驱动 110×30，**不依赖 tmux 或任何外部绑定**）：
   Shift+Tab 进入、Ctrl+C 退出并还原；后台任务的长行输出零污染、表头不移动；
   退出后 stdout 恢复（用一条只在 fd 1 恢复时才可见的命令证明）；缩到 72 列仍保留 `q close`。
 - 已修复的原型期缺陷：空白列被吞（`statewaits`）、状态列溢出（`plannereview`）、`put_right` 差一列、标题与右侧分段粘连、无 raw mode 导致按键不达。

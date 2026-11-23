@@ -422,7 +422,8 @@ struct WorkerHandle {
 | **S7** | fd 隔离：全屏期间 stray 输出不进画面 | 完成 |
 
 **验证方式**：S0/S1/S5/S6 用纯单测钉死（无 IO，无模型）；S2/S4 用真实
-`tui-test` PTY 端到端（不依赖 tmux）；S3/S7 用真实 PTY + 金标准行断言。
+`crates/aish-cli/tests/fullscreen_panel.rs`（`libc::openpty` 自建 PTY，不依赖 tmux 或外部 Python 绑定）；
+S3 用金标准行断言（纯函数，无终端）。
 
 ## 10. 明确不做
 
