@@ -214,6 +214,10 @@ pub struct Ticket {
     pub thread: ThreadKey,
     /// Whether it is over.
     pub ended: bool,
+    /// Ticket ids this one waits on. A ticket with unfinished prereqs stays
+    /// queued without consuming a worker slot (same semantics as a `Later`,
+    /// never counted as a failure). Empty for an independent ticket.
+    pub prereqs: Vec<String>,
     /// A question waiting for a person.
     pub attention: Option<String>,
     /// Its assignments, oldest first.

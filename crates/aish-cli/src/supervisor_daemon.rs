@@ -113,11 +113,11 @@ pub fn run_supervisor_daemon(socket_path: Option<PathBuf>) -> Result<(), String>
             let session = base.clone();
             Arc::new(session.shared_tools_by_names(ALLOWED))
         };
-        let agents = Arc::new(
-            aish_supervisor::escalate::EscalatingExecutor::probe(Some(pass_work_root.clone())),
-        );
-        let executor: Arc<dyn aish_supervisor::Executor> = Arc::new(
-            aish_supervisor_exec::DetachedExecutor::new(
+        let agents = Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(Some(
+            pass_work_root.clone(),
+        )));
+        let executor: Arc<dyn aish_supervisor::Executor> =
+            Arc::new(aish_supervisor_exec::DetachedExecutor::new(
                 base,
                 tools,
                 pass_handle.clone(),
@@ -125,8 +125,7 @@ pub fn run_supervisor_daemon(socket_path: Option<PathBuf>) -> Result<(), String>
                 agents,
                 check_tools,
                 Arc::new(parking_lot::Mutex::new(Default::default())),
-            ),
-        );
+            ));
         executor
     };
     let pass_loop = std::thread::spawn(move || loop {

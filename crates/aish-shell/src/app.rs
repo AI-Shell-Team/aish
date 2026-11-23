@@ -17235,6 +17235,7 @@ mod schedule_tests {
     }
 }
 
+#[cfg(test)]
 mod delegate_tests {
     use super::delegate_trigger;
     use aish_supervisor::domain::{Actor, TriggerKind};

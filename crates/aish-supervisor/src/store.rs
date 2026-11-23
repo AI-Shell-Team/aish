@@ -161,6 +161,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
 /// with `ALTER TABLE`; deleting the db would lose ticket history.
 fn migrate_schema(conn: &Connection) -> Result<(), String> {
     let mut have_worker = false;
+    let mut have_prereqs = false;
     {
         let mut stmt = conn
             .prepare("PRAGMA table_info(assignment)")
@@ -176,6 +177,22 @@ fn migrate_schema(conn: &Connection) -> Result<(), String> {
     if !have_worker {
         conn.execute_batch("ALTER TABLE assignment ADD COLUMN worker TEXT;")
             .map_err(|e| format!("add worker column: {e}"))?;
+    }
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(ticket)")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let name: String = row.get(1).map_err(|e| e.to_string())?;
+            if name == "prereqs" {
+                have_prereqs = true;
+            }
+        }
+    }
+    if !have_prereqs {
+        conn.execute_batch("ALTER TABLE ticket ADD COLUMN prereqs TEXT NOT NULL DEFAULT '[]';")
+            .map_err(|e| format!("add prereqs column: {e}"))?;
     }
     Ok(())
 }
@@ -204,11 +221,13 @@ impl Store {
             .map_err(|e| format!("clear effects: {e}"))?;
 
         for ticket in &state.tickets {
+            let prereqs =
+                serde_json::to_string(&ticket.prereqs).unwrap_or_else(|_| "[]".to_string());
             tx.execute(
                 "INSERT INTO ticket
                    (id, title, thread, strength, basis, scope, ended, attention,
-                    next_assignment, next_input)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    prereqs, next_assignment, next_input)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     ticket.id,
                     ticket.title,
@@ -218,6 +237,7 @@ impl Store {
                     ticket.mandate.scope,
                     i64::from(ticket.ended),
                     ticket.attention,
+                    prereqs,
                     ticket.assignments.len() as i64,
                     ticket.inputs.len() as i64,
                 ],
@@ -307,7 +327,7 @@ impl Store {
         let mut state = Persisted::default();
 
         let Ok(mut stmt) = conn.prepare(
-            "SELECT id, title, thread, strength, basis, scope, ended, attention
+            "SELECT id, title, thread, strength, basis, scope, ended, attention, prereqs
              FROM ticket ORDER BY rowid",
         ) else {
             return state;
@@ -324,6 +344,7 @@ impl Store {
                 scope: row.get(5)?,
                 ended: row.get::<_, i64>(6)? != 0,
                 attention: row.get(7)?,
+                prereqs: serde_json::from_str(&row.get::<_, String>(8)?).unwrap_or_default(),
             })
         }) {
             Ok(rows) => rows.flatten().collect(),
@@ -342,6 +363,7 @@ impl Store {
                     scope: row.scope,
                 },
                 ended: row.ended,
+                prereqs: row.prereqs,
                 attention: row.attention,
                 assignments: Vec::new(),
                 inputs: Vec::new(),
@@ -404,6 +426,7 @@ struct TicketSeed {
     scope: String,
     ended: bool,
     attention: Option<String>,
+    prereqs: Vec<String>,
 }
 
 fn load_assignments(conn: &Connection, ticket_id: &str) -> Vec<Assignment> {

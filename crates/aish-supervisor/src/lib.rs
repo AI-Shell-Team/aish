@@ -219,6 +219,7 @@ impl Supervisor {
                         mandate,
                         thread: trigger.thread.clone(),
                         ended: false,
+                        prereqs: Vec::new(),
                         attention: None,
                         assignments: Vec::new(),
                         // The ask that created the ticket is its first input:
@@ -290,6 +291,22 @@ impl Supervisor {
         let mut state = self.state.lock();
         let limit = MAX_WORKERS + usize::from(by_person);
         if state.running.len() >= limit {
+            return false;
+        }
+        // A ticket with unfinished prerequisites stays queued: returning false
+        // defers the effect without consuming a slot or counting a failure,
+        // the same semantics a `Later` retry has. The effect stays at the head
+        // of the queue, so the ticket launches the moment its prereqs end.
+        let blocked = state.tickets.iter().any(|ticket| {
+            ticket.id == ticket_id
+                && ticket.prereqs.iter().any(|pre| {
+                    state
+                        .tickets
+                        .iter()
+                        .any(|other| &other.id == pre && !other.ended)
+                })
+        });
+        if blocked {
             return false;
         }
         let Some(ticket) = state.tickets.iter_mut().find(|t| t.id == ticket_id) else {
@@ -547,6 +564,39 @@ impl Supervisor {
         }
     }
 
+    /// Declare ticket dependencies: `ticket` waits on `prereqs` before its
+    /// worker may start. Idempotent — re-declaring replaces the list.
+    ///
+    /// This is the DAG half of the supervisor: a plan (a person's own order,
+    /// or a planner's) turns one request into several tickets with edges, and
+    /// the dispatch gate (see `assignment_started`) holds each one queued
+    /// until its prerequisites have ended.
+    pub fn set_prereqs(&self, ticket: &str, prereqs: Vec<String>) {
+        let mut state = self.state.lock();
+        if let Some(entry) = state.tickets.iter_mut().find(|t| t.id == ticket) {
+            entry.prereqs = prereqs;
+        }
+    }
+
+    /// The open (not ended) ids a ticket waits on.
+    pub fn open_prereqs(&self, ticket: &str) -> Vec<String> {
+        let state = self.state.lock();
+        let Some(entry) = state.tickets.iter().find(|t| t.id == ticket) else {
+            return Vec::new();
+        };
+        entry
+            .prereqs
+            .iter()
+            .filter(|pre| {
+                state
+                    .tickets
+                    .iter()
+                    .any(|other| &other.id == *pre && !other.ended)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Register a periodic task. Re-registering the same id updates the
     /// schedule in place (and resets its clock) instead of duplicating.
     pub fn schedule(&self, timer: TimerSpec) {
@@ -718,6 +768,60 @@ mod tests {
             thread: ThreadKey(thread.to_string()),
             at: 0,
         }
+    }
+
+    #[test]
+    fn a_ticket_with_unfinished_prereqs_cannot_take_a_slot() {
+        let supervisor = Supervisor::new();
+        supervisor.receive(&ask("first", "dag"));
+        supervisor.receive(&ask("second", "dag-2"));
+        let view = supervisor.view();
+        let ids: Vec<&str> = view.rows().iter().map(|r| r.id.as_str()).collect();
+        let (first, second) = (ids[0], ids[1]);
+        // second waits on first.
+        supervisor.set_prereqs(second, vec![first.to_string()]);
+        assert_eq!(supervisor.open_prereqs(second), vec![first.to_string()]);
+        // first has no prereqs and can start.
+        assert!(supervisor.assignment_started(first, false));
+        // second is blocked: no slot, no failure.
+        assert!(!supervisor.assignment_started(second, false));
+        assert!(!supervisor.open_prereqs(second).is_empty());
+        // first ends (as a completed report would).
+        let _ = supervisor.stop(first);
+        assert!(supervisor.open_prereqs(second).is_empty());
+        // The gate now lets second through.
+        assert!(supervisor.assignment_started(second, false));
+    }
+
+    #[test]
+    fn redeclaring_prereqs_replaces_the_list() {
+        let supervisor = Supervisor::new();
+        supervisor.receive(&ask("a", "t1"));
+        supervisor.receive(&ask("b", "t2"));
+        supervisor.receive(&ask("c", "t3"));
+        let view = supervisor.view();
+        let ids: Vec<&str> = view.rows().iter().map(|r| r.id.as_str()).collect();
+        let (a, b, c) = (ids[0], ids[1], ids[2]);
+        supervisor.set_prereqs(c, vec![a.to_string()]);
+        supervisor.set_prereqs(c, vec![b.to_string()]);
+        assert_eq!(supervisor.open_prereqs(c), vec![b.to_string()]);
+    }
+
+    #[test]
+    fn prereqs_survive_a_store_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::store::Location::File(dir.path().join("t.db"))
+            .open()
+            .expect("store");
+        let supervisor = Supervisor::new();
+        supervisor.receive(&ask("a", "t1"));
+        supervisor.receive(&ask("b", "t2"));
+        let view = supervisor.view();
+        let ids: Vec<&str> = view.rows().iter().map(|r| r.id.as_str()).collect();
+        supervisor.set_prereqs(ids[1], vec![ids[0].to_string()]);
+        store.save(&supervisor.export()).expect("saved");
+        let restored = Supervisor::from_persisted(store.load());
+        assert_eq!(restored.open_prereqs(ids[1]), vec![ids[0].to_string()]);
     }
 
     fn report(state: ReportState, question: Option<&str>) -> Report {

@@ -147,6 +147,7 @@ mod tests {
             mandate: mandate(),
             thread: ThreadKey("th".to_string()),
             ended: false,
+            prereqs: Vec::new(),
             attention: None,
             assignments: Vec::new(),
             inputs: vec![TicketInput {
