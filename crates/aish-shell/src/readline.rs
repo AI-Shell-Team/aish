@@ -219,6 +219,13 @@ pub const SLASH_COMMANDS: &[SlashCommandMeta] = &[
         enter: EnterPolicy::Execute,
     },
     SlashCommandMeta {
+        name: "/schedule",
+        desc: "Register a periodic task with the supervisor daemon",
+        group: SlashGroup::Sessions,
+        keywords: &["schedule", "timer", "cron", "periodic", "recurring"],
+        enter: EnterPolicy::Execute,
+    },
+    SlashCommandMeta {
         name: "/mcp",
         desc: "Inspect, reload and reconnect MCP servers and their tools",
         group: SlashGroup::Skills,
@@ -1123,7 +1130,7 @@ mod tests {
                 cmd.name
             );
         }
-        assert_eq!(SLASH_COMMANDS.len(), 29);
+        assert_eq!(SLASH_COMMANDS.len(), 30);
     }
 
     #[test]

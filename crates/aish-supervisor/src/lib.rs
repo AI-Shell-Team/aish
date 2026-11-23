@@ -136,7 +136,7 @@ pub enum Refusal {
 pub use agents::{Agent, Availability, Failure};
 pub use escalate::{choose, escalate, is_hard, plan, Choice, EscalatingExecutor, Plan};
 pub use runtime::{Delivery, Executor, PassOutcome, Runtime};
-pub use store::{Location, Persisted, Store};
+pub use store::{Location, Persisted, Store, TimerSpec};
 pub use verify::{parse_verdict, trust, Trust, Verdict};
 
 pub const MAX_WORKERS: usize = 3;
@@ -147,6 +147,8 @@ struct State {
     queue: EffectQueue,
     /// Tickets currently holding a worker slot.
     running: Vec<String>,
+    /// Periodic tasks the user registered; the daemon fires them on schedule.
+    timers: Vec<crate::store::TimerSpec>,
 }
 
 /// The supervisor.
@@ -169,6 +171,7 @@ impl Supervisor {
                 tickets: Vec::new(),
                 queue: EffectQueue::new(),
                 running: Vec::new(),
+                timers: Vec::new(),
             }),
         }
     }
@@ -540,7 +543,70 @@ impl Supervisor {
                     (kind.to_string(), ticket_id.clone())
                 })
                 .collect(),
+            timers: state.timers.clone(),
         }
+    }
+
+    /// Register a periodic task. Re-registering the same id updates the
+    /// schedule in place (and resets its clock) instead of duplicating.
+    pub fn schedule(&self, timer: TimerSpec) {
+        let mut state = self.state.lock();
+        if let Some(existing) = state.timers.iter_mut().find(|t| t.id == timer.id) {
+            *existing = timer;
+        } else {
+            state.timers.push(timer);
+        }
+    }
+
+    /// Remove a timer by id. Unknown ids are fine: unscheduling twice is not
+    /// an error, it is idempotence.
+    pub fn unschedule(&self, timer_id: &str) {
+        let mut state = self.state.lock();
+        state.timers.retain(|timer| timer.id != timer_id);
+    }
+
+    /// The registered timers, for the daemon's scheduler.
+    pub fn timers(&self) -> Vec<TimerSpec> {
+        self.state.lock().timers.clone()
+    }
+
+    /// Fire every timer whose `next_due` has passed: turn it into a
+    /// `TriggerKind::Timer` receive and push its next due time out. The
+    /// trigger id embeds the due slot, so a fire is content-addressed per slot
+    /// and a crash between fire and re-save cannot double-create the ticket.
+    pub fn fire_due_timers(&self, now: u64) -> usize {
+        let due: Vec<TimerSpec> = {
+            let state = self.state.lock();
+            state
+                .timers
+                .iter()
+                .filter(|timer| timer.next_due <= now)
+                .cloned()
+                .collect()
+        };
+        let mut fired = 0;
+        for timer in due {
+            // Slot id: how many whole periods have elapsed keeps a fire
+            // content-addressed even if the daemon slept past several slots.
+            let slot = now / timer.every_seconds.max(1);
+            let trigger = Trigger {
+                id: format!("timer-{}-{}", timer.id, slot),
+                kind: crate::domain::TriggerKind::Timer,
+                actor: crate::domain::Actor::User,
+                text: timer.task.clone(),
+                thread: crate::domain::ThreadKey(timer.thread.clone()),
+                at: now,
+            };
+            self.receive(&trigger);
+            {
+                let mut state = self.state.lock();
+                if let Some(entry) = state.timers.iter_mut().find(|t| t.id == timer.id) {
+                    entry.next_due = (slot + 1) * entry.every_seconds.max(1);
+                }
+            }
+            fired += 1;
+        }
+        fired
     }
 
     /// Rebuild a supervisor from persisted state.
@@ -551,6 +617,7 @@ impl Supervisor {
         let supervisor = Self::new();
         let mut state = supervisor.state.lock();
         state.tickets = persisted.tickets;
+        state.timers = persisted.timers;
         for (kind, ticket_id) in persisted.effects {
             let effect = match kind.as_str() {
                 "deliver" => crate::engine::Effect::Deliver { ticket_id },

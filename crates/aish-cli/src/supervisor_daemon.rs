@@ -89,10 +89,15 @@ pub fn run_supervisor_daemon(socket_path: Option<PathBuf>) -> Result<(), String>
     // in-process supervisor does. (Scripted/fake factories arrive with the
     // test harness; see docs/supervisor-daemon.md §8.)
     let pass_state = Arc::clone(&state);
+    let pass_store = store.clone();
     let pass_handle = executor_runtime.handle().clone();
     let pass_work_root = work_root.clone();
     let pass_config = Arc::new(config);
-    let pass_loop = std::thread::spawn(move || loop {
+    // Build one worker executor per pass: the session, tool set, and external
+    // ladder all come from the config, so a pass has no cross-tick state to
+    // drift. (Scripted/fake factories arrive with the test harness; see
+    // docs/supervisor-daemon.md §8.)
+    let worker_factory = move || {
         let base = Arc::new(aish_supervisor_exec::llm_session_from_config(&pass_config));
         let tools: Arc<Vec<Arc<dyn aish_llm::Tool>>> = {
             let session = base.clone();
@@ -108,19 +113,34 @@ pub fn run_supervisor_daemon(socket_path: Option<PathBuf>) -> Result<(), String>
             let session = base.clone();
             Arc::new(session.shared_tools_by_names(ALLOWED))
         };
-        let agents = Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(Some(
-            pass_work_root.clone(),
-        )));
-        let executor = Arc::new(aish_supervisor_exec::DetachedExecutor::new(
-            base,
-            tools,
-            pass_handle.clone(),
-            Some(pass_work_root.clone()),
-            agents,
-            check_tools,
-            Arc::new(parking_lot::Mutex::new(Default::default())),
-        ));
-        pass_state.runtime.pass_detached(executor);
+        let agents = Arc::new(
+            aish_supervisor::escalate::EscalatingExecutor::probe(Some(pass_work_root.clone())),
+        );
+        let executor: Arc<dyn aish_supervisor::Executor> = Arc::new(
+            aish_supervisor_exec::DetachedExecutor::new(
+                base,
+                tools,
+                pass_handle.clone(),
+                Some(pass_work_root.clone()),
+                agents,
+                check_tools,
+                Arc::new(parking_lot::Mutex::new(Default::default())),
+            ),
+        );
+        executor
+    };
+    let pass_loop = std::thread::spawn(move || loop {
+        // Fire due timers first (they may enqueue new Launch effects), then
+        // advance once so a freshly fired timer dispatches in the same tick.
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        pass_state.supervisor.fire_due_timers(now);
+        pass_state.runtime.pass_detached(worker_factory());
+        if let Some(store) = pass_store.as_ref() {
+            let _ = pass_state.supervisor.save(store);
+        }
         std::thread::sleep(PASS_TICK);
     });
 

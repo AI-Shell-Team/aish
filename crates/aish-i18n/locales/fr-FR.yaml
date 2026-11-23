@@ -152,6 +152,9 @@ shell:
   confirm_choice_deny: "Refuser"
   forget_approvals_cleared: "{count} autorisation(s) mémorisée(s) effacée(s) pour cette session"
   instructions_toggled: "Chargement des instructions AGENTS.md du projet pour cette session : {state}"
+  schedule:
+    started: "Tâche planifiée {id} enregistrée."
+    needs_daemon: "Les tâches planifiées exigent le daemon superviseur résident (supervisor.mode != local)."
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(tapez /model pour changer)"
@@ -210,6 +213,7 @@ shell:
     compact: "Compresser le contexte de l'IA maintenant (focus optionnel)"
     instructions: "Basculer le chargement des instructions AGENTS.md du projet (on/off/status ; cette session)"
     mcp: "Inspecter, recharger et reconnecter les serveurs MCP et leurs outils"
+    schedule: "Enregistrer une tâche périodique auprès du daemon superviseur"
 
   slash_group:
     diagnostics: "Diagnostic"

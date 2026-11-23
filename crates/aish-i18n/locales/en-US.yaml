@@ -315,6 +315,9 @@ shell:
   delegate:
     usage: "Usage: /delegate <task>   (tip: after typing `/`, press Esc to close the popup and keep the line)"
     started: "Delegated {id} to the supervisor."
+  schedule:
+    started: "Scheduled {id}."
+    needs_daemon: "Timers need the resident supervisor daemon (supervisor.mode != local)."
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(type /model to switch)"
@@ -388,8 +391,8 @@ shell:
     compact: "Compact the AI context now (optional focus text)"
     instructions: "Toggle project AGENTS.md instruction loading (on/off/status; this session)"
     mcp: "Inspect, reload and reconnect MCP servers and their tools"
-
     delegate: "Run a task in the background supervisor"
+    schedule: "Register a periodic task with the supervisor daemon"
   slash_group:
     diagnostics: "Diagnostics"
     sessions: "Sessions"

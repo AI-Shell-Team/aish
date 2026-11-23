@@ -152,6 +152,9 @@ shell:
   confirm_choice_deny: "Denegar"
   forget_approvals_cleared: "Se borraron {count} autorización(es) recordadas de esta sesión"
   instructions_toggled: "Carga de instrucciones AGENTS.md del proyecto para esta sesión: {state}"
+  schedule:
+    started: "Tarea programada {id} registrada."
+    needs_daemon: "Las tareas programadas necesitan el daemon supervisor residente (supervisor.mode != local)."
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(escribe /model para cambiar)"
@@ -210,6 +213,7 @@ shell:
     compact: "Compactar el contexto de la IA ahora (texto de enfoque opcional)"
     instructions: "Alternar la carga de instrucciones AGENTS.md del proyecto (on/off/status; esta sesión)"
     mcp: "Inspeccionar, recargar y reconectar servidores MCP y sus herramientas"
+    schedule: "Registrar tarea periódica en el daemon supervisor"
 
   slash_group:
     diagnostics: "Diagnóstico"

@@ -27,6 +27,25 @@ pub struct Persisted {
     pub tickets: Vec<Ticket>,
     /// Effects that were queued but not yet dispatched, as `(kind, ticket)`.
     pub effects: Vec<(String, String)>,
+    /// Timers the user registered; fire on the daemon's clock.
+    pub timers: Vec<TimerSpec>,
+}
+
+/// A periodic task the user registered. Content-addressed `id` makes re-registering
+/// the same schedule a no-op, and the daemon's scheduler turns a due timer into
+/// a `TriggerKind::Timer` fire.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TimerSpec {
+    /// Content-addressed id (schedule + task text).
+    pub id: String,
+    /// The task text, fired as the trigger's text.
+    pub task: String,
+    /// Seconds between fires.
+    pub every_seconds: u64,
+    /// Thread the fired triggers belong to (the registration's session).
+    pub thread: String,
+    /// Next due time, in the daemon's clock (unix seconds).
+    pub next_due: u64,
 }
 
 /// Where the supervisor's state lives.
@@ -122,6 +141,13 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
              seq INTEGER PRIMARY KEY AUTOINCREMENT,
              kind TEXT NOT NULL,
              ticket_id TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS timer (
+             id TEXT PRIMARY KEY,
+             task TEXT NOT NULL,
+             every_seconds INTEGER NOT NULL,
+             thread TEXT NOT NULL,
+             next_due INTEGER NOT NULL
          );",
     )
     .map_err(|e| format!("create schema: {e}"))
@@ -248,6 +274,23 @@ impl Store {
             .map_err(|e| format!("insert effect: {e}"))?;
         }
 
+        tx.execute("DELETE FROM timer", [])
+            .map_err(|e| format!("clear timers: {e}"))?;
+        for timer in &state.timers {
+            tx.execute(
+                "INSERT INTO timer (id, task, every_seconds, thread, next_due)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    timer.id,
+                    timer.task,
+                    timer.every_seconds as i64,
+                    timer.thread,
+                    timer.next_due as i64,
+                ],
+            )
+            .map_err(|e| format!("insert timer: {e}"))?;
+        }
+
         tx.commit().map_err(|e| format!("commit: {e}"))
     }
 
@@ -316,6 +359,24 @@ impl Store {
             }) {
                 for row in rows.flatten() {
                     state.effects.push(row);
+                }
+            }
+        }
+
+        if let Ok(mut stmt) = conn
+            .prepare("SELECT id, task, every_seconds, thread, next_due FROM timer ORDER BY rowid")
+        {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok(TimerSpec {
+                    id: row.get(0)?,
+                    task: row.get(1)?,
+                    every_seconds: row.get::<_, i64>(2)?.max(1) as u64,
+                    thread: row.get(3)?,
+                    next_due: row.get::<_, i64>(4)?.max(0) as u64,
+                })
+            }) {
+                for row in rows.flatten() {
+                    state.timers.push(row);
                 }
             }
         }

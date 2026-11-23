@@ -152,6 +152,9 @@ shell:
   confirm_choice_deny: "拒否"
   forget_approvals_cleared: "このセッションの記憶された承認 {count} 件を削除しました"
   instructions_toggled: "このセッションのプロジェクト AGENTS.md 命令の読み込み: {state}"
+  schedule:
+    started: "定时タスク {id} を登録しました。"
+    needs_daemon: "定时タスクには常駐 supervisor daemon が必要です。"
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(/model で切り替え)"
@@ -210,6 +213,7 @@ shell:
     compact: "AIコンテキストを今すぐ圧縮（フォーカス指定は任意）"
     instructions: "プロジェクト AGENTS.md 命令の読み込みを切り替え（on/off/status；このセッションのみ）"
     mcp: "MCP サーバーとそのツールを確認・再読込・再接続"
+    schedule: "supervisor daemon に周期タスクを登録"
 
   slash_group:
     diagnostics: "診断"

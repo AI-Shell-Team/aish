@@ -152,6 +152,9 @@ shell:
   confirm_choice_deny: "Ablehnen"
   forget_approvals_cleared: "{count} gespeicherte Genehmigung(en) für diese Sitzung gelöscht"
   instructions_toggled: "Projekt-AGENTS.md-Anweisungen für diese Sitzung: {state}"
+  schedule:
+    started: "Zeitjob {id} registriert."
+    needs_daemon: "Zeitjobs brauchen den residenten Supervisor-Daemon (supervisor.mode != local)."
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(mit /model wechseln)"
@@ -210,6 +213,7 @@ shell:
     compact: "KI-Kontext jetzt komprimieren (optionaler Fokus)"
     instructions: "Projekt-AGENTS.md-Anweisungsladen umschalten (on/off/status; nur diese Sitzung)"
     mcp: "MCP-Server und ihre Tools prüfen, neu laden und neu verbinden"
+    schedule: "Periodischen Task beim Supervisor-Daemon registrieren"
 
   slash_group:
     diagnostics: "Diagnose"

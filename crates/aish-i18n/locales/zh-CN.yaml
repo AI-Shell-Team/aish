@@ -315,6 +315,9 @@ shell:
   delegate:
     usage: "用法：/delegate <任务>   （提示：输入 / 后按 Esc 关闭弹窗，命令行会保留）"
     started: "已把 {id} 交给调度器。"
+  schedule:
+    started: "已注册定时任务 {id}。"
+    needs_daemon: "定时任务需要常驻 supervisor daemon（supervisor.mode ≠ local）。"
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(输入 /model 切换模型)"
@@ -388,8 +391,8 @@ shell:
     compact: "立即压缩 AI 上下文（可附加重点说明）"
     instructions: "切换项目 AGENTS.md 指令加载（on/off/status；仅本会话）"
     mcp: "查看、重载并重连 MCP server 及其工具"
-
     delegate: "在后台调度器中运行任务"
+    schedule: "向 supervisor daemon 注册周期任务"
   slash_group:
     diagnostics: "诊断"
     sessions: "会话"

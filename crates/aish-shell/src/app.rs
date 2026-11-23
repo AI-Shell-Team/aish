@@ -92,8 +92,72 @@ fn spawn_supervisor_daemon() -> Result<(), String> {
     Ok(())
 }
 
-/// Build the trigger a `/delegate` invocation stands for.
+/// Parse `/schedule` arguments into a timer spec + display task.
 ///
+/// Shape: `every <Ns|Nm|Nh> <task words...>`. The id is content-addressed
+/// (schedule + task), so re-registering the same line updates the timer
+/// instead of stacking a second one. `None` = not parseable; the caller
+/// prints usage.
+fn parse_schedule_args(
+    parts: &[&str],
+    session: &str,
+) -> Option<(aish_supervisor::TimerSpec, String)> {
+    let task_words = parts.strip_prefix(["every"].as_slice())?;
+    let (period, task_words) = match task_words.split_first() {
+        Some((first, rest)) => (first, rest),
+        None => return None,
+    };
+    let seconds = parse_period(period)?;
+    let task = task_words.join(" ");
+    if task.trim().is_empty() {
+        return None;
+    }
+    let id = format!(
+        "{:016x}",
+        std::collections::hash_map::DefaultHasher::new()
+            .finish_with(&format!("{session}:{period}:{task}"))
+    );
+    let timer = aish_supervisor::TimerSpec {
+        id,
+        task: task.clone(),
+        every_seconds: seconds,
+        thread: session.to_string(),
+        // First fire one period from now; the daemon's scheduler takes over.
+        next_due: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            + seconds,
+    };
+    Some((timer, format!("every {period}: {task}")))
+}
+
+/// `30s` / `5m` / `2h` → seconds.
+fn parse_period(text: &str) -> Option<u64> {
+    let (digits, unit) = text.split_at(text.len().saturating_sub(1));
+    let count: u64 = digits.parse().ok()?;
+    match unit {
+        "s" => Some(count),
+        "m" => Some(count.checked_mul(60)?),
+        "h" => Some(count.checked_mul(3600)?),
+        _ => None,
+    }
+}
+
+trait FinishWith {
+    fn finish_with(&self, data: &str) -> u64;
+}
+
+impl FinishWith for std::collections::hash_map::DefaultHasher {
+    fn finish_with(&self, data: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        data.hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
+/// Build the trigger a `/delegate` invocation stands for.
 /// Extracted from the command handler so the argument parsing and the identity
 /// it produces are testable without a shell. `None` means "nothing to do":
 /// `/delegate` with no task must not create an empty ticket, or the panel
@@ -1376,6 +1440,49 @@ impl AishShell {
         let mut args = std::collections::HashMap::new();
         args.insert("id".to_string(), format!("tk-{}", trigger.id));
         println!("{}", t_with_args("shell.delegate.started", &args));
+    }
+
+    /// `/schedule <every Ns|Nm|Nh> <task>` — register a periodic task.
+    ///
+    /// The daemon's scheduler turns a due timer into a Timer trigger; in
+    /// local mode the timers live in this shell and never fire (there is no
+    /// clock here), so registering without a daemon is refused rather than
+    /// silently accepted.
+    fn handle_schedule_command(&mut self, parts: &[&str]) {
+        let Some(client) = self.supervisor_client.clone() else {
+            println!(
+                "{}",
+                theme::warning(
+                    "schedule needs the resident supervisor daemon (supervisor.mode != local)"
+                )
+            );
+            return;
+        };
+        // Parse: /schedule every 30s check CI  |  /schedule unschedule <id>
+        let rest: Vec<&str> = parts.iter().skip(1).copied().collect();
+        if rest.first() == Some(&"unschedule") {
+            let Some(id) = rest.get(1) else {
+                println!("usage: /schedule unschedule <id>");
+                return;
+            };
+            let _ = client.unschedule(id);
+            println!("unscheduled {id}");
+            return;
+        }
+        let parse = parse_schedule_args(&rest, self.session_uuid.as_str());
+        let Some((timer, task)) = parse else {
+            println!("usage: /schedule every <Ns|Nm|Nh> <task...>");
+            return;
+        };
+        match client.schedule(&timer) {
+            Ok(()) => {
+                let mut args = std::collections::HashMap::new();
+                args.insert("id".to_string(), timer.id.clone());
+                println!("{}", t_with_args("shell.schedule.started", &args));
+                println!("{}", theme::dim(&task));
+            }
+            Err(err) => println!("{}", theme::error(&format!("schedule failed: {err}"))),
+        }
     }
 
     /// The directory workers run in, when isolation is available.
@@ -3852,6 +3959,7 @@ impl AishShell {
                         .into_iter()
                         .chain(persisted.effects)
                         .collect(),
+                    timers: restored.timers,
                 };
                 self.supervisor =
                     std::sync::Arc::new(aish_supervisor::Supervisor::from_persisted(merged));
@@ -5247,6 +5355,7 @@ impl AishShell {
             Some("/diagnose") => self.handle_failure_diagnose_command(),
             Some("/status") => self.handle_status_command(),
             Some("/delegate") => self.handle_delegate_command(&parts),
+            Some("/schedule") => self.handle_schedule_command(&parts),
             Some("/mcp") => self.handle_mcp_command(&parts),
             Some("/live_sessions") => self.handle_live_sessions_command(),
             Some("/kill_live_sessions") => self.handle_kill_live_sessions_command(&parts),
@@ -17075,6 +17184,57 @@ mod worker_text_tests {
 }
 
 #[cfg(test)]
+mod schedule_tests {
+    use super::{parse_period, parse_schedule_args};
+
+    #[test]
+    fn every_with_seconds_minutes_hours_parse() {
+        assert_eq!(parse_period("30s"), Some(30));
+        assert_eq!(parse_period("5m"), Some(300));
+        assert_eq!(parse_period("2h"), Some(7200));
+        assert_eq!(parse_period("1x"), None);
+        assert_eq!(parse_period("xm"), None);
+        assert_eq!(parse_period(""), None);
+    }
+
+    #[test]
+    fn a_full_schedule_line_yields_a_content_addressed_timer() {
+        let (timer, display) =
+            parse_schedule_args(&["every", "30s", "check", "the", "CI"], "sess-1").expect("parses");
+        assert_eq!(timer.every_seconds, 30);
+        assert_eq!(timer.task, "check the CI");
+        assert_eq!(timer.thread, "sess-1");
+        assert!(timer.next_due > 0);
+        assert!(display.contains("30s"));
+        // The same line again yields the same id: re-registering updates the
+        // schedule instead of stacking a duplicate.
+        let (again, _) =
+            parse_schedule_args(&["every", "30s", "check", "the", "CI"], "sess-1").unwrap();
+        assert_eq!(timer.id, again.id);
+        // A different schedule is a different id.
+        let (other, _) =
+            parse_schedule_args(&["every", "60s", "check", "the", "CI"], "sess-1").unwrap();
+        assert_ne!(timer.id, other.id);
+    }
+
+    #[test]
+    fn malformed_schedules_are_rejected() {
+        assert!(parse_schedule_args(&["every"], "s").is_none());
+        assert!(
+            parse_schedule_args(&["every", "30s"], "s").is_none(),
+            "no task"
+        );
+        assert!(
+            parse_schedule_args(&["30s", "task"], "s").is_none(),
+            "no 'every'"
+        );
+        assert!(
+            parse_schedule_args(&["every", "xm", "task"], "s").is_none(),
+            "bad period"
+        );
+    }
+}
+
 mod delegate_tests {
     use super::delegate_trigger;
     use aish_supervisor::domain::{Actor, TriggerKind};

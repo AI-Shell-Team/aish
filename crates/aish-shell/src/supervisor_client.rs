@@ -51,6 +51,10 @@ impl From<aish_supervisor::daemon::ClientError> for ClientError {
 /// there is a socket anywhere.
 pub trait SupervisorClient: Send + Sync {
     fn receive(&self, trigger: &Trigger) -> Result<Option<String>, ClientError>;
+    /// Register a periodic task (daemon mode only; local mode refuses).
+    fn schedule(&self, timer: &aish_supervisor::TimerSpec) -> Result<(), ClientError>;
+    /// Remove a periodic task by id; unknown ids are fine.
+    fn unschedule(&self, timer_id: &str) -> Result<(), ClientError>;
     fn answer(&self, ticket: &str, text: &str) -> Result<(), ClientError>;
     fn say(&self, ticket: &str, text: &str) -> Result<(), ClientError>;
     fn retry(&self, ticket: &str) -> Result<(), ClientError>;
@@ -83,6 +87,20 @@ impl SupervisorClient for InProcessClient {
             .supervisor
             .receive(trigger)
             .map(|decision| format!("{decision:?}")))
+    }
+
+    fn schedule(&self, _timer: &aish_supervisor::TimerSpec) -> Result<(), ClientError> {
+        // The in-process supervisor has no clock: its passes run when the user
+        // types, so a timer would never fire. Refusing beats accepting a task
+        // that silently does nothing.
+        Err(ClientError::Daemon(
+            "timers need the resident supervisor daemon".into(),
+        ))
+    }
+
+    fn unschedule(&self, timer_id: &str) -> Result<(), ClientError> {
+        self.supervisor.unschedule(timer_id);
+        Ok(())
     }
 
     fn answer(&self, ticket: &str, text: &str) -> Result<(), ClientError> {
@@ -142,6 +160,16 @@ impl SupervisorClient for DaemonClientHost {
     fn receive(&self, trigger: &Trigger) -> Result<Option<String>, ClientError> {
         self.ipc.delegate(trigger)?;
         Ok(None)
+    }
+
+    fn schedule(&self, timer: &aish_supervisor::TimerSpec) -> Result<(), ClientError> {
+        self.ipc.schedule(timer)?;
+        Ok(())
+    }
+
+    fn unschedule(&self, timer_id: &str) -> Result<(), ClientError> {
+        self.ipc.unschedule(timer_id)?;
+        Ok(())
     }
 
     fn answer(&self, ticket: &str, text: &str) -> Result<(), ClientError> {

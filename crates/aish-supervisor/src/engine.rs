@@ -34,8 +34,12 @@ impl Rejection {
 /// "who may ask" needs no configured allow-list. What still matters is the
 /// *strength* of the basis, because it decides how far the worker may go.
 pub fn gate(trigger: &Trigger, thread_has_open_ticket: bool) -> Result<Mandate, Rejection> {
-    // A person asking for something is the only explicit basis there is.
-    if trigger.kind == TriggerKind::UserAsk && trigger.actor == Actor::User {
+    // A person asking for something is the only explicit basis there is. A
+    // timer the person registered counts: it fires on a clock, but the intent
+    // behind it was set at the keyboard, so it can start new work.
+    if matches!(trigger.kind, TriggerKind::UserAsk | TriggerKind::Timer)
+        && trigger.actor == Actor::User
+    {
         return Ok(Mandate {
             strength: Strength::Explicit,
             basis: Basis::Direct,
@@ -57,6 +61,9 @@ pub fn gate(trigger: &Trigger, thread_has_open_ticket: bool) -> Result<Mandate, 
             }
         }
         TriggerKind::UserAsk => Err(Rejection::NotARequest),
+        // A Timer fired by the daemon carries Actor::System only if a bug put
+        // it there — the user's own timers are handled above. Refuse loudly.
+        TriggerKind::Timer => Err(Rejection::NotARequest),
     }
 }
 

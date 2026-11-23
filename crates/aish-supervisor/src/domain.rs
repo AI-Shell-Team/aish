@@ -41,6 +41,9 @@ pub enum TriggerKind {
     AgentReport,
     /// A person answered a question the worker asked.
     UserAnswer,
+    /// A timer the user registered fired. Authorized like a user ask: the
+    /// person set it up on purpose, even though it fires while nobody types.
+    Timer,
 }
 
 /// One immutable event.

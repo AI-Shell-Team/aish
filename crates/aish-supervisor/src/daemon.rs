@@ -13,7 +13,7 @@
 //! - the daemon is the only writer of `supervisor.db`
 
 use crate::domain::Trigger;
-use crate::{Delivery, Executor, Runtime, Store, Supervisor};
+use crate::{Delivery, Executor, Runtime, Store, Supervisor, TimerSpec};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -133,6 +133,10 @@ pub enum Request {
     Retry { ticket: String },
     /// Stop a ticket.
     Stop { ticket: String },
+    /// Register a periodic task.
+    Schedule { timer: TimerSpec },
+    /// Remove a periodic task.
+    Unschedule { timer_id: String },
     /// The whole panel state.
     View,
     /// Drain, persist and exit.
@@ -259,6 +263,16 @@ impl DaemonState {
             Request::Say { ticket, text } => self.command(self.supervisor.say(ticket, text)),
             Request::Retry { ticket } => self.command(self.supervisor.retry(ticket)),
             Request::Stop { ticket } => self.command(self.supervisor.stop(ticket)),
+            Request::Schedule { timer } => {
+                self.supervisor.schedule(timer.clone());
+                self.persist();
+                ResponseBody::yes(serde_json::json!({ "id": timer.id }))
+            }
+            Request::Unschedule { timer_id } => {
+                self.supervisor.unschedule(timer_id);
+                self.persist();
+                ResponseBody::yes(serde_json::json!({}))
+            }
             Request::View => {
                 let view = self.supervisor.view();
                 self.persist();
@@ -526,6 +540,20 @@ impl DaemonClient {
         Ok(())
     }
 
+    pub fn schedule(&self, timer: &TimerSpec) -> Result<(), ClientError> {
+        self.exchange(&Request::Schedule {
+            timer: timer.clone(),
+        })?;
+        Ok(())
+    }
+
+    pub fn unschedule(&self, timer_id: &str) -> Result<(), ClientError> {
+        self.exchange(&Request::Unschedule {
+            timer_id: timer_id.into(),
+        })?;
+        Ok(())
+    }
+
     pub fn answer(&self, ticket: &str, text: &str) -> Result<(), ClientError> {
         self.exchange(&Request::Answer {
             ticket: ticket.into(),
@@ -692,6 +720,118 @@ mod tests {
         server.join().unwrap();
         // The socket file goes away with a clean shutdown path in the caller;
         // here the tempdir cleans up.
+    }
+
+    fn timer(id: &str, every: u64, due: u64) -> TimerSpec {
+        TimerSpec {
+            id: id.to_string(),
+            task: format!("check {id}"),
+            every_seconds: every,
+            thread: "sess".to_string(),
+            next_due: due,
+        }
+    }
+
+    fn temp_store(dir: &tempfile::TempDir) -> Store {
+        crate::Location::File(dir.path().join("test.db"))
+            .open()
+            .expect("store opens")
+    }
+
+    #[test]
+    fn scheduling_then_viewing_survives_the_round_trip() {
+        let state = state();
+        state
+            .handle(&Request::Schedule {
+                timer: timer("t1", 60, 1000),
+            })
+            .yes_payload();
+        // Re-registering the same id updates in place instead of duplicating.
+        state
+            .handle(&Request::Schedule {
+                timer: timer("t1", 30, 1000),
+            })
+            .yes_payload();
+        state
+            .handle(&Request::Schedule {
+                timer: timer("t2", 60, 1000),
+            })
+            .yes_payload();
+        assert_eq!(state.supervisor.timers().len(), 2);
+        state
+            .handle(&Request::Unschedule {
+                timer_id: "t1".into(),
+            })
+            .yes_payload();
+        assert_eq!(state.supervisor.timers().len(), 1);
+        // Idempotent: unscheduling twice is fine.
+        state
+            .handle(&Request::Unschedule {
+                timer_id: "t1".into(),
+            })
+            .yes_payload();
+    }
+
+    #[test]
+    fn a_due_timer_fires_a_ticket_authorized_as_a_user_ask() {
+        let state = state();
+        state
+            .handle(&Request::Schedule {
+                timer: timer("t1", 10, 100),
+            })
+            .yes_payload();
+        // now = 100: due. One fire creates one ticket on the timer's thread.
+        let fired = state.supervisor.fire_due_timers(100);
+        assert_eq!(fired, 1);
+        let view = state.handle(&Request::View).yes_payload();
+        let wire: ViewWire = serde_json::from_value(view).unwrap();
+        assert_eq!(wire.rows.len(), 1);
+        assert_eq!(wire.rows[0].title, "check t1");
+        assert_eq!(wire.rows[0].id, "tk-timer-t1-10");
+        // The next due slid one period forward, so the same slot cannot
+        // re-fire the ticket into existence.
+        let again = state.supervisor.fire_due_timers(100);
+        assert_eq!(again, 0);
+        let view = state.handle(&Request::View).yes_payload();
+        let wire: ViewWire = serde_json::from_value(view).unwrap();
+        assert_eq!(wire.rows.len(), 1);
+    }
+
+    #[test]
+    fn timers_survive_the_store_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = temp_store(&dir);
+        let supervisor = Supervisor::new();
+        supervisor.schedule(timer("t1", 60, 1234));
+        store.save(&supervisor.export()).expect("saved");
+        let restored = Supervisor::from_persisted(store.load());
+        let timers = restored.timers();
+        assert_eq!(timers.len(), 1);
+        assert_eq!(timers[0].id, "t1");
+        assert_eq!(timers[0].every_seconds, 60);
+        assert_eq!(timers[0].next_due, 1234);
+    }
+
+    #[test]
+    fn a_timer_that_has_elapsed_several_slots_fires_once_per_pass() {
+        // A daemon asleep past several periods must not stampede tickets: the
+        // slot arithmetic content-addresses each period, and one pass fires
+        // the latest one only.
+        let supervisor = Supervisor::new();
+        supervisor.schedule(timer("t1", 10, 100));
+        supervisor.fire_due_timers(500); // slot 50
+        let view = supervisor.view();
+        assert_eq!(view.rows().len(), 1);
+        assert_eq!(view.rows()[0].id, "tk-timer-t1-50");
+        // next_due = (50+1)*10 = 510; firing again at 505 does nothing.
+        assert_eq!(supervisor.fire_due_timers(505), 0);
+        // At 520 the next slot fires a second ticket — new slot id, and the
+        // thread's ticket ended? No: the first ticket is still open, so this
+        // fire arrives as a follow-up input on the same ticket, not a second.
+        supervisor.fire_due_timers(520);
+        let view = supervisor.view();
+        assert_eq!(view.rows().len(), 1, "follow-ups reuse the open ticket");
+        assert_eq!(view.rows()[0].id, "tk-timer-t1-50");
     }
 
     impl ResponseBody {
