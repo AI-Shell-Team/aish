@@ -103,10 +103,13 @@ impl Daemon {
             "daemon never became ready at {:?}; child exited: {:?}; log: {}",
             self.socket,
             // SAFETY: WNOHANG waitpid is non-destructive liveness probing.
-            (unsafe { libc::waitpid(self.child.id() as i32, std::ptr::null_mut(), libc::WNOHANG) }
-                == 0)
-                .then(|| "alive")
-                .or(Some("exited")),
+            if unsafe { libc::waitpid(self.child.id() as i32, std::ptr::null_mut(), libc::WNOHANG) }
+                == 0
+            {
+                "alive"
+            } else {
+                "exited"
+            },
             std::fs::read_to_string(self.root.join("daemon.log")).unwrap_or_default()
         );
     }
@@ -127,7 +130,7 @@ impl Drop for Daemon {
         // Best-effort clean shutdown, then SIGKILL the whole group so a hung
         // daemon cannot leak into the next test.
         if let Ok(mut client) = Client::connect(&self.socket) {
-            let _ = client.shutdown();
+            client.shutdown();
         }
         // SAFETY: child's pid is valid until wait.
         unsafe { libc::kill(self.child.id() as i32, libc::SIGKILL) };
