@@ -1,6 +1,9 @@
 # 全屏 TUI 模式设计方案
 
-状态：**部分实现**。已完成 P0（解绑 Shift+Tab + 模式切换请求）与 P1 布局内核（`screen.rs` 单元格网格与 diff、`workspace.rs` 四页布局、`workspace-demo` 原型）。参考实现：`/home/xzx/nfs/xzx/github/aish/troupe`（TypeScript，tmux 面板）。
+状态：**已实现**。Shift+Tab 在「PTY 滚动模式 ↔ 全屏模式」之间切换；布局照 `troupe`
+重写（ROLES/STAGES/ACTIVITY + FLOW 依赖图 + detail + live window）；全屏期间 fd 1 被
+隔离，别人的输出不会进入画面。架构与调度见 `docs/tui-superagent.md`。
+参考实现：`/home/xzx/nfs/xzx/github/aish/troupe`（TypeScript）。
 
 ## 1. 目标
 
@@ -9,7 +12,7 @@
 | 模式 | 名称 | 布局 | 现状 |
 |---|---|---|---|
 | A | **滚动模式**（PTY scrolling） | 行内流式：历史下推、prompt 贴底 | 已有，即当前 v2 双通道 REPL |
-| B | **全屏模式**（fullscreen） | alternate screen、分区、多 pane | 待实现，参考 troupe |
+| B | **全屏模式**（fullscreen） | alternate screen、分区、多 pane | 已实现，外观照 troupe |
 
 `Shift+Tab` 在 A/B 之间切换。**本次同时解除 `Shift+Tab` 与 plan 模式的绑定**（plan 模式本身保留，仍可用 `/plan`、F2 或工具 `enter_plan_mode` 触达）。
 
@@ -246,20 +249,27 @@ sequenceDiagram
 | 文件 | 内容 |
 |---|---|
 | `crates/aish-tui/src/screen.rs` | `Cell` / `Screen` / `CellStyle` / `Diff`。`Screen::put` 处理 TAB 展开、CJK 双宽、控制字节剥离；`diff()` 只寻址变化格并把间隙 ≤ 4 的合并成一段；`render_full()` 首绘。**空白格必须写出空格**，双宽字形的右半格用独立 `continuation` 标志标记（用「`ch` 为空」兼作标记会吞掉所有空格，把 `state waits` 变成 `statewaits`）。 |
-| `crates/aish-tui/src/workspace.rs` | `Workspace` / `draw()` / `Palette` / `Tab` / `AgentState`。四页布局（MISSION 双栏 27 列、AGENTS、TASKS、LOG）；标题栏为右侧分段预留空间，tab 标签间 4 列，detail 字段值与标签分列。 |
-| `crates/aish-tui/src/bin/workspace-demo.rs` | 原型：alternate screen + raw mode + 逐字节按键解析（`1`-`4`、`Tab`/`Shift+Tab`、`j`/`k`、`q`）。 |
-| `crates/aish-tui/src/repl.rs` | `Repl::take_mode_switch()`：Shift+Tab 被 REPL 吞下并上报，不进入 buffer，不重开菜单。 |
-| `crates/aish-shell/src/readline.rs` | `BackTab` 绑定删除；F2 是唯一的 plan 模式开关。 |
+| `crates/aish-tui/src/workspace.rs` | `Workspace` / `draw()` / `Palette` / `Tab` / `AgentState` / `StageMark`。MISSION 在 27 列处分栏（ROLES/STAGES/ACTIVITY 左，FLOW 图 + detail + live window 右），另有 AGENTS/TASKS/LOG；12 色 24-bit 调色板；无 Nerd Font 字形。窄于 70 列时左列收缩到 `width/3`（12..=27）。 |
+| `crates/aish-tui/src/quiet.rs` | 全屏期间的 fd 隔离：把 fd 1 移到有人排空的管道，面板用真实终端副本绘制，退出时按所有路径恢复。 |
+| `crates/aish-tui/src/bin/workspace-demo.rs` | 布局预览工具：alternate screen + raw mode + 按键解析，用静态样例喂 `draw()`。 |
+| `crates/aish-shell/src/readline.rs` | `BackTab` 绑定删除，改为 `UiModeToggleHandler` 上报切换意图；F2 是唯一的 plan 模式开关。 |
+| `crates/aish-shell/src/app.rs` | `run_fullscreen_mode()`：把 `Supervisor::view()` 投影成 `Workspace`，键位转成 supervisor 命令，tick 内跑 `pass_detached`。 |
 
 ### 验证状态
 
-- `cargo test -p aish-tui --lib`：189 passed（新增 33）。
-- 真实终端（tmux 100×30）：四页正确渲染；`1`-`4` 与 `Shift+Tab` 切换；`j` 移动选中并同步右侧 detail；`q` 退出并还原主屏。
+- `cargo test -p aish-tui --lib`：81 passed（布局为纯函数，含金标准行断言）。
+- 真实 PTY（`tests/tui/test_fullscreen_panel.py`，`tui-test` 驱动 110×30，**不依赖 tmux**）：
+  Shift+Tab 进入、Ctrl+C 退出并还原；后台任务的长行输出零污染、表头不移动；
+  退出后 stdout 恢复（用一条只在 fd 1 恢复时才可见的命令证明）；缩到 72 列仍保留 `q close`。
 - 已修复的原型期缺陷：空白列被吞（`statewaits`）、状态列溢出（`plannereview`）、`put_right` 差一列、标题与右侧分段粘连、无 raw mode 导致按键不达。
 
-## 13. 剩余待办
+## 13. 仍未做
 
-1. **P4**：`aish-cli` 里加 `UiMode` 状态机，Shift+Tab 真正在 REPL 与全屏之间切换（进入 `ESC[?1049h`、离开 `ESC[?1049l`，并保证 REPL 的 `Renderer::invalidate()` 在返回时触发）。
-2. **P2**：`workspace.rs` 的 `Workspace` 由 `aish-supervisor::SupervisorSnapshot` 转换而来，替换 `workspace-demo` 的静态样例。
-3. **P3**：动作路由（open/send/stop/diff）与 40ms 动画层。
-4. vt 屏 residter 断言：切换前后 `capture-pane` 的 scrollback 一致。
+1. **40ms 动画层**：当前是 500ms tick 重绘，没有 troupe 的渐变环 / spinner / 入场动效。
+   布局与信息密度已对齐，动效未做。
+2. **动作路由**：`o open`（跳到工单窗口）与 `d diff` 只有提示文字，没有实现——
+   它们需要 aish 里还不存在的「活窗口」与 diff 视图。
+3. **review 行的专门动作**：`person/review` 行上 `a` 不可用（只对 `waits on you` 开放），
+   目前只能 `s` 发消息或 `r` retry。
+4. **scrollback 字节级断言**：退出全屏后回滚内容由 `quiet` 的 fd 恢复保证，
+   但还没有逐字节比对切换前后的 scrollback。
