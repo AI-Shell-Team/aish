@@ -10,7 +10,7 @@
 use std::fmt;
 
 /// Who produced a trigger.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Actor {
     /// The person at the keyboard.
     #[default]
@@ -31,7 +31,7 @@ impl Actor {
 }
 
 /// What kind of event a trigger is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TriggerKind {
     /// The user asked for something.
     UserAsk,
@@ -47,7 +47,7 @@ pub enum TriggerKind {
 ///
 /// `id` is content-addressed by the caller so the same event can never create
 /// two tickets; `intake` is the only path into the domain.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Trigger {
     /// Content-addressed id, stable across restarts.
     pub id: String,
@@ -71,7 +71,7 @@ impl Trigger {
 }
 
 /// Identity of a thread: triggers in time order share one.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub struct ThreadKey(pub String);
 
 impl fmt::Display for ThreadKey {

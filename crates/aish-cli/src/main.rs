@@ -41,6 +41,7 @@ mod remote_cmd;
 mod remote_hosts;
 mod remote_identity;
 mod skill_cmd;
+mod supervisor_daemon;
 mod tty_watchdog;
 mod uninstall;
 mod update;
@@ -106,6 +107,14 @@ struct Cli {
     // Attach to an existing PTY daemon via socket path (raw terminal passthrough).
     #[arg(long, hide = true)]
     pty_attach: Option<String>,
+
+    // Hidden entry point: run as the resident supervisor daemon.
+    #[arg(long, hide = true)]
+    supervisor_daemon: bool,
+
+    // Unix socket path for the supervisor daemon to listen on.
+    #[arg(long, hide = true)]
+    supervisor_socket: Option<String>,
 
     // --- Remote C/S extensions (issues #586/#587/#588), agent side ---
     // List local PTY sessions as JSON lines (remote discovery helper).
@@ -650,6 +659,31 @@ fn main() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level)),
         )
         .init();
+
+    // Hidden entry: the resident supervisor daemon. Owns supervisor.db and
+    // serves the newline-JSON protocol; the shell talks to it over the socket.
+    if cli.supervisor_daemon {
+        // Forward the daemon-only config vars the PTY daemon contract uses, so
+        // a spawned supervisor reads the same model/key without argv leakage.
+        for (daemon_var, shell_var) in [
+            ("AISH_DAEMON_MODEL", "AISH_MODEL"),
+            ("AISH_DAEMON_API_BASE", "AISH_API_BASE"),
+            ("AISH_DAEMON_API_KEY", "AISH_API_KEY"),
+        ] {
+            if let Ok(value) = std::env::var(daemon_var) {
+                std::env::set_var(shell_var, value);
+            }
+        }
+        if let Err(error) = supervisor_daemon::run_supervisor_daemon(
+            cli.supervisor_socket
+                .as_deref()
+                .map(std::path::PathBuf::from),
+        ) {
+            eprintln!("supervisor daemon failed: {}", error);
+            std::process::exit(1);
+        }
+        return;
+    }
 
     if cli.sandbox_daemon {
         tty_watchdog::disarm();

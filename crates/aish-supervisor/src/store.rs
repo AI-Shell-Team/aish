@@ -60,6 +60,7 @@ impl Location {
                 let conn =
                     Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
                 init_schema(&conn)?;
+                migrate_schema(&conn)?;
                 Ok(Store {
                     conn: Some(std::sync::Arc::new(parking_lot::Mutex::new(conn))),
                     path: Some(path.clone()),
@@ -124,6 +125,33 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
          );",
     )
     .map_err(|e| format!("create schema: {e}"))
+}
+
+/// Bring a store written by an older binary up to the current schema.
+///
+/// `CREATE TABLE IF NOT EXISTS` cannot add a column to an existing table, so
+/// the `worker` column (added when worker attribution landed) is missing from
+/// stores created before it. Column additions are checked by name and applied
+/// with `ALTER TABLE`; deleting the db would lose ticket history.
+fn migrate_schema(conn: &Connection) -> Result<(), String> {
+    let mut have_worker = false;
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(assignment)")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let name: String = row.get(1).map_err(|e| e.to_string())?;
+            if name == "worker" {
+                have_worker = true;
+            }
+        }
+    }
+    if !have_worker {
+        conn.execute_batch("ALTER TABLE assignment ADD COLUMN worker TEXT;")
+            .map_err(|e| format!("add worker column: {e}"))?;
+    }
+    Ok(())
 }
 
 impl Store {
@@ -466,6 +494,45 @@ mod tests {
         assert!(!store.is_durable());
         store.save(&Persisted::default()).expect("save is a no-op");
         assert!(store.load().tickets.is_empty());
+    }
+
+    #[test]
+    fn a_store_without_the_worker_column_is_migrated_on_open() {
+        // Regression: stores written before worker attribution lack the
+        // `worker` column; opening them must ALTER it in, not fail every save.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE ticket (
+                     id TEXT PRIMARY KEY, title TEXT NOT NULL, thread TEXT NOT NULL,
+                     strength TEXT NOT NULL, basis TEXT NOT NULL, scope TEXT NOT NULL,
+                     ended INTEGER NOT NULL, attention TEXT,
+                     next_assignment INTEGER NOT NULL DEFAULT 0,
+                     next_input INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE assignment (
+                     ticket_id TEXT NOT NULL, seq INTEGER NOT NULL, state TEXT NOT NULL,
+                     report_state TEXT, report_summary TEXT, report_question TEXT,
+                     PRIMARY KEY (ticket_id, seq));
+                 CREATE TABLE input (
+                     ticket_id TEXT NOT NULL, seq INTEGER NOT NULL, trigger_id TEXT,
+                     text TEXT NOT NULL, read INTEGER NOT NULL,
+                     PRIMARY KEY (ticket_id, seq));
+                 CREATE TABLE effect (
+                     seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, ticket_id TEXT);",
+            )
+            .unwrap();
+        }
+        // Opening an old store migrates it in place.
+        let store = Location::File(path.clone())
+            .open()
+            .expect("old store opens");
+        // And the save that used to fail now works.
+        let supervisor = Supervisor::new();
+        supervisor.receive(&ask("fix the parser", "th1"));
+        store.save(&supervisor.export()).expect("save after migration");
+        assert_eq!(store.load().tickets.len(), 1);
     }
 
     #[test]

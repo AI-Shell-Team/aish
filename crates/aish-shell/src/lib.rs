@@ -46,6 +46,7 @@ pub mod session_transcript;
 pub mod settings_panel;
 pub mod shell_session;
 pub mod status;
+pub mod supervisor_client;
 pub mod theme;
 pub mod token_store;
 pub mod tui;

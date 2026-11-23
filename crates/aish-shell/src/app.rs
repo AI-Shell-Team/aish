@@ -61,6 +61,37 @@ pub use aish_supervisor_exec::{
     truncate_for_report, DetachedExecutor, WorkerOutput,
 };
 
+/// Spawn the resident supervisor daemon as a detached child of this process.
+///
+/// Same shape as `spawn_pty_daemon`: exec this binary with the hidden flag,
+/// config travels in env (never argv), the child detaches from the terminal
+/// and survives this process. The daemon binds its socket and writes the
+/// discovery sidecar; success here means "it started", not "it is ready" —
+/// readiness is the ping loop in the caller.
+fn spawn_supervisor_daemon() -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let socket = aish_supervisor::daemon::default_socket_path()?;
+    let child = Command::new(exe)
+        .arg("--supervisor-daemon")
+        .arg("--supervisor-socket")
+        .arg(&socket)
+        .env("AISH_SUPERVISOR_DAEMON", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // The daemon must not die with the terminal: its own process group,
+        // outside the shell's job control.
+        .process_group(0)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let pid = child.id();
+    std::mem::forget(child); // detached on purpose; the daemon self-cleans
+    tracing::info!(pid, "supervisor daemon spawned");
+    Ok(())
+}
+
 /// Build the trigger a `/delegate` invocation stands for.
 ///
 /// Extracted from the command handler so the argument parsing and the identity
@@ -1172,6 +1203,10 @@ pub struct AishShell {
     /// Commands on it come from the interactive path (a person's ask) and from
     /// the resident pass loop, which also runs the workers.
     supervisor: Arc<aish_supervisor::Supervisor>,
+    /// The UI seam to the supervisor. `Local` keeps today's behavior (the
+    /// supervisor lives in this process); `Daemon` forwards to the resident
+    /// daemon and leaves the shell stateless. Built once in `run()`.
+    supervisor_client: Option<Arc<dyn crate::supervisor_client::SupervisorClient>>,
     /// The resident pass loop. `None` until `run()` creates it, because the
     /// executor needs the shell's tokio runtime.
     supervisor_runtime: Option<Arc<aish_supervisor::Runtime>>,
@@ -1255,11 +1290,67 @@ pub struct AishShell {
 }
 
 impl AishShell {
+    /// Build the supervisor seam once at startup.
+    ///
+    /// `Daemon`/`Auto` modes discover (or spawn) the resident daemon and talk
+    /// to it over the socket; `Local`, and every failure to reach a daemon,
+    /// keep today's in-process supervisor. The caller wires the returned
+    /// client into `/delegate` and the panel; the in-process supervisor fields
+    /// stay for the local path and stay untouched on the daemon path.
+    fn build_supervisor_client(
+        &mut self,
+        mode: aish_config::SupervisorMode,
+    ) -> Option<Arc<dyn crate::supervisor_client::SupervisorClient>> {
+        if mode == aish_config::SupervisorMode::Local {
+            return None;
+        }
+        // Already running?
+        if let Some(ipc) = aish_supervisor::daemon::DaemonClient::discover() {
+            if ipc.ping().is_ok() {
+                tracing::info!("supervisor: using resident daemon");
+                return Some(Arc::new(crate::supervisor_client::DaemonClientHost::new(
+                    ipc,
+                )));
+            }
+        }
+        if mode == aish_config::SupervisorMode::Daemon {
+            tracing::warn!("supervisor daemon requested but not reachable; staying local");
+            return None;
+        }
+        // Auto: spawn one, bounded by the same 8 s startup window the PTY
+        // daemon uses. Failure falls back silently — the in-process path is
+        // always there.
+        match spawn_supervisor_daemon() {
+            Ok(()) => {
+                for _ in 0..40 {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    if let Some(ipc) = aish_supervisor::daemon::DaemonClient::discover() {
+                        if ipc.ping().is_ok() {
+                            tracing::info!("supervisor: daemon spawned and reachable");
+                            return Some(Arc::new(
+                                crate::supervisor_client::DaemonClientHost::new(ipc),
+                            ));
+                        }
+                    }
+                }
+                tracing::warn!("supervisor daemon did not come up in 8s; staying local");
+                None
+            }
+            Err(err) => {
+                tracing::warn!(%err, "could not spawn the supervisor daemon; staying local");
+                None
+            }
+        }
+    }
+
     /// Show expand panel for browsing collapsed output history.
     /// `/delegate <task>` — hand a task to the background supervisor.
     ///
     /// This is the only way to start persistent work: the interactive AI path
     /// stays a single foreground turn, so nothing is ever run twice.
+    ///
+    /// Daemon mode forwards the trigger and stops there: the daemon owns the
+    /// store and the pass loop. Local mode is unchanged (receive + persist).
     fn handle_delegate_command(&mut self, parts: &[&str]) {
         let Some(trigger) =
             delegate_trigger(parts, self.session_uuid.as_str(), self.state.history.len())
@@ -1267,10 +1358,21 @@ impl AishShell {
             println!("{}", t("shell.delegate.usage"));
             return;
         };
-        self.supervisor.receive(&trigger);
-        // Persist before telling the user: a ticket accepted in memory but not
-        // on disk would vanish on a crash right after "started".
-        self.persist_supervisor();
+        match self.supervisor_client.as_ref() {
+            Some(client) => {
+                if let Err(err) = client.receive(&trigger) {
+                    println!("{}", theme::error(&format!("delegate failed: {err}")));
+                    return;
+                }
+            }
+            None => {
+                self.supervisor.receive(&trigger);
+                // Persist before telling the user: a ticket accepted in memory
+                // but not on disk would vanish on a crash right after
+                // "started".
+                self.persist_supervisor();
+            }
+        }
         let mut args = std::collections::HashMap::new();
         args.insert("id".to_string(), format!("tk-{}", trigger.id));
         println!("{}", t_with_args("shell.delegate.started", &args));
@@ -3493,6 +3595,7 @@ impl AishShell {
             pty,
             session_uuid,
             supervisor,
+            supervisor_client: None,
             supervisor_runtime: None,
             tokio_runtime_for_ui: None,
             supervisor_store: None,
@@ -3656,7 +3759,15 @@ impl AishShell {
 
         // Restore durable state first: the runtime's report hook needs the
         // store, so the store has to exist before the runtime is built.
-        if let Ok(store) = aish_supervisor::Location::default_file().open() {
+        //
+        // Daemon mode skips all of it: the resident daemon owns supervisor.db,
+        // and two writers on one SQLite file is corruption waiting to happen.
+        let supervisor_mode = self.config.supervisor.mode();
+        self.supervisor_client = self.build_supervisor_client(supervisor_mode);
+        let daemon_mode = self.supervisor_client.is_some();
+        if daemon_mode {
+            tracing::info!("supervisor: resident daemon owns ticket state");
+        } else if let Ok(store) = aish_supervisor::Location::default_file().open() {
             let restored = store.load();
             if !restored.tickets.is_empty() {
                 let persisted = self.supervisor.export();
@@ -3680,6 +3791,10 @@ impl AishShell {
         // and on every panel tick, so persistent work advances whether or not
         // the user types.
         //
+        // In daemon mode the whole local runtime is skipped: the daemon's pass
+        // loop advances tickets, and a local pass would start duplicate worker
+        // turns for effects the daemon already dispatched.
+        //
         // The report hook saves whenever a worker finishes: the shell is
         // blocked on input at that moment, so nothing else would, and a
         // finished turn would otherwise sit in memory until the next keystroke.
@@ -3694,10 +3809,14 @@ impl AishShell {
                 }
             })
         };
-        self.supervisor_runtime = Some(Arc::new(
-            aish_supervisor::Runtime::new(std::sync::Arc::clone(&self.supervisor))
-                .with_report_hook(hook),
-        ));
+        if daemon_mode {
+            self.supervisor_runtime = None;
+        } else {
+            self.supervisor_runtime = Some(Arc::new(
+                aish_supervisor::Runtime::new(std::sync::Arc::clone(&self.supervisor))
+                    .with_report_hook(hook),
+            ));
+        }
         self.tokio_runtime_for_ui = Some(runtime.handle().clone());
 
         let inline_ai: Option<Arc<crate::inline_completion::InlineCompleter>> = {
@@ -3815,24 +3934,31 @@ impl AishShell {
             // report workers, then read the next line. Running it here rather
             // than on a background thread is what lets a worker borrow the AI
             // handler, which is neither `Send` nor `Sync`.
-            if let Some(supervisor_runtime) = self.supervisor_runtime.clone() {
-                // Same executor as the panel: one code path means the
-                // unexecuted-tool-call check applies whether work was started
-                // from the prompt or from inside the fullscreen UI.
-                let executor: Arc<dyn aish_supervisor::Executor> = Arc::new(DetachedExecutor::new(
-                    Arc::new(self.ai_handler.worker_session()),
-                    Arc::new(self.ai_handler.worker_tools_for_ui()),
-                    runtime.handle().clone(),
-                    self.supervisor_work_root(),
-                    Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(
-                        self.supervisor_work_root(),
-                    )),
-                    Arc::new(self.ai_handler.read_only_tools()),
-                    self.worker_output.clone(),
-                ));
-                supervisor_runtime.pass_detached(executor);
+            //
+            // Daemon mode skips this: the daemon's own pass loop advances the
+            // tickets, and dispatching the same effects twice would run every
+            // worker turn twice.
+            if !daemon_mode {
+                if let Some(supervisor_runtime) = self.supervisor_runtime.clone() {
+                    // Same executor as the panel: one code path means the
+                    // unexecuted-tool-call check applies whether work was
+                    // started from the prompt or from inside the fullscreen UI.
+                    let executor: Arc<dyn aish_supervisor::Executor> =
+                        Arc::new(DetachedExecutor::new(
+                            Arc::new(self.ai_handler.worker_session()),
+                            Arc::new(self.ai_handler.worker_tools_for_ui()),
+                            runtime.handle().clone(),
+                            self.supervisor_work_root(),
+                            Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(
+                                self.supervisor_work_root(),
+                            )),
+                            Arc::new(self.ai_handler.read_only_tools()),
+                            self.worker_output.clone(),
+                        ));
+                    supervisor_runtime.pass_detached(executor);
+                }
+                self.persist_supervisor();
             }
-            self.persist_supervisor();
 
             // Render prompt and read input via rustyline
             let mode = match self.ai_handler.plan_phase() {

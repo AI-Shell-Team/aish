@@ -9,6 +9,7 @@
 //! it never inspects the store.
 
 pub mod agents;
+pub mod daemon;
 pub mod domain;
 pub mod engine;
 pub mod escalate;
@@ -61,6 +62,15 @@ pub struct View {
 }
 
 impl View {
+    /// Assemble a view from its parts (the wire conversion uses this; the
+    /// supervisor itself always builds one from live state).
+    pub fn from_parts(rows: Vec<TicketRow>, pending_effects: usize) -> Self {
+        Self {
+            rows,
+            pending_effects,
+        }
+    }
+
     /// The rows, in display order.
     pub fn rows(&self) -> &[TicketRow] {
         &self.rows

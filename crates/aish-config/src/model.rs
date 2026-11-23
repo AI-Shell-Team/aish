@@ -496,6 +496,32 @@ impl Default for McpServerConfig {
     }
 }
 
+/// How the supervisor process is hosted (the `supervisor:` section).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SupervisorConfig {
+    /// `auto` (default): try the resident daemon, fall back to in-process.
+    /// `daemon`: require the daemon; fail closed with a warning.
+    /// `local`: never spawn one; the supervisor lives in this shell.
+    pub mode: SupervisorMode,
+}
+
+impl SupervisorConfig {
+    /// The default: `auto`.
+    pub fn mode(&self) -> SupervisorMode {
+        self.mode
+    }
+}
+
+/// Supervisor hosting mode. Defaults to `auto` via `SupervisorConfig::default`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SupervisorMode {
+    #[default]
+    Auto,
+    Daemon,
+    Local,
+}
+
 /// MCP client configuration (the `mcp:` section).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -703,6 +729,11 @@ pub struct ConfigModel {
     /// When false, aish runs standalone (old behavior: exit = close).
     #[serde(default = "default_true")]
     pub pty_daemon_enabled: bool,
+    /// How the supervisor runs: `auto` tries the resident daemon and falls
+    /// back to in-process (the supervisor living inside this shell); `daemon`
+    /// requires the daemon; `local` never spawns one. Default: `auto`.
+    #[serde(default)]
+    pub supervisor: SupervisorConfig,
     /// Skill marketplace: auto-search + registry sources.
     #[serde(default)]
     pub skills: SkillsConfig,
@@ -791,6 +822,7 @@ impl Default for ConfigModel {
             terminal_resize_mode: default_terminal_resize_mode(),
             inline_completion: InlineCompletionConfig::default(),
             pty_daemon_enabled: default_true(),
+            supervisor: SupervisorConfig::default(),
             skills: SkillsConfig::default(),
             mcp: McpConfig::default(),
             api_accounts: vec![],
