@@ -420,16 +420,33 @@ fn write_line(stream: &mut UnixStream, line: &str) -> std::io::Result<()> {
 }
 
 /// Run the accept loop until a Shutdown request arrives.
+/// Accept connections until a client sends Shutdown.
+///
+/// `serve_connection` reports the shutdown on its own thread; the loop checks
+/// a flag between accepts, so the socket file is removed by the caller right
+/// after this returns instead of lingering until the process dies.
 pub fn serve_forever(listener: UnixListener, state: Arc<DaemonState>) {
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Non-blocking accept: the shutdown flag is set on a worker thread, and a
+    // blocking accept would sit there until the *next* connection arrived.
+    // Polling at 100 ms costs nothing and answers Shutdown promptly.
+    let _ = listener.set_nonblocking(true);
+    while !shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
                 let state = Arc::clone(&state);
+                let shutdown = Arc::clone(&shutdown);
                 std::thread::spawn(move || {
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
                     let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
-                    serve_connection(stream, &state);
+                    if !serve_connection(stream, &state) {
+                        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                 });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(100));
             }
             Err(err) => tracing::warn!(%err, "supervisor daemon: accept failed"),
         }
