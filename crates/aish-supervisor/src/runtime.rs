@@ -27,12 +27,37 @@ use crate::Supervisor;
 /// synchronous: an implementation blocks for the whole turn, and the caller is
 /// responsible for running it somewhere that can afford to block.
 pub trait Executor: Send + Sync {
-    /// Run `prompt` for a ticket and return its report.
+    /// Run `prompt` for a ticket and return what the worker said.
     ///
     /// Returning `Err` means the worker could not run at all (no session, a
-    /// spawn that panicked); the runtime turns that into a failed report so
-    /// the ticket still reaches a person instead of vanishing.
-    fn run(&self, ticket_id: &str, prompt: &str) -> Result<Report, String>;
+    /// spawn that panicked, every agent refusing); the runtime turns that into
+    /// a failed report so the ticket still reaches a person instead of
+    /// vanishing.
+    fn run(&self, ticket_id: &str, prompt: &str) -> Result<Delivery, String>;
+}
+
+/// One worker turn's result: what it said, and who said it.
+///
+/// The worker's name is carried out rather than looked up later because only
+/// the executor knows it — the supervisor stopped deciding that the moment the
+/// ladder was introduced. The panel shows it on the ticket's card, because
+/// "why is this result wrong" is answered first by who produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delivery {
+    /// The worker's report.
+    pub report: Report,
+    /// `aish`, `claude`, `aish-exec`, … Empty when nothing ran.
+    pub worker: String,
+}
+
+impl Delivery {
+    /// A delivery from the built-in loop.
+    pub fn built_in(report: Report) -> Self {
+        Self {
+            report,
+            worker: "aish".to_string(),
+        }
+    }
 }
 
 /// What a pass did, for logging and tests.
@@ -207,15 +232,23 @@ impl Runtime {
             slot.running = false;
         }
 
-        let report = match result {
-            Ok(report) => report,
-            Err(error) => Report {
-                state: ReportState::Failed,
-                summary: error,
-                question: None,
+        let delivery = match result {
+            Ok(delivery) => delivery,
+            Err(error) => Delivery {
+                report: Report {
+                    state: ReportState::Failed,
+                    summary: error,
+                    question: None,
+                },
+                // Nothing ran, so there is no worker to name; the reason in the
+                // summary lists who was tried.
+                worker: String::new(),
             },
         };
-        if let Err(refusal) = self.supervisor.report(ticket_id, report) {
+        if let Err(refusal) =
+            self.supervisor
+                .report_by(ticket_id, delivery.report, &delivery.worker)
+        {
             tracing::warn!(%ticket_id, ?refusal, "worker report rejected");
         }
     }
@@ -279,18 +312,25 @@ impl Runtime {
             let on_report = Arc::clone(&self.on_report);
             let ticket = ticket_id.clone();
             std::thread::spawn(move || {
-                let report = match executor.run(&ticket, &prompt) {
-                    Ok(report) => report,
-                    Err(error) => Report {
-                        state: ReportState::Failed,
-                        summary: error,
-                        question: None,
+                let delivery = match executor.run(&ticket, &prompt) {
+                    Ok(delivery) => delivery,
+                    Err(error) => Delivery {
+                        report: Report {
+                            state: ReportState::Failed,
+                            summary: error,
+                            question: None,
+                        },
+                        // Nothing ran, so there is no worker to name; the
+                        // summary lists who was tried.
+                        worker: String::new(),
                     },
                 };
                 if let Some(slot) = workers.lock().get_mut(&ticket) {
                     slot.running = false;
                 }
-                if let Err(refusal) = supervisor.report(&ticket, report) {
+                if let Err(refusal) =
+                    supervisor.report_by(&ticket, delivery.report, &delivery.worker)
+                {
                     tracing::warn!(%ticket, ?refusal, "detached worker report rejected");
                 }
                 // The shell is usually blocked on input by now, so nothing else
@@ -329,11 +369,11 @@ mod tests {
     /// An executor that records prompts and replies with a scripted report.
     struct RecordingExecutor {
         prompts: ParkingMutex<Vec<(String, String)>>,
-        reply: Report,
+        reply: Delivery,
     }
 
     impl RecordingExecutor {
-        fn new(reply: Report) -> Self {
+        fn new(reply: Delivery) -> Self {
             Self {
                 prompts: ParkingMutex::new(Vec::new()),
                 reply,
@@ -346,7 +386,7 @@ mod tests {
     }
 
     impl Executor for RecordingExecutor {
-        fn run(&self, ticket_id: &str, prompt: &str) -> Result<Report, String> {
+        fn run(&self, ticket_id: &str, prompt: &str) -> Result<Delivery, String> {
             self.prompts
                 .lock()
                 .push((ticket_id.to_string(), prompt.to_string()));
@@ -365,12 +405,13 @@ mod tests {
         }
     }
 
-    fn ready() -> Report {
-        Report {
+    /// A delivery from the built-in worker, as a real turn would produce.
+    fn ready() -> Delivery {
+        Delivery::built_in(Report {
             state: ReportState::Ready,
             summary: "done".to_string(),
             question: None,
-        }
+        })
     }
 
     #[test]
@@ -397,10 +438,60 @@ mod tests {
     }
 
     #[test]
+    fn the_panel_learns_which_worker_ran_the_ticket() {
+        // The regression: `Assignment.worker` existed, was persisted and was
+        // drawn on the card, but nothing ever wrote it — every ticket read
+        // "not dispatched yet" however it had been run.
+        struct Omp;
+        impl Executor for Omp {
+            fn run(&self, _: &str, _: &str) -> Result<Delivery, String> {
+                Ok(Delivery {
+                    report: Report {
+                        state: ReportState::Ready,
+                        summary: "migrated".to_string(),
+                        question: None,
+                    },
+                    worker: "omp".to_string(),
+                })
+            }
+        }
+        let supervisor = Arc::new(Supervisor::new());
+        let runtime = Runtime::new(Arc::clone(&supervisor));
+
+        supervisor.receive(&ask("migrate the module", "th1"));
+        runtime.pass(&Omp);
+
+        let view = supervisor.view();
+        assert_eq!(view.rows()[0].worker, "omp");
+    }
+
+    #[test]
+    fn a_failed_turn_names_no_worker() {
+        // Nothing ran, so there is nobody to credit; the summary says who was
+        // tried instead, and the card must not claim a worker.
+        struct AllRefused;
+        impl Executor for AllRefused {
+            fn run(&self, _: &str, _: &str) -> Result<Delivery, String> {
+                Err("claude: not logged in".to_string())
+            }
+        }
+        let supervisor = Arc::new(Supervisor::new());
+        let runtime = Runtime::new(Arc::clone(&supervisor));
+
+        supervisor.receive(&ask("fix it", "th1"));
+        runtime.pass(&AllRefused);
+
+        let view = supervisor.view();
+        let row = &view.rows()[0];
+        assert_eq!(row.worker, "");
+        assert_eq!(row.detail, "claude: not logged in");
+    }
+
+    #[test]
     fn a_worker_failure_still_reaches_a_person() {
         struct Failing;
         impl Executor for Failing {
-            fn run(&self, _: &str, _: &str) -> Result<Report, String> {
+            fn run(&self, _: &str, _: &str) -> Result<Delivery, String> {
                 Err("no session".to_string())
             }
         }
@@ -512,7 +603,7 @@ mod tests {
             done: Arc<std::sync::atomic::AtomicBool>,
         }
         impl Executor for Slow {
-            fn run(&self, _: &str, _: &str) -> Result<Report, String> {
+            fn run(&self, _: &str, _: &str) -> Result<Delivery, String> {
                 std::thread::sleep(std::time::Duration::from_millis(120));
                 self.done.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(ready())
@@ -557,7 +648,7 @@ mod tests {
             release: Arc<std::sync::atomic::AtomicBool>,
         }
         impl Executor for Blocking {
-            fn run(&self, _: &str, _: &str) -> Result<Report, String> {
+            fn run(&self, _: &str, _: &str) -> Result<Delivery, String> {
                 while !self.release.load(std::sync::atomic::Ordering::SeqCst) {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
@@ -586,7 +677,7 @@ mod tests {
             runtime: ParkingMutex<Option<Arc<Runtime>>>,
         }
         impl Executor for Slow {
-            fn run(&self, ticket_id: &str, _: &str) -> Result<Report, String> {
+            fn run(&self, ticket_id: &str, _: &str) -> Result<Delivery, String> {
                 if let Some(runtime) = self.runtime.lock().as_ref() {
                     *self.saw_running.lock() = runtime.is_running(ticket_id);
                 }

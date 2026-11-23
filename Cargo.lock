@@ -384,6 +384,7 @@ name = "aish-tui"
 version = "1.1.0"
 dependencies = [
  "crossterm 0.28.1",
+ "tempfile",
  "tracing",
  "unicode-width",
 ]

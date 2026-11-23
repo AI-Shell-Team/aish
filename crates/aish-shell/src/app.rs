@@ -36,6 +36,54 @@ use crate::security_panel::{build_security_panel, security_panel_rows, security_
 use crate::theme;
 use crate::types::ShellState;
 
+/// Recent worker output per ticket, newest last. Written by worker threads and
+/// read by the fullscreen panel; a bounded ring keeps a long task from growing
+/// without bound.
+type WorkerOutput =
+    std::sync::Arc<parking_lot::Mutex<HashMap<String, std::collections::VecDeque<String>>>>;
+
+/// How many lines of a ticket's window are retained per ticket.
+const WORKER_OUTPUT_LINES: usize = 200;
+
+/// How many lines the window routine pulls out of the ring at a time. The
+/// panel clips whatever it is handed to the space it has, so this is only an
+/// upper bound on the work done per frame.
+const WINDOW_VISIBLE_LINES: usize = 60;
+
+/// Begin/end the terminal's synchronized-output block, so a window repaint is
+/// applied as one frame instead of a visible scroll.
+const WINDOW_SYNC_BEGIN: &str = "\x1b[?2026h";
+const WINDOW_SYNC_END: &str = "\x1b[?2026l";
+
+/// Append `text` to a ticket's window buffer, stripping ANSI and blank lines.
+fn record_output(out: &WorkerOutput, ticket: &str, text: &str) {
+    let mut guard = out.lock();
+    let buf = guard.entry(ticket.to_string()).or_default();
+    for line in text.split('\n') {
+        let clean = aish_tui::strip_escapes(line).trim_end().to_string();
+        if clean.is_empty() {
+            continue;
+        }
+        buf.push_back(clean);
+        while buf.len() > WORKER_OUTPUT_LINES {
+            buf.pop_front();
+        }
+    }
+}
+
+/// The first line of a prompt, trimmed, for the window's start marker.
+fn first_line_of(text: &str) -> &str {
+    text.lines().next().unwrap_or("").trim()
+}
+
+/// Clip a line to `width` columns for display.
+///
+/// The window is a log, not a layout: a coarse character count is enough, and
+/// the terminal wraps anything that slips through.
+fn clip_line(text: &str, width: usize) -> String {
+    text.chars().take(width).collect()
+}
+
 /// Runs detached workers: each call gets its own session, on its own thread.
 ///
 /// Built once per panel session. `tools` is the main session's tool set
@@ -56,6 +104,9 @@ struct DetachedExecutor {
     attempted: Arc<Mutex<HashMap<String, Vec<aish_supervisor::Agent>>>>,
     /// The tools a check may use: read-only, so a check cannot become a repair.
     check_tools: Arc<Vec<Arc<dyn aish_llm::Tool>>>,
+    /// Recent output per ticket, shown by the fullscreen window. Shared with the
+    /// shell so a window opened later still sees what a worker already printed.
+    output: WorkerOutput,
 }
 
 impl DetachedExecutor {
@@ -73,12 +124,17 @@ impl DetachedExecutor {
 }
 
 impl aish_supervisor::Executor for DetachedExecutor {
-    fn run(
-        &self,
-        ticket_id: &str,
-        prompt: &str,
-    ) -> Result<aish_supervisor::domain::Report, String> {
+    fn run(&self, ticket_id: &str, prompt: &str) -> Result<aish_supervisor::Delivery, String> {
         use aish_llm::PromptContext;
+
+        // Seed the window with what the ticket is about, then record how the
+        // turn ended. `spawn` exposes no per-token events, so the window
+        // updates per turn rather than per token.
+        record_output(
+            &self.output,
+            ticket_id,
+            &format!("[worker] start: {}", first_line_of(prompt)),
+        );
 
         // The ticket's directory, created before anything runs: both the
         // worker and the check that inspects the worker need it, and a check on
@@ -123,7 +179,11 @@ impl aish_supervisor::Executor for DetachedExecutor {
                     } else if aish_supervisor::trust(agent.label())
                         == aish_supervisor::Trust::Accepted
                     {
-                        return Ok(report);
+                        record_output(&self.output, ticket_id, &report.summary);
+                        return Ok(aish_supervisor::Delivery {
+                            report,
+                            worker: agent.label().to_string(),
+                        });
                     } else {
                         // An external agent hands back prose, so "done" is a
                         // claim rather than a record. Ask a separate read-only
@@ -131,7 +191,11 @@ impl aish_supervisor::Executor for DetachedExecutor {
                         // the person as finished.
                         let verdict = self.check(ticket_id, &report.summary, dir.as_deref());
                         if verdict.is_confirmed() {
-                            return Ok(report);
+                            record_output(&self.output, ticket_id, &report.summary);
+                            return Ok(aish_supervisor::Delivery {
+                                report,
+                                worker: agent.label().to_string(),
+                            });
                         }
                         let why = verdict
                             .reason()
@@ -141,9 +205,14 @@ impl aish_supervisor::Executor for DetachedExecutor {
                     current = aish_supervisor::escalate(agent, &tried, self.agents.installed())
                         .map(|choice| choice.agent);
                 }
-                return Err(failures.join(" | "));
+                let reason = failures.join(" | ");
+                record_output(&self.output, ticket_id, &reason);
+                return Err(reason);
             }
-            aish_supervisor::Plan::GiveUp(reason) => return Err(reason),
+            aish_supervisor::Plan::GiveUp(reason) => {
+                record_output(&self.output, ticket_id, &reason);
+                return Err(reason);
+            }
             aish_supervisor::Plan::BuiltIn => {}
         }
 
@@ -206,20 +275,31 @@ impl aish_supervisor::Executor for DetachedExecutor {
         // execute anything. Reporting that as `ready` would tell the person the
         // work is done when it never ran, so it is a failure the operator can
         // retry.
+        //
+        // The turn text is the only output `spawn` yields, so it is recorded
+        // here before validation: a rejection below still leaves what the
+        // worker actually said in the window.
+        record_output(&self.output, ticket_id, &outcome.text);
         if looks_like_unescaped_tool_call(&outcome.text) {
-            return Err(format!(
+            let reason = format!(
                 "the worker returned an unexecuted tool call instead of running it: {}",
                 truncate_for_report(&outcome.text)
-            ));
+            );
+            record_output(&self.output, ticket_id, &reason);
+            return Err(reason);
         }
         if outcome.text.trim().is_empty() {
-            return Err(format!("worker ended with {:?}", outcome.status));
+            let reason = format!("worker ended with {:?}", outcome.status);
+            record_output(&self.output, ticket_id, &reason);
+            return Err(reason);
         }
-        Ok(aish_supervisor::domain::Report {
-            state: aish_supervisor::domain::ReportState::Ready,
-            summary: outcome.text,
-            question: None,
-        })
+        Ok(aish_supervisor::Delivery::built_in(
+            aish_supervisor::domain::Report {
+                state: aish_supervisor::domain::ReportState::Ready,
+                summary: outcome.text,
+                question: None,
+            },
+        ))
     }
 }
 
@@ -1455,6 +1535,9 @@ pub struct AishShell {
     /// Durable supervisor state. `None` means the supervisor is a scratch pad
     /// (a test, a one-shot run, a read-only filesystem).
     supervisor_store: Option<aish_supervisor::Store>,
+    /// Recent worker output per ticket, shared with every `DetachedExecutor` and
+    /// read by the fullscreen window.
+    worker_output: WorkerOutput,
     /// Retarget handle for the append-only AI transcript (issue #530):
     /// updated on `/resume` and `/fork` so later appends follow the active
     /// session.
@@ -1597,6 +1680,13 @@ impl AishShell {
             /// Durable state; panel actions must reach disk too, not just the
             /// ones taken at the prompt.
             store: Option<aish_supervisor::Store>,
+            /// Recent worker output per ticket, for filling the window.
+            output: WorkerOutput,
+            /// The row the user last selected. `snapshot` is pulled without the
+            /// panel's selection (`merge_snapshot` keeps `selected` in the
+            /// panel's own copy), so the last value seen in `on_key` is the only
+            /// way to know which ticket the window should show.
+            selected: std::cell::Cell<usize>,
         }
 
         impl Hooks<'_> {
@@ -1622,6 +1712,77 @@ impl AishShell {
             /// supervisor, which the next tick picks up.
             fn run_pass(&self) {
                 self.runtime.pass_detached(Arc::clone(self.executor));
+            }
+
+            /// Render the whole window body: a header naming the ticket, the
+            /// tail of its output buffer, and a footer with the key hint or the
+            /// draft being typed. Pure string building, so the caller can skip
+            /// the redraw when the result is unchanged.
+            fn window_frame(
+                &self,
+                ticket: &str,
+                width: usize,
+                height: usize,
+                draft: &str,
+            ) -> String {
+                let mut text = String::new();
+
+                // Header: id, title, worker and stage, so the window says what
+                // it is showing even after the user has scrolled away.
+                let header = match self
+                    .supervisor
+                    .view()
+                    .rows()
+                    .iter()
+                    .find(|row| row.id == ticket)
+                {
+                    Some(row) => format!(
+                        "{}  ·  {}  ·  {}  ·  {}",
+                        row.id,
+                        row.title,
+                        row.worker,
+                        row.stage.label()
+                    ),
+                    None => ticket.to_string(),
+                };
+                text.push_str("\x1b[1m");
+                text.push_str(&clip_line(&header, width));
+                text.push_str("\x1b[0m\x1b[K\r\n");
+
+                // Body: the bottom of the ticket's output buffer. One row is
+                // spent on the header and one on the footer.
+                let body_rows = height.saturating_sub(2);
+                let lines = {
+                    let guard = self.output.lock();
+                    guard
+                        .get(ticket)
+                        .map(|buf| {
+                            buf.iter()
+                                .rev()
+                                .take(body_rows)
+                                .rev()
+                                .cloned()
+                                .collect::<Vec<String>>()
+                        })
+                        .unwrap_or_default()
+                };
+                let pad = body_rows.saturating_sub(lines.len());
+                for row in 0..body_rows {
+                    if let Some(line) = row.checked_sub(pad).and_then(|index| lines.get(index)) {
+                        text.push_str(&clip_line(line, width));
+                    }
+                    text.push_str("\x1b[K\r\n");
+                }
+
+                // Footer: the key hint, or the message the user is composing.
+                let footer = if draft.is_empty() {
+                    "q/Esc detach  ·  type a message + Enter to send".to_string()
+                } else {
+                    format!("> {draft}")
+                };
+                text.push_str(&clip_line(&footer, width));
+                text.push_str("\x1b[K");
+                text
             }
         }
 
@@ -1651,6 +1812,28 @@ impl AishShell {
                         elapsed: row.detail.clone(),
                     })
                     .collect();
+                // The window shows the selected ticket's recent worker output.
+                // The row index is clamped because the selection the panel
+                // holds may outlive the rows it was taken from.
+                let rows = view.rows();
+                let index = self.selected.get().min(rows.len().saturating_sub(1));
+                let window = match rows.get(index) {
+                    Some(row) => {
+                        let guard = self.output.lock();
+                        guard
+                            .get(&row.id)
+                            .map(|buf| {
+                                buf.iter()
+                                    .rev()
+                                    .take(WINDOW_VISIBLE_LINES)
+                                    .rev()
+                                    .cloned()
+                                    .collect::<Vec<String>>()
+                            })
+                            .unwrap_or_default()
+                    }
+                    None => Vec::new(),
+                };
                 aish_tui::Workspace {
                     title: view.summary(),
                     goal: String::new(),
@@ -1681,7 +1864,7 @@ impl AishShell {
                     // has one shape to draw whether or not they are filled.
                     prerequisites: Vec::new(),
                     reviews: Vec::new(),
-                    window: Vec::new(),
+                    window,
                 }
             }
 
@@ -1699,6 +1882,9 @@ impl AishShell {
             }
 
             fn on_key(&mut self, key: aish_tui::Key, workspace: &mut aish_tui::Workspace) {
+                // Remember the selection: `snapshot` is pulled without it, so
+                // this is how the window learns which ticket is current.
+                self.selected.set(workspace.selected);
                 let Some(agent) = workspace.selected_agent().cloned() else {
                     return;
                 };
@@ -1738,6 +1924,100 @@ impl AishShell {
                     Err(refusal) => self.note(format!("refused: {refusal:?}")),
                 }
             }
+
+            /// Open the selected ticket's window. The app suspends the panel
+            /// around `run_window`, so this only has to say yes.
+            fn open_window(&mut self, _ticket: &str) -> bool {
+                true
+            }
+
+            /// Own the terminal while the user watches a ticket's output.
+            ///
+            /// The panel keeps raw mode on across the suspension, so a single
+            /// `q` already leaves the window. Everything is written to `out`
+            /// (the panel's own handle to the real terminal), never
+            /// `std::io::stdout()`: fd 1 is diverted to a pipe for as long as
+            /// the panel owns the screen.
+            ///
+            /// A worker has no attachable PTY yet — `spawn` exposes only the
+            /// final turn text — so this is a per-turn log rather than a
+            /// keystroke stream. Once a worker grows a real PTY this should
+            /// become `aish_pty::AttachedBackend::attach(...)` plus a byte
+            /// relay, the way `crates/aish-cli/src/main.rs::run_pty_raw_attach`
+            /// does it.
+            fn run_window(
+                &mut self,
+                ticket: &str,
+                out: &mut dyn std::io::Write,
+            ) -> std::io::Result<()> {
+                use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+
+                let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+                let width = cols.max(20) as usize;
+                let height = rows.max(3) as usize;
+                let mut draft = String::new();
+                let mut last_frame = String::new();
+                let mut ticks: u32 = 0;
+                loop {
+                    // Nudge the workers so the buffer keeps growing, but not on
+                    // every frame: a pass starts detached turns, and doing that
+                    // five times a second is pure overhead.
+                    ticks = ticks.wrapping_add(1);
+                    if ticks.is_multiple_of(4) {
+                        self.run_pass();
+                    }
+
+                    // Repaint only when the frame actually changed; a static
+                    // window should cost nothing.
+                    let frame = self.window_frame(ticket, width, height, &draft);
+                    if frame != last_frame {
+                        let mut bytes = String::new();
+                        bytes.push_str(WINDOW_SYNC_BEGIN);
+                        bytes.push_str("\x1b[H");
+                        bytes.push_str(&frame);
+                        bytes.push_str(WINDOW_SYNC_END);
+                        out.write_all(bytes.as_bytes())?;
+                        out.flush()?;
+                        last_frame = frame;
+                    }
+
+                    if !crossterm::event::poll(std::time::Duration::from_millis(200))? {
+                        continue;
+                    }
+                    let crossterm::event::Event::Key(key) = crossterm::event::read()? else {
+                        continue;
+                    };
+                    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                        continue;
+                    }
+                    match key.code {
+                        // `q` detaches only when nothing is being typed, so a
+                        // message may still contain the letter.
+                        KeyCode::Char('q') if draft.is_empty() => return Ok(()),
+                        KeyCode::Esc => return Ok(()),
+                        KeyCode::Enter => {
+                            let text = draft.trim();
+                            if !text.is_empty() {
+                                let _ = self.supervisor.say(ticket, text);
+                                self.persist();
+                                self.run_pass();
+                            }
+                            draft.clear();
+                        }
+                        KeyCode::Backspace => {
+                            draft.pop();
+                        }
+                        KeyCode::Char(ch)
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            draft.push(ch);
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
 
         // The AI handler cannot be borrowed mutably alongside the shell's other
@@ -1771,6 +2051,7 @@ impl AishShell {
             )),
             attempted: Arc::new(Mutex::new(HashMap::new())),
             check_tools: Arc::new(self.ai_handler.read_only_tools()),
+            output: self.worker_output.clone(),
         });
         let _ = &self.ai_handler;
         let hooks = Hooks {
@@ -1780,6 +2061,8 @@ impl AishShell {
             notices: Vec::new(),
             acted: false,
             store: self.supervisor_store.clone(),
+            output: self.worker_output.clone(),
+            selected: std::cell::Cell::new(0),
         };
         if let Err(err) = aish_tui::run(hooks) {
             tracing::warn!(%err, "fullscreen supervisor UI failed");
@@ -2648,6 +2931,18 @@ impl AishShell {
 
         let event_callback: Arc<dyn Fn(LlmEvent) -> Option<LlmCallbackResult> + Send + Sync> =
             Arc::new(move |event: LlmEvent| {
+                // This callback exists to draw: tool panels, streaming text,
+                // spinners. On a pipe or a file — `aish --exec`, a caller
+                // capturing the answer, output redirected to a log — those
+                // drawings are not the answer, they are noise wrapped around
+                // it, and the caller cannot tell the two apart. So when stdout
+                // is not a terminal the whole presentation is skipped. The
+                // callback is pure output: every branch returns `None`, so
+                // returning early changes nothing but what is printed.
+                if !crate::animation::animation_allowed() {
+                    return None;
+                }
+
                 // Helper: clear multi-line reasoning overlay and reset state.
                 let clear_reasoning = || {
                     let prev = reasoning_lines_displayed_ref.swap(0, Ordering::SeqCst);
@@ -3558,6 +3853,7 @@ impl AishShell {
             supervisor_runtime: None,
             tokio_runtime_for_ui: None,
             supervisor_store: None,
+            worker_output: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             transcript_session: transcript_session.clone(),
             resumed_snapshot_for_seed: None,
             streamed_content,
@@ -3890,6 +4186,7 @@ impl AishShell {
                     )),
                     attempted: Arc::new(Mutex::new(HashMap::new())),
                     check_tools: Arc::new(self.ai_handler.read_only_tools()),
+                    output: self.worker_output.clone(),
                 });
                 supervisor_runtime.pass_detached(executor);
             }

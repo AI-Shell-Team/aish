@@ -255,21 +255,38 @@ impl EscalatingExecutor {
         let Some(root) = self.work_root.as_ref() else {
             return failure_report(agent, &Failure::Spawn("no work root".to_string()));
         };
-        let Some(program) = self
-            .installed
-            .iter()
-            .find(|one| one.agent == agent)
-            .and_then(|one| one.path.as_deref())
-        else {
+        let Some(program) = self.program_for(agent) else {
             return failure_report(agent, &Failure::NotInstalled);
         };
         let dir = root.join(crate::sanitize_for_path(ticket_id));
         if let Err(err) = std::fs::create_dir_all(&dir) {
             return failure_report(agent, &Failure::Spawn(err.to_string()));
         }
-        match agents::invoke_program(program, agent, prompt, &dir, self.budget) {
+        match agents::invoke_program(&program, agent, prompt, &dir, self.budget) {
             Ok(answer) => report_for(&answer),
             Err(failure) => failure_report(agent, &failure),
+        }
+    }
+
+    /// The binary that runs `agent`.
+    ///
+    /// The probe result is used for the agents it probed: resolving by name
+    /// again could launch a different binary than the roster names — most
+    /// dangerously, a real agent where a test meant to run its stub. `aish-exec`
+    /// is not in the probe because it is never missing, so it resolves to this
+    /// process's own binary. That lookup is what makes the last rung real: it
+    /// used to come back `NotInstalled` every time, so a machine with no coding
+    /// agent had no worker at all.
+    fn program_for(&self, agent: Agent) -> Option<std::path::PathBuf> {
+        match agent {
+            // aish's own loop is the caller's job, not a subprocess.
+            Agent::Aish => None,
+            Agent::AishExec => Agent::self_executable(),
+            other => self
+                .installed
+                .iter()
+                .find(|one| one.agent == other)
+                .and_then(|one| one.path.clone()),
         }
     }
 }
@@ -439,6 +456,21 @@ mod tests {
             "{}",
             report.summary
         );
+    }
+
+    #[test]
+    fn aish_exec_resolves_to_this_binary_even_though_it_is_never_probed() {
+        // The regression: the last rung looked itself up in the probe results,
+        // where it never appears, so every exhausted ladder ended in
+        // "aish-exec not installed" and a fresh machine had no worker.
+        let executor = EscalatingExecutor::with_installed(installed(&[]), None);
+        let program = executor.program_for(Agent::AishExec).expect("self");
+        assert!(program.is_absolute(), "{program:?}");
+        assert!(program.exists(), "{program:?}");
+        // The built-in loop is never a subprocess.
+        assert!(executor.program_for(Agent::Aish).is_none());
+        // An unprobed external agent has no program.
+        assert!(executor.program_for(Agent::Claude).is_none());
     }
 
     #[test]

@@ -11,6 +11,16 @@
 //!   pulled once per frame and [`AppHooks::on_idle`] is the only place the
 //!   shell is allowed to advance its own work.
 //!
+//! # Suspending for a ticket window
+//!
+//! Pressing `o` on a selected ticket is the one action that needs the whole
+//! terminal while the panel is still alive. The app leaves the alternate
+//! screen, shows the cursor, and calls [`AppHooks::run_window`], which owns
+//! the terminal until it returns; raw mode stays on so a single `q` inside the
+//! window still works. On return the app re-enters the alternate screen and
+//! repaints the entire grid, because the window painted over every cell. An
+//! error from the window is logged, never fatal to the panel.
+//!
 //! # Why an event loop instead of blocking reads
 //!
 //! A blocking `read` would leave the panel frozen between keystrokes, so a
@@ -67,6 +77,8 @@ pub enum Key {
     Retry,
     /// Stop the selected ticket.
     Stop,
+    /// Open the selected ticket's window.
+    Open,
     /// Confirm what was typed.
     Submit,
     /// Abandon what was typed.
@@ -117,6 +129,7 @@ impl Key {
             KeyCode::Char('s') => Key::Say,
             KeyCode::Char('r') => Key::Retry,
             KeyCode::Char('x') => Key::Stop,
+            KeyCode::Char('o') => Key::Open,
             KeyCode::Char('j') => Key::Down,
             KeyCode::Char('k') => Key::Up,
             _ => Key::Ignore,
@@ -168,6 +181,19 @@ pub trait AppHooks {
     /// with text in it; keeping it separate means a hook cannot accidentally
     /// treat a navigation key as a message.
     fn on_composer(&mut self, _ticket: &str, _purpose: Composer, _text: &str) {}
+
+    /// Called when the user presses `o`. Return `true` to open the selected
+    /// ticket's window; the app then suspends the panel around [`run_window`].
+    fn open_window(&mut self, _ticket: &str) -> bool {
+        false
+    }
+
+    /// Runs while the panel is suspended. The implementation owns the terminal
+    /// until it returns. `out` writes to the real terminal (the panel's own
+    /// handle), never the diverted fd 1.
+    fn run_window(&mut self, _ticket: &str, _out: &mut dyn Write) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Run the fullscreen mode on the real terminal until the user leaves.
@@ -243,6 +269,40 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
                                 previous = screen.clone();
                                 continue;
                             }
+                        }
+                        // `o` opens the selected ticket's window. The panel
+                        // steps out of the way for the duration: it leaves the
+                        // alternate screen, hands the terminal to the hook,
+                        // and rebuilds the whole grid on the way back. Raw mode
+                        // stays on so a single `q` inside the window still
+                        // reaches it.
+                        if key == Key::Open {
+                            let Some(agent) = workspace.selected_agent() else {
+                                continue;
+                            };
+                            let ticket = agent.id.clone();
+                            if !hooks.open_window(&ticket) {
+                                continue;
+                            }
+                            stdout.write_all(LEAVE_ALT.as_bytes())?;
+                            stdout.write_all(SHOW_CURSOR.as_bytes())?;
+                            stdout.flush()?;
+                            if let Err(err) = hooks.run_window(&ticket, &mut *stdout) {
+                                tracing::warn!(%err, "window failed");
+                            }
+                            stdout.write_all(ENTER_ALT.as_bytes())?;
+                            stdout.write_all(HIDE_CURSOR.as_bytes())?;
+                            stdout.flush()?;
+                            // The window took the whole screen, so every cell
+                            // is stale: rebuild the grid and repaint in full
+                            // rather than diffing against it.
+                            let (w, h) = terminal::size()?;
+                            screen = Screen::new(w, h);
+                            previous = Screen::new(w, h);
+                            draw(&workspace, &palette, &mut screen);
+                            write_diff(&mut stdout, &screen.render_full())?;
+                            previous = screen.clone();
+                            continue;
                         }
                         if apply_key(key, &mut workspace, &mut hooks) {
                             break 'panel;
@@ -355,8 +415,9 @@ fn apply_key<H: AppHooks>(key: Key, workspace: &mut Workspace, hooks: &mut H) ->
             }
         }
         // Retry and Stop are gated inside the hook, which knows whether they
-        // apply; the app only routes the key.
-        Key::Retry | Key::Stop | Key::Submit | Key::Cancel | Key::Ignore => {}
+        // apply; the app only routes the key. Open is handled by the main loop
+        // (it needs the terminal writer), so it is a no-op here.
+        Key::Retry | Key::Stop | Key::Open | Key::Submit | Key::Cancel | Key::Ignore => {}
     }
     // Exactly one dispatch per key: a hook that mutates state is not
     // idempotent, so calling it here *and* in a match arm would run it twice
@@ -483,6 +544,10 @@ mod tests {
         assert_eq!(
             Key::from_key_event(key(KeyCode::Char('x'), KeyModifiers::NONE)),
             Key::Stop
+        );
+        assert_eq!(
+            Key::from_key_event(key(KeyCode::Char('o'), KeyModifiers::NONE)),
+            Key::Open
         );
     }
 

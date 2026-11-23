@@ -125,7 +125,7 @@ pub enum Refusal {
 /// Maximum concurrent workers; one extra slot is reserved for the person.
 pub use agents::{Agent, Availability, Failure};
 pub use escalate::{choose, escalate, is_hard, plan, Choice, EscalatingExecutor, Plan};
-pub use runtime::{Executor, PassOutcome, Runtime};
+pub use runtime::{Delivery, Executor, PassOutcome, Runtime};
 pub use store::{Location, Persisted, Store};
 pub use verify::{parse_verdict, trust, Trust, Verdict};
 
@@ -297,6 +297,16 @@ impl Supervisor {
     /// `question` is the only way a ticket reaches "awaiting answer"; the
     /// summary is never parsed for intent.
     pub fn report(&self, ticket_id: &str, report: Report) -> Result<(), Refusal> {
+        self.report_by(ticket_id, report, "")
+    }
+
+    /// Record a report together with the worker that produced it.
+    ///
+    /// The worker's name travels with the report because the executor is the
+    /// only thing that knows it, and the panel shows it on the ticket's card:
+    /// "why is this result wrong" is answered by who ran it. An empty name
+    /// leaves whatever the assignment already recorded.
+    pub fn report_by(&self, ticket_id: &str, report: Report, worker: &str) -> Result<(), Refusal> {
         let mut state = self.state.lock();
         let ticket = state
             .tickets
@@ -313,6 +323,9 @@ impl Supervisor {
         );
         if let Some(assignment) = ticket.assignments.last_mut() {
             assignment.report = Some(report);
+            if !worker.is_empty() {
+                assignment.worker = worker.to_string();
+            }
             if ends_turn {
                 assignment.state = AssignmentState::Ended;
             }
@@ -325,7 +338,7 @@ impl Supervisor {
                     AssignmentState::Running
                 },
                 report: Some(report),
-                worker: String::new(),
+                worker: worker.to_string(),
             });
         }
         // An answered question clears the attention; a new one sets it.
