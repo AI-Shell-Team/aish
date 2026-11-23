@@ -251,6 +251,7 @@ sequenceDiagram
 | `crates/aish-tui/src/screen.rs` | `Cell` / `Screen` / `CellStyle` / `Diff`。`Screen::put` 处理 TAB 展开、CJK 双宽、控制字节剥离；`diff()` 只寻址变化格并把间隙 ≤ 4 的合并成一段；`render_full()` 首绘。**空白格必须写出空格**，双宽字形的右半格用独立 `continuation` 标志标记（用「`ch` 为空」兼作标记会吞掉所有空格，把 `state waits` 变成 `statewaits`）。 |
 | `crates/aish-tui/src/workspace.rs` | `Workspace` / `draw()` / `Palette` / `Tab` / `AgentState` / `StageMark`。MISSION 在 27 列处分栏（ROLES/STAGES/ACTIVITY 左，FLOW 图 + detail + live window 右），另有 AGENTS/TASKS/LOG；12 色 24-bit 调色板；无 Nerd Font 字形。窄于 70 列时左列收缩到 `width/3`（12..=27）。 |
 | `crates/aish-tui/src/quiet.rs` | 全屏期间的 fd 隔离：把 fd 1 移到有人排空的管道，面板用真实终端副本绘制，退出时按所有路径恢复。 |
+| `crates/aish-tui/src/app.rs` | 事件循环：按键解析、`o` 打开工单窗口（暂停面板）、帧率切换（有活动 40ms / 静止 500ms）。 |
 | `crates/aish-tui/src/bin/workspace-demo.rs` | 布局预览工具：alternate screen + raw mode + 按键解析，用静态样例喂 `draw()`。 |
 | `crates/aish-shell/src/readline.rs` | `BackTab` 绑定删除，改为 `UiModeToggleHandler` 上报切换意图；F2 是唯一的 plan 模式开关。 |
 | `crates/aish-shell/src/app.rs` | `run_fullscreen_mode()`：把 `Supervisor::view()` 投影成 `Workspace`，键位转成 supervisor 命令，tick 内跑 `pass_detached`。 |
@@ -265,8 +266,9 @@ sequenceDiagram
 
 ## 13. 仍未做
 
-1. **40ms 动画层**：当前是 500ms tick 重绘，没有 troupe 的渐变环 / spinner / 入场动效。
-   布局与信息密度已对齐，动效未做。
+1. **动效只做了一部分**：有 spinner（Braille，80ms 一步）与选中行的呼吸高亮，
+   帧率在「有 worker 运行」时切到 40ms（否则保持 500ms tick）。
+   仍未做：troupe 的渐变环、沿依赖边推进的「解锁」光、sparkline、入场动效。
 2. **动作路由**：`o open`（跳到工单窗口）与 `d diff` 只有提示文字，没有实现——
    它们需要 aish 里还不存在的「活窗口」与 diff 视图。
 3. **review 行的专门动作**：`person/review` 行上 `a` 不可用（只对 `waits on you` 开放），
