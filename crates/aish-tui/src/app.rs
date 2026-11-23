@@ -54,6 +54,13 @@ const SYNC_END: &str = "\x1b[?2026l";
 /// that an idle panel costs nothing measurable.
 pub const TICK: Duration = Duration::from_millis(500);
 
+/// How long the loop waits between frames while something is moving.
+///
+/// 40 ms is 25 frames a second, the reference panel's rate. A spinner at a
+/// slower rate looks like a stutter; a repaint at this rate only happens while a
+/// worker is running, so an idle panel still costs nothing.
+pub const FRAME: Duration = Duration::from_millis(40);
+
 /// One recognised key press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
@@ -239,6 +246,9 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
         draw(&workspace, &palette, &mut screen);
         write_diff(&mut stdout, &screen.render_full())?;
         let mut previous = screen.clone();
+        // Time since the shell was last advanced. Held apart from the frame
+        // rate so fast frames do not turn into fast pass loops.
+        let mut elapsed_since_shell = Duration::ZERO;
 
         'panel: loop {
             // A resize invalidates every cell; regenerate the grid first.
@@ -246,8 +256,12 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
                 let _ = (new_width, new_height);
             }
 
+            // A moving panel needs fast frames; a still one does not. The shell
+            // is advanced on the slow tick either way, so the frame rate never
+            // changes how often work is started.
+            let animating = workspace.animated();
             let mut dirty = false;
-            if event::poll(TICK)? {
+            if event::poll(if animating { FRAME } else { TICK })? {
                 match event::read()? {
                     Event::Key(key_event) => {
                         let key = Key::from_key_event(key_event);
@@ -330,11 +344,23 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
                     }
                     _ => {}
                 }
-            } else if hooks.on_idle() {
-                // Something changed while nobody was typing: repaint from the
-                // shell's new state.
-                workspace = merge_snapshot(hooks.snapshot(), &workspace);
-                dirty = true;
+            } else {
+                elapsed_since_shell += if animating { FRAME } else { TICK };
+                if elapsed_since_shell >= TICK {
+                    elapsed_since_shell = Duration::ZERO;
+                    if hooks.on_idle() {
+                        // Something changed while nobody was typing: repaint
+                        // from the shell's new state.
+                        workspace = merge_snapshot(hooks.snapshot(), &workspace);
+                    }
+                    dirty = true;
+                } else if animating {
+                    // A frame with no input and no shell work: advance the
+                    // counter the moving parts read and repaint the cells it
+                    // changed. `draw` diffs, so only those cells are written.
+                    workspace.frame = workspace.frame.wrapping_add(1);
+                    dirty = true;
+                }
             }
 
             if dirty {

@@ -376,11 +376,29 @@ pub struct LogLine {
     pub text: String,
 }
 
+/// Braille spinner frames, as the reference panel uses.
+///
+/// Standard Unicode (U+2800 block), so they need no Nerd Font: every monospace
+/// font that ships with an OS has them.
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// How many frames one spinner step lasts.
+///
+/// The frame timer runs at 40 ms, so two frames is 80 ms — the reference panel's
+/// tempo. Faster looks like a jitter rather than a turn.
+const FRAMES_PER_STEP: u64 = 2;
+
 /// Everything the layout paints, as plain data.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Workspace {
     /// Session title, shown in the title bar.
     pub title: String,
+    /// Frames drawn so far, for the parts that move.
+    ///
+    /// A plain counter rather than a clock: the layout stays a pure function of
+    /// its inputs, so a test can ask for frame 7 and get the same cells every
+    /// time. A caller that never animates leaves it at 0 and gets a still frame.
+    pub frame: u64,
     /// Right-aligned goal line, and the goal field of the detail block.
     pub goal: String,
     /// Agents.
@@ -428,6 +446,46 @@ pub enum Composer {
 }
 
 impl Workspace {
+    /// Whether anything on screen is moving.
+    ///
+    /// The app uses this to pick its frame rate: only a running worker spins, so
+    /// an idle panel keeps the slow tick instead of repainting 25 times a second
+    /// to draw the same cells.
+    pub fn animated(&self) -> bool {
+        self.agents
+            .iter()
+            .any(|agent| agent.state == AgentState::Running)
+    }
+
+    /// The spinner frame for this position.
+    ///
+    /// Each row is offset by its index so several running workers do not turn in
+    /// lockstep, which reads as one animation rather than several.
+    fn spinner(&self, index: usize) -> char {
+        let step = self.frame / FRAMES_PER_STEP;
+        SPINNER[((step + index as u64) % SPINNER.len() as u64) as usize]
+    }
+
+    /// How bright the selection is this frame, `0.0..=1.0`.
+    ///
+    /// A slow breath, the way the reference panel's selected box pulses: it
+    /// marks the selection without the flicker of a hard blink.
+    fn selection_pulse(&self) -> f32 {
+        // 25 frames per second, a 1.6 s period.
+        let phase = (self.frame as f32 / 25.0) * (std::f32::consts::TAU / 1.6);
+        0.55 + 0.45 * (phase.sin() + 1.0) / 2.0
+    }
+
+    /// The glyph for a state, with the spinner substituted while it runs.
+    ///
+    /// `index` is the row's position, so the offset above applies.
+    fn state_glyph(&self, state: AgentState, index: usize) -> char {
+        match state {
+            AgentState::Running => self.spinner(index),
+            other => other.glyph(),
+        }
+    }
+
     /// The selected agent row, if the list is not empty.
     pub fn selected_agent(&self) -> Option<&AgentLine> {
         self.agents.get(self.selected)
@@ -592,6 +650,23 @@ fn run(text: impl Into<String>, tone: Tone) -> Run {
         tone,
         bold: false,
     }
+}
+
+/// A style for `tone`, dimmed toward the terminal background by `pulse`.
+///
+/// `pulse` is 0..=1, where 1 is the tone at full strength. Blending rather than
+/// switching between two fixed colours is what makes the breath smooth on a
+/// 24-bit terminal.
+fn pulse_style(palette: &Palette, tone: Tone, pulse: f32) -> CellStyle {
+    let (r, g, b) = tone.rgb(palette);
+    let mix = |channel: u8| {
+        // The floor is not black: a selection that fades to nothing looks like
+        // it disappeared.
+        let floor = 0.45;
+        let factor = floor + (1.0 - floor) * pulse.clamp(0.0, 1.0);
+        ((f32::from(channel) * factor).round().clamp(0.0, 255.0)) as u8
+    };
+    CellStyle::fg((mix(r), mix(g), mix(b))).bolded()
 }
 
 fn bold(text: impl Into<String>, tone: Tone) -> Run {
@@ -962,13 +1037,19 @@ fn draw_left_column(
         } else {
             " └ "
         };
-        let style_marker = Tone::Accent.style(palette).bolded();
+        // The selection breathes rather than blinking, and only the marker
+        // moves: pulsing the whole row would fight the state's own colour.
+        let style_marker = if selected {
+            pulse_style(palette, Tone::Accent, workspace.selection_pulse())
+        } else {
+            Tone::Accent.style(palette).bolded()
+        };
         screen.put(0, row, marker, &style_marker);
         screen.put(1, row, edge, &Tone::Chrome.style(palette));
         screen.put(
             4,
             row,
-            &agent.state.glyph().to_string(),
+            &workspace.state_glyph(agent.state, index).to_string(),
             &agent.state.tone().style(palette),
         );
         let name = fit(&agent.name, 12);
@@ -1791,7 +1872,11 @@ fn place_box(
     canvas.box_frame(row, col, width, FLOW_HEIGHT, frame, selected);
     let inner = width.saturating_sub(4);
     let head = spread(
-        &format!("{} {}", agent.state.glyph(), agent.name),
+        &format!(
+            "{} {}",
+            workspace.state_glyph(agent.state, index),
+            agent.name
+        ),
         agent.state.phrase(),
         inner,
     );
@@ -1872,7 +1957,11 @@ fn draw_agents(
         }
         let selected = index == workspace.selected;
         let marker = if selected { "▸" } else { " " };
-        let state = format!("{marker}{} {}", agent.state.glyph(), agent.state.label());
+        let state = format!(
+            "{marker}{} {}",
+            workspace.state_glyph(agent.state, index),
+            agent.state.label()
+        );
         let style = if selected {
             Tone::Accent.style(palette).bolded()
         } else {
@@ -2091,6 +2180,12 @@ mod tests {
         Palette::default()
     }
 
+    /// The row a word is drawn on, so a test does not depend on row numbers that
+    /// the layout is free to change.
+    fn find_row(screen: &Screen, height: u16, needle: &str) -> Option<u16> {
+        (0..height).find(|row| row_text(screen, *row, screen.width()).contains(needle))
+    }
+
     fn agent(name: &str, state: AgentState, activity: &str) -> AgentLine {
         AgentLine {
             id: format!("tk-{name}"),
@@ -2117,6 +2212,8 @@ mod tests {
     /// waiting on the other, and a reviewer that takes both as they land.
     fn sample() -> Workspace {
         Workspace {
+            // Frame 0 is the still frame, so the golden rows do not move.
+            frame: 0,
             title: "auth-refresh".to_string(),
             goal: "Refresh tokens rotate on every use, and a reused one is refused".to_string(),
             agents: vec![
@@ -2670,6 +2767,96 @@ mod tests {
         for y in 6..28 {
             assert_eq!(cell_ch(&screen, LEFT_COLUMN, y), "│", "row {y}");
         }
+    }
+
+    #[test]
+    fn a_running_row_spins_while_the_others_stay_still() {
+        // The regression this guards: a "working" row that never moves reads as
+        // a hung panel, and the whole point of the reference panel's spinner is
+        // that a live row looks live.
+        let mut workspace = sample();
+        let mut screen = Screen::new(110, 35);
+        draw(&workspace, &palette(), &mut screen);
+        let Some(running_row) = find_row(&screen, 35, &workspace.agents[2].name) else {
+            panic!("the running agent's row is not on screen");
+        };
+        let first = row_text(&screen, running_row, 110);
+
+        workspace.frame = FRAMES_PER_STEP * 3;
+        draw(&workspace, &palette(), &mut screen);
+        let later = row_text(&screen, running_row, 110);
+
+        assert_ne!(first, later, "the running row must turn: {first:?}");
+        // The waiting row is not a spinner, so it cannot move.
+        let Some(waiting_row) = find_row(&screen, 35, &workspace.agents[0].name) else {
+            panic!("the waiting agent's row is not on screen");
+        };
+        let waiting = row_text(&screen, waiting_row, 110);
+        assert!(waiting.contains('◆'), "{waiting:?}");
+    }
+
+    #[test]
+    fn a_still_workspace_draws_the_same_cells_every_time() {
+        // Frame 0 is what tests and the demo use; it has to be deterministic or
+        // every golden row below becomes a coin toss.
+        let workspace = sample();
+        let mut first = Screen::new(110, 35);
+        let mut second = Screen::new(110, 35);
+        draw(&workspace, &palette(), &mut first);
+        draw(&workspace, &palette(), &mut second);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn only_a_running_worker_asks_for_fast_frames() {
+        // The app picks its frame rate from this; a false positive repaints 25
+        // times a second for nothing.
+        let mut workspace = sample();
+        assert!(workspace.animated(), "sample has a running worker");
+        for agent in &mut workspace.agents {
+            if agent.state == AgentState::Running {
+                agent.state = AgentState::Done;
+            }
+        }
+        assert!(!workspace.animated());
+    }
+
+    #[test]
+    fn the_spinner_wraps_and_does_not_stick() {
+        // A spinner that stops on a frame looks like a frozen panel.
+        let mut workspace = sample();
+        let mut seen = std::collections::HashSet::new();
+        for step in 0..SPINNER.len() as u64 * FRAMES_PER_STEP {
+            workspace.frame = step;
+            seen.insert(workspace.spinner(0));
+        }
+        assert_eq!(seen, SPINNER.iter().copied().collect());
+    }
+
+    #[test]
+    fn concurrent_rows_are_out_of_phase() {
+        // Two workers spinning in step read as one animation, which hides that
+        // there are two.
+        let workspace = sample();
+        assert_ne!(workspace.spinner(0), workspace.spinner(1));
+    }
+
+    #[test]
+    fn the_selection_pulse_stays_inside_its_range() {
+        let mut workspace = sample();
+        for frame in 0..200u64 {
+            workspace.frame = frame;
+            let pulse = workspace.selection_pulse();
+            assert!((0.0..=1.0).contains(&pulse), "frame {frame}: {pulse}");
+        }
+        // And it does move, or the "breath" is a static colour. Frame 8 is a
+        // quarter of the way through the period, where the sine is near its
+        // peak; frame 20 lands on the half-period, where it is back at zero.
+        workspace.frame = 0;
+        let a = workspace.selection_pulse();
+        workspace.frame = 8;
+        let b = workspace.selection_pulse();
+        assert!((a - b).abs() > 0.2, "{a} vs {b}");
     }
 
     #[test]

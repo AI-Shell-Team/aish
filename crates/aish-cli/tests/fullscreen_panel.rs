@@ -62,10 +62,18 @@ struct Session {
 }
 
 impl Session {
-    fn start() -> Option<Self> {
+    /// Start a shell in a sandbox named after `case`.
+    ///
+    /// The name matters: cargo runs a file's tests on threads of one process, so
+    /// a sandbox keyed on the pid alone is shared by all of them — they overwrite
+    /// each other's config and delete each other's directory on the way out. A
+    /// per-case name is what makes the tests independent.
+    ///
+    /// `sun_path` is 108 bytes, so the whole path stays short.
+    fn start(case: &str) -> Option<Self> {
         let bin = aish_binary()?;
-        // `sun_path` is 108 bytes, so keep the sandbox path short.
-        let root = std::env::temp_dir().join(format!("aish-fs-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("aish-fs-{}-{case}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         let config = root.join("config/aish");
         let run = root.join("run");
         for dir in [&config, &run, &root.join("data"), &root.join("state")] {
@@ -304,7 +312,7 @@ fn leave_panel(session: &mut Session) {
 
 #[test]
 fn shift_tab_opens_the_panel_and_ctrl_c_restores_the_shell() {
-    let Some(mut session) = Session::start() else {
+    let Some(mut session) = Session::start("entry-exit") else {
         eprintln!("skipping: build aish-cli first (target/debug/aish missing)");
         return;
     };
@@ -316,7 +324,7 @@ fn shift_tab_opens_the_panel_and_ctrl_c_restores_the_shell() {
 
 #[test]
 fn stray_output_never_reaches_the_panel() {
-    let Some(mut session) = Session::start() else {
+    let Some(mut session) = Session::start("isolation") else {
         eprintln!("skipping: build aish-cli first (target/debug/aish missing)");
         return;
     };
@@ -358,7 +366,7 @@ fn stray_output_never_reaches_the_panel() {
 
 #[test]
 fn stdout_works_again_after_the_panel_closes() {
-    let Some(mut session) = Session::start() else {
+    let Some(mut session) = Session::start("stdout") else {
         eprintln!("skipping: build aish-cli first (target/debug/aish missing)");
         return;
     };
