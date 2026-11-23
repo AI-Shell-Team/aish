@@ -525,6 +525,7 @@ mod tests {
                         state: AgentState::Waits,
                         activity: String::new(),
                         elapsed: String::new(),
+                        worker: "aish".to_string(),
                     }],
                     ..Workspace::default()
                 }

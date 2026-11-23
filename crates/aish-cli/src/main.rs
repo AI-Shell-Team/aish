@@ -167,6 +167,22 @@ struct Cli {
     #[arg(long, hide = true)]
     since: Option<String>,
 
+    /// Non-interactive: run one prompt, print the answer, exit.
+    ///
+    /// This is the shape an outer agent uses to call aish as a worker, and the
+    /// reason a machine with nothing else installed can still be supervised:
+    /// the supervisor dispatches to `aish exec` when no coding agent exists.
+    #[arg(long)]
+    exec: Option<String>,
+
+    /// Working directory for `--exec`.
+    #[arg(long)]
+    exec_cwd: Option<String>,
+
+    /// Turn budget for `--exec` (default 20).
+    #[arg(long)]
+    exec_turns: Option<u32>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -1037,6 +1053,19 @@ fn main() {
             .unwrap_or_else(|| "svc,ports,logs".to_string());
         remote_cmd::agent_diagnose(&checks, cli.enforce_read_only);
         return;
+    }
+
+    // Non-interactive entry: one prompt, one answer, exit. Checked before the
+    // subcommand match so it composes with every flag (`--model`, `--config`).
+    if let Some(prompt) = cli.exec.clone() {
+        tty_watchdog::disarm();
+        let code = run_exec(
+            config,
+            &prompt,
+            cli.exec_cwd.as_deref(),
+            cli.exec_turns.unwrap_or(20),
+        );
+        std::process::exit(code);
     }
 
     match cli.command {
@@ -2076,6 +2105,77 @@ fn cli_config_source(config: &aish_config::ConfigModel) -> Option<std::path::Pat
 thread_local! {
     static CLI_CONFIG_PATH_EXPLICIT: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Run one prompt non-interactively and print the answer.
+///
+/// Returns the process exit code. Exit codes matter here because this is the
+/// shape another agent calls aish with: 0 means the answer is on stdout, and
+/// anything else means look at stderr.
+///
+/// Nothing is printed but the answer. Progress goes to stderr, so a caller can
+/// capture stdout and get exactly the result — the same contract every other
+/// headless coding agent offers.
+fn run_exec(
+    config: aish_config::ConfigModel,
+    prompt: &str,
+    cwd: Option<&str>,
+    max_turns: u32,
+) -> i32 {
+    // The wizard is interactive; a headless call must never open it.
+    if aish_shell::needs_interactive_setup(&config) {
+        eprintln!("aish exec: configuration incomplete; run `aish setup` first");
+        return 2;
+    }
+
+    let work_dir = match cwd {
+        Some(dir) => {
+            let path = std::path::PathBuf::from(dir);
+            if !path.is_dir() {
+                eprintln!("aish exec: no such directory: {dir}");
+                return 2;
+            }
+            Some(path)
+        }
+        None => std::env::current_dir().ok(),
+    };
+
+    let config_source = cli_config_source(&config);
+    let shell = match aish_shell::AishShell::new(config, config_source.as_deref()) {
+        Ok(shell) => shell,
+        Err(err) => {
+            eprintln!("aish exec: failed to initialise: {err}");
+            return 1;
+        }
+    };
+
+    // A fresh runtime per call: `exec` is one turn, and the shell's own
+    // runtime is built for a long-lived interactive session.
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("aish exec: no runtime: {err}");
+            return 1;
+        }
+    };
+
+    match runtime.block_on(
+        shell
+            .ai_handler
+            .run_worker_turn(prompt, max_turns, work_dir.as_deref()),
+    ) {
+        Ok(answer) => {
+            println!("{answer}");
+            0
+        }
+        Err(err) => {
+            eprintln!("aish exec: {err}");
+            1
+        }
+    }
 }
 
 fn run_shell_normal(mut config: aish_config::ConfigModel) {

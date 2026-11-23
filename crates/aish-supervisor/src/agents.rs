@@ -31,21 +31,31 @@ pub enum Agent {
     Opencode,
     /// `pi -p`.
     Pi,
+    /// `aish --exec`: this program, run as a child process.
+    ///
+    /// Not in [`Agent::EXTERNAL`]: it needs no probe, because it is always
+    /// present. It is the fallback that makes a fresh machine — nothing but
+    /// aish installed — still supervisable.
+    AishExec,
 }
 
 impl Agent {
     /// Every agent, cheapest first. This is the escalation order.
-    pub const ALL: [Agent; 6] = [
+    ///
+    /// Ends with [`Agent::AishExec`] so the ladder always has a rung a fresh
+    /// machine can stand on.
+    pub const ALL: [Agent; 7] = [
         Agent::Aish,
         Agent::Claude,
         Agent::Codex,
         Agent::Omp,
         Agent::Opencode,
         Agent::Pi,
+        Agent::AishExec,
     ];
 
-    /// The external agents, in escalation order. [`Agent::Aish`] is excluded:
-    /// it is built in, not discovered on `PATH`.
+    /// The external agents, in escalation order. [`Agent::Aish`] and
+    /// [`Agent::AishExec`] are excluded: neither is discovered on `PATH`.
     pub const EXTERNAL: [Agent; 5] = [
         Agent::Claude,
         Agent::Codex,
@@ -59,7 +69,7 @@ impl Agent {
     /// `None` for [`Agent::Aish`], which is this process.
     pub fn binary(self) -> Option<&'static str> {
         match self {
-            Agent::Aish => None,
+            Agent::Aish | Agent::AishExec => None,
             Agent::Claude => Some("claude"),
             Agent::Codex => Some("codex"),
             Agent::Omp => Some("omp"),
@@ -72,12 +82,25 @@ impl Agent {
     pub fn label(self) -> &'static str {
         match self {
             Agent::Aish => "aish",
+            Agent::AishExec => "aish-exec",
             Agent::Claude => "claude",
             Agent::Codex => "codex",
             Agent::Omp => "omp",
             Agent::Opencode => "opencode",
             Agent::Pi => "pi",
         }
+    }
+
+    /// Whether this agent is aish itself, run as a subprocess.
+    ///
+    /// A supervisor can always dispatch to `aish --exec`: it is the binary that
+    /// is already running, and on a fresh machine it is the only coding agent
+    /// there is. It is not listed in [`Agent::EXTERNAL`] because it needs no
+    /// probe — but unlike [`Agent::Aish`] it does run as a child process, which
+    /// is what makes it usable from a pass that cannot borrow the shell's
+    /// session.
+    pub fn self_executable() -> Option<PathBuf> {
+        std::env::current_exe().ok()
     }
 
     /// The argv that asks this agent to do `prompt` in `dir`, headless.
@@ -91,6 +114,12 @@ impl Agent {
         match self {
             // Never invoked as a subprocess; the caller runs its own loop.
             Agent::Aish => Vec::new(),
+            Agent::AishExec => vec![
+                "--exec".into(),
+                prompt,
+                "--exec-cwd".into(),
+                dir.display().to_string(),
+            ],
             Agent::Claude => vec!["-p".into(), prompt],
             Agent::Codex => vec![
                 "exec".into(),

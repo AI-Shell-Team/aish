@@ -19,7 +19,7 @@
 use std::io;
 
 use aish_tui::workspace::{
-    AgentLine, AgentState, Composer, LogLine, StageLine, Tab, TaskLine, Workspace,
+    AgentLine, AgentState, Composer, LogLine, StageLine, StageMark, Tab, TaskLine, Workspace,
 };
 use aish_tui::{run, AppHooks, Key};
 
@@ -99,6 +99,7 @@ fn sample() -> Workspace {
         agents: vec![
             AgentLine {
                 id: "tk-1".to_string(),
+                worker: "aish".to_string(),
                 retryable: false,
                 name: "orchestrator".to_string(),
                 state: AgentState::Running,
@@ -107,6 +108,7 @@ fn sample() -> Workspace {
             },
             AgentLine {
                 id: "tk-2".to_string(),
+                worker: "claude".to_string(),
                 retryable: true,
                 name: "build".to_string(),
                 state: AgentState::Waits,
@@ -115,6 +117,7 @@ fn sample() -> Workspace {
             },
             AgentLine {
                 id: "tk-3".to_string(),
+                worker: "aish".to_string(),
                 retryable: false,
                 name: "review".to_string(),
                 state: AgentState::Planned,
@@ -123,6 +126,7 @@ fn sample() -> Workspace {
             },
             AgentLine {
                 id: "tk-4".to_string(),
+                worker: "omp".to_string(),
                 retryable: false,
                 name: "cleanup".to_string(),
                 state: AgentState::Done,
@@ -136,18 +140,28 @@ fn sample() -> Workspace {
                 done: true,
                 current: false,
                 progress: String::new(),
+                mark: StageMark::Done,
             },
             StageLine {
                 name: "Build".to_string(),
                 done: false,
                 current: true,
                 progress: "1/3".to_string(),
+                mark: StageMark::Now,
             },
             StageLine {
                 name: "Review".to_string(),
                 done: false,
                 current: false,
                 progress: String::new(),
+                mark: StageMark::Todo,
+            },
+            StageLine {
+                name: "MR OK?".to_string(),
+                done: false,
+                current: false,
+                progress: String::new(),
+                mark: StageMark::Gate,
             },
         ],
         tasks: vec![
@@ -175,5 +189,16 @@ fn sample() -> Workspace {
         draft: None,
         draft_cursor: 0,
         composer: Composer::Closed,
+        // The orchestrator heads the tree; `build` starts at once and
+        // `review` takes it as it lands.
+        prerequisites: vec![vec![], vec![], vec![], vec![]],
+        reviews: vec![vec![], vec![], vec![1], vec![]],
+        window: vec![
+            " Trust this folder?".to_string(),
+            " /home/me/app/.aish/worktrees/auth-refresh/build".to_string(),
+            String::new(),
+            " › 1. Trust and continue".to_string(),
+            "   2. Exit".to_string(),
+        ],
     }
 }

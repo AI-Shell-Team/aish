@@ -42,6 +42,12 @@ pub struct TicketRow {
     pub question: Option<String>,
     /// The thread its messages belong to, so the panel can address it.
     pub thread: String,
+    /// Who ran the ticket's latest assignment: `aish`, an external agent's
+    /// name, or empty when nothing has run yet.
+    ///
+    /// Which worker did the work is the first thing a person checks when a
+    /// result looks wrong, so the panel shows it on the ticket's card.
+    pub worker: String,
 }
 
 /// The whole panel state, as data.
@@ -433,6 +439,11 @@ impl Supervisor {
                     .unwrap_or_default(),
                 question: ticket.attention.clone(),
                 thread: ticket.thread.0.clone(),
+                worker: ticket
+                    .assignments
+                    .last()
+                    .map(|a| a.worker.clone())
+                    .unwrap_or_default(),
             })
             .collect();
         // Needs-a-person first, then open work, then ended: the panel answers

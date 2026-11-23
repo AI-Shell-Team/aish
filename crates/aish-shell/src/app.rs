@@ -1549,6 +1549,7 @@ impl AishShell {
                     .iter()
                     .map(|row| aish_tui::AgentLine {
                         id: row.id.clone(),
+                        worker: row.worker.clone(),
                         retryable: row.retryable,
                         name: row.title.clone(),
                         state: match row.stage {
@@ -1589,6 +1590,13 @@ impl AishShell {
                     draft: None,
                     draft_cursor: 0,
                     composer: aish_tui::Composer::Closed,
+                    // The dependency edges the MISSION tab draws. Tickets are
+                    // independent today (each is its own delegation), so there
+                    // is nothing to wire yet; the fields exist so the layout
+                    // has one shape to draw whether or not they are filled.
+                    prerequisites: Vec::new(),
+                    reviews: Vec::new(),
+                    window: Vec::new(),
                 }
             }
 
@@ -3293,6 +3301,11 @@ impl AishShell {
         .install(&mut ai_handler);
 
         // Note: event_callback is already set on the LlmSession before AiHandler takes ownership
+        // A non-interactive caller wants the answer and nothing else: the
+        // banner, the tip and the changelog would all be mixed into the text it
+        // captures. Gating here rather than at each `print!` keeps one flag for
+        // the whole "may I talk to a human" question.
+        let headless = !crate::animation::animation_allowed();
         let version = env!("CARGO_PKG_VERSION").to_string();
         // After an upgrade, show the Keep-a-Changelog range once (omp-style),
         // sourced from the CHANGELOG.md embedded in this binary. Steady-state
@@ -3340,23 +3353,27 @@ impl AishShell {
             Ok(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.to_string_lossy()),
             Err(_) => config_path.to_string_lossy().to_string(),
         };
-        print!(
-            "{}",
-            prompt::render_welcome(
-                &version,
-                &config.model,
-                skill_count,
-                changelog.clone(),
-                changelog_title_override.as_deref(),
-                &config_path_display,
-            )
-        );
-        let _ = io::stdout().flush();
+        if !headless {
+            print!(
+                "{}",
+                prompt::render_welcome(
+                    &version,
+                    &config.model,
+                    skill_count,
+                    changelog.clone(),
+                    changelog_title_override.as_deref(),
+                    &config_path_display,
+                )
+            );
+            let _ = io::stdout().flush();
+        }
 
         // One-shot tip when this launch moved legacy install-seeded skills.
         if let Some(notice) = seed_migration_notice {
-            eprintln!("{}", notice.user_message());
-            let _ = io::stderr().flush();
+            if !headless {
+                eprintln!("{}", notice.user_message());
+                let _ = io::stderr().flush();
+            }
         }
 
         // Store full changelog in expand_history so Ctrl+O can show all entries

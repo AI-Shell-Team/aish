@@ -115,6 +115,7 @@ pub fn escalate(failed: Agent, already: &[Agent], installed: &[Availability]) ->
         .iter()
         .filter(|one| one.available())
         .map(|one| one.agent)
+        .chain(std::iter::once(Agent::AishExec))
         .find(|agent| !already.contains(agent) && *agent != failed)?;
     Some(Choice {
         agent: next,
@@ -188,7 +189,7 @@ pub fn plan(task: &str, attempted: &[Agent], installed: &[Availability]) -> Plan
         Some(&failed) => match escalate(failed, attempted, installed) {
             Some(Choice { agent, .. }) => Plan::External(agent),
             None => Plan::GiveUp(format!(
-                "{} failed and no other agent is installed",
+                "{} failed and every other worker was already tried",
                 failed.label()
             )),
         },
@@ -344,10 +345,20 @@ mod tests {
         // Claude already refused, so the next attempt skips it.
         let next = escalate(Agent::Claude, &[Agent::Aish, Agent::Claude], &found).unwrap();
         assert_eq!(next.agent, Agent::Omp);
-        // With nothing left, escalation stops instead of looping.
-        assert!(escalate(
+        // Past the last installed agent the ladder ends at aish itself, run as
+        // a subprocess: a fresh machine with nothing but aish still has a
+        // worker, so an exhausted install list must not mean "give up".
+        let next = escalate(
             Agent::Omp,
             &[Agent::Aish, Agent::Claude, Agent::Omp],
+            &found,
+        )
+        .unwrap();
+        assert_eq!(next.agent, Agent::AishExec);
+        // Once aish-exec has run too, there is genuinely nothing left.
+        assert!(escalate(
+            Agent::AishExec,
+            &[Agent::Aish, Agent::Claude, Agent::Omp, Agent::AishExec],
             &found
         )
         .is_none());
@@ -364,10 +375,23 @@ mod tests {
     }
 
     #[test]
-    fn a_ticket_whose_only_worker_failed_reports_instead_of_looping() {
+    fn a_fresh_machine_escalates_to_aish_itself_not_to_giving_up() {
+        // The machine has nothing installed, and the built-in turn failed. The
+        // next worker is `aish --exec` as a child process, which exists
+        // wherever the shell exists.
         let found = installed(&[]);
-        match plan("fix it", &[Agent::Aish], &found) {
-            Plan::GiveUp(reason) => assert!(reason.contains("aish"), "{reason}"),
+        assert_eq!(
+            plan("fix it", &[Agent::Aish], &found),
+            Plan::External(Agent::AishExec)
+        );
+    }
+
+    #[test]
+    fn an_exhausted_ladder_reports_instead_of_looping() {
+        // Only after aish-exec has also failed is there nothing left to try.
+        let found = installed(&[]);
+        match plan("fix it", &[Agent::Aish, Agent::AishExec], &found) {
+            Plan::GiveUp(reason) => assert!(reason.contains("aish-exec"), "{reason}"),
             other => panic!("expected GiveUp, got {other:?}"),
         }
     }
