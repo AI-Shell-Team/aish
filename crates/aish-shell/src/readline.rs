@@ -211,6 +211,11 @@ pub const SLASH_COMMANDS: &[SlashCommandMeta] = &[
         desc: "Run a task in the background supervisor",
         group: SlashGroup::Sessions,
         keywords: &["delegate", "background", "supervisor", "agent", "task"],
+        // `Execute` because the task is typed after the command: the popup only
+        // ever holds the bare name, and `handle_delegate_command` prints usage
+        // for an empty one. `Fill` looked better on paper but the popup's
+        // selection is driven by its own ordering, so it did not reduce the
+        // keystrokes and only added a state where the line sat half-filled.
         enter: EnterPolicy::Execute,
     },
     SlashCommandMeta {

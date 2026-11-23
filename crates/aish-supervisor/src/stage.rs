@@ -167,6 +167,7 @@ mod tests {
                 summary: "s".to_string(),
                 question: None,
             }),
+            worker: String::new(),
         });
         t
     }
@@ -230,6 +231,7 @@ mod tests {
             id: "a1".to_string(),
             state: AssignmentState::Pending,
             report: None,
+            worker: String::new(),
         });
         assert_eq!(ticket_stage(&t), Stage::Working { queued: true });
     }
@@ -249,6 +251,7 @@ mod tests {
             id: "a1".to_string(),
             state: AssignmentState::Ended,
             report: None,
+            worker: String::new(),
         });
         assert_eq!(ticket_stage(&t), Stage::Idle);
     }

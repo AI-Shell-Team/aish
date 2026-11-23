@@ -24,6 +24,7 @@ use std::time::Duration;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::terminal;
 
+use crate::quiet::{Quiet, RawWriter};
 use crate::screen::{Diff, Screen};
 use crate::workspace::{draw, Composer, Palette, Tab, Workspace};
 
@@ -172,12 +173,36 @@ pub trait AppHooks {
 /// Run the fullscreen mode on the real terminal until the user leaves.
 pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
     let palette = Palette::default();
-    let mut stdout = io::stdout();
 
     // Raw mode is what makes a key press reach the loop at all: cooked mode
     // buffers a whole line, so every key would wait for Enter.
     terminal::enable_raw_mode()?;
     let result = (|| -> io::Result<()> {
+        // Take fd 1 away from everyone else before anything is painted.
+        //
+        // While the panel owns the screen, other code still writes to fd 1: a
+        // worker's tracing line, a spinner tick, a notice from a tool. Those
+        // writes would land on the frame, and a write long enough to scroll the
+        // terminal cannot be repaired by repainting — the frame itself moved.
+        // So fd 1 becomes a pipe nobody sees, and the panel paints through the
+        // duplicate kept here.
+        let quiet = match Quiet::enter() {
+            Ok((quiet, terminal)) => Some((quiet, terminal)),
+            Err(err) => {
+                // Without the diversion the panel still works; it is only
+                // exposed to stray writes, which is worth a warning rather
+                // than refusing to start.
+                tracing::warn!(%err, "fullscreen: could not divert stdout");
+                None
+            }
+        };
+        let mut stdout = match &quiet {
+            Some((_, terminal)) => {
+                Box::new(RawWriter::new(terminal.try_clone()?)) as Box<dyn Write>
+            }
+            None => Box::new(io::stdout()) as Box<dyn Write>,
+        };
+
         stdout.write_all(ENTER_ALT.as_bytes())?;
         stdout.write_all(HIDE_CURSOR.as_bytes())?;
         stdout.flush()?;
@@ -189,7 +214,7 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
         write_diff(&mut stdout, &screen.render_full())?;
         let mut previous = screen.clone();
 
-        loop {
+        'panel: loop {
             // A resize invalidates every cell; regenerate the grid first.
             if let Some((new_width, new_height)) = check_resize(&mut screen) {
                 let _ = (new_width, new_height);
@@ -220,7 +245,7 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
                             }
                         }
                         if apply_key(key, &mut workspace, &mut hooks) {
-                            return Ok(());
+                            break 'panel;
                         }
                         // The hook may have changed the shell's state (it
                         // answered a question, stopped a worker). Re-pull the
@@ -258,13 +283,22 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
                 previous = screen.clone();
             }
         }
+
+        // Leaving the alternate screen happens here, while the panel still
+        // owns the terminal handle: after the closure fd 1 would already be
+        // restored and the exit sequence would paint the wrong screen. It runs
+        // on every exit path, including the error ones.
+        let _ = stdout.write_all(LEAVE_ALT.as_bytes());
+        let _ = stdout.write_all(SHOW_CURSOR.as_bytes());
+        let _ = stdout.flush();
+        // Dropped last, so fd 1 only comes back once the exit sequence is out
+        // and the panel has no more frames to paint.
+        drop(stdout);
+        drop(quiet);
+        Ok(())
     })();
 
-    // Restoring the alternate screen is what returns the user's scrollback
-    // exactly as it was, so it happens on every exit path including errors.
-    let _ = stdout.write_all(LEAVE_ALT.as_bytes());
-    let _ = stdout.write_all(SHOW_CURSOR.as_bytes());
-    let _ = stdout.flush();
+    // Raw mode is the terminal's, not fd 1's, so it is restored outside.
     let _ = terminal::disable_raw_mode();
     result
 }

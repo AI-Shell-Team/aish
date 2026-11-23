@@ -14,3 +14,6 @@ tracing.workspace = true
 [[bin]]
 name = "workspace-demo"
 path = "src/bin/workspace-demo.rs"
+
+[dev-dependencies]
+tempfile.workspace = true

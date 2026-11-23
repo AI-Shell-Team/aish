@@ -179,6 +179,12 @@ pub struct Assignment {
     pub state: AssignmentState,
     /// The most recent report.
     pub report: Option<Report>,
+    /// Who ran it: `aish`, or an external agent's name.
+    ///
+    /// The panel shows this on the ticket's card, because which agent did the
+    /// work is the first thing a person checks when a result looks wrong. Empty
+    /// until a worker is chosen.
+    pub worker: String,
 }
 
 /// Context delivered to a ticket.

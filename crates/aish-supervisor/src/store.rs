@@ -106,6 +106,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
              report_state TEXT,
              report_summary TEXT,
              report_question TEXT,
+             worker TEXT,
              PRIMARY KEY (ticket_id, seq)
          );
          CREATE TABLE IF NOT EXISTS input (
@@ -180,8 +181,8 @@ impl Store {
                 };
                 tx.execute(
                     "INSERT INTO assignment
-                       (ticket_id, seq, state, report_state, report_summary, report_question)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                       (ticket_id, seq, state, report_state, report_summary, report_question, worker)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
                         ticket.id,
                         seq as i64,
@@ -189,6 +190,7 @@ impl Store {
                         report_state,
                         summary,
                         question,
+                        assignment.worker,
                     ],
                 )
                 .map_err(|e| format!("insert assignment: {e}"))?;
@@ -317,7 +319,7 @@ struct TicketSeed {
 
 fn load_assignments(conn: &Connection, ticket_id: &str) -> Vec<Assignment> {
     let Ok(mut stmt) = conn.prepare(
-        "SELECT seq, state, report_state, report_summary, report_question
+        "SELECT seq, state, report_state, report_summary, report_question, worker
          FROM assignment WHERE ticket_id = ?1 ORDER BY seq",
     ) else {
         return Vec::new();
@@ -329,20 +331,24 @@ fn load_assignments(conn: &Connection, ticket_id: &str) -> Vec<Assignment> {
             row.get::<_, Option<String>>(2)?,
             row.get::<_, Option<String>>(3)?,
             row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
         ))
     }) else {
         return Vec::new();
     };
     rows.flatten()
-        .map(|(seq, state, report_state, summary, question)| Assignment {
-            id: format!("{ticket_id}-{}", seq + 1),
-            state: parse_assignment_state(&state),
-            report: report_state.map(|state| Report {
-                state: parse_report_state(&state),
-                summary: summary.unwrap_or_default(),
-                question,
-            }),
-        })
+        .map(
+            |(seq, state, report_state, summary, question, worker)| Assignment {
+                id: format!("{ticket_id}-{}", seq + 1),
+                state: parse_assignment_state(&state),
+                report: report_state.map(|state| Report {
+                    state: parse_report_state(&state),
+                    summary: summary.unwrap_or_default(),
+                    question,
+                }),
+                worker: worker.unwrap_or_default(),
+            },
+        )
         .collect()
 }
 

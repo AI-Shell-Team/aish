@@ -8,8 +8,10 @@
 //! The front end calls [`Supervisor::view`] and gets an immutable projection;
 //! it never inspects the store.
 
+pub mod agents;
 pub mod domain;
 pub mod engine;
+pub mod escalate;
 pub mod runtime;
 pub mod stage;
 pub mod store;
@@ -114,6 +116,8 @@ pub enum Refusal {
 }
 
 /// Maximum concurrent workers; one extra slot is reserved for the person.
+pub use agents::{Agent, Availability, Failure};
+pub use escalate::{choose, escalate, is_hard, plan, Choice, EscalatingExecutor, Plan};
 pub use runtime::{Executor, PassOutcome, Runtime};
 pub use store::{Location, Persisted, Store};
 
@@ -274,6 +278,7 @@ impl Supervisor {
             id: format!("{ticket_id}-{}", ticket.assignments.len() + 1),
             state: AssignmentState::Running,
             report: None,
+            worker: String::new(),
         });
         state.running.push(ticket_id.to_string());
         true
@@ -312,6 +317,7 @@ impl Supervisor {
                     AssignmentState::Running
                 },
                 report: Some(report),
+                worker: String::new(),
             });
         }
         // An answered question clears the attention; a new one sets it.
@@ -346,6 +352,7 @@ impl Supervisor {
             id: format!("{ticket_id}-{}", ticket.assignments.len() + 1),
             state: AssignmentState::Pending,
             report: None,
+            worker: String::new(),
         });
         let id = ticket.id.clone();
         state.queue.enqueue(Effect::Deliver { ticket_id: id });
@@ -373,6 +380,7 @@ impl Supervisor {
             id: format!("{ticket_id}-{}", ticket.assignments.len() + 1),
             state: AssignmentState::Pending,
             report: None,
+            worker: String::new(),
         });
         let id = ticket.id.clone();
         state.queue.enqueue(Effect::Deliver { ticket_id: id });

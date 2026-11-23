@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,6 +47,13 @@ struct DetachedExecutor {
     tools: Arc<Vec<Arc<dyn aish_llm::Tool>>>,
     runtime: tokio::runtime::Handle,
     work_root: Option<std::path::PathBuf>,
+    /// The external agents this machine has, in escalation order.
+    ///
+    /// Probed once when the executor is built: an agent appearing mid-session
+    /// is not worth a `PATH` scan on every pass.
+    agents: Arc<aish_supervisor::escalate::EscalatingExecutor>,
+    /// Agents each ticket has already used, so escalation never repeats one.
+    attempted: Arc<Mutex<HashMap<String, Vec<aish_supervisor::Agent>>>>,
 }
 
 impl DetachedExecutor {
@@ -69,6 +77,45 @@ impl aish_supervisor::Executor for DetachedExecutor {
         prompt: &str,
     ) -> Result<aish_supervisor::domain::Report, String> {
         use aish_llm::PromptContext;
+
+        // The supervisor dispatches; it does not do the work. Which worker
+        // gets this ticket is decided here, from the ticket text and what the
+        // ticket has already tried.
+        let attempted = self
+            .attempted
+            .lock()
+            .unwrap()
+            .get(ticket_id)
+            .cloned()
+            .unwrap_or_default();
+        match aish_supervisor::plan(prompt, &attempted, self.agents.installed()) {
+            aish_supervisor::Plan::External(first) => {
+                // Walk the ladder here rather than returning on the first
+                // refusal: `claude` may be logged out while `omp` on the same
+                // machine works, and making a person press retry to discover
+                // that is not dispatch, it is bookkeeping.
+                let mut tried = attempted;
+                let mut current = Some(first);
+                let mut failures = Vec::new();
+                while let Some(agent) = current {
+                    tried.push(agent);
+                    self.attempted
+                        .lock()
+                        .unwrap()
+                        .insert(ticket_id.to_string(), tried.clone());
+                    let report = self.agents.run_external(agent, ticket_id, prompt);
+                    if report.state != aish_supervisor::domain::ReportState::Failed {
+                        return Ok(report);
+                    }
+                    failures.push(format!("{}: {}", agent.label(), report.summary));
+                    current = aish_supervisor::escalate(agent, &tried, self.agents.installed())
+                        .map(|choice| choice.agent);
+                }
+                return Err(failures.join(" | "));
+            }
+            aish_supervisor::Plan::GiveUp(reason) => return Err(reason),
+            aish_supervisor::Plan::BuiltIn => {}
+        }
 
         // State the directory in the prompt: a session has no working
         // directory of its own, the shell tool does.
@@ -104,6 +151,13 @@ impl aish_supervisor::Executor for DetachedExecutor {
         // moves the user's prompt and its relative paths land in the user's cwd
         // (observed: `touch RELATIVE.txt` created the file in both places).
         let worker_pty = self.worker_pty(dir.as_deref());
+        // Recorded before the turn so a failure can escalate next time.
+        self.attempted
+            .lock()
+            .unwrap()
+            .entry(ticket_id.to_string())
+            .or_default()
+            .push(aish_supervisor::Agent::Aish);
         let outcome = self.runtime.block_on(async {
             aish_llm::spawn(&self.base, &full_prompt, config, |sub| {
                 for tool in tools.iter() {
@@ -1619,6 +1673,10 @@ impl AishShell {
             tools: Arc::new(self.ai_handler.worker_tools_for_ui()),
             runtime: handle.clone(),
             work_root: self.supervisor_work_root(),
+            agents: Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(
+                self.supervisor_work_root(),
+            )),
+            attempted: Arc::new(Mutex::new(HashMap::new())),
         });
         let _ = &self.ai_handler;
         let hooks = Hooks {
@@ -3724,6 +3782,10 @@ impl AishShell {
                     tools: Arc::new(self.ai_handler.worker_tools_for_ui()),
                     runtime: runtime.handle().clone(),
                     work_root: self.supervisor_work_root(),
+                    agents: Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(
+                        self.supervisor_work_root(),
+                    )),
+                    attempted: Arc::new(Mutex::new(HashMap::new())),
                 });
                 supervisor_runtime.pass_detached(executor);
             }

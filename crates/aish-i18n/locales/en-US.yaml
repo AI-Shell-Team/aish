@@ -313,7 +313,7 @@ status:
   instructions_loaded: "{count} file(s) loaded"
 shell:
   delegate:
-    usage: "Usage: /delegate <task>"
+    usage: "Usage: /delegate <task>   (tip: after typing `/`, press Esc to close the popup and keep the line)"
     started: "Delegated {id} to the supervisor."
   welcome2:
     header: ">_ AI Shell {version}"
