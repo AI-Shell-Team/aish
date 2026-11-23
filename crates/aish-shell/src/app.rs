@@ -54,6 +54,8 @@ struct DetachedExecutor {
     agents: Arc<aish_supervisor::escalate::EscalatingExecutor>,
     /// Agents each ticket has already used, so escalation never repeats one.
     attempted: Arc<Mutex<HashMap<String, Vec<aish_supervisor::Agent>>>>,
+    /// The tools a check may use: read-only, so a check cannot become a repair.
+    check_tools: Arc<Vec<Arc<dyn aish_llm::Tool>>>,
 }
 
 impl DetachedExecutor {
@@ -77,6 +79,18 @@ impl aish_supervisor::Executor for DetachedExecutor {
         prompt: &str,
     ) -> Result<aish_supervisor::domain::Report, String> {
         use aish_llm::PromptContext;
+
+        // The ticket's directory, created before anything runs: both the
+        // worker and the check that inspects the worker need it, and a check on
+        // a directory that does not exist yet would refute everything.
+        let dir = match self.work_root.as_ref() {
+            Some(root) => {
+                let dir = root.join(sanitize_ticket(ticket_id));
+                let _ = std::fs::create_dir_all(&dir);
+                Some(dir)
+            }
+            None => None,
+        };
 
         // The supervisor dispatches; it does not do the work. Which worker
         // gets this ticket is decided here, from the ticket text and what the
@@ -104,10 +118,26 @@ impl aish_supervisor::Executor for DetachedExecutor {
                         .unwrap()
                         .insert(ticket_id.to_string(), tried.clone());
                     let report = self.agents.run_external(agent, ticket_id, prompt);
-                    if report.state != aish_supervisor::domain::ReportState::Failed {
+                    if report.state == aish_supervisor::domain::ReportState::Failed {
+                        failures.push(format!("{}: {}", agent.label(), report.summary));
+                    } else if aish_supervisor::trust(agent.label())
+                        == aish_supervisor::Trust::Accepted
+                    {
                         return Ok(report);
+                    } else {
+                        // An external agent hands back prose, so "done" is a
+                        // claim rather than a record. Ask a separate read-only
+                        // turn to confirm it before the ticket is reported to
+                        // the person as finished.
+                        let verdict = self.check(ticket_id, &report.summary, dir.as_deref());
+                        if verdict.is_confirmed() {
+                            return Ok(report);
+                        }
+                        let why = verdict
+                            .reason()
+                            .unwrap_or_else(|| "the check did not confirm it".to_string());
+                        failures.push(format!("{}: unconfirmed ({why})", agent.label()));
                     }
-                    failures.push(format!("{}: {}", agent.label(), report.summary));
                     current = aish_supervisor::escalate(agent, &tried, self.agents.installed())
                         .map(|choice| choice.agent);
                 }
@@ -119,13 +149,6 @@ impl aish_supervisor::Executor for DetachedExecutor {
 
         // State the directory in the prompt: a session has no working
         // directory of its own, the shell tool does.
-        let dir = self
-            .work_root
-            .as_ref()
-            .map(|root| root.join(sanitize_ticket(ticket_id)));
-        if let Some(dir) = &dir {
-            let _ = std::fs::create_dir_all(dir);
-        }
         let full_prompt = match &dir {
             Some(dir) => format!("Work in this directory only: {}\n\n{prompt}", dir.display()),
             None => prompt.to_string(),
@@ -200,6 +223,51 @@ impl aish_supervisor::Executor for DetachedExecutor {
     }
 }
 
+impl DetachedExecutor {
+    /// Ask an independent read-only turn whether `claim` is true of `dir`.
+    ///
+    /// This is the supervisor's other job. An external agent answers in prose,
+    /// and prose cannot be told apart from an accurate report by reading it, so
+    /// the claim is checked against the directory by a turn that cannot change
+    /// anything. Only the read-only tools are offered: a checker that could
+    /// write would repair the gap it found, and a repaired gap is no longer
+    /// evidence that the worker did the work.
+    ///
+    /// No directory means nothing to check against, which is reported as
+    /// unconfirmed rather than assumed true.
+    fn check(
+        &self,
+        ticket_id: &str,
+        claim: &str,
+        dir: Option<&std::path::Path>,
+    ) -> aish_supervisor::Verdict {
+        let Some(dir) = dir else {
+            return aish_supervisor::Verdict::Unreadable("no ticket directory".to_string());
+        };
+        let tools = Arc::clone(&self.check_tools);
+        let prompt = aish_supervisor::verify::prompt(claim, dir);
+        let config = aish_llm::SpawnConfig {
+            max_turns: 8,
+            system_message: Some(String::new()),
+            prompt_context: aish_llm::PromptContext::MainChat,
+            context_messages: Vec::new(),
+        };
+        let outcome = self.runtime.block_on(async {
+            aish_llm::spawn(&self.base, &prompt, config, |sub| {
+                for tool in tools.iter() {
+                    let registered = tool
+                        .for_sub_session(sub)
+                        .unwrap_or_else(|| Arc::clone(tool));
+                    sub.register_shared_tool(registered);
+                }
+            })
+            .await
+        });
+        let _ = ticket_id;
+        aish_supervisor::parse_verdict(&outcome.text)
+    }
+}
+
 /// Whether a worker's answer is really an unexecuted tool call.
 ///
 /// Some models occasionally answer with the call as text (`<bash>ls</bash>`)
@@ -214,10 +282,27 @@ fn needs_own_pty(tool_name: &str, has_worker_pty: bool) -> bool {
     has_worker_pty && tool_name == "bash"
 }
 
-fn looks_like_unescaped_tool_call(text: &str) -> bool {
+pub fn looks_like_unescaped_tool_call(text: &str) -> bool {
     let trimmed = text.trim_start();
+    // Named tools written as XML-ish tag text.
     const MARKERS: [&str; 5] = ["<bash>", "<grep", "<read_file", "<edit_file", "<agent>"];
-    MARKERS.iter().any(|marker| trimmed.starts_with(marker)) && !trimmed.contains("```")
+    if MARKERS.iter().any(|marker| trimmed.starts_with(marker)) && !trimmed.contains("```") {
+        return true;
+    }
+    // Wrapper formats some models emit when they cannot reach the tool API:
+    // `<function_calls>`/`<invoke name=...>` and DeepSeek's `<｜｜DSML｜｜…>`
+    // envelope. These carry a call that never ran, so they must not be reported
+    // as an answer. Matched anywhere, not only at the start: the envelope is
+    // usually preceded by a sentence.
+    const ENVELOPES: [&str; 5] = [
+        "<function_calls>",
+        "<tool_calls>",
+        "<invoke name=",
+        // DeepSeek's call envelope, in either the ASCII or the full-width form.
+        "DSML",
+        "<｜｜DSML",
+    ];
+    ENVELOPES.iter().any(|marker| text.contains(marker))
 }
 
 /// Keep a failing report readable in one card row.
@@ -1685,6 +1770,7 @@ impl AishShell {
                 self.supervisor_work_root(),
             )),
             attempted: Arc::new(Mutex::new(HashMap::new())),
+            check_tools: Arc::new(self.ai_handler.read_only_tools()),
         });
         let _ = &self.ai_handler;
         let hooks = Hooks {
@@ -3803,6 +3889,7 @@ impl AishShell {
                         self.supervisor_work_root(),
                     )),
                     attempted: Arc::new(Mutex::new(HashMap::new())),
+                    check_tools: Arc::new(self.ai_handler.read_only_tools()),
                 });
                 supervisor_runtime.pass_detached(executor);
             }

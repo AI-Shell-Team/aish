@@ -527,6 +527,20 @@ impl AiHandler {
         self.worker_tools()
     }
 
+    /// The tools a check may use: the ones that only look.
+    ///
+    /// A check exists to find out whether the work happened; if it could edit,
+    /// run commands or write files it would repair the gap instead, and a
+    /// repaired gap is not evidence that the worker did anything. Membership is
+    /// by tool name because that is the only thing a registry exposes, and the
+    /// list is deliberately short: `read_file`, `glob` and `grep` cover
+    /// "look at the directory and say what is there".
+    pub fn read_only_tools(&self) -> Vec<Arc<dyn Tool>> {
+        const ALLOWED: [&str; 3] = ["read_file", "glob", "grep"];
+        self.llm_session
+            .shared_tools_by_names(ALLOWED.iter().copied())
+    }
+
     /// A sub-session seeded with [`Self::worker_tools`].
     pub fn worker_session(&self) -> aish_llm::LlmSession {
         let mut sub = self.llm_session.create_subsession();
@@ -547,10 +561,23 @@ impl AiHandler {
 
         // A sub-session has its own context and cancellation token, which is
         // what lets several workers run without sharing conversation state.
-        let sub = self.llm_session.create_subsession();
+        let mut sub = self.llm_session.create_subsession();
+        // `create_subsession` yields an *empty* tool registry. Without this the
+        // model is offered no tools, and a headless run answers "I can't
+        // execute bash in this environment" — which is true, and useless.
+        for tool in self.worker_tools() {
+            let registered = tool.for_sub_session(&sub).unwrap_or(tool);
+            sub.register_shared_tool(registered);
+        }
         let config = ToolLoopConfig {
             max_turns,
-            system_message: None,
+            // An empty *present* system message, not `None`: the prompt
+            // assembly only emits the system turn when `system_message` is
+            // `Some`, and that turn is what carries the tool appendix. With
+            // `None` the tools are still offered to the model but nothing tells
+            // it how to call them, and it invents an envelope of its own
+            // (`<｜｜DSML｜｜…>`) that never executes.
+            system_message: Some(String::new()),
             prompt_context: PromptContext::MainChat,
             ..ToolLoopConfig::default()
         };

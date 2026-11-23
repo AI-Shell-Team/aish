@@ -53,7 +53,7 @@ pub mod types;
 pub mod update_check;
 pub mod wizard;
 
-pub use app::AishShell;
+pub use app::{looks_like_unescaped_tool_call, AishShell};
 pub use types::{InputIntent, ShellState};
 
 /// Check whether the configuration requires an interactive setup wizard.

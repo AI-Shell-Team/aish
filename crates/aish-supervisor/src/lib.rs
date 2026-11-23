@@ -15,6 +15,7 @@ pub mod escalate;
 pub mod runtime;
 pub mod stage;
 pub mod store;
+pub mod verify;
 
 use parking_lot::Mutex;
 
@@ -126,6 +127,7 @@ pub use agents::{Agent, Availability, Failure};
 pub use escalate::{choose, escalate, is_hard, plan, Choice, EscalatingExecutor, Plan};
 pub use runtime::{Executor, PassOutcome, Runtime};
 pub use store::{Location, Persisted, Store};
+pub use verify::{parse_verdict, trust, Trust, Verdict};
 
 pub const MAX_WORKERS: usize = 3;
 

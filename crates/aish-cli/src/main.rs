@@ -2167,6 +2167,15 @@ fn run_exec(
             .ai_handler
             .run_worker_turn(prompt, max_turns, work_dir.as_deref()),
     ) {
+        Ok(answer) if aish_shell::looks_like_unescaped_tool_call(&answer) => {
+            // The model wrote the call as text instead of making it: nothing
+            // ran, so there is no answer to print. Saying so is the difference
+            // between a caller retrying and a caller believing a lie.
+            eprintln!(
+                "aish exec: the model returned an unexecuted tool call instead of running it"
+            );
+            1
+        }
         Ok(answer) => {
             println!("{answer}");
             0
