@@ -121,6 +121,40 @@ impl Screen {
         self.cells.get(start..end).unwrap_or(&[]).iter()
     }
 
+    /// The foreground colour of one cell, if it has one.
+    ///
+    /// Read by the motion layer: an effect dims or shifts the colour the layout
+    /// chose rather than inventing one, so it never has to know which tone was
+    /// meant.
+    pub fn fg(&self, x: u16, y: u16) -> Option<(u8, u8, u8)> {
+        self.cell(x, y).and_then(|cell| cell.fg)
+    }
+
+    /// Replace one cell's foreground colour. Out-of-range is ignored.
+    pub fn set_fg(&mut self, x: u16, y: u16, rgb: (u8, u8, u8)) {
+        if let Some(index) = self.index(x, y) {
+            self.cells[index].fg = Some(rgb);
+        }
+    }
+
+    /// Replace one cell's glyph, keeping everything else about it.
+    ///
+    /// Used for the spinner: the layout decided where the glyph goes and what
+    /// colour it is, and only the character changes frame to frame.
+    pub fn set_glyph(&mut self, x: u16, y: u16, ch: &str) {
+        if let Some(index) = self.index(x, y) {
+            self.cells[index].ch = ch.to_string();
+        }
+    }
+
+    /// The index of a cell, or `None` outside the grid.
+    fn index(&self, x: u16, y: u16) -> Option<usize> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        Some(usize::from(y) * usize::from(self.width) + usize::from(x))
+    }
+
     /// Reset every cell to blank without reallocating.
     pub fn clear(&mut self) {
         for cell in &mut self.cells {

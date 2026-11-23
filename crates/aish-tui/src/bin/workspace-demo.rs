@@ -94,7 +94,6 @@ fn main() -> io::Result<()> {
 /// A fixed workspace, so the layout can be reviewed without a live shell.
 fn sample() -> Workspace {
     Workspace {
-        frame: 0,
         title: "auth-refresh".to_string(),
         goal: "Rotate tokens on every use".to_string(),
         agents: vec![

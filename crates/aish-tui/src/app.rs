@@ -29,11 +29,12 @@
 //! it immediately, and the timeout is what makes the panel live.
 
 use std::io::{self, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::terminal;
 
+use crate::motion::Motion;
 use crate::quiet::{Quiet, RawWriter};
 use crate::screen::{Diff, Screen};
 use crate::workspace::{draw, Composer, Palette, Tab, Workspace};
@@ -53,6 +54,25 @@ const SYNC_END: &str = "\x1b[?2026l";
 /// Short enough that a worker finishing is visible almost at once, long enough
 /// that an idle panel costs nothing measurable.
 pub const TICK: Duration = Duration::from_millis(500);
+
+/// Whether the environment asks for a still panel.
+///
+/// `AISH_NO_ANIM` is explicit; `NO_COLOR` is honoured because a terminal that
+/// refused colour cannot show a breath or a gradient at all, so drawing them
+/// would be wasted work whose result nobody sees.
+fn animations_disabled() -> bool {
+    let truthy = |value: Option<String>| {
+        matches!(
+            value
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("1") | Some("true") | Some("yes") | Some("on")
+        )
+    };
+    truthy(std::env::var("AISH_NO_ANIM").ok()) || std::env::var_os("NO_COLOR").is_some()
+}
 
 /// How long the loop waits between frames while something is moving.
 ///
@@ -241,14 +261,34 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
         stdout.flush()?;
 
         let (width, height) = terminal::size()?;
-        let mut screen = Screen::new(width, height);
         let mut workspace = hooks.snapshot();
-        draw(&workspace, &palette, &mut screen);
-        write_diff(&mut stdout, &screen.render_full())?;
-        let mut previous = screen.clone();
+        let mut motion = Motion::new();
+        if animations_disabled() {
+            motion.disable();
+        }
+        let started = Instant::now();
+
+        // Two grids: `base` is the last layout, `shown` is what the terminal has.
+        // A frame copies `base`, lets the motion layer recolour it, and diffs
+        // against `shown` — so layout is recomputed only when the data changes
+        // and animation costs a cell sweep, not a re-layout.
+        let mut screen = Screen::new(width, height);
+        let drawn = draw(&workspace, &palette, &mut screen);
+        let mut scene = drawn.scene;
+        let mut base = screen.clone();
+        motion.observe(&scene, Duration::ZERO);
+        let mut shown = {
+            let mut frame = base.clone();
+            motion.decorate(&mut frame, &scene, &palette, Duration::ZERO);
+            write_diff(&mut stdout, &frame.render_full())?;
+            frame
+        };
         // Time since the shell was last advanced. Held apart from the frame
         // rate so fast frames do not turn into fast pass loops.
         let mut elapsed_since_shell = Duration::ZERO;
+        // Whether the layout has to run again this frame. Animation never sets
+        // it: a recolour is not a reason to re-lay-out.
+        let mut relayout = false;
 
         'panel: loop {
             // A resize invalidates every cell; regenerate the grid first.
@@ -259,9 +299,10 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
             // A moving panel needs fast frames; a still one does not. The shell
             // is advanced on the slow tick either way, so the frame rate never
             // changes how often work is started.
-            let animating = workspace.animated();
+            let now = started.elapsed();
+            let moving = motion.moving(&scene, now);
             let mut dirty = false;
-            if event::poll(if animating { FRAME } else { TICK })? {
+            if event::poll(if moving { FRAME } else { TICK })? {
                 match event::read()? {
                     Event::Key(key_event) => {
                         let key = Key::from_key_event(key_event);
@@ -271,16 +312,12 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
                         if workspace.composer != Composer::Closed {
                             if let Some(ch) = Key::typed_char(&Event::Key(key_event)) {
                                 workspace.insert_char(ch);
-                                draw(&workspace, &palette, &mut screen);
-                                write_diff(&mut stdout, &screen.diff(&previous))?;
-                                previous = screen.clone();
+                                relayout = true;
                                 continue;
                             }
                             if key_event.code == KeyCode::Backspace {
                                 workspace.backspace();
-                                draw(&workspace, &palette, &mut screen);
-                                write_diff(&mut stdout, &screen.diff(&previous))?;
-                                previous = screen.clone();
+                                relayout = true;
                                 continue;
                             }
                         }
@@ -312,10 +349,18 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
                             // rather than diffing against it.
                             let (w, h) = terminal::size()?;
                             screen = Screen::new(w, h);
-                            previous = Screen::new(w, h);
-                            draw(&workspace, &palette, &mut screen);
-                            write_diff(&mut stdout, &screen.render_full())?;
-                            previous = screen.clone();
+                            // The whole grid is stale, so the full repaint below
+                            // is written from scratch, not diffed.
+                            let drawn = draw(&workspace, &palette, &mut screen);
+                            scene = drawn.scene;
+                            motion.observe(&scene, started.elapsed());
+                            base = screen.clone();
+                            {
+                                let mut frame = base.clone();
+                                motion.decorate(&mut frame, &scene, &palette, started.elapsed());
+                                write_diff(&mut stdout, &frame.render_full())?;
+                                shown = frame;
+                            }
                             continue;
                         }
                         if apply_key(key, &mut workspace, &mut hooks) {
@@ -339,13 +384,31 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
                     }
                     Event::Resize(w, h) => {
                         screen = Screen::new(w, h);
-                        previous = Screen::new(w, h);
-                        dirty = true;
+                        shown = Screen::new(w, h);
+                        relayout = true;
                     }
                     _ => {}
                 }
+                // Coalesce: a burst of keys is one frame, not one frame each.
+                // Reading until the queue is empty is what makes a paste or a
+                // held key cheap, and it also means the layout runs once for
+                // the whole burst.
+                while event::poll(Duration::ZERO)? {
+                    if let Event::Resize(w, h) = event::read()? {
+                        screen = Screen::new(w, h);
+                        shown = Screen::new(w, h);
+                        relayout = true;
+                    } else if let Event::Key(key_event) = event::read()? {
+                        let key = Key::from_key_event(key_event);
+                        if apply_key(key, &mut workspace, &mut hooks) {
+                            break 'panel;
+                        }
+                        relayout = true;
+                    }
+                }
+                workspace = merge_snapshot(hooks.snapshot(), &workspace);
             } else {
-                elapsed_since_shell += if animating { FRAME } else { TICK };
+                elapsed_since_shell += if moving { FRAME } else { TICK };
                 if elapsed_since_shell >= TICK {
                     elapsed_since_shell = Duration::ZERO;
                     if hooks.on_idle() {
@@ -353,20 +416,27 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
                         // from the shell's new state.
                         workspace = merge_snapshot(hooks.snapshot(), &workspace);
                     }
-                    dirty = true;
-                } else if animating {
-                    // A frame with no input and no shell work: advance the
-                    // counter the moving parts read and repaint the cells it
-                    // changed. `draw` diffs, so only those cells are written.
-                    workspace.frame = workspace.frame.wrapping_add(1);
+                    relayout = true;
+                } else if moving {
+                    // A frame with no input and no shell work: nothing to lay
+                    // out again, so the running frame is recoloured below.
                     dirty = true;
                 }
             }
 
-            if dirty {
-                draw(&workspace, &palette, &mut screen);
-                write_diff(&mut stdout, &screen.diff(&previous))?;
-                previous = screen.clone();
+            if relayout {
+                let drawn = draw(&workspace, &palette, &mut screen);
+                scene = drawn.scene;
+                motion.observe(&scene, now);
+                base = screen.clone();
+                dirty = true;
+            }
+
+            if dirty || relayout {
+                let mut frame = base.clone();
+                motion.decorate(&mut frame, &scene, &palette, started.elapsed());
+                write_diff(&mut stdout, &frame.diff(&shown))?;
+                shown = frame;
             }
         }
 

@@ -18,16 +18,18 @@
 //! a live shell or a fixture.
 
 pub mod app;
+pub mod motion;
 pub mod quiet;
 pub mod render;
 pub mod screen;
 pub mod workspace;
 
-pub use app::{run, AppHooks, Key, TICK};
+pub use app::{run, AppHooks, Key, FRAME, TICK};
+pub use motion::Motion;
 pub use quiet::{Quiet, RawWriter};
 pub use render::{prepare_line, prepare_lines, strip_escapes, visible_width, TAB_WIDTH};
 pub use screen::{Cell, CellStyle, Diff, Screen};
 pub use workspace::{
-    draw, AgentLine, AgentState, Composer, Drawn, LogLine, Palette, StageLine, Tab, TaskLine,
-    Workspace, LEFT_COLUMN, MIN_HEIGHT, MIN_WIDTH,
+    draw, AgentLine, AgentState, Composer, Drawn, LogLine, Palette, Scene, Slot, StageLine, Tab,
+    TaskLine, Tone, Workspace, LEFT_COLUMN, MIN_HEIGHT, MIN_WIDTH,
 };

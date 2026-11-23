@@ -1835,8 +1835,6 @@ impl AishShell {
                     None => Vec::new(),
                 };
                 aish_tui::Workspace {
-                    // The panel advances this; the projection never does.
-                    frame: 0,
                     title: view.summary(),
                     goal: String::new(),
                     agents,

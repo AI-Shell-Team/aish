@@ -19,9 +19,11 @@ use crate::screen::{CellStyle, Screen};
 ///
 /// Tones rather than names keep the layout readable and let a theme re-point
 /// every use at once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Tone {
-    /// Body text.
+    /// Body text. The default, because a slot with no colour of its own should
+    /// draw in the body colour rather than in something arbitrary.
+    #[default]
     Bright,
     /// Selection and links.
     Accent,
@@ -376,29 +378,11 @@ pub struct LogLine {
     pub text: String,
 }
 
-/// Braille spinner frames, as the reference panel uses.
-///
-/// Standard Unicode (U+2800 block), so they need no Nerd Font: every monospace
-/// font that ships with an OS has them.
-const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-
-/// How many frames one spinner step lasts.
-///
-/// The frame timer runs at 40 ms, so two frames is 80 ms — the reference panel's
-/// tempo. Faster looks like a jitter rather than a turn.
-const FRAMES_PER_STEP: u64 = 2;
-
 /// Everything the layout paints, as plain data.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Workspace {
     /// Session title, shown in the title bar.
     pub title: String,
-    /// Frames drawn so far, for the parts that move.
-    ///
-    /// A plain counter rather than a clock: the layout stays a pure function of
-    /// its inputs, so a test can ask for frame 7 and get the same cells every
-    /// time. A caller that never animates leaves it at 0 and gets a still frame.
-    pub frame: u64,
     /// Right-aligned goal line, and the goal field of the detail block.
     pub goal: String,
     /// Agents.
@@ -448,42 +432,16 @@ pub enum Composer {
 impl Workspace {
     /// Whether anything on screen is moving.
     ///
-    /// The app uses this to pick its frame rate: only a running worker spins, so
-    /// an idle panel keeps the slow tick instead of repainting 25 times a second
-    /// to draw the same cells.
+    /// Whether the projection alone says something can move.
+    ///
+    /// The panel asks [`crate::motion::Motion::moving`] instead, which also
+    /// knows about effects that are not a state (an arrival still fading). This
+    /// is the cheaper answer for callers with no scene, and the one the tests
+    /// use to describe a fixture.
     pub fn animated(&self) -> bool {
         self.agents
             .iter()
-            .any(|agent| agent.state == AgentState::Running)
-    }
-
-    /// The spinner frame for this position.
-    ///
-    /// Each row is offset by its index so several running workers do not turn in
-    /// lockstep, which reads as one animation rather than several.
-    fn spinner(&self, index: usize) -> char {
-        let step = self.frame / FRAMES_PER_STEP;
-        SPINNER[((step + index as u64) % SPINNER.len() as u64) as usize]
-    }
-
-    /// How bright the selection is this frame, `0.0..=1.0`.
-    ///
-    /// A slow breath, the way the reference panel's selected box pulses: it
-    /// marks the selection without the flicker of a hard blink.
-    fn selection_pulse(&self) -> f32 {
-        // 25 frames per second, a 1.6 s period.
-        let phase = (self.frame as f32 / 25.0) * (std::f32::consts::TAU / 1.6);
-        0.55 + 0.45 * (phase.sin() + 1.0) / 2.0
-    }
-
-    /// The glyph for a state, with the spinner substituted while it runs.
-    ///
-    /// `index` is the row's position, so the offset above applies.
-    fn state_glyph(&self, state: AgentState, index: usize) -> char {
-        match state {
-            AgentState::Running => self.spinner(index),
-            other => other.glyph(),
-        }
+            .any(|agent| matches!(agent.state, AgentState::Running | AgentState::Waits))
     }
 
     /// The selected agent row, if the list is not empty.
@@ -634,6 +592,38 @@ const FLOW_MAX_DEPTH: u16 = 6;
 pub struct Drawn {
     /// Rows the body overflowed by; the caller scrolls by this much.
     pub overflow: u16,
+    /// Where the moving parts are.
+    ///
+    /// Layout registers positions and never computes a colour from time: the
+    /// caller hands the scene to [`crate::motion::Motion`], which repaints those
+    /// cells for the current frame. Keeping the split is what lets `draw` stay a
+    /// pure function with golden tests while the panel still animates.
+    pub scene: Scene,
+}
+
+/// A set of cells that move together, and the phase they move on.
+///
+/// `seed` comes from the ticket id, so two workers running the same effect do
+/// not turn in lockstep — which would read as one animation instead of two.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Slot {
+    /// The cells to decorate.
+    pub points: Vec<(u16, u16)>,
+    /// Phase offset, from the subject's id.
+    pub seed: u64,
+    /// The colour the effect starts from.
+    pub tone: Tone,
+}
+
+/// Where the moving parts are, as plain data.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scene {
+    /// Glyphs that turn while their subject works.
+    pub spins: Vec<Slot>,
+    /// Cells whose colour breathes.
+    pub breathes: Vec<Slot>,
+    /// The selected box's border, in the order it is walked.
+    pub ring: Option<Slot>,
 }
 
 /// One styled span of text.
@@ -652,21 +642,18 @@ fn run(text: impl Into<String>, tone: Tone) -> Run {
     }
 }
 
-/// A style for `tone`, dimmed toward the terminal background by `pulse`.
+/// A stable phase seed from a ticket id.
 ///
-/// `pulse` is 0..=1, where 1 is the tone at full strength. Blending rather than
-/// switching between two fixed colours is what makes the breath smooth on a
-/// 24-bit terminal.
-fn pulse_style(palette: &Palette, tone: Tone, pulse: f32) -> CellStyle {
-    let (r, g, b) = tone.rgb(palette);
-    let mix = |channel: u8| {
-        // The floor is not black: a selection that fades to nothing looks like
-        // it disappeared.
-        let floor = 0.45;
-        let factor = floor + (1.0 - floor) * pulse.clamp(0.0, 1.0);
-        ((f32::from(channel) * factor).round().clamp(0.0, 255.0)) as u8
-    };
-    CellStyle::fg((mix(r), mix(g), mix(b))).bolded()
+/// The motion layer offsets each subject's effects by this, so two workers with
+/// the same effect do not run in lockstep. FNV-1a: short, dependency-free, and
+/// it only has to scatter, not resist attack.
+fn seed_of(id: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn bold(text: impl Into<String>, tone: Tone) -> Run {
@@ -820,6 +807,8 @@ pub fn draw(workspace: &Workspace, palette: &Palette, screen: &mut Screen) -> Dr
         return Drawn::default();
     }
 
+    let mut scene = Scene::default();
+
     draw_title_bar(workspace, palette, screen, width);
     draw_tabs(workspace, palette, screen, width);
     draw_goal(workspace, palette, screen, width);
@@ -837,16 +826,32 @@ pub fn draw(workspace: &Workspace, palette: &Palette, screen: &mut Screen) -> Dr
     let body_top = row.min(input_row);
     let body_height = input_row.saturating_sub(body_top);
 
-    let drawn = match workspace.tab {
-        Tab::Mission => draw_mission(workspace, palette, screen, body_top, body_height),
-        Tab::Agents => draw_agents(workspace, palette, screen, body_top, body_height),
+    let overflow = match workspace.tab {
+        Tab::Mission => draw_mission(
+            workspace,
+            palette,
+            screen,
+            body_top,
+            body_height,
+            &mut scene,
+        ),
+        Tab::Agents => draw_agents(
+            workspace,
+            palette,
+            screen,
+            body_top,
+            body_height,
+            &mut scene,
+        ),
         Tab::Tasks => draw_tasks(workspace, palette, screen, body_top, body_height),
         Tab::Log => draw_log(workspace, palette, screen, body_top, body_height),
     };
 
     draw_input(workspace, palette, screen, input_row);
     draw_hints(workspace, palette, screen, width, hint_row);
-    drawn
+    // The scene travels with the frame: the caller hands it to the motion layer,
+    // which repaints exactly these cells and nothing else.
+    Drawn { overflow, scene }
 }
 
 /// The `aish  name  ·  stage` title and the needs-you count with the clock.
@@ -975,7 +980,8 @@ fn draw_mission(
     screen: &mut Screen,
     top: u16,
     height: u16,
-) -> Drawn {
+    scene: &mut Scene,
+) -> u16 {
     let width = screen.width();
     // The divider owns column 27; the left column's text stops one column
     // short of it, so `─ ROLES ───` never touches the divider. Below 70
@@ -993,12 +999,10 @@ fn draw_mission(
         screen.put(split, row, "│", &Tone::Chrome.style(palette));
     }
 
-    let used_left = draw_left_column(workspace, palette, screen, top, height, left);
-    let used_right = draw_right_column(workspace, palette, screen, top, height, left + 2);
+    let used_left = draw_left_column(workspace, palette, screen, top, height, left, scene);
+    let used_right = draw_right_column(workspace, palette, screen, top, height, left + 2, scene);
 
-    Drawn {
-        overflow: used_left.max(used_right).saturating_sub(height),
-    }
+    used_left.max(used_right).saturating_sub(height)
 }
 
 /// ROLES, STAGES and ACTIVITY in the fixed left column. Returns the rows it
@@ -1010,6 +1014,7 @@ fn draw_left_column(
     top: u16,
     height: u16,
     left: u16,
+    scene: &mut Scene,
 ) -> u16 {
     let mut row = top;
     let bottom = top + height;
@@ -1037,21 +1042,41 @@ fn draw_left_column(
         } else {
             " └ "
         };
-        // The selection breathes rather than blinking, and only the marker
-        // moves: pulsing the whole row would fight the state's own colour.
-        let style_marker = if selected {
-            pulse_style(palette, Tone::Accent, workspace.selection_pulse())
-        } else {
-            Tone::Accent.style(palette).bolded()
-        };
-        screen.put(0, row, marker, &style_marker);
+        // The marker is drawn at full strength here and dimmed by the motion
+        // layer on each frame: `draw` decides where selection shows and what
+        // colour it starts from, never how bright it is right now.
+        screen.put(0, row, marker, &Tone::Accent.style(palette).bolded());
+        if selected {
+            scene.breathes.push(Slot {
+                points: vec![(0, row)],
+                seed: crate::motion::SELECTION_SEED,
+                tone: Tone::Accent,
+            });
+        }
         screen.put(1, row, edge, &Tone::Chrome.style(palette));
         screen.put(
             4,
             row,
-            &workspace.state_glyph(agent.state, index).to_string(),
+            &agent.state.glyph().to_string(),
             &agent.state.tone().style(palette),
         );
+        // A working row's glyph turns. The layout picks the cell and the colour;
+        // the motion layer only swaps the character.
+        if agent.state == AgentState::Running {
+            scene.spins.push(Slot {
+                points: vec![(4, row)],
+                seed: seed_of(&agent.id),
+                tone: agent.state.tone(),
+            });
+        }
+        // A row waiting on a person breathes: it is the panel asking.
+        if agent.state == AgentState::Waits {
+            scene.breathes.push(Slot {
+                points: vec![(4, row), (6, row)],
+                seed: seed_of(&agent.id),
+                tone: agent.state.tone(),
+            });
+        }
         let name = fit(&agent.name, 12);
         let style = if selected {
             Tone::Bright.style(palette).bolded()
@@ -1195,6 +1220,7 @@ fn draw_right_column(
     top: u16,
     height: u16,
     x: u16,
+    scene: &mut Scene,
 ) -> u16 {
     let width = screen.width().saturating_sub(x);
     let bottom = top + height;
@@ -1221,6 +1247,10 @@ fn draw_right_column(
     let flow = layout_flow(workspace, width);
     let flow_rows = flow.height;
     blit_flow(&flow, screen, palette, x, row, bottom);
+    // Register the flow's moving parts at *screen* coordinates: the diagram is
+    // laid out into an off-screen canvas and blitted here, so this is the first
+    // place an absolute position exists.
+    register_flow_scene(workspace, &flow, x, row, bottom, scene);
     needed += flow_rows;
     row = row.saturating_add(flow_rows);
 
@@ -1577,6 +1607,21 @@ fn joint(bits: &str) -> Option<char> {
 struct Flow {
     canvas: FlowCanvas,
     height: u16,
+    /// Where each agent's box ended up, in canvas coordinates.
+    ///
+    /// The scene registration needs it: only the layout knows which cells a box
+    /// owns, and the motion layer is not allowed to guess positions.
+    boxes: Vec<PlacedBox>,
+}
+
+/// One agent's box, as the flow placed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlacedBox {
+    index: usize,
+    row: u16,
+    col: u16,
+    width: u16,
+    height: u16,
 }
 
 /// Lay the FLOW out as a dependency tree, then blit it.
@@ -1660,10 +1705,14 @@ fn layout_flow(workspace: &Workspace, width: u16) -> Flow {
     canvas.put(1, 2, "● orchestrator", Tone::Bright);
 
     let mut placed: Vec<Option<(u16, u16)>> = vec![None; count];
+    let mut boxes: Vec<PlacedBox> = Vec::new();
     for (slot, index) in order.iter().copied().enumerate() {
         let row = FLOW_ORCH + slot as u16 * FLOW_SLOT;
         let col = col_of(depth[index]);
-        place_box(workspace, &mut canvas, index, row, col, box_width, "");
+        if let Some(placed_box) = place_box(workspace, &mut canvas, index, row, col, box_width, "")
+        {
+            boxes.push(placed_box);
+        }
         placed[index] = Some((row, col));
     }
 
@@ -1796,7 +1845,7 @@ fn layout_flow(workspace: &Workspace, width: u16) -> Flow {
                 canvas.put(reviewer_mid, spine + 3, "▶", tone);
             }
             let row = reviewer_mid.saturating_sub(2);
-            place_box(
+            if let Some(placed_box) = place_box(
                 workspace,
                 &mut canvas,
                 reviewer,
@@ -1804,7 +1853,9 @@ fn layout_flow(workspace: &Workspace, width: u16) -> Flow {
                 spine + 4,
                 lane_width,
                 "",
-            );
+            ) {
+                boxes.push(placed_box);
+            }
         } else {
             let row = FLOW_ORCH + order.len() as u16 * FLOW_SLOT;
             let note = format!(
@@ -1817,7 +1868,7 @@ fn layout_flow(workspace: &Workspace, width: u16) -> Flow {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            place_box(
+            if let Some(placed_box) = place_box(
                 workspace,
                 &mut canvas,
                 reviewer,
@@ -1825,7 +1876,9 @@ fn layout_flow(workspace: &Workspace, width: u16) -> Flow {
                 FLOW_INDENT,
                 box_width,
                 &note,
-            );
+            ) {
+                boxes.push(placed_box);
+            }
         }
     }
 
@@ -1843,6 +1896,7 @@ fn layout_flow(workspace: &Workspace, width: u16) -> Flow {
     Flow {
         height: used,
         canvas,
+        boxes,
     }
 }
 
@@ -1856,27 +1910,22 @@ fn place_box(
     col: u16,
     width: u16,
     note: &str,
-) {
-    let Some(agent) = workspace.agents.get(index) else {
-        return;
-    };
+) -> Option<PlacedBox> {
+    let agent = workspace.agents.get(index)?;
     let selected = index == workspace.selected;
     let tone = agent.state.tone();
-    let frame = if selected {
-        tone
-    } else if agent.state == AgentState::Planned {
+    // The border is drawn in the state's colour; the motion layer repaints the
+    // selected box's border as a travelling gradient. Selection is also marked
+    // structurally (a double frame), so the still frame shows it too.
+    let border = if agent.state == AgentState::Planned {
         Tone::Chrome
     } else {
         tone
     };
-    canvas.box_frame(row, col, width, FLOW_HEIGHT, frame, selected);
+    canvas.box_frame(row, col, width, FLOW_HEIGHT, border, selected);
     let inner = width.saturating_sub(4);
     let head = spread(
-        &format!(
-            "{} {}",
-            workspace.state_glyph(agent.state, index),
-            agent.name
-        ),
+        &format!("{} {}", agent.state.glyph(), agent.name),
         agent.state.phrase(),
         inner,
     );
@@ -1902,7 +1951,82 @@ fn place_box(
             Tone::Dim
         },
     );
+    Some(PlacedBox {
+        index,
+        row,
+        col,
+        width,
+        height: FLOW_HEIGHT,
+    })
 }
+
+/// Register the flow diagram's spinners and the selection ring.
+///
+/// The ring is walked in the order a pen would draw the box — top edge, right,
+/// bottom, left — because the motion layer advances along that order to make the
+/// colour travel rather than flicker.
+fn register_flow_scene(
+    workspace: &Workspace,
+    flow: &Flow,
+    x: u16,
+    y: u16,
+    bottom: u16,
+    scene: &mut Scene,
+) {
+    for one in &flow.boxes {
+        let screen_row = y + one.row;
+        if screen_row >= bottom {
+            continue;
+        }
+        let Some(agent) = workspace.agents.get(one.index) else {
+            continue;
+        };
+        let seed = seed_of(&agent.id);
+        // The box's own head glyph, one row in and two columns past the border.
+        if agent.state == AgentState::Running {
+            let head = (x + one.col + 2, screen_row + 1);
+            if head.0 < x + flow.canvas.width && head.1 < bottom {
+                scene.spins.push(Slot {
+                    points: vec![head],
+                    seed,
+                    tone: agent.state.tone(),
+                });
+            }
+        }
+        if one.index != workspace.selected {
+            continue;
+        }
+        let left = x + one.col;
+        let right = left + one.width.saturating_sub(1);
+        let top = screen_row;
+        let bottom_edge = screen_row + one.height.saturating_sub(1);
+        if bottom_edge >= bottom {
+            continue;
+        }
+        let mut points = Vec::new();
+        for column in left..=right {
+            points.push((column, top));
+        }
+        for row in (top + 1)..bottom_edge {
+            points.push((right, row));
+        }
+        for column in (left..=right).rev() {
+            points.push((column, bottom_edge));
+        }
+        for row in ((top + 1)..bottom_edge).rev() {
+            points.push((left, row));
+        }
+        scene.ring = Some(Slot {
+            points,
+            seed: SELECTION_SLOT_SEED,
+            tone: Tone::Accent,
+        });
+    }
+}
+
+/// A fixed phase for the selection's own effects, so it never shares one with a
+/// row: they are different things and should not pulse together.
+const SELECTION_SLOT_SEED: u64 = u64::MAX;
 
 /// Copy the flow canvas onto the screen, stopping at `bottom`.
 fn blit_flow(flow: &Flow, screen: &mut Screen, palette: &Palette, x: u16, y: u16, bottom: u16) {
@@ -1937,7 +2061,8 @@ fn draw_agents(
     screen: &mut Screen,
     top: u16,
     height: u16,
-) -> Drawn {
+    scene: &mut Scene,
+) -> u16 {
     let width = screen.width();
     // Column starts, not widths: the widest state is "▸✕ blocked" (10), so the
     // name column starts past it.
@@ -1957,11 +2082,15 @@ fn draw_agents(
         }
         let selected = index == workspace.selected;
         let marker = if selected { "▸" } else { " " };
-        let state = format!(
-            "{marker}{} {}",
-            workspace.state_glyph(agent.state, index),
-            agent.state.label()
-        );
+        let state = format!("{marker}{} {}", agent.state.glyph(), agent.state.label());
+        // The glyph sits one column past the marker.
+        if agent.state == AgentState::Running {
+            scene.spins.push(Slot {
+                points: vec![(STATE_COL + 1, row)],
+                seed: seed_of(&agent.id),
+                tone: agent.state.tone(),
+            });
+        }
         let style = if selected {
             Tone::Accent.style(palette).bolded()
         } else {
@@ -1993,9 +2122,7 @@ fn draw_agents(
         );
         row += 1;
     }
-    Drawn {
-        overflow: row.saturating_sub(top + height),
-    }
+    row.saturating_sub(top + height)
 }
 
 /// `ID / COMMAND / ELAPSED`, one row per background task.
@@ -2005,7 +2132,7 @@ fn draw_tasks(
     screen: &mut Screen,
     top: u16,
     height: u16,
-) -> Drawn {
+) -> u16 {
     let width = screen.width();
     const ID_COL: u16 = 1;
     const COMMAND_COL: u16 = 18;
@@ -2055,9 +2182,7 @@ fn draw_tasks(
         );
         row += 1;
     }
-    Drawn {
-        overflow: row.saturating_sub(top + height),
-    }
+    row.saturating_sub(top + height)
 }
 
 /// The event stream, timestamp first.
@@ -2067,7 +2192,7 @@ fn draw_log(
     screen: &mut Screen,
     top: u16,
     height: u16,
-) -> Drawn {
+) -> u16 {
     let width = screen.width();
     let mut row = top;
     for entry in &workspace.log {
@@ -2083,9 +2208,7 @@ fn draw_log(
         );
         row += 1;
     }
-    Drawn {
-        overflow: row.saturating_sub(top + height),
-    }
+    row.saturating_sub(top + height)
 }
 
 // ---- the footer -------------------------------------------------------------
@@ -2180,12 +2303,6 @@ mod tests {
         Palette::default()
     }
 
-    /// The row a word is drawn on, so a test does not depend on row numbers that
-    /// the layout is free to change.
-    fn find_row(screen: &Screen, height: u16, needle: &str) -> Option<u16> {
-        (0..height).find(|row| row_text(screen, *row, screen.width()).contains(needle))
-    }
-
     fn agent(name: &str, state: AgentState, activity: &str) -> AgentLine {
         AgentLine {
             id: format!("tk-{name}"),
@@ -2212,8 +2329,6 @@ mod tests {
     /// waiting on the other, and a reviewer that takes both as they land.
     fn sample() -> Workspace {
         Workspace {
-            // Frame 0 is the still frame, so the golden rows do not move.
-            frame: 0,
             title: "auth-refresh".to_string(),
             goal: "Refresh tokens rotate on every use, and a reused one is refused".to_string(),
             agents: vec![
@@ -2767,96 +2882,6 @@ mod tests {
         for y in 6..28 {
             assert_eq!(cell_ch(&screen, LEFT_COLUMN, y), "│", "row {y}");
         }
-    }
-
-    #[test]
-    fn a_running_row_spins_while_the_others_stay_still() {
-        // The regression this guards: a "working" row that never moves reads as
-        // a hung panel, and the whole point of the reference panel's spinner is
-        // that a live row looks live.
-        let mut workspace = sample();
-        let mut screen = Screen::new(110, 35);
-        draw(&workspace, &palette(), &mut screen);
-        let Some(running_row) = find_row(&screen, 35, &workspace.agents[2].name) else {
-            panic!("the running agent's row is not on screen");
-        };
-        let first = row_text(&screen, running_row, 110);
-
-        workspace.frame = FRAMES_PER_STEP * 3;
-        draw(&workspace, &palette(), &mut screen);
-        let later = row_text(&screen, running_row, 110);
-
-        assert_ne!(first, later, "the running row must turn: {first:?}");
-        // The waiting row is not a spinner, so it cannot move.
-        let Some(waiting_row) = find_row(&screen, 35, &workspace.agents[0].name) else {
-            panic!("the waiting agent's row is not on screen");
-        };
-        let waiting = row_text(&screen, waiting_row, 110);
-        assert!(waiting.contains('◆'), "{waiting:?}");
-    }
-
-    #[test]
-    fn a_still_workspace_draws_the_same_cells_every_time() {
-        // Frame 0 is what tests and the demo use; it has to be deterministic or
-        // every golden row below becomes a coin toss.
-        let workspace = sample();
-        let mut first = Screen::new(110, 35);
-        let mut second = Screen::new(110, 35);
-        draw(&workspace, &palette(), &mut first);
-        draw(&workspace, &palette(), &mut second);
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn only_a_running_worker_asks_for_fast_frames() {
-        // The app picks its frame rate from this; a false positive repaints 25
-        // times a second for nothing.
-        let mut workspace = sample();
-        assert!(workspace.animated(), "sample has a running worker");
-        for agent in &mut workspace.agents {
-            if agent.state == AgentState::Running {
-                agent.state = AgentState::Done;
-            }
-        }
-        assert!(!workspace.animated());
-    }
-
-    #[test]
-    fn the_spinner_wraps_and_does_not_stick() {
-        // A spinner that stops on a frame looks like a frozen panel.
-        let mut workspace = sample();
-        let mut seen = std::collections::HashSet::new();
-        for step in 0..SPINNER.len() as u64 * FRAMES_PER_STEP {
-            workspace.frame = step;
-            seen.insert(workspace.spinner(0));
-        }
-        assert_eq!(seen, SPINNER.iter().copied().collect());
-    }
-
-    #[test]
-    fn concurrent_rows_are_out_of_phase() {
-        // Two workers spinning in step read as one animation, which hides that
-        // there are two.
-        let workspace = sample();
-        assert_ne!(workspace.spinner(0), workspace.spinner(1));
-    }
-
-    #[test]
-    fn the_selection_pulse_stays_inside_its_range() {
-        let mut workspace = sample();
-        for frame in 0..200u64 {
-            workspace.frame = frame;
-            let pulse = workspace.selection_pulse();
-            assert!((0.0..=1.0).contains(&pulse), "frame {frame}: {pulse}");
-        }
-        // And it does move, or the "breath" is a static colour. Frame 8 is a
-        // quarter of the way through the period, where the sine is near its
-        // peak; frame 20 lands on the half-period, where it is back at zero.
-        workspace.frame = 0;
-        let a = workspace.selection_pulse();
-        workspace.frame = 8;
-        let b = workspace.selection_pulse();
-        assert!((a - b).abs() > 0.2, "{a} vs {b}");
     }
 
     #[test]
