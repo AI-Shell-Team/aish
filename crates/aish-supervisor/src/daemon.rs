@@ -13,7 +13,7 @@
 //! - the daemon is the only writer of `supervisor.db`
 
 use crate::domain::Trigger;
-use crate::{Runtime, Store, Supervisor};
+use crate::{Delivery, Executor, Runtime, Store, Supervisor};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -343,6 +343,20 @@ impl From<&crate::TicketRow> for TicketRowWire {
             thread: row.thread.clone(),
             worker: row.worker.clone(),
         }
+    }
+}
+
+/// An executor that never runs: the daemon mode panel needs the type to
+/// satisfy `Hooks`, but every pass is the daemon's job, so `run_pass` skips it
+/// entirely. A defensive `run` that errors beats a panic if some path ever
+/// reaches it.
+pub struct NoopExecutor;
+
+impl Executor for NoopExecutor {
+    fn run(&self, ticket_id: &str, _prompt: &str) -> Result<Delivery, String> {
+        Err(format!(
+            "no local worker in daemon mode; ticket {ticket_id} belongs to the resident daemon"
+        ))
     }
 }
 

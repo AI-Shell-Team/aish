@@ -531,7 +531,9 @@ mod tests {
         // And the save that used to fail now works.
         let supervisor = Supervisor::new();
         supervisor.receive(&ask("fix the parser", "th1"));
-        store.save(&supervisor.export()).expect("save after migration");
+        store
+            .save(&supervisor.export())
+            .expect("save after migration");
         assert_eq!(store.load().tickets.len(), 1);
     }
 

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
 use aish_config::ConfigModel;
@@ -1420,6 +1420,11 @@ impl AishShell {
         struct Hooks<'a> {
             supervisor: std::sync::Arc<aish_supervisor::Supervisor>,
             runtime: &'a aish_supervisor::Runtime,
+            /// True when the resident daemon owns the tickets: every read goes
+            /// through the client and passes are its job.
+            daemon_mode: bool,
+            /// The seam; `Some` exactly when `daemon_mode`.
+            client: Option<Arc<dyn crate::supervisor_client::SupervisorClient>>,
             /// Workers run detached, so the panel never blocks on a model call.
             executor: &'a Arc<dyn aish_supervisor::Executor>,
             notices: Vec<String>,
@@ -1445,6 +1450,12 @@ impl AishShell {
 
             /// Write state to disk after a mutating action.
             fn persist(&self) {
+                // Daemon mode: the daemon persists after every state change on
+                // its side; the local supervisor here is empty and must never
+                // write over the daemon's store.
+                if self.daemon_mode {
+                    return;
+                }
                 let Some(store) = self.store.as_ref() else {
                     return;
                 };
@@ -1458,8 +1469,44 @@ impl AishShell {
             /// `pass_detached` returns as soon as the turns are started; each
             /// one runs on its own thread and reports back through the
             /// supervisor, which the next tick picks up.
+            ///
+            /// Daemon mode never passes locally: the daemon's own pass loop
+            /// advances the tickets, and a local pass against a local (empty)
+            /// supervisor would dispatch effects the daemon has already
+            /// claimed — every worker turn would run twice.
             fn run_pass(&self) {
+                if self.daemon_mode {
+                    return;
+                }
                 self.runtime.pass_detached(Arc::clone(self.executor));
+            }
+
+            /// The view, from the daemon when it owns the tickets, from the
+            /// local supervisor otherwise.
+            fn current_view(&self) -> aish_supervisor::View {
+                match &self.client {
+                    Some(client) => client.view().unwrap_or_default(),
+                    None => self.supervisor.view(),
+                }
+            }
+
+            /// A mutating action, through the same seam. Returns the refusal
+            /// text so the note can show it.
+            fn command(
+                &self,
+                action: impl FnOnce(
+                    &dyn crate::supervisor_client::SupervisorClient,
+                )
+                    -> Result<(), crate::supervisor_client::ClientError>,
+            ) -> Result<(), String> {
+                match &self.client {
+                    Some(client) => action(client.as_ref()).map_err(|e| e.to_string()),
+                    None => action(&crate::supervisor_client::InProcessClient::new(
+                        std::sync::Arc::clone(&self.supervisor),
+                        std::sync::Arc::clone(&self.output),
+                    ))
+                    .map_err(|e| e.to_string()),
+                }
             }
 
             /// Render the whole window body: a header naming the ticket, the
@@ -1478,8 +1525,7 @@ impl AishShell {
                 // Header: id, title, worker and stage, so the window says what
                 // it is showing even after the user has scrolled away.
                 let header = match self
-                    .supervisor
-                    .view()
+                    .current_view()
                     .rows()
                     .iter()
                     .find(|row| row.id == ticket)
@@ -1537,7 +1583,7 @@ impl AishShell {
         impl aish_tui::AppHooks for Hooks<'_> {
             fn snapshot(&self) -> aish_tui::Workspace {
                 use aish_supervisor::stage::Stage;
-                let view = self.supervisor.view();
+                let view = self.current_view();
                 let agents = view
                     .rows()
                     .iter()
@@ -1621,9 +1667,9 @@ impl AishShell {
                 // so this is where persistent work advances. `acted` makes the
                 // frame repaint when a key changed something the snapshot
                 // alone would not show.
-                let before = self.supervisor.view();
+                let before = self.current_view();
                 self.run_pass();
-                let after = self.supervisor.view();
+                let after = self.current_view();
                 let changed = before != after || self.acted;
                 self.acted = false;
                 changed
@@ -1637,14 +1683,14 @@ impl AishShell {
                     return;
                 };
                 match key {
-                    aish_tui::Key::Retry => match self.supervisor.retry(&agent.id) {
+                    aish_tui::Key::Retry => match self.command(|c| c.retry(&agent.id)) {
                         Ok(()) => {
                             self.note(format!("retry {}", agent.id));
                             self.run_pass();
                         }
                         Err(refusal) => self.note(format!("retry refused: {refusal:?}")),
                     },
-                    aish_tui::Key::Stop => match self.supervisor.stop(&agent.id) {
+                    aish_tui::Key::Stop => match self.command(|c| c.stop(&agent.id)) {
                         Ok(()) => {
                             self.note(format!("stopped {}", agent.id));
                             self.run_pass();
@@ -1657,8 +1703,8 @@ impl AishShell {
 
             fn on_composer(&mut self, ticket: &str, purpose: aish_tui::Composer, text: &str) {
                 let result = match purpose {
-                    aish_tui::Composer::Answer => self.supervisor.answer(ticket, text),
-                    aish_tui::Composer::Say => self.supervisor.say(ticket, text),
+                    aish_tui::Composer::Answer => self.command(|c| c.answer(ticket, text)),
+                    aish_tui::Composer::Say => self.command(|c| c.say(ticket, text)),
                     aish_tui::Composer::Closed => return,
                 };
                 match result {
@@ -1746,8 +1792,9 @@ impl AishShell {
                         KeyCode::Enter => {
                             let text = draft.trim();
                             if !text.is_empty() {
-                                let _ = self.supervisor.say(ticket, text);
-                                self.persist();
+                                if let Err(err) = self.command(|c| c.say(ticket, text)) {
+                                    self.note(format!("send refused: {err:?}"));
+                                }
                                 self.run_pass();
                             }
                             draft.clear();
@@ -1771,13 +1818,17 @@ impl AishShell {
         // The AI handler cannot be borrowed mutably alongside the shell's other
         // fields for the whole call, so it is borrowed immutably here: a worker
         // turn only needs `&self`.
-        let runtime = match self.supervisor_runtime.clone() {
-            Some(runtime) => runtime,
-            None => {
-                tracing::warn!("fullscreen UI needs the supervisor runtime; none was built");
-                return;
-            }
-        };
+        //
+        // Daemon mode: the panel is a pure view over the client — there is no
+        // local runtime and no local executor. Workers are started and advanced
+        // by the daemon's own pass loop, so `run_pass` is a no-op and the
+        // snapshot comes from the socket.
+        let daemon_mode = self.supervisor_client.is_some();
+        let runtime = self.supervisor_runtime.clone();
+        if !daemon_mode && runtime.is_none() {
+            tracing::warn!("fullscreen UI needs the supervisor runtime; none was built");
+            return;
+        }
         let handle = match self.tokio_runtime_for_ui.clone() {
             Some(handle) => handle,
             None => {
@@ -1786,22 +1837,43 @@ impl AishShell {
             }
         };
         // A detached executor owns its session, so the panel can start turns
-        // without borrowing the shell's handler.
-        let executor: Arc<dyn aish_supervisor::Executor> = Arc::new(DetachedExecutor::new(
-            Arc::new(self.ai_handler.worker_session()),
-            Arc::new(self.ai_handler.worker_tools_for_ui()),
-            handle.clone(),
-            self.supervisor_work_root(),
-            Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(
+        // without borrowing the shell's handler. Daemon mode has no local
+        // executor: every Arc below still needs a value, so the local
+        // supervisor (empty, unused) satisfies the types.
+        let executor: Arc<dyn aish_supervisor::Executor> = if daemon_mode {
+            Arc::new(aish_supervisor::daemon::NoopExecutor)
+        } else {
+            Arc::new(DetachedExecutor::new(
+                Arc::new(self.ai_handler.worker_session()),
+                Arc::new(self.ai_handler.worker_tools_for_ui()),
+                handle.clone(),
                 self.supervisor_work_root(),
-            )),
-            Arc::new(self.ai_handler.read_only_tools()),
-            self.worker_output.clone(),
-        ));
+                Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(
+                    self.supervisor_work_root(),
+                )),
+                Arc::new(self.ai_handler.read_only_tools()),
+                self.worker_output.clone(),
+            ))
+        };
         let _ = &self.ai_handler;
+        // Daemon mode has no local runtime: the pass loop lives in the daemon.
+        // `Hooks.runtime` must still name something; with `daemon_mode` true
+        // `run_pass` never touches it, so an empty runtime satisfies the type.
+        static DAEMON_PANEL_RUNTIME: LazyLock<Arc<aish_supervisor::Runtime>> =
+            LazyLock::new(|| {
+                Arc::new(aish_supervisor::Runtime::new(std::sync::Arc::new(
+                    aish_supervisor::Supervisor::new(),
+                )))
+            });
+        let runtime_ref: &Arc<aish_supervisor::Runtime> = match runtime.as_ref() {
+            Some(runtime) => runtime,
+            None => &DAEMON_PANEL_RUNTIME,
+        };
         let hooks = Hooks {
             supervisor: std::sync::Arc::clone(&self.supervisor),
-            runtime: &runtime,
+            runtime: runtime_ref,
+            daemon_mode,
+            client: self.supervisor_client.clone(),
             executor: &executor,
             notices: Vec::new(),
             acted: false,
