@@ -294,7 +294,7 @@ fn enter_panel(session: &mut Session) {
         session.text()
     );
     assert!(
-        session.wait_for("MISSION", STATE_TIMEOUT),
+        session.wait_for("TICKETS", STATE_TIMEOUT),
         "the panel did not paint; saw:\n{}",
         session.text()
     );
@@ -354,11 +354,11 @@ fn stray_output_never_reaches_the_panel() {
     );
     // And the frame is where it was put: the panel is still drawn, header first.
     assert!(
-        shown.contains("MISSION"),
+        shown.contains("TICKETS"),
         "the panel was scrolled away:\n{shown}"
     );
     let header = shown.find("aish").unwrap_or(usize::MAX);
-    let tabs = shown.find("MISSION").unwrap_or(0);
+    let tabs = shown.find("TICKETS").unwrap_or(0);
     assert!(header < tabs, "the header moved below the tabs:\n{shown}");
 
     session.send(CTRL_C);
