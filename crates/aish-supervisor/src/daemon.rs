@@ -14,6 +14,7 @@
 
 use crate::domain::Trigger;
 use crate::{Delivery, Executor, Runtime, Store, Supervisor, TimerSpec};
+use aish_core::WorkerOutput;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -27,6 +28,11 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// How long one request may take before the client gives up on it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Output tail lines carried per ticket in a View response.
+pub const OUTPUT_TAIL_PER_TICKET: usize = 60;
+/// Cap on total output tail lines across all rows in one View response.
+pub const OUTPUT_TAIL_TOTAL: usize = 200;
 
 /// Where the socket lives. Same rules as the PTY daemon's socket dir:
 /// `$XDG_RUNTIME_DIR/aish`, falling back to `/tmp/aish-<uid>/aish` with an
@@ -224,6 +230,9 @@ pub struct DaemonState {
     pub supervisor: Arc<Supervisor>,
     pub runtime: Arc<Runtime>,
     pub store: Option<Store>,
+    /// Shared worker output ring; the daemon's executors write into it and
+    /// View responses read the tails out of it.
+    pub output: WorkerOutput,
 }
 
 impl DaemonState {
@@ -275,8 +284,7 @@ impl DaemonState {
             }
             Request::View => {
                 let view = self.supervisor.view();
-                self.persist();
-                match serde_json::to_value(ViewWire::from(&view)) {
+                match serde_json::to_value(ViewWire::from_with_output(&view, &self.output)) {
                     Ok(payload) => ResponseBody::yes(payload),
                     Err(err) => ResponseBody::no(err.to_string()),
                 }
@@ -321,6 +329,11 @@ pub struct ViewWire {
     pub summary: String,
 }
 
+/// Per-ticket output tail carried by the View wire, newest last.
+///
+/// The output ring lives in the daemon process (the same ring the workers
+/// write through the executor), so the panel reads it from the wire instead
+/// of whichever process ran a given turn.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TicketRowWire {
     pub id: String,
@@ -331,12 +344,44 @@ pub struct TicketRowWire {
     pub question: Option<String>,
     pub thread: String,
     pub worker: String,
+    /// Recent worker output lines (tail of the shared ring); empty when the
+    /// ticket has produced no output yet.
+    #[serde(default)]
+    pub output_tail: Vec<String>,
 }
 
 impl ViewWire {
     pub fn from(view: &crate::View) -> Self {
+        Self::from_with_output(view, &Default::default())
+    }
+
+    /// Build the wire projection with output tails read from the shared ring.
+    ///
+    /// Each row carries up to [`OUTPUT_TAIL_PER_TICKET`] lines; the total is
+    /// capped at [`OUTPUT_TAIL_TOTAL`] lines across rows so a View response
+    /// stays small even with many active tickets.
+    pub fn from_with_output(view: &crate::View, output: &WorkerOutput) -> Self {
+        let mut total = 0usize;
+        let rows = view
+            .rows()
+            .iter()
+            .map(|row| {
+                let mut wire = TicketRowWire::from(row);
+                if total < OUTPUT_TAIL_TOTAL {
+                    let guard = output.lock();
+                    let budget = (OUTPUT_TAIL_PER_TICKET).min(OUTPUT_TAIL_TOTAL - total);
+                    if let Some(ring) = guard.get(&row.id) {
+                        let skip = ring.len().saturating_sub(budget);
+                        let lines: Vec<String> = ring.iter().skip(skip).cloned().collect();
+                        total += lines.len();
+                        wire.output_tail = lines;
+                    }
+                }
+                wire
+            })
+            .collect();
         Self {
-            rows: view.rows().iter().map(TicketRowWire::from).collect(),
+            rows,
             pending_effects: view.pending_effects(),
             waiting_count: view.waiting_count(),
             open_count: view.open_count(),
@@ -356,6 +401,7 @@ impl From<&crate::TicketRow> for TicketRowWire {
             question: row.question.clone(),
             thread: row.thread.clone(),
             worker: row.worker.clone(),
+            output_tail: Vec::new(),
         }
     }
 }
@@ -649,6 +695,7 @@ mod tests {
             supervisor,
             runtime,
             store: None,
+            output: Default::default(),
         }
     }
 
@@ -688,6 +735,80 @@ mod tests {
         });
         assert!(matches!(first, ResponseBody::Yes { .. }));
         assert!(matches!(second, ResponseBody::No { .. }));
+    }
+
+    #[test]
+    fn view_carries_the_output_tail_of_recorded_output() {
+        let state = state();
+        state
+            .handle(&Request::Delegate {
+                trigger: trigger("t-1"),
+            })
+            .yes_payload();
+        aish_supervisor_exec::record_output(&state.output, "tk-t-1", "[worker] start: do it");
+        aish_supervisor_exec::record_output(&state.output, "tk-t-1", "step one done");
+        let payload = state.handle(&Request::View).yes_payload();
+        let wire: ViewWire = serde_json::from_value(payload).unwrap();
+        assert_eq!(
+            wire.rows[0].output_tail,
+            vec!["[worker] start: do it", "step one done"]
+        );
+    }
+
+    #[test]
+    fn view_output_tail_is_capped_per_ticket() {
+        let state = state();
+        state
+            .handle(&Request::Delegate {
+                trigger: trigger("t-1"),
+            })
+            .yes_payload();
+        for i in 0..OUTPUT_TAIL_PER_TICKET + 40 {
+            aish_supervisor_exec::record_output(&state.output, "tk-t-1", &format!("line {i}"));
+        }
+        let payload = state.handle(&Request::View).yes_payload();
+        let wire: ViewWire = serde_json::from_value(payload).unwrap();
+        assert_eq!(wire.rows[0].output_tail.len(), OUTPUT_TAIL_PER_TICKET);
+        assert_eq!(
+            wire.rows[0].output_tail.last().unwrap(),
+            &format!("line {}", OUTPUT_TAIL_PER_TICKET + 39)
+        );
+    }
+
+    #[test]
+    fn view_does_not_persist_but_delegate_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Location::File(dir.path().join("sv.db"))
+            .open()
+            .expect("store");
+        let supervisor = Arc::new(Supervisor::new());
+        let runtime = Arc::new(Runtime::new(Arc::clone(&supervisor)));
+        let state = DaemonState {
+            supervisor,
+            runtime,
+            store: Some(store),
+            output: Default::default(),
+        };
+        let path = dir.path().join("sv.db");
+        state.handle(&Request::View);
+        let view_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        state.handle(&Request::View);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            view_mtime,
+            "View must not persist"
+        );
+        state
+            .handle(&Request::Delegate {
+                trigger: trigger("t-1"),
+            })
+            .yes_payload();
+        assert_ne!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            view_mtime,
+            "Delegate must persist"
+        );
     }
 
     #[test]

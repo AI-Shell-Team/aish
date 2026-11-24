@@ -318,6 +318,16 @@ shell:
   schedule:
     started: "Scheduled {id}."
     needs_daemon: "Timers need the resident supervisor daemon (supervisor.mode != local)."
+  # Prompt HUD (supervisor at a glance)
+  hud:
+    line: "\u2805 supervisor: {running} running \u00b7 {waiting} needs you ({id} {title} \u2014 {action})"
+    line_running: "\u2805 supervisor: {running} running \u00b7 {waiting} working ({id} {title})"
+    needs_you: "needs you"
+    action_answer: "a answer"
+    action_review: "a review"
+    action_blocked: "a unblock"
+    action_failed: "a retry"
+    exit_summary: "supervisor: {done} done \u00b7 {needs} needs you"
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(type /model to switch)"

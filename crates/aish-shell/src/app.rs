@@ -1547,6 +1547,8 @@ impl AishShell {
             /// panel's own copy), so the last value seen in `on_key` is the only
             /// way to know which ticket the window should show.
             selected: std::cell::Cell<usize>,
+            /// The view when the panel opened, for the exit summary.
+            entry_view: aish_supervisor::View,
         }
 
         impl Hooks<'_> {
@@ -1699,18 +1701,34 @@ impl AishShell {
                         worker: row.worker.clone(),
                         retryable: row.retryable,
                         name: row.title.clone(),
+                        needs_attention: row.stage.needs_person(),
                         state: match row.stage {
-                            Stage::Person(_) => aish_tui::AgentState::Waits,
-                            Stage::Working { queued: true } => aish_tui::AgentState::Planned,
+                            Stage::Person(action) => match action {
+                                aish_supervisor::stage::PersonAction::Answer => {
+                                    aish_tui::AgentState::Waits(aish_tui::WaitKind::Answer)
+                                }
+                                aish_supervisor::stage::PersonAction::Review => {
+                                    aish_tui::AgentState::Waits(aish_tui::WaitKind::Review)
+                                }
+                                aish_supervisor::stage::PersonAction::Blocked => {
+                                    aish_tui::AgentState::Waits(aish_tui::WaitKind::Blocked)
+                                }
+                                aish_supervisor::stage::PersonAction::Failed => {
+                                    aish_tui::AgentState::Waits(aish_tui::WaitKind::Failed)
+                                }
+                            },
+                            Stage::Working { queued: true } => aish_tui::AgentState::Queued,
                             Stage::Working { queued: false } => aish_tui::AgentState::Running,
-                            Stage::Idle => aish_tui::AgentState::Running,
+                            Stage::Idle => aish_tui::AgentState::Idle,
                             Stage::Ended => aish_tui::AgentState::Done,
                         },
                         activity: match row.question.as_deref() {
                             Some(question) => question.to_string(),
-                            None => row.stage.label().to_string(),
+                            // The report summary is the row's activity; the
+                            // elapsed slot is no longer used to carry it (M2).
+                            None => row.detail.clone(),
                         },
-                        elapsed: row.detail.clone(),
+                        elapsed: String::new(),
                     })
                     .collect();
                 // The window shows the selected ticket's recent worker output.
@@ -1755,7 +1773,11 @@ impl AishShell {
                     clock: String::new(),
                     context_percent: 0,
                     selected: 0,
-                    tab: aish_tui::Tab::Mission,
+                    expanded: false,
+                    scroll: 0,
+                    confirm_stop: false,
+                    selected_id: None,
+                    tab: aish_tui::Tab::Tickets,
                     draft: None,
                     draft_cursor: 0,
                     composer: aish_tui::Composer::Closed,
@@ -1766,6 +1788,10 @@ impl AishShell {
                     prerequisites: Vec::new(),
                     reviews: Vec::new(),
                     window,
+                    // The newest note doubles as the toast: retry/stop/answer
+                    // results should be visible at once, not only in the log.
+                    // The panel's frame loop decays it after 4s.
+                    toast: self.notices.last().cloned(),
                 }
             }
 
@@ -1987,9 +2013,24 @@ impl AishShell {
             store: self.supervisor_store.clone(),
             output: self.worker_output.clone(),
             selected: std::cell::Cell::new(0),
+            // The snapshot the exit summary diffs against, taken before the
+            // panel touches anything.
+            entry_view: match self.supervisor_client.as_ref() {
+                Some(client) => client.view().unwrap_or_default(),
+                None => self.supervisor.view(),
+            },
         };
+        let entry_view = hooks.entry_view.clone();
         if let Err(err) = aish_tui::run(hooks) {
             tracing::warn!(%err, "fullscreen supervisor UI failed");
+        }
+        // Exit summary: one line about what changed while the panel was open.
+        let after = match self.supervisor_client.as_ref() {
+            Some(client) => client.view().unwrap_or_default(),
+            None => self.supervisor.view(),
+        };
+        if let Some(summary) = exit_summary(&entry_view, &after) {
+            println!("{}", theme::faint(&summary));
         }
     }
 
@@ -4138,6 +4179,16 @@ impl AishShell {
                     supervisor_runtime.pass_detached(executor);
                 }
                 self.persist_supervisor();
+            }
+
+            // Prompt HUD: one dim line above the prompt when the supervisor
+            // has active tickets. Local mode reads the supervisor directly;
+            // daemon mode serves a cached reading (2s TTL), so typing never
+            // blocks on the socket.
+            if let Some(client) = self.supervisor_client.as_ref() {
+                if let Some(line) = crate::supervisor_hud::refresh(client.as_ref()) {
+                    println!("{}", theme::faint(&line));
+                }
             }
 
             // Render prompt and read input via rustyline
@@ -15024,6 +15075,30 @@ impl AishShell {
             }
         }))
     }
+}
+
+/// One line summarizing what changed while the fullscreen panel was open:
+/// tickets that finished and tickets that now need a person.
+fn exit_summary(before: &aish_supervisor::View, after: &aish_supervisor::View) -> Option<String> {
+    let done = after
+        .rows()
+        .iter()
+        .filter(|row| {
+            matches!(row.stage, aish_supervisor::stage::Stage::Ended)
+                && !before
+                    .rows()
+                    .iter()
+                    .any(|old| old.id == row.id && old.stage == row.stage)
+        })
+        .count();
+    let needs = after.waiting_count();
+    if done == 0 && needs == 0 {
+        return None;
+    }
+    let mut args = std::collections::HashMap::new();
+    args.insert("done".to_string(), done.to_string());
+    args.insert("needs".to_string(), needs.to_string());
+    Some(aish_i18n::t_with_args("shell.hud.exit_summary", &args))
 }
 
 /// Cached regex for stripping complete XML tags from tool output.

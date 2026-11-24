@@ -96,6 +96,7 @@ version = "1.1.2"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
+ "parking_lot",
  "serde",
  "serde_json",
  "sha2",
@@ -347,6 +348,7 @@ name = "aish-supervisor"
 version = "1.1.0"
 dependencies = [
  "aish-core",
+ "aish-supervisor-exec",
  "dirs 5.0.1",
  "libc",
  "parking_lot",

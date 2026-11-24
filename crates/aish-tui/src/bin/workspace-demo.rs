@@ -19,7 +19,8 @@
 use std::io;
 
 use aish_tui::workspace::{
-    AgentLine, AgentState, Composer, LogLine, StageLine, StageMark, Tab, TaskLine, Workspace,
+    AgentLine, AgentState, Composer, LogLine, StageLine, StageMark, Tab, TaskLine, WaitKind,
+    Workspace,
 };
 use aish_tui::{run, AppHooks, Key};
 
@@ -103,6 +104,7 @@ fn sample() -> Workspace {
                 retryable: false,
                 name: "orchestrator".to_string(),
                 state: AgentState::Running,
+                needs_attention: false,
                 activity: "planning the split".to_string(),
                 elapsed: "0:42".to_string(),
             },
@@ -111,7 +113,8 @@ fn sample() -> Workspace {
                 worker: "claude".to_string(),
                 retryable: true,
                 name: "build".to_string(),
-                state: AgentState::Waits,
+                state: AgentState::Waits(WaitKind::Answer),
+                needs_attention: true,
                 activity: "Trust this folder?".to_string(),
                 elapsed: "1:03".to_string(),
             },
@@ -120,7 +123,8 @@ fn sample() -> Workspace {
                 worker: "aish".to_string(),
                 retryable: false,
                 name: "review".to_string(),
-                state: AgentState::Planned,
+                state: AgentState::Queued,
+                needs_attention: false,
                 activity: String::new(),
                 elapsed: "—".to_string(),
             },
@@ -130,6 +134,7 @@ fn sample() -> Workspace {
                 retryable: false,
                 name: "cleanup".to_string(),
                 state: AgentState::Done,
+                needs_attention: false,
                 activity: "removed the branch".to_string(),
                 elapsed: "0:08".to_string(),
             },
@@ -185,7 +190,11 @@ fn sample() -> Workspace {
         clock: "12:07".to_string(),
         context_percent: 4,
         selected: 1,
-        tab: Tab::Mission,
+        selected_id: Some("tk-2".to_string()),
+        expanded: false,
+        scroll: 0,
+        confirm_stop: false,
+        tab: Tab::Tickets,
         draft: None,
         draft_cursor: 0,
         composer: Composer::Closed,
@@ -193,6 +202,7 @@ fn sample() -> Workspace {
         // `review` takes it as it lands.
         prerequisites: vec![vec![], vec![], vec![], vec![]],
         reviews: vec![vec![], vec![], vec![1], vec![]],
+        toast: None,
         window: vec![
             " Trust this folder?".to_string(),
             " /home/me/app/.aish/worktrees/auth-refresh/build".to_string(),

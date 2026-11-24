@@ -295,7 +295,7 @@ pub fn slot_at(x: u16, y: u16, seed: u64, tone: Tone) -> Slot {
 mod tests {
     use super::*;
     use crate::screen::Screen;
-    use crate::workspace::{draw, AgentState, Composer, Tab, Workspace};
+    use crate::workspace::{draw, AgentState, Composer, Tab, WaitKind, Workspace};
 
     fn palette() -> Palette {
         Palette::default()
@@ -432,7 +432,10 @@ mod tests {
 
     #[test]
     fn the_ring_walks_around_the_selected_box() {
-        let workspace = sample();
+        // The FLOW tab is where the selection ring lives; the ticket list
+        // marks selection with a marker instead.
+        let mut workspace = sample();
+        workspace.tab = Tab::Flow;
         let mut screen = Screen::new(110, 35);
         let drawn = draw(&workspace, &palette(), &mut screen);
         let ring = drawn.scene.ring.as_ref().expect("a selection is shown");
@@ -469,7 +472,7 @@ mod tests {
         // makes a stalled shell look like a working one.
         let mut workspace = sample();
         for agent in &mut workspace.agents {
-            agent.state = AgentState::Waits;
+            agent.state = AgentState::Waits(WaitKind::Answer);
         }
         let mut screen = Screen::new(110, 35);
         let drawn = draw(&workspace, &palette(), &mut screen);
@@ -488,7 +491,8 @@ mod tests {
                     worker: "aish".to_string(),
                     retryable: false,
                     name: "api".to_string(),
-                    state: AgentState::Waits,
+                    state: AgentState::Waits(WaitKind::Answer),
+                    needs_attention: true,
                     activity: "Trust this folder?".to_string(),
                     elapsed: "1:03".to_string(),
                 },
@@ -498,12 +502,17 @@ mod tests {
                     retryable: true,
                     name: "store".to_string(),
                     state: AgentState::Running,
+                    needs_attention: false,
                     activity: "claude opus".to_string(),
                     elapsed: "0:42".to_string(),
                 },
             ],
             selected: 1,
-            tab: Tab::Mission,
+            selected_id: Some("tk-2".to_string()),
+            expanded: false,
+            scroll: 0,
+            confirm_stop: false,
+            tab: Tab::Tickets,
             composer: Composer::Closed,
             ..Workspace::default()
         }

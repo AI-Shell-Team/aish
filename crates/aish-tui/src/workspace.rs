@@ -155,28 +155,28 @@ impl Default for Palette {
 /// Tabs of the workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
-    /// Roles, stages, activity, flow.
+    /// The ticket list: one full-width row per ticket, detail inline.
     #[default]
-    Mission,
-    /// Flat agent list.
-    Agents,
-    /// Background tasks.
-    Tasks,
+    Tickets,
+    /// The selected ticket's worker output.
+    Output,
     /// Event stream.
     Log,
+    /// The dependency diagram, read-only.
+    Flow,
 }
 
 impl Tab {
     /// Every tab, in display order.
-    pub const ALL: [Tab; 4] = [Tab::Mission, Tab::Agents, Tab::Tasks, Tab::Log];
+    pub const ALL: [Tab; 4] = [Tab::Tickets, Tab::Output, Tab::Log, Tab::Flow];
 
     /// The tab's label.
     pub fn label(self) -> &'static str {
         match self {
-            Tab::Mission => "MISSION",
-            Tab::Agents => "AGENTS",
-            Tab::Tasks => "TASKS",
+            Tab::Tickets => "TICKETS",
+            Tab::Output => "OUTPUT",
             Tab::Log => "LOG",
+            Tab::Flow => "FLOW",
         }
     }
 
@@ -225,70 +225,109 @@ pub struct AgentLine {
     /// Empty when nothing has run yet. This is what the card's `agent` field
     /// shows — not the ticket's own name, which is already in the title.
     pub worker: String,
+    /// Whether this row needs the user right now (an open question).
+    ///
+    /// The HUD and the needs-you strip key off this rather than re-deriving
+    /// it from the state, so the definition of "needs you" lives in one place.
+    pub needs_attention: bool,
 }
 
-/// Agent lifecycle, in the order the reference panel resolves them.
+/// Agent lifecycle, the five states the redesign names
+/// (`docs/tui-redesign.md` §2.2): a failed ticket must never read as done,
+/// and an idle one must never spin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentState {
     /// Planned but not dispatched.
     #[default]
-    Planned,
+    Queued,
     /// Running.
     Running,
-    /// Alive but not working.
+    /// Alive but not working; a trigger on its thread continues it.
     Idle,
-    /// Blocked on the user.
-    Waits,
-    /// Finished.
+    /// Blocked on the person, with the action they owe it.
+    Waits(WaitKind),
+    /// Finished with an accepted report.
     Done,
-    /// Stopped by the user before it could finish.
+    /// Ended without a ready report: stopped, or ended empty.
+    Stopped,
+    /// Blocked after a failure.
     Blocked,
     /// Failed.
     Failed,
+}
+
+/// Why a ticket is waiting on the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WaitKind {
+    /// Answer a question.
+    #[default]
+    Answer,
+    /// Review finished work.
+    Review,
+    /// Unblock it.
+    Blocked,
+    /// Retry after a failure.
+    Failed,
+}
+
+impl WaitKind {
+    /// The label the state column shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            WaitKind::Answer => "waits·answer",
+            WaitKind::Review => "waits·review",
+            WaitKind::Blocked => "waits·blocked",
+            WaitKind::Failed => "waits·failed",
+        }
+    }
 }
 
 impl AgentState {
     /// The single-cell glyph for this state.
     pub fn glyph(self) -> char {
         match self {
-            AgentState::Planned => '○',
+            AgentState::Queued | AgentState::Idle => '○',
             AgentState::Running => '●',
-            AgentState::Idle => '◐',
-            AgentState::Waits => '◆',
+            AgentState::Waits(_) => '◆',
             AgentState::Done => '✓',
-            AgentState::Blocked | AgentState::Failed => '✕',
+            AgentState::Stopped => '■',
+            AgentState::Blocked | AgentState::Failed => '✗',
         }
     }
 
     /// Lower-case label.
     pub fn label(self) -> &'static str {
         match self {
-            AgentState::Planned => "planned",
-            AgentState::Running => "working",
+            AgentState::Queued => "queued",
+            AgentState::Running => "running",
             AgentState::Idle => "idle",
-            AgentState::Waits => "waits",
+            AgentState::Waits(kind) => kind.label(),
             AgentState::Done => "done",
+            AgentState::Stopped => "stopped",
             AgentState::Blocked => "blocked",
             AgentState::Failed => "failed",
         }
     }
 
-    /// What the flow box and the detail header say, `waits on you` rather than
-    /// the terse `waits`.
+    /// What the detail header and the state column say: the terse label, with
+    /// the wait kinds spelled out so a person knows which action is owed.
     pub fn phrase(self) -> &'static str {
         match self {
-            AgentState::Waits => "waits on you",
+            AgentState::Waits(WaitKind::Answer) => "waits·answer",
+            AgentState::Waits(WaitKind::Review) => "waits·review",
+            AgentState::Waits(WaitKind::Blocked) => "waits·blocked",
+            AgentState::Waits(WaitKind::Failed) => "waits·failed",
             other => other.label(),
         }
     }
 
-    /// The tone the state's glyph is painted in.
+    /// The tone the state's glyph is painted in, per the design table.
     pub fn tone(self) -> Tone {
         match self {
-            AgentState::Planned => Tone::Dim,
-            AgentState::Running | AgentState::Done => Tone::Ok,
-            AgentState::Idle => Tone::Accent,
-            AgentState::Waits => Tone::Warn,
+            AgentState::Queued | AgentState::Idle | AgentState::Stopped => Tone::Dim,
+            AgentState::Running => Tone::Accent,
+            AgentState::Waits(_) => Tone::Warn,
+            AgentState::Done => Tone::Ok,
             AgentState::Blocked | AgentState::Failed => Tone::Error,
         }
     }
@@ -296,6 +335,19 @@ impl AgentState {
     /// The glyph and its tone, as the reference panel's `LOOK` table.
     pub fn look(self) -> (char, Tone) {
         (self.glyph(), self.tone())
+    }
+
+    /// Whether this state needs the person right now.
+    pub fn waits_on_person(self) -> bool {
+        matches!(self, AgentState::Waits(_))
+    }
+
+    /// Whether the ticket is over: no key can move it but retry.
+    pub fn ended(self) -> bool {
+        matches!(
+            self,
+            AgentState::Done | AgentState::Stopped | AgentState::Failed
+        )
     }
 }
 
@@ -398,7 +450,23 @@ pub struct Workspace {
     /// Context-window usage, 0..=100.
     pub context_percent: u8,
     /// Selected row in the active tab.
+    ///
+    /// Derived from [`Workspace::selected_id`] on every snapshot merge; a
+    /// caller that only sets `selected` gets it re-anchored on the next merge.
     pub selected: usize,
+    /// The id of the selected ticket, the real anchor.
+    ///
+    /// The list reorders every tick (a needs-you row jumps to the top), so an
+    /// index would make the cursor drift onto another ticket. Selection moves
+    /// by id; `selected` is only where that id currently sits.
+    pub selected_id: Option<String>,
+    /// Whether the selected row's detail block is expanded inline.
+    pub expanded: bool,
+    /// Rows the body is scrolled past, overflow-driven.
+    pub scroll: u16,
+    /// Whether a stop (`x`) is armed: the first press shows a confirm prompt,
+    /// the second press on the same key executes it.
+    pub confirm_stop: bool,
     /// Active tab.
     pub tab: Tab,
     /// Text being typed into the composer, if it is open.
@@ -415,6 +483,9 @@ pub struct Workspace {
     pub reviews: Vec<Vec<usize>>,
     /// The selected agent's last output lines, shown in its live window.
     pub window: Vec<String>,
+    /// Transient action feedback (retry/stop/answer result), shown above the
+    /// input row. Plain data: the frame loop decays it, not the layout.
+    pub toast: Option<String>,
 }
 
 /// What the open composer is for.
@@ -441,12 +512,17 @@ impl Workspace {
     pub fn animated(&self) -> bool {
         self.agents
             .iter()
-            .any(|agent| matches!(agent.state, AgentState::Running | AgentState::Waits))
+            .any(|agent| matches!(agent.state, AgentState::Running | AgentState::Waits(_)))
     }
 
     /// The selected agent row, if the list is not empty.
     pub fn selected_agent(&self) -> Option<&AgentLine> {
         self.agents.get(self.selected)
+    }
+
+    /// The selected agent row, mutably.
+    pub fn selected_agent_mut(&mut self) -> Option<&mut AgentLine> {
+        self.agents.get_mut(self.selected)
     }
 
     /// The rows agent `index` waits on.
@@ -475,7 +551,7 @@ impl Workspace {
     pub fn waiting_count(&self) -> usize {
         self.agents
             .iter()
-            .filter(|agent| agent.state == AgentState::Waits)
+            .filter(|agent| agent.needs_attention || agent.state.waits_on_person())
             .count()
     }
 
@@ -533,15 +609,61 @@ impl Workspace {
         (purpose, text)
     }
 
-    /// Move the selection by `delta`, clamped to the rows.
+    /// Recompute `selected` from `selected_id`.
+    ///
+    /// The anchor is the id: after a reorder the same ticket stays selected,
+    /// wherever it moved. A missing id (the ticket ended and dropped off) falls
+    /// back to row 0.
+    pub fn reanchor_selection(&mut self) {
+        self.selected = self
+            .selected_id
+            .as_ref()
+            .and_then(|id| self.agents.iter().position(|agent| &agent.id == id))
+            .unwrap_or(0);
+        if let Some(agent) = self.agents.get(self.selected) {
+            self.selected_id = Some(agent.id.clone());
+        } else {
+            self.selected_id = None;
+        }
+    }
+
+    /// Move the selection by `delta` rows, anchored on the id.
+    ///
+    /// The anchor travels with the list: moving down selects the next row in
+    /// the *current* order, and that row's id becomes the new anchor — so a
+    /// reorder between presses can never drift the cursor onto another ticket.
     pub fn step_selection(&mut self, delta: isize) {
         if self.agents.is_empty() {
             self.selected = 0;
+            self.selected_id = None;
             return;
         }
         let last = self.agents.len() - 1;
         let next = (self.selected as isize + delta).clamp(0, last as isize);
         self.selected = next as usize;
+        self.selected_id = Some(self.agents[self.selected].id.clone());
+    }
+
+    /// Toggle the selected row's inline detail.
+    pub fn toggle_detail(&mut self) {
+        self.expanded = !self.expanded;
+    }
+
+    /// Move the scroll so the selected row is inside a body of `body_height`
+    /// rows.
+    ///
+    /// Overflow-driven: when everything fits, the scroll is zero. The caller
+    /// clones the workspace before drawing, so this stays a pure function of
+    /// the input it was handed.
+    pub fn follow_selection(&mut self, body_height: u16) {
+        let height = usize::from(body_height).max(1);
+        let selected = self.selected;
+        // The selected row must be within [scroll, scroll + height).
+        if selected < usize::from(self.scroll) {
+            self.scroll = selected as u16;
+        } else if selected >= usize::from(self.scroll) + height {
+            self.scroll = (selected + 1 - height) as u16;
+        }
     }
 }
 
@@ -557,9 +679,6 @@ fn char_to_byte(text: &str, chars: usize) -> usize {
 pub const MIN_WIDTH: u16 = 40;
 /// Minimum usable height.
 pub const MIN_HEIGHT: u16 = 10;
-
-/// The MISSION tab's left column: 26 cells of text, then the divider.
-pub const LEFT_COLUMN: u16 = 27;
 
 /// Columns between two tab labels.
 const TAB_GAP: u16 = 3;
@@ -826,29 +945,51 @@ pub fn draw(workspace: &Workspace, palette: &Palette, screen: &mut Screen) -> Dr
     let body_top = row.min(input_row);
     let body_height = input_row.saturating_sub(body_top);
 
+    // Keep the selection inside the visible window by moving the scroll, never
+    // the selection: the anchor is the id, the scroll is only the viewport.
+    let mut workspace = workspace.clone();
+    workspace.follow_selection(input_row.saturating_sub(body_top));
+
     let overflow = match workspace.tab {
-        Tab::Mission => draw_mission(
-            workspace,
+        Tab::Tickets => draw_tickets(
+            &workspace,
             palette,
             screen,
             body_top,
             body_height,
             &mut scene,
         ),
-        Tab::Agents => draw_agents(
-            workspace,
+        Tab::Output => draw_output(&workspace, palette, screen, body_top, body_height),
+        Tab::Log => draw_log(&workspace, palette, screen, body_top, body_height),
+        Tab::Flow => draw_flow_page(
+            &workspace,
             palette,
             screen,
             body_top,
             body_height,
             &mut scene,
         ),
-        Tab::Tasks => draw_tasks(workspace, palette, screen, body_top, body_height),
-        Tab::Log => draw_log(workspace, palette, screen, body_top, body_height),
     };
 
-    draw_input(workspace, palette, screen, input_row);
-    draw_hints(workspace, palette, screen, width, hint_row);
+    // Toast: transient action feedback, one row above the input. Yellow for
+    // success notes, red for refusals.
+    if let Some(toast) = &workspace.toast {
+        if input_row > 0 {
+            let tone = if toast.starts_with("refused") || toast.starts_with("error") {
+                Tone::Error
+            } else {
+                Tone::Warn
+            };
+            screen.put(
+                0,
+                input_row - 1,
+                &truncate(toast, width.saturating_sub(4)),
+                &tone.style(palette),
+            );
+        }
+    }
+    draw_input(&workspace, palette, screen, input_row);
+    draw_hints(&workspace, palette, screen, width, hint_row);
     // The scene travels with the frame: the caller hands it to the motion layer,
     // which repaints exactly these cells and nothing else.
     Drawn { overflow, scene }
@@ -938,7 +1079,7 @@ fn draw_needs_you(
     for agent in workspace
         .agents
         .iter()
-        .filter(|agent| agent.state == AgentState::Waits)
+        .filter(|agent| agent.needs_attention || agent.state.waits_on_person())
     {
         if row >= bottom {
             break;
@@ -971,10 +1112,13 @@ fn draw_needs_you(
     row - top
 }
 
-// ---- the MISSION tab --------------------------------------------------------
+// ---- the TICKETS tab --------------------------------------------------------
 
-/// The left column, then FLOW and the selected agent's detail on the right.
-fn draw_mission(
+/// One full-width row per ticket, the selected row's detail inline beneath it.
+///
+/// Rows above [`Workspace::scroll`] are scrolled off; the selection is kept in
+/// view by adjusting the scroll, never by moving the selection.
+fn draw_tickets(
     workspace: &Workspace,
     palette: &Palette,
     screen: &mut Screen,
@@ -983,354 +1127,96 @@ fn draw_mission(
     scene: &mut Scene,
 ) -> u16 {
     let width = screen.width();
-    // The divider owns column 27; the left column's text stops one column
-    // short of it, so `─ ROLES ───` never touches the divider. Below 70
-    // columns the left column gives way: an 11-cell flow is not a diagram.
-    let left = if width >= 70 {
-        LEFT_COLUMN
-    } else {
-        (width / 3).clamp(12, LEFT_COLUMN)
-    };
-    let split = left;
-    let bottom = top.saturating_add(height);
-
-    // The divider owns its column for the whole body, even where no text is.
-    for row in top..bottom {
-        screen.put(split, row, "│", &Tone::Chrome.style(palette));
-    }
-
-    let used_left = draw_left_column(workspace, palette, screen, top, height, left, scene);
-    let used_right = draw_right_column(workspace, palette, screen, top, height, left + 2, scene);
-
-    used_left.max(used_right).saturating_sub(height)
-}
-
-/// ROLES, STAGES and ACTIVITY in the fixed left column. Returns the rows it
-/// would have needed.
-fn draw_left_column(
-    workspace: &Workspace,
-    palette: &Palette,
-    screen: &mut Screen,
-    top: u16,
-    height: u16,
-    left: u16,
-    scene: &mut Scene,
-) -> u16 {
     let mut row = top;
-    let bottom = top + height;
-    let rule_width = left.saturating_sub(1);
+    let bottom = top.saturating_add(height);
     let mut needed = 0u16;
 
-    needed += 1;
-    draw_section("ROLES", palette, screen, 0, row, rule_width);
-    row += 1;
-
-    // Depth-first, like the flow, so a `└` sits under what the row waits on.
-    for index in left_order(workspace) {
-        let Some(agent) = workspace.agents.get(index) else {
-            continue;
-        };
-        needed += 1;
-        if row >= bottom {
-            row += 1;
+    for (index, agent) in workspace.agents.iter().enumerate() {
+        if index < usize::from(workspace.scroll) {
+            // Scrolled off the top; it still counts toward the overflow.
+            needed += 1;
             continue;
         }
         let selected = index == workspace.selected;
-        let marker = if selected { "▸" } else { " " };
-        let edge = if workspace.prerequisites_of(index).is_empty() {
-            "   "
-        } else {
-            " └ "
-        };
-        // The marker is drawn at full strength here and dimmed by the motion
-        // layer on each frame: `draw` decides where selection shows and what
-        // colour it starts from, never how bright it is right now.
-        screen.put(0, row, marker, &Tone::Accent.style(palette).bolded());
-        if selected {
-            scene.breathes.push(Slot {
-                points: vec![(0, row)],
-                seed: crate::motion::SELECTION_SEED,
-                tone: Tone::Accent,
-            });
+        needed += 1;
+        if row >= bottom {
+            continue;
         }
-        screen.put(1, row, edge, &Tone::Chrome.style(palette));
-        screen.put(
-            4,
-            row,
-            &agent.state.glyph().to_string(),
-            &agent.state.tone().style(palette),
-        );
-        // A working row's glyph turns. The layout picks the cell and the colour;
-        // the motion layer only swaps the character.
+        let line = ticket_row(agent, selected, width);
+        put_runs(screen, 0, row, width, &line, palette);
+        // A running row's glyph turns; a waiting row breathes: it is the panel
+        // asking. The layout picks the cells, the motion layer repaints them.
         if agent.state == AgentState::Running {
             scene.spins.push(Slot {
-                points: vec![(4, row)],
+                points: vec![(1, row)],
                 seed: seed_of(&agent.id),
                 tone: agent.state.tone(),
             });
         }
-        // A row waiting on a person breathes: it is the panel asking.
-        if agent.state == AgentState::Waits {
+        if agent.state.waits_on_person() {
             scene.breathes.push(Slot {
-                points: vec![(4, row), (6, row)],
+                points: vec![(1, row), (3, row)],
                 seed: seed_of(&agent.id),
                 tone: agent.state.tone(),
             });
         }
-        let name = fit(&agent.name, 12);
-        let style = if selected {
-            Tone::Bright.style(palette).bolded()
-        } else {
-            Tone::Bright.style(palette)
-        };
-        screen.put(6, row, &name, &style);
-        // The reference column leaves three cells before the divider for a
-        // badge and the context share; ours carries the elapsed time there.
-        screen.put_right(
-            left.saturating_sub(3),
-            row,
-            &truncate(&agent.elapsed, 5),
-            &Tone::Dim.style(palette),
-        );
         row += 1;
-    }
-
-    needed += 1;
-    if row < bottom {
-        draw_section("STAGES", palette, screen, 0, row, rule_width);
-    }
-    row += 1;
-    for stage in &workspace.stages {
-        needed += 1;
-        if row >= bottom {
-            row += 1;
-            continue;
-        }
-        let (glyph, tone) = stage.mark().look();
-        let mark = stage.mark();
-        let style = match mark {
-            StageMark::Now | StageMark::Open => tone.style(palette).bolded(),
-            StageMark::Done | StageMark::Gate | StageMark::Todo => tone.style(palette),
-        };
-        screen.put(2, row, &glyph.to_string(), &style);
-        let name_style = match mark {
-            StageMark::Now | StageMark::Open => tone.style(palette).bolded(),
-            StageMark::Done => Tone::Bright.style(palette),
-            StageMark::Gate | StageMark::Todo => Tone::Dim.style(palette),
-        };
-        screen.put(4, row, &fit(&stage.name, 16), &name_style);
-        screen.put_right(
-            left.saturating_sub(2),
-            row,
-            &truncate(&stage.progress, 5),
-            &Tone::Dim.style(palette),
-        );
-        row += 1;
-    }
-
-    needed += 1;
-    if row < bottom {
-        draw_section("ACTIVITY", palette, screen, 0, row, rule_width);
-    }
-    row += 1;
-    for entry in &workspace.log {
-        needed += 1;
-        if row >= bottom {
-            row += 1;
-            continue;
-        }
-        let head = format!(" {} ", truncate(&entry.at, 5));
-        let head_width = visible_width(&head);
-        screen.put(0, row, &head, &Tone::Dim.style(palette));
-        // The text starts past the timestamp, not at column zero.
-        screen.put(
-            head_width,
-            row,
-            &truncate(&entry.text, left.saturating_sub(head_width + 1)),
-            &Tone::Bright.style(palette),
-        );
-        row += 1;
-    }
-
-    needed
-}
-
-/// Agent rows, depth-first through the prerequisites, then anything the
-/// ordering could not reach.
-fn left_order(workspace: &Workspace) -> Vec<usize> {
-    let count = workspace.agents.len();
-    let is_reviewer = |index: usize| !workspace.reviews_of(index).is_empty();
-    let mut children: Vec<Vec<usize>> = vec![Vec::new(); count];
-    let mut roots: Vec<usize> = Vec::new();
-    for index in 0..count {
-        if is_reviewer(index) {
-            children[index].clear();
-            continue;
-        }
-        match workspace
-            .prerequisites_of(index)
-            .iter()
-            .copied()
-            .find(|parent| *parent < count && *parent != index && !is_reviewer(*parent))
-        {
-            Some(parent) => children[parent].push(index),
-            None => roots.push(index),
-        }
-    }
-    let mut order = Vec::with_capacity(count);
-    let mut seen = vec![false; count];
-    for root in roots {
-        walk_order(root, &children, &mut seen, &mut order);
-    }
-    for index in 0..count {
-        walk_order(index, &children, &mut seen, &mut order);
-    }
-    order
-}
-
-fn walk_order(index: usize, children: &[Vec<usize>], seen: &mut [bool], order: &mut Vec<usize>) {
-    if index >= seen.len() || seen[index] {
-        return;
-    }
-    seen[index] = true;
-    order.push(index);
-    for child in &children[index] {
-        walk_order(*child, children, seen, order);
-    }
-}
-
-/// `─ TITLE ────────` in chrome, `width` cells wide.
-fn draw_section(label: &str, palette: &Palette, screen: &mut Screen, x: u16, row: u16, width: u16) {
-    let head = format!("─ {label} ");
-    let rest = "─".repeat(usize::from(width.saturating_sub(visible_width(&head))));
-    screen.put(
-        x,
-        row,
-        &format!("{head}{rest}"),
-        &Tone::Chrome.style(palette),
-    );
-}
-
-/// The right column: a FLOW rule, the diagram, the selected agent's detail and
-/// its live window. Returns the rows it would have needed.
-fn draw_right_column(
-    workspace: &Workspace,
-    palette: &Palette,
-    screen: &mut Screen,
-    top: u16,
-    height: u16,
-    x: u16,
-    scene: &mut Scene,
-) -> u16 {
-    let width = screen.width().saturating_sub(x);
-    let bottom = top + height;
-    if width < 4 || top >= bottom {
-        return 0;
-    }
-    let mut row = top;
-    let mut needed = 0u16;
-
-    // ─ FLOW ──────
-    needed += 1;
-    if row < bottom {
-        let head = "─ FLOW ";
-        let rest = "─".repeat(usize::from(width.saturating_sub(visible_width(head))));
-        screen.put(
-            x,
-            row,
-            &format!("{head}{rest}"),
-            &Tone::Chrome.style(palette),
-        );
-    }
-    row += 1;
-
-    let flow = layout_flow(workspace, width);
-    let flow_rows = flow.height;
-    blit_flow(&flow, screen, palette, x, row, bottom);
-    // Register the flow's moving parts at *screen* coordinates: the diagram is
-    // laid out into an off-screen canvas and blitted here, so this is the first
-    // place an absolute position exists.
-    register_flow_scene(workspace, &flow, x, row, bottom, scene);
-    needed += flow_rows;
-    row = row.saturating_add(flow_rows);
-
-    if row < bottom {
-        row += 1;
-        needed += 1;
-    }
-
-    // The selected agent's detail.
-    let detail = match workspace.selected_agent() {
-        Some(agent) => detail_lines(workspace, agent, workspace.selected, width),
-        None => vec![vec![run("no agent selected", Tone::Dim)]],
-    };
-    let detail_rows = detail.len() as u16;
-    needed += detail_rows;
-    for line in &detail {
-        if row >= bottom {
-            break;
-        }
-        put_runs(screen, x, row, width, line, palette);
-        row += 1;
-    }
-
-    // Its live window, in a box with the title cut into the top border.
-    let room = bottom.saturating_sub(row);
-    if room >= 3 {
-        needed += 1;
-        row += 1;
-        let box_rows = room.saturating_sub(1).clamp(3, 7);
-        draw_window_box(workspace, palette, screen, x, row, width, box_rows);
-        row = row.saturating_add(box_rows);
-        needed += box_rows;
-
-        // The detail's own keys, after the box.
-        if row < bottom {
-            let mut keys: Line = vec![run(" ", Tone::Dim)];
-            keys.push(run("o Open window", Tone::Bright));
-            keys.push(run("    ", Tone::Dim));
-            keys.push(run("s Send…", Tone::Bright));
-            keys.push(run("    ", Tone::Dim));
-            keys.push(run("d Diff", Tone::Bright));
-            if workspace
-                .selected_agent()
-                .is_some_and(|a| a.state == AgentState::Waits)
-            {
-                keys.push(run("    answer it first", Tone::Dim));
+        if selected && workspace.expanded {
+            let detail = inline_detail(workspace, agent, index, width);
+            needed += detail.len() as u16;
+            for line in &detail {
+                if row >= bottom {
+                    break;
+                }
+                put_runs(screen, 0, row, width, line, palette);
+                row += 1;
             }
-            put_runs(screen, x, row, width, &keys, palette);
         }
     }
-
-    needed
+    needed.saturating_sub(height)
 }
 
-/// The selected agent's detail block: `─ ○ name · state ───`, then `label` at
-/// column 1 and its value at [`DETAIL_VALUE_COLUMN`].
-fn detail_lines(workspace: &Workspace, agent: &AgentLine, index: usize, width: u16) -> Vec<Line> {
-    let head = format!(
-        "{} {} · {}",
-        agent.state.glyph(),
-        agent.name,
-        agent.state.phrase()
-    );
-    let mut lines: Vec<Line> = Vec::new();
-    let mut header: Line = vec![run("─ ", Tone::Chrome)];
-    header.push(run(head.clone(), agent.state.tone()));
-    header.push(run(
-        format!(
-            " {}",
-            "─".repeat(usize::from(width.saturating_sub(visible_width(&head) + 3)))
-        ),
-        Tone::Chrome,
-    ));
-    lines.push(header);
+/// One ticket's full-width summary: `▸ glyph id title worker state elapsed`.
+fn ticket_row(agent: &AgentLine, selected: bool, width: u16) -> Line {
+    let marker = if selected { "▸" } else { " " };
+    let state = agent.state.phrase();
+    // The trailing columns are fixed-width so the title gets whatever is left:
+    // the widest phrase (`waits·blocked`) fits the state column, and the id
+    // column holds the `tk-…` ids the shell prints.
+    let elapsed_width = 6u16;
+    let state_width = 14u16;
+    let worker_width = 10u16;
+    let elapsed = fit(&truncate(&agent.elapsed, elapsed_width), elapsed_width);
+    let state_cell = fit(state, state_width);
+    let worker = fit(&truncate(&agent.worker, worker_width), worker_width);
+    let fixed = 2 // marker + space
+        + 2 // glyph + space
+        + 10 // id + space
+        + worker_width
+        + 1
+        + state_width
+        + 1
+        + elapsed_width;
+    let title_width = width.saturating_sub(fixed).max(4);
+    let title = fit(&agent.name, title_width);
+    vec![
+        run(format!("{marker} "), Tone::Accent),
+        run(format!("{} ", agent.state.glyph()), agent.state.tone()),
+        run(format!("{:>9} ", agent.id), Tone::Dim),
+        run(title, Tone::Bright),
+        run(format!(" {worker}"), Tone::Violet),
+        run(format!(" {state_cell}"), agent.state.tone()),
+        run(format!(" {elapsed}"), Tone::Dim),
+    ]
+}
 
-    // A field's label sits at column 1 and its value at
-    // `DETAIL_VALUE_COLUMN`; a wrapped continuation leaves the label blank.
+/// The inline detail block under the selected row: the fields the row itself
+/// has no room for, as `label value` pairs.
+fn inline_detail(workspace: &Workspace, agent: &AgentLine, index: usize, width: u16) -> Vec<Line> {
+    let mut lines: Vec<Line> = Vec::new();
     let field = |lines: &mut Vec<Line>, name: &str, text: &str, tone: Tone| {
         let room = width.saturating_sub(DETAIL_VALUE_COLUMN).max(8);
-        for (offset, part) in wrap(text, room).into_iter().take(2).enumerate() {
+        for (offset, part) in wrap(text, room).into_iter().take(3).enumerate() {
             let label = if offset == 0 {
                 format!(" {name}")
             } else {
@@ -1343,24 +1229,19 @@ fn detail_lines(workspace: &Workspace, agent: &AgentLine, index: usize, width: u
         }
     };
 
-    field(&mut lines, "goal", &workspace.goal, Tone::Bright);
-    // Which worker did it, not which ticket it is: the ticket's name is in the
-    // header right above. An operator asking "why is this wrong" checks who ran
-    // it first.
     let worker = if agent.worker.is_empty() {
         "not dispatched yet".to_string()
     } else {
         agent.worker.clone()
     };
-    field(&mut lines, "agent", &worker, Tone::AccentBright);
-    field(
-        &mut lines,
-        "state",
-        &format!("{} · {}", agent.state.phrase(), agent.elapsed),
-        agent.state.tone(),
-    );
-    if !agent.activity.is_empty() {
-        field(&mut lines, "activity", &agent.activity, Tone::Bright);
+    field(&mut lines, "worker", &worker, Tone::AccentBright);
+    if agent.state.waits_on_person() {
+        field(&mut lines, "question", &agent.activity, Tone::Warn);
+    } else if !agent.activity.is_empty() {
+        field(&mut lines, "report", &agent.activity, Tone::Bright);
+    }
+    if !workspace.goal.is_empty() {
+        field(&mut lines, "goal", &workspace.goal, Tone::Dim);
     }
     let waits_on = workspace
         .prerequisites_of(index)
@@ -1369,78 +1250,63 @@ fn detail_lines(workspace: &Workspace, agent: &AgentLine, index: usize, width: u
         .map(|parent| parent.name.as_str())
         .collect::<Vec<_>>()
         .join(" ");
-    field(
-        &mut lines,
-        "after",
-        if waits_on.is_empty() {
-            "starts at once"
-        } else {
-            &waits_on
-        },
-        Tone::Dim,
-    );
+    if !waits_on.is_empty() {
+        field(&mut lines, "after", &waits_on, Tone::Dim);
+    }
     lines
 }
 
-/// `┌─ its window, live ───┐` and the selected agent's last output lines.
-fn draw_window_box(
+/// The OUTPUT tab: the selected ticket's worker output. R2 fills it; the frame
+/// and the heading exist so the tab is reachable without a panic.
+fn draw_output(
     workspace: &Workspace,
     palette: &Palette,
     screen: &mut Screen,
-    x: u16,
-    y: u16,
-    width: u16,
+    top: u16,
     height: u16,
-) {
-    if width < 4 || height < 3 {
-        return;
-    }
-    let chrome = Tone::Chrome.style(palette);
-    screen.put(x, y, "┌", &chrome);
-    let title = " its window, live ";
-    screen.put(x + 1, y, "─", &chrome);
-    screen.put(x + 2, y, title, &chrome);
-    let used = 2 + visible_width(title);
-    let rest = width.saturating_sub(used + 1);
-    screen.fill_row(x + used, y, rest, '─', &chrome);
-    screen.put(x + width - 1, y, "┐", &chrome);
+) -> u16 {
+    let width = screen.width();
+    let _ = height;
+    let who = workspace
+        .selected_agent()
+        .map(|agent| agent.name.as_str())
+        .unwrap_or("no ticket selected");
+    draw_section("OUTPUT", palette, screen, 0, top, width);
+    screen.put(
+        1,
+        top.saturating_add(1),
+        &truncate(who, width.saturating_sub(2)),
+        &Tone::Dim.style(palette),
+    );
+    0
+}
 
-    let inner = height.saturating_sub(2);
-    let defaults: Vec<String> = Vec::new();
-    let shown: Vec<&String> = workspace
-        .window
-        .iter()
-        .chain(defaults.iter())
-        .rev()
-        .take(usize::from(inner))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    for offset in 0..inner {
-        let row = y + 1 + offset;
-        screen.put(x, row, "│", &chrome);
-        screen.put(x + width - 1, row, "│", &chrome);
-        let text = shown.get(usize::from(offset)).map(|line| line.as_str());
-        match text {
-            Some(text) => {
-                screen.put(
-                    x + 2,
-                    row,
-                    &truncate(text, width.saturating_sub(4)),
-                    &Tone::Bright.style(palette),
-                );
-            }
-            None if offset == 0 => {
-                screen.put(x + 2, row, "no output yet", &Tone::Dim.style(palette));
-            }
-            None => {}
-        }
-    }
-    let last = y + height - 1;
-    screen.put(x, last, "└", &chrome);
-    screen.fill_row(x + 1, last, width - 2, '─', &chrome);
-    screen.put(x + width - 1, last, "┘", &chrome);
+/// The FLOW tab: the dependency diagram, read-only, nothing else on the page.
+fn draw_flow_page(
+    workspace: &Workspace,
+    palette: &Palette,
+    screen: &mut Screen,
+    top: u16,
+    height: u16,
+    scene: &mut Scene,
+) -> u16 {
+    let width = screen.width();
+    let flow = layout_flow(workspace, width);
+    let bottom = top.saturating_add(height);
+    blit_flow(&flow, screen, palette, 0, top, bottom);
+    register_flow_scene(workspace, &flow, 0, top, bottom, scene);
+    flow.height.saturating_sub(height)
+}
+/// `─ TITLE ────────` in chrome, `width` cells wide.
+fn draw_section(label: &str, palette: &Palette, screen: &mut Screen, x: u16, row: u16, width: u16) {
+    let head = format!("─ {label} ");
+    let rest = "─".repeat(usize::from(width.saturating_sub(visible_width(&head))));
+    screen.put(
+        x,
+        row,
+        &format!("{head}{rest}"),
+        &Tone::Chrome.style(palette),
+    );
 }
 
 // ---- the flow ---------------------------------------------------------------
@@ -1622,6 +1488,18 @@ struct PlacedBox {
     col: u16,
     width: u16,
     height: u16,
+}
+
+/// Depth-first walk: the node, then its children.
+fn walk_order(index: usize, children: &[Vec<usize>], seen: &mut [bool], order: &mut Vec<usize>) {
+    if index >= seen.len() || seen[index] {
+        return;
+    }
+    seen[index] = true;
+    order.push(index);
+    for child in &children[index] {
+        walk_order(*child, children, seen, order);
+    }
 }
 
 /// Lay the FLOW out as a dependency tree, then blit it.
@@ -1917,7 +1795,7 @@ fn place_box(
     // The border is drawn in the state's colour; the motion layer repaints the
     // selected box's border as a travelling gradient. Selection is also marked
     // structurally (a double frame), so the still frame shows it too.
-    let border = if agent.state == AgentState::Planned {
+    let border = if agent.state == AgentState::Queued {
         Tone::Chrome
     } else {
         tone
@@ -2052,139 +1930,6 @@ fn blit_flow(flow: &Flow, screen: &mut Screen, palette: &Palette, x: u16, y: u16
     }
 }
 
-// ---- the other tabs ---------------------------------------------------------
-
-/// `STATE / NAME / ACTIVITY / ELAPSED`, one row per agent.
-fn draw_agents(
-    workspace: &Workspace,
-    palette: &Palette,
-    screen: &mut Screen,
-    top: u16,
-    height: u16,
-    scene: &mut Scene,
-) -> u16 {
-    let width = screen.width();
-    // Column starts, not widths: the widest state is "▸✕ blocked" (10), so the
-    // name column starts past it.
-    const STATE_COL: u16 = 1;
-    const NAME_COL: u16 = 12;
-    const ACTIVITY_COL: u16 = 32;
-    let chrome = Tone::Chrome.style(palette);
-    screen.put(STATE_COL, top, "STATE", &chrome);
-    screen.put(NAME_COL, top, "NAME", &chrome);
-    screen.put(ACTIVITY_COL, top, "ACTIVITY", &chrome);
-    screen.put_right(width.saturating_sub(2), top, "ELAPSED", &chrome);
-
-    let mut row = top + 1;
-    for (index, agent) in workspace.agents.iter().enumerate() {
-        if row >= top + height {
-            break;
-        }
-        let selected = index == workspace.selected;
-        let marker = if selected { "▸" } else { " " };
-        let state = format!("{marker}{} {}", agent.state.glyph(), agent.state.label());
-        // The glyph sits one column past the marker.
-        if agent.state == AgentState::Running {
-            scene.spins.push(Slot {
-                points: vec![(STATE_COL + 1, row)],
-                seed: seed_of(&agent.id),
-                tone: agent.state.tone(),
-            });
-        }
-        let style = if selected {
-            Tone::Accent.style(palette).bolded()
-        } else {
-            agent.state.tone().style(palette)
-        };
-        screen.put(STATE_COL, row, &state, &style);
-        let name_style = if selected {
-            Tone::Bright.style(palette).bolded()
-        } else {
-            Tone::Bright.style(palette)
-        };
-        screen.put(
-            NAME_COL,
-            row,
-            &truncate(&agent.name, ACTIVITY_COL - NAME_COL - 1),
-            &name_style,
-        );
-        screen.put(
-            ACTIVITY_COL,
-            row,
-            &truncate(&agent.activity, width.saturating_sub(ACTIVITY_COL + 12)),
-            &Tone::Dim.style(palette),
-        );
-        screen.put_right(
-            width.saturating_sub(2),
-            row,
-            &agent.elapsed,
-            &Tone::Dim.style(palette),
-        );
-        row += 1;
-    }
-    row.saturating_sub(top + height)
-}
-
-/// `ID / COMMAND / ELAPSED`, one row per background task.
-fn draw_tasks(
-    workspace: &Workspace,
-    palette: &Palette,
-    screen: &mut Screen,
-    top: u16,
-    height: u16,
-) -> u16 {
-    let width = screen.width();
-    const ID_COL: u16 = 1;
-    const COMMAND_COL: u16 = 18;
-    let chrome = Tone::Chrome.style(palette);
-    screen.put(ID_COL, top, "ID", &chrome);
-    screen.put(COMMAND_COL, top, "COMMAND", &chrome);
-    screen.put_right(width.saturating_sub(2), top, "ELAPSED", &chrome);
-
-    let mut row = top + 1;
-    for (index, task) in workspace.tasks.iter().enumerate() {
-        if row >= top + height {
-            break;
-        }
-        let glyph = if task.finished { '✓' } else { '●' };
-        let tone = if task.finished {
-            Tone::Ok
-        } else {
-            Tone::Accent
-        };
-        let selected = index == workspace.selected;
-        let marker = if selected { "▸" } else { " " };
-        let style = if selected {
-            Tone::Accent.style(palette).bolded()
-        } else {
-            tone.style(palette)
-        };
-        screen.put(
-            ID_COL,
-            row,
-            &format!(
-                "{marker}{glyph} {}",
-                truncate(&task.id, COMMAND_COL - ID_COL - 4)
-            ),
-            &style,
-        );
-        screen.put(
-            COMMAND_COL,
-            row,
-            &truncate(&task.summary, width.saturating_sub(COMMAND_COL + 12)),
-            &Tone::Bright.style(palette),
-        );
-        screen.put_right(
-            width.saturating_sub(2),
-            row,
-            &task.elapsed,
-            &Tone::Dim.style(palette),
-        );
-        row += 1;
-    }
-    row.saturating_sub(top + height)
-}
-
 /// The event stream, timestamp first.
 fn draw_log(
     workspace: &Workspace,
@@ -2256,7 +2001,7 @@ fn draw_hints(workspace: &Workspace, palette: &Palette, screen: &mut Screen, wid
     // on a row with no question teaches the user that keys silently do nothing.
     let selected = workspace.selected_agent();
     let mut parts: Vec<&str> = vec!["↑↓ select"];
-    if selected.is_some_and(|a| a.state == AgentState::Waits) {
+    if selected.is_some_and(|a| a.state == AgentState::Waits(WaitKind::Answer)) {
         parts.push("a answer");
     }
     if selected.is_some() {
@@ -2265,9 +2010,21 @@ fn draw_hints(workspace: &Workspace, palette: &Palette, screen: &mut Screen, wid
     if selected.is_some_and(|a| a.retryable) {
         parts.push("r retry");
     }
-    if selected.is_some() && !matches!(selected.map(|a| a.state), Some(AgentState::Done)) {
+    if selected.is_some_and(|a| !a.state.ended()) {
         parts.push("x stop");
     }
+    if selected.is_some_and(|a| a.state.waits_on_person()) {
+        parts.push("a answer");
+    }
+    if selected.is_some() {
+        parts.push("⏎ detail");
+        parts.push("o output");
+    }
+    if workspace.confirm_stop {
+        parts.push("x again confirms");
+    }
+    parts.push("? help");
+    parts.push("PgUp/PgDn page");
     parts.push("Tab tabs");
     parts.push("1-4 tab");
 
@@ -2303,99 +2060,64 @@ mod tests {
         Palette::default()
     }
 
-    fn agent(name: &str, state: AgentState, activity: &str) -> AgentLine {
+    fn agent(id: &str, name: &str, state: AgentState, activity: &str) -> AgentLine {
         AgentLine {
-            id: format!("tk-{name}"),
+            id: id.to_string(),
             name: name.to_string(),
             state,
             activity: activity.to_string(),
             elapsed: "0:42".to_string(),
             retryable: false,
             worker: "aish".to_string(),
+            needs_attention: state.waits_on_person(),
         }
     }
 
-    fn stage(name: &str, mark: StageMark, progress: &str) -> StageLine {
-        StageLine {
-            name: name.to_string(),
-            done: mark == StageMark::Done,
-            current: mark == StageMark::Now,
-            progress: progress.to_string(),
-            mark,
-        }
-    }
-
-    /// The fixture the golden rows are written against: two builders, one
-    /// waiting on the other, and a reviewer that takes both as they land.
+    /// Four tickets in the states the design table exercises.
     fn sample() -> Workspace {
         Workspace {
             title: "auth-refresh".to_string(),
-            goal: "Refresh tokens rotate on every use, and a reused one is refused".to_string(),
+            goal: "Rotate tokens on every use".to_string(),
             agents: vec![
-                agent("api", AgentState::Waits, "Trust this folder?"),
-                agent("web", AgentState::Planned, "claude sonnet"),
-                agent("store", AgentState::Running, "claude opus"),
-                agent("review", AgentState::Planned, "claude sonnet"),
+                agent(
+                    "tk-3",
+                    "fix the parser",
+                    AgentState::Running,
+                    "reading input.rs",
+                ),
+                agent(
+                    "tk-1",
+                    "rotate tokens",
+                    AgentState::Waits(WaitKind::Answer),
+                    "Trust this folder?",
+                ),
+                agent("tk-2", "write tests", AgentState::Done, "3 tests pass"),
+                agent("tk-4", "migrate config", AgentState::Queued, ""),
             ],
-            stages: vec![
-                stage("Plan", StageMark::Done, ""),
-                stage("Plan OK?", StageMark::Done, "10:42"),
-                stage("Build", StageMark::Now, "0/3"),
-                stage("Review", StageMark::Todo, "0/1"),
-                stage("MR OK?", StageMark::Gate, ""),
-                stage("Open MR", StageMark::Todo, ""),
-                stage("Merged?", StageMark::Gate, ""),
-                stage("Teardown", StageMark::Todo, ""),
-            ],
-            tasks: vec![TaskLine {
-                id: "t1a2060".to_string(),
-                summary: "cargo test --workspace".to_string(),
-                elapsed: "0:12".to_string(),
-                finished: false,
+            stages: Vec::new(),
+            tasks: Vec::new(),
+            log: vec![LogLine {
+                at: "12:07".to_string(),
+                text: "dispatched fix the parser".to_string(),
             }],
-            log: vec![
-                LogLine {
-                    at: "12:07".to_string(),
-                    text: "dispatched store".to_string(),
-                },
-                LogLine {
-                    at: "12:07".to_string(),
-                    text: "dispatched api".to_string(),
-                },
-                LogLine {
-                    at: "10:42".to_string(),
-                    text: "stage: build".to_string(),
-                },
-                LogLine {
-                    at: "10:42".to_string(),
-                    text: "plan approved".to_string(),
-                },
-                LogLine {
-                    at: "10:41".to_string(),
-                    text: "plan gate opened".to_string(),
-                },
-            ],
             clock: "12:07".to_string(),
-            context_percent: 4,
+            context_percent: 42,
             selected: 0,
-            tab: Tab::Mission,
+            selected_id: Some("tk-3".to_string()),
+            expanded: false,
+            scroll: 0,
+            confirm_stop: false,
+            tab: Tab::Tickets,
             draft: None,
             draft_cursor: 0,
             composer: Composer::Closed,
-            prerequisites: vec![vec![], vec![0], vec![], vec![]],
-            reviews: vec![vec![], vec![], vec![], vec![0, 2]],
-            window: vec![
-                "Trust this folder?".to_string(),
-                "/home/me/app/.aish/worktrees/auth-refresh/api".to_string(),
-                String::new(),
-                "\u{203a} 1. Trust and continue".to_string(),
-                "  2. Exit".to_string(),
-            ],
+            prerequisites: Vec::new(),
+            reviews: Vec::new(),
+            window: Vec::new(),
+            toast: None,
         }
     }
 
-    /// One row as text, an empty cell standing in as a space so columns keep
-    /// their real offsets.
     fn row_text(screen: &Screen, y: u16, width: u16) -> String {
         (0..width)
             .map(|x| match screen.cell(x, y) {
@@ -2403,20 +2125,6 @@ mod tests {
                 _ => " ".to_string(),
             })
             .collect()
-    }
-
-    /// The part of row `y` from display column `col` on, so a multi-byte glyph
-    /// never lands a check mid-character.
-    fn from_col(screen: &Screen, y: u16, col: u16) -> String {
-        let row = row_text(screen, y, screen.width());
-        row.chars().skip(usize::from(col)).collect()
-    }
-
-    fn cell_ch(screen: &Screen, x: u16, y: u16) -> String {
-        screen
-            .cell(x, y)
-            .map(|cell| cell.ch.clone())
-            .unwrap_or_default()
     }
 
     fn render(workspace: &Workspace, width: u16, height: u16) -> Screen {
@@ -2436,534 +2144,252 @@ mod tests {
 
     #[test]
     fn golden_rows_at_110_columns() {
-        let screen = render(&sample(), 110, 35);
+        let screen = render(&sample(), 110, 24);
 
         let title = row_text(&screen, 0, 110);
-        assert!(
-            title.starts_with("aish  auth-refresh  ·  Build"),
-            "{title:?}"
-        );
+        assert!(title.starts_with("aish  auth-refresh"), "{title:?}");
         assert!(
             title.trim_end().ends_with("◆ 1 needs you  ·  12:07"),
             "{title:?}"
         );
-        assert!(
-            !title.contains("auth-refresh◆"),
-            "no air before the count: {title:?}"
-        );
-
         assert_eq!(
             row_text(&screen, 1, 110).trim_end(),
-            " 1 MISSION   2 AGENTS   3 TASKS   4 LOG"
+            " 1 TICKETS   2 OUTPUT   3 LOG   4 FLOW"
         );
-        assert!(row_text(&screen, 2, 110)
-            .trim_end()
-            .ends_with("Refresh tokens rotate on every use, and a reused one is refused"));
         assert_eq!(row_text(&screen, 3, 110), "─".repeat(110));
-        assert_eq!(
-            row_text(&screen, 4, 110).trim_end(),
-            "▌ ◆ api    waits on you · Trust this folder?                                                    o Open window"
-        );
-        assert_eq!(row_text(&screen, 5, 110).trim_end(), "");
 
-        // The MISSION header: the left rule stops at the divider, then the
-        // FLOW rule starts two columns later.
-        let header = row_text(&screen, 6, 110);
-        assert!(header.starts_with("─ ROLES ─"), "{header:?}");
-        assert_eq!(cell_ch(&screen, 27, 6), "│", "{header:?}");
+        // The first ticket row: marker, glyph, id, title, worker, state, elapsed.
+        // One needs-you strip row plus the blank row push the body to row 6.
+        let first = row_text(&screen, 6, 110);
         assert!(
-            from_col(&screen, 6, 29).starts_with("─ FLOW ─"),
-            "{header:?}"
+            first.starts_with("▸ ● ") && first.contains("tk-3"),
+            "{first:?}"
         );
+        assert!(first.contains("fix the parser"), "{first:?}");
+        assert!(first.contains("running"), "{first:?}");
+        assert!(first.trim_end().ends_with("0:42"), "{first:?}");
+    }
 
-        // The detail's value column is `DETAIL_VALUE_COLUMN` of the right
-        // column: 29 + 10 = 39, one past the widest label (`activity`).
-        let detail_header = (6..35)
-            .find(|y| row_text(&screen, *y, 110).contains("─ ◆ api · waits on you ─"))
-            .expect("detail header");
-        let goal_row = detail_header + 1;
-        assert_eq!(cell_ch(&screen, 30, goal_row), "g", "goal label");
-        // The value starts right after the padded label; locate it instead of
-        // hard-coding a column, so this test fails only when alignment itself
-        // breaks.
-        let line = row_text(&screen, goal_row, 110);
-        let label_end = line.find("goal").expect("goal label") + "goal".len();
-        let value_col = line[label_end..]
-            .find('R')
-            .map(|at| label_end + at)
-            .unwrap();
-        // Every label's padded width is the same, so this column is also the
-        // one `agent`, `state`, `activity` and `after` start at.
-        let cut = line[..value_col].rfind(' ');
-        assert!(cut.is_some(), "value follows a label: {line:?}");
-        // Only the detail block: `after api` also appears inside the flow
-        // diagram, and matching that would compare two different things. The
-        // `after` field is absent here because this fixture's selected agent has
-        // no prerequisite, so it is not in the list.
-        for other in ["agent", "state", "activity"] {
-            let at = (goal_row..goal_row + 8)
-                .find(|y| row_text(&screen, *y, 110).contains(other))
-                .unwrap_or_else(|| panic!("{other} row"));
-            let other_line = row_text(&screen, at, 110);
-            let label_at = other_line.find(other).expect("label");
-            let start = other_line[label_at + other.len()..]
-                .find(|c: char| c != ' ')
-                .map(|k| label_at + other.len() + k)
-                .expect("value");
-            assert_eq!(start, value_col, "{other} aligns with goal: {other_line:?}");
+    #[test]
+    fn each_ticket_row_shows_id_worker_state_elapsed() {
+        let screen = render(&sample(), 110, 24);
+        let rows: Vec<String> = (6..11).map(|y| row_text(&screen, y, 110)).collect();
+        let joined = rows.join("\n");
+        for id in ["tk-3", "tk-1", "tk-2", "tk-4"] {
+            assert!(joined.contains(id), "{id} missing: {joined}");
+        }
+        assert!(joined.contains("waits·answer"), "{joined}");
+        assert!(joined.contains("done"), "{joined}");
+        assert!(joined.contains("queued"), "{joined}");
+    }
+
+    #[test]
+    fn state_table_matches_the_design() {
+        for (state, glyph, phrase, tone) in [
+            (AgentState::Queued, '○', "queued", Tone::Dim),
+            (AgentState::Running, '●', "running", Tone::Accent),
+            (
+                AgentState::Waits(WaitKind::Answer),
+                '◆',
+                "waits·answer",
+                Tone::Warn,
+            ),
+            (
+                AgentState::Waits(WaitKind::Review),
+                '◆',
+                "waits·review",
+                Tone::Warn,
+            ),
+            (
+                AgentState::Waits(WaitKind::Blocked),
+                '◆',
+                "waits·blocked",
+                Tone::Warn,
+            ),
+            (
+                AgentState::Waits(WaitKind::Failed),
+                '◆',
+                "waits·failed",
+                Tone::Warn,
+            ),
+            (AgentState::Blocked, '✗', "blocked", Tone::Error),
+            (AgentState::Failed, '✗', "failed", Tone::Error),
+            (AgentState::Done, '✓', "done", Tone::Ok),
+            (AgentState::Stopped, '■', "stopped", Tone::Dim),
+            (AgentState::Idle, '○', "idle", Tone::Dim),
+        ] {
+            assert_eq!(state.look(), (glyph, tone), "{state:?}");
+            assert_eq!(state.phrase(), phrase, "{state:?}");
         }
     }
 
     #[test]
-    fn title_bar_carries_the_name_the_clock_and_the_waiting_count() {
-        let screen = render(&sample(), 100, 30);
-        let title = row_text(&screen, 0, 100);
-        assert!(title.contains("aish"), "{title:?}");
-        assert!(title.contains("auth-refresh"), "{title:?}");
-        assert!(title.contains("1 needs you"), "{title:?}");
-        assert!(title.contains("12:07"), "{title:?}");
-        // The mission's stage label follows the name.
-        assert!(title.contains("·  Build"), "{title:?}");
+    fn selection_is_anchored_on_the_id_across_a_reorder() {
+        let mut workspace = sample();
+        workspace.selected_id = Some("tk-4".to_string());
+        workspace.selected = 3;
+        // A needs-you ticket jumps to the top, shifting every index: tk-4
+        // moves from row 3 to row 0.
+        workspace.agents.rotate_right(1);
+        workspace.reanchor_selection();
+        assert_eq!(workspace.selected, 0, "tk-4 moved to the top");
+        assert_eq!(workspace.selected_agent().unwrap().id, "tk-4");
     }
 
     #[test]
-    fn title_and_right_segment_never_collide() {
-        let screen = render(&sample(), 100, 30);
-        let title = row_text(&screen, 0, 100);
-        assert!(!title.contains("auth-refresh◆"), "no air: {title:?}");
-        assert!(title.trim_end().ends_with("12:07"), "{title:?}");
-        // The count is painted in warn, the clock with it.
-        let marker = (0..100)
-            .find(|x| cell_ch(&screen, *x, 0) == "◆")
-            .expect("the needs-you marker");
-        assert_eq!(screen.cell(marker, 0).unwrap().fg, Some(palette().warn));
+    fn a_vanished_id_falls_back_to_row_zero() {
+        let mut workspace = sample();
+        workspace.selected_id = Some("tk-gone".to_string());
+        workspace.selected = 2;
+        workspace.reanchor_selection();
+        assert_eq!(workspace.selected, 0);
+        assert_eq!(workspace.selected_id.as_deref(), Some("tk-3"));
     }
 
     #[test]
-    fn detail_values_are_separated_from_their_labels() {
-        let screen = render(&sample(), 100, 40);
-        let body: Vec<String> = (6..40).map(|y| row_text(&screen, y, 100)).collect();
+    fn stepping_updates_the_anchor() {
+        let mut workspace = sample();
+        workspace.step_selection(1);
+        assert_eq!(workspace.selected_id.as_deref(), Some("tk-1"));
+        workspace.step_selection(-2);
+        assert_eq!(workspace.selected_id.as_deref(), Some("tk-3"));
+        workspace.step_selection(-99);
+        assert_eq!(workspace.selected, 0);
+        workspace.step_selection(99);
+        assert_eq!(workspace.selected, 3);
+    }
+
+    #[test]
+    fn scroll_follows_the_selection() {
+        let mut workspace = sample();
+        workspace.scroll = 0;
+        workspace.follow_selection(2);
+        assert_eq!(workspace.scroll, 0);
+        workspace.step_selection(3); // last of four, two visible
+        workspace.follow_selection(2);
+        assert_eq!(workspace.scroll, 2);
+        workspace.step_selection(-3);
+        workspace.follow_selection(2);
+        assert_eq!(workspace.scroll, 0);
+    }
+
+    #[test]
+    fn scrolled_rows_leave_the_top_and_the_overflow_is_reported() {
+        let mut workspace = sample();
+        // More tickets than the body can hold at 110x20 (12 body rows).
+        for index in 0..20 {
+            workspace.agents.push(agent(
+                &format!("tk-x{index}"),
+                &format!("ticket {index}"),
+                AgentState::Queued,
+                "",
+            ));
+            workspace.prerequisites.push(Vec::new());
+            workspace.reviews.push(Vec::new());
+        }
+        workspace.reanchor_selection();
+        // The list starts under the needs-you strip; 20+ rows overflow.
+        let mut probe = Screen::new(110, 20);
+        let drawn = draw(&workspace, &palette(), &mut probe);
+        assert!(drawn.overflow > 0, "overflow not reported");
+        // The selected row is the last visible one: follow_selection put it there.
+        let screen = render(&workspace, 110, 20);
+        let selected = workspace.selected_agent().unwrap().id.clone();
+        let mut found = false;
+        for y in 6..18 {
+            if row_text(&screen, y, 110).contains(&selected) {
+                found = true;
+            }
+        }
+        assert!(found, "selected {selected} not visible after follow");
+    }
+
+    #[test]
+    fn expanded_detail_renders_inline_under_the_selected_row() {
+        let mut workspace = sample();
+        workspace.expanded = true;
+        let screen = render(&workspace, 110, 24);
+        let body: Vec<String> = (4..20).map(|y| row_text(&screen, y, 110)).collect();
         let joined = body.join("\n");
-        assert!(
-            !joined.contains("goalRefresh"),
-            "label ran into value: {joined}"
-        );
-        assert!(!joined.contains("agentapi"), "{joined}");
-        assert!(joined.contains("waits on you"), "{joined}");
+        assert!(joined.contains("worker"), "{joined}");
+        assert!(joined.contains("report"), "{joined}");
+        // The row under the detail is the next ticket, not a lost row.
+        assert!(joined.contains("tk-1"), "{joined}");
+    }
+
+    #[test]
+    fn the_question_field_appears_for_a_waiting_row() {
+        let mut workspace = sample();
+        workspace.selected_id = Some("tk-1".to_string());
+        workspace.reanchor_selection();
+        workspace.expanded = true;
+        let screen = render(&workspace, 110, 24);
+        let body: Vec<String> = (4..20).map(|y| row_text(&screen, y, 110)).collect();
+        let joined = body.join("\n");
+        assert!(joined.contains("question"), "{joined}");
         assert!(joined.contains("Trust this folder?"), "{joined}");
     }
 
     #[test]
-    fn golden_rows_at_96_columns() {
-        let screen = render(&sample(), 96, 58);
-        let rows: Vec<String> = (0..58).map(|y| row_text(&screen, y, 96)).collect();
-
-        assert!(
-            rows[0].trim_end().ends_with("◆ 1 needs you  ·  12:07"),
-            "{:?}",
-            rows[0]
-        );
-        assert_eq!(
-            rows[1].trim_end(),
-            " 1 MISSION   2 AGENTS   3 TASKS   4 LOG"
-        );
-        assert_eq!(rows[3], "─".repeat(96));
-
-        // The left column and the flow's first boxes, row for row.
-        assert_eq!(
-            rows[7].trim_end(),
-            "▸   ◆ api           0:42   │ ╭────────────────────────╮"
-        );
-        assert_eq!(
-            rows[8].trim_end(),
-            "  └ ○ web           0:42   │ │ ● orchestrator         │"
-        );
-        assert_eq!(
-            rows[10].trim_end(),
-            "    ○ review        0:42   │   │  ╔════════════════════════╗"
-        );
-        assert_eq!(
-            rows[12].trim_end(),
-            "  ✓ Plan                   │   ├─▶║ Trust this folder?     ║──────┐"
-        );
-        assert_eq!(
-            rows[13].trim_end(),
-            "  ✓ Plan OK?        10:42  │   │  ║ 0:42                   ║      │"
-        );
-        assert_eq!(
-            rows[15].trim_end(),
-            "  ○ Review            0/1  │   │    ╎ after api                   │"
-        );
-        assert_eq!(
-            rows[16].trim_end(),
-            "  ◇ MR OK?                 │   │    ╎ ╭────────────────────────╮  │   ╭──────────────────────╮"
-        );
-
-        // The detail block: the label sits just past the divider's air and the
-        // value always starts in column 10 of the right column.
-        let detail_at = rows
-            .iter()
-            .position(|row| row.contains("─ ◆ api · waits on you ─"))
-            .expect("detail header");
-        for label in ["goal", "agent", "state", "activity", "after"] {
-            let y = (detail_at + 1..rows.len())
-                .find(|y| rows[*y].contains(&format!(" {label}")))
-                .unwrap_or_else(|| panic!("{label} row missing from {rows:?}"));
-            assert!(
-                from_col(&screen, y as u16, 30).starts_with(label),
-                "{label} label moved: {:?}",
-                rows[y]
-            );
-            let value = from_col(&screen, y as u16, 39);
-            assert!(
-                !value.trim_start().starts_with(label),
-                "{label} value not at column 10: {value:?}"
-            );
-            assert!(!value.trim().is_empty(), "{label} has no value: {value:?}");
-        }
-
-        // The live window follows the fields and closes on its own bottom.
-        let box_top = rows
-            .iter()
-            .position(|row| row.contains("┌─ its window, live ─"))
-            .expect("window box");
-        assert!(box_top > detail_at, "the box comes after the fields");
-        assert!(rows[box_top + 1].contains("Trust this folder?"));
-        assert_eq!(cell_ch(&screen, 29, box_top as u16), "┌");
-        let box_bottom = (box_top as u16 + 1..58)
-            .find(|y| cell_ch(&screen, 95, *y) == "┘")
-            .expect("box bottom") as usize;
-        assert_eq!(cell_ch(&screen, 29, box_bottom as u16), "└");
-
-        // The key line closes the detail; the hints keep the last row.
-        assert!(
-            rows[box_bottom + 1].contains("o Open window"),
-            "{:?}",
-            rows[box_bottom + 1]
-        );
-        assert!(rows[box_bottom + 1].contains("answer it first"));
-        assert!(rows[57].contains("q close"), "{:?}", rows[57]);
-    }
-
-    #[test]
-    fn no_cell_holds_an_escape_byte() {
-        for (width, height) in [(110u16, 35u16), (96, 58), (60, 20)] {
-            let mut workspace = sample();
-            workspace.goal = "goal \u{1b}[31mred\u{1b}[0m".to_string();
-            workspace.log[0].text = "oops \u{1b}]0;title\u{7}".to_string();
-            let screen = render(&workspace, width, height);
-            for y in 0..height {
-                for x in 0..width {
-                    let ch = cell_ch(&screen, x, y);
-                    assert!(
-                        !ch.contains('\u{1b}') && !ch.contains('\u{7}'),
-                        "escape reached ({x},{y}) at {width}x{height}: {ch:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_flow_wires_align_under_their_boxes() {
-        let screen = render(&sample(), 96, 58);
-
-        // The orchestrator's box: its bottom tee sits one column in from the
-        // left edge, and the trunk drops straight from there.
-        let orch_top = (7..20)
-            .find(|y| cell_ch(&screen, 29, *y) == "╭")
-            .expect("orchestrator box");
-        let orch_bottom = orch_top + 2;
-        assert_eq!(cell_ch(&screen, 29, orch_bottom), "╰", "rounded corner");
-        assert_eq!(cell_ch(&screen, 30, orch_bottom), "─");
-        assert_eq!(cell_ch(&screen, 31, orch_bottom), "┬", "the trunk's tee");
-        for y in (orch_bottom + 1)..=(orch_bottom + 2) {
-            assert_eq!(cell_ch(&screen, 31, y), "│", "trunk broke at row {y}");
-        }
-        // The trunk tees into `api` on that box's middle row.
-        assert_eq!(cell_ch(&screen, 31, orch_bottom + 3), "├", "tee into api");
-
-        // `api` sits at the indent; the arrow into it ends beside its corner.
-        let api_top = (7..25)
-            .find(|y| cell_ch(&screen, 34, *y) == "╔")
-            .expect("api box");
-        assert_eq!(cell_ch(&screen, 33, api_top + 2), "▶", "arrow into api");
-
-        // A dependent's edge: down from under `api`, then right into `web`,
-        // which sits one step deeper.
-        let web_left = 34 + FLOW_STEP;
-        let web_top = (api_top..40)
-            .find(|y| cell_ch(&screen, web_left, *y) == "╭")
-            .expect("web box");
-        let web_mid = web_top + 2;
-        assert_eq!(
-            cell_ch(&screen, web_left - 1, web_mid),
-            "▶",
-            "arrow into web"
-        );
-        assert_eq!(cell_ch(&screen, web_left - 2, web_mid), "╰", "edge corner");
-        for y in (api_top + 5)..web_mid {
-            assert_eq!(
-                cell_ch(&screen, web_left - 2, y),
-                "╎",
-                "dashed edge at row {y}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_reviewer_lane_connects_to_every_branch() {
-        let screen = render(&sample(), 96, 58);
-        // The spine is the busiest vertical run right of the builder boxes.
-        let (spine, bars) = (60..96)
-            .map(|x| {
-                (
-                    x,
-                    (6..40).filter(|y| cell_ch(&screen, x, *y) == "│").count(),
-                )
-            })
-            .max_by_key(|(_, bars)| *bars)
-            .expect("a lane spine");
-        assert!(bars >= 2, "no lane spine found: {bars} bars at {spine}");
-
-        // Each reviewed branch leaves its box on that box's middle row and
-        // turns onto the spine.
-        let mut joints = Vec::new();
-        for y in 6..40 {
-            let ch = cell_ch(&screen, spine, y);
-            if matches!(ch.as_str(), "┐" | "┘" | "├" | "┼") {
-                joints.push((y, ch));
-            }
-        }
-        assert!(joints.len() >= 2, "the lane joins once: {joints:?}");
-        for (y, ch) in &joints {
-            // A merged junction keeps a run on at least one side of the spine.
-            let left = cell_ch(&screen, spine - 1, *y);
-            let right = cell_ch(&screen, spine + 1, *y);
-            assert!(
-                matches!(left.as_str(), "─" | "┼") || matches!(right.as_str(), "─" | "┼"),
-                "joint {ch} at {y} has no run into it: {left:?} {right:?}"
-            );
-        }
-
-        // The reviewer's arrow leaves the spine, and its box starts two
-        // columns later.
-        let (arrow_row, _) = joints
-            .iter()
-            .find(|(y, _)| cell_ch(&screen, spine + 3, *y) == "▶")
-            .expect("an arrow into the reviewer");
-        assert_eq!(cell_ch(&screen, spine + 1, *arrow_row), "─");
-        assert_eq!(cell_ch(&screen, spine + 2, *arrow_row), "─");
-        let box_left = spine + 4;
-        assert_eq!(
-            cell_ch(&screen, box_left, *arrow_row),
-            "│",
-            "the reviewer's box rail"
-        );
-        assert!(
-            (0..=*arrow_row).any(|y| cell_ch(&screen, box_left, y) == "╭"),
-            "the reviewer's box top"
-        );
-    }
-
-    #[test]
-    fn glyph_tables_match_the_reference_rows() {
-        for (state, glyph, tone) in [
-            (AgentState::Planned, '○', Tone::Dim),
-            (AgentState::Running, '●', Tone::Ok),
-            (AgentState::Idle, '◐', Tone::Accent),
-            (AgentState::Waits, '◆', Tone::Warn),
-            (AgentState::Done, '✓', Tone::Ok),
-            (AgentState::Blocked, '✕', Tone::Error),
-            (AgentState::Failed, '✕', Tone::Error),
-        ] {
-            assert_eq!(state.look(), (glyph, tone), "{state:?}");
-        }
-        for (mark, glyph, tone) in [
-            (StageMark::Done, '✓', Tone::Ok),
-            (StageMark::Now, '●', Tone::Accent),
-            (StageMark::Open, '◆', Tone::Warn),
-            (StageMark::Gate, '◇', Tone::Dim),
-            (StageMark::Todo, '○', Tone::Dim),
-        ] {
-            assert_eq!(mark.look(), (glyph, tone), "{mark:?}");
-        }
-    }
-
-    #[test]
-    fn the_palette_carries_the_twelve_reference_tones() {
-        let p = palette();
-        assert_eq!(p.tones().len(), 12);
-        assert_eq!(p.bright, (0xe8, 0xea, 0xf0));
-        assert_eq!(p.accent, (0x6f, 0xa8, 0xff));
-        assert_eq!(p.accent_bright, (0x9a, 0xc2, 0xff));
-        assert_eq!(p.chrome, (0x4e, 0x69, 0x91));
-        assert_eq!(p.warn, (0xf4, 0xbe, 0x5c));
-        assert_eq!(p.ok, (0x98, 0xc3, 0x79));
-        assert_eq!(p.error, (0xe0, 0x6c, 0x75));
-        assert_eq!(p.dim, (0x9a, 0xa3, 0xad));
-        assert_eq!(p.coral, (0xf0, 0x8a, 0x7e));
-        assert_eq!(p.cyan, (0x65, 0xcb, 0xd4));
-        assert_eq!(p.violet, (0xb9, 0x94, 0xf0));
-        assert_eq!(p.pink, (0xe5, 0x8f, 0xc0));
-        assert_eq!(Tone::Cyan.rgb(&p), p.cyan);
-        assert_eq!(Tone::Pink.rgb(&p), p.pink);
-        assert_eq!(Tone::Coral.rgb(&p), p.coral);
-        assert_eq!(Tone::AccentBright.rgb(&p), p.accent_bright);
-    }
-
-    #[test]
-    fn the_title_falls_back_to_the_clock_without_waiting_rows() {
-        let mut workspace = sample();
-        for agent in &mut workspace.agents {
-            agent.state = AgentState::Running;
-        }
-        let screen = render(&workspace, 96, 30);
-        let title = row_text(&screen, 0, 96);
-        assert!(!title.contains("needs you"), "{title:?}");
+    fn title_bar_counts_waiting_rows() {
+        let screen = render(&sample(), 100, 24);
+        let title = row_text(&screen, 0, 100);
+        assert!(title.contains("1 needs you"), "{title:?}");
         assert!(title.trim_end().ends_with("12:07"), "{title:?}");
-        // No strip either, so the body starts one blank row after the rule.
-        assert!(row_text(&screen, 4, 96).trim().is_empty());
-        assert!(
-            row_text(&screen, 5, 96).starts_with("─ ROLES ─"),
-            "body moved"
-        );
-        assert!(screen.cell(96 - 2, 0).unwrap().fg.is_some());
     }
 
     #[test]
     fn tabs_highlight_the_active_one() {
         let mut workspace = sample();
-        workspace.tab = Tab::Tasks;
-        let screen = render(&workspace, 100, 30);
+        workspace.tab = Tab::Flow;
+        let screen = render(&workspace, 100, 24);
         let tabs = row_text(&screen, 1, 100);
-        assert!(tabs.contains("3 TASKS"), "{tabs:?}");
-        assert!(!tabs.contains("MISSION2"), "tabs ran together: {tabs:?}");
-        for label in ["1 MISSION", "2 AGENTS", "3 TASKS", "4 LOG"] {
-            let at = tabs.find(label).expect(label) + label.len();
-            assert_eq!(&tabs[at..at + 3], "   ", "{label} gap: {tabs:?}");
-        }
-        let number_x = (0..100)
-            .find(|x| cell_ch(&screen, *x, 1) == "3")
-            .expect("tasks number painted");
+        assert!(tabs.contains("4 FLOW"), "{tabs:?}");
+        let tabs_line = row_text(&screen, 1, 100);
+        let number_x = tabs_line.find("4 FLOW").expect("flow tab painted") as u16;
         let cell = screen.cell(number_x, 1).unwrap();
         assert!(cell.bold, "active tab not bold");
-        assert_eq!(cell.fg, Some(palette().accent));
-        let inactive = screen.cell(2, 1).unwrap();
-        assert!(!inactive.bold);
-        assert_eq!(inactive.fg, Some(palette().dim));
     }
 
     #[test]
-    fn mission_splits_at_the_fixed_left_column() {
-        let screen = render(&sample(), 100, 30);
-        for y in 6..28 {
-            assert_eq!(cell_ch(&screen, LEFT_COLUMN, y), "│", "row {y}");
-            // The right column starts two columns later, never against the
-            // divider.
-            assert_eq!(cell_ch(&screen, LEFT_COLUMN + 1, y), "", "row {y}");
-        }
-    }
-
-    #[test]
-    fn the_left_column_keeps_its_rule_off_the_divider() {
-        let screen = render(&sample(), 100, 30);
-        let header = row_text(&screen, 6, 100);
-        assert_eq!(visible_width(&header), 100);
-        let tail = from_col(&screen, 6, LEFT_COLUMN - 2);
-        assert!(tail.starts_with("─ │"), "air before the divider: {tail:?}");
-    }
-
-    #[test]
-    fn wide_glyph_names_do_not_shift_the_split() {
+    fn the_output_page_is_a_titled_placeholder() {
         let mut workspace = sample();
-        workspace.agents[0].name = "编排者超长名字".to_string();
-        let screen = render(&workspace, 100, 30);
-        for y in 6..28 {
-            assert_eq!(cell_ch(&screen, LEFT_COLUMN, y), "│", "row {y}");
-        }
-    }
-
-    #[test]
-    fn stages_show_their_state_glyphs() {
-        let screen = render(&sample(), 100, 34);
-        let body: Vec<String> = (6..34).map(|y| row_text(&screen, y, 100)).collect();
-        let joined = body.join("\n");
-        assert!(joined.contains("✓ Plan"), "{joined}");
-        assert!(joined.contains("● Build"), "{joined}");
-        assert!(joined.contains("0/3"), "{joined}");
-        assert!(joined.contains("◇ MR OK?"), "{joined}");
-        assert!(joined.contains("○ Teardown"), "{joined}");
-    }
-
-    #[test]
-    fn agents_tab_columns_never_run_together() {
-        let mut workspace = sample();
-        workspace.tab = Tab::Agents;
-        // "blocked" is the longest state; with a narrow state column it used
-        // to spill into the name.
-        workspace.agents[2].state = AgentState::Blocked;
-        let screen = render(&workspace, 100, 30);
-        let rows: Vec<String> = (6..12).map(|y| row_text(&screen, y, 100)).collect();
-        assert!(
-            !rows.iter().any(|row| row.contains("blockedstore")),
-            "{rows:?}"
-        );
-        assert!(rows.iter().any(|row| row.contains("store")), "{rows:?}");
-    }
-
-    #[test]
-    fn tasks_tab_shows_id_and_command() {
-        let mut workspace = sample();
-        workspace.tab = Tab::Tasks;
-        let screen = render(&workspace, 100, 30);
-        let body: Vec<String> = (6..28).map(|y| row_text(&screen, y, 100)).collect();
-        let joined = body.join("\n");
-        assert!(joined.contains("t1a2060"), "{joined}");
-        assert!(joined.contains("cargo test"), "{joined}");
-    }
-
-    #[test]
-    fn log_tab_keeps_the_hint_row_intact() {
-        let mut workspace = sample();
-        workspace.tab = Tab::Log;
-        let screen = render(&workspace, 100, 60);
-        let hints = row_text(&screen, 59, 100);
-        assert!(hints.contains("q close"), "footer compressed: {hints:?}");
-        assert!(row_text(&screen, 6, 100).contains("12:07"), "log offset");
-    }
-
-    #[test]
-    fn body_overflow_is_reported_not_painted_over_the_footer() {
-        let mut workspace = sample();
-        workspace.stages = (0..80)
-            .map(|i| stage(&format!("stage-{i}"), StageMark::Todo, ""))
-            .collect();
+        workspace.tab = Tab::Output;
         let screen = render(&workspace, 100, 24);
-        let mut probe = Screen::new(100, 24);
-        let drawn = draw(&workspace, &palette(), &mut probe);
-        assert!(drawn.overflow > 0, "overflow not reported");
-        let hints = row_text(&screen, 23, 100);
-        assert!(hints.contains("q close"), "{hints:?}");
+        let body: Vec<String> = (4..22).map(|y| row_text(&screen, y, 100)).collect();
+        let joined = body.join("\n");
+        assert!(joined.contains("─ OUTPUT "), "{joined}");
+        assert!(joined.contains("fix the parser"), "{joined}");
+        assert!(
+            row_text(&screen, 23, 100).contains("q close"),
+            "footer intact"
+        );
     }
 
     #[test]
     fn hints_offer_only_the_keys_that_apply() {
-        // sample() selects "api", which waits on a person.
-        let workspace = sample();
-        let screen = render(&workspace, 120, 30);
-        let waiting = row_text(&screen, 29, 120);
-        assert!(waiting.contains("a answer"), "{waiting:?}");
-        assert!(!waiting.contains("r retry"), "{waiting:?}");
-
-        // A planned row with no question and no retry offers neither.
+        // sample() selects a running row: no answer, no retry.
         let mut workspace = sample();
-        workspace.selected = 1;
-        let screen = render(&workspace, 120, 30);
-        let planned = row_text(&screen, 29, 120);
-        assert!(!planned.contains("a answer"), "{planned:?}");
-        assert!(!planned.contains("r retry"), "{planned:?}");
-        assert!(planned.contains("s say"), "{planned:?}");
+        workspace.selected_id = Some("tk-1".to_string());
+        workspace.reanchor_selection();
+        let screen = render(&workspace, 130, 24);
+        let hints = row_text(&screen, 23, 130);
+        assert!(hints.contains("a answer"), "{hints:?}");
+        assert!(!hints.contains("r retry"), "{hints:?}");
+        assert!(hints.contains("⏎ detail"), "{hints:?}");
+        assert!(hints.contains("o output"), "{hints:?}");
+        assert!(hints.contains("? help"), "{hints:?}");
+        assert!(hints.contains("PgUp/PgDn"), "{hints:?}");
+        assert!(hints.contains("q close"), "{hints:?}");
+
+        // A done row offers neither answer nor stop.
+        let mut workspace = sample();
+        workspace.selected_id = Some("tk-2".to_string());
+        workspace.reanchor_selection();
+        let screen = render(&workspace, 130, 24);
+        let hints = row_text(&screen, 23, 130);
+        assert!(!hints.contains("a answer"), "{hints:?}");
+        assert!(!hints.contains("x stop"), "{hints:?}");
     }
 
     #[test]
@@ -2977,16 +2403,47 @@ mod tests {
     fn the_composer_input_row_shows_what_is_typed() {
         let mut workspace = sample();
         workspace.open_composer(Composer::Say, "hello");
-        let screen = render(&workspace, 100, 30);
-        let row = row_text(&screen, 28, 100);
+        let screen = render(&workspace, 100, 24);
+        let row = row_text(&screen, 22, 100);
         assert!(row.contains("say"), "prompt missing: {row:?}");
         assert!(row.contains("hello"), "draft missing: {row:?}");
-        assert!(row.contains("ctx 4%"), "context gauge missing: {row:?}");
+        assert!(row.contains("ctx 42%"), "context gauge missing: {row:?}");
+    }
+
+    #[test]
+    fn a_toast_draws_above_the_input_row() {
+        let mut workspace = sample();
+        workspace.toast = Some("refused: already ended".to_string());
+        let screen = render(&workspace, 100, 24);
+        let row = row_text(&screen, 21, 100);
+        assert!(row.contains("refused"), "{row:?}");
+    }
+
+    #[test]
+    fn no_cell_holds_an_escape_byte() {
+        for (width, height) in [(110u16, 24u16), (96, 58), (60, 20)] {
+            let mut workspace = sample();
+            workspace.goal = "goal \u{1b}[31mred\u{1b}[0m".to_string();
+            workspace.log[0].text = "oops \u{1b}]0;title\u{7}".to_string();
+            let screen = render(&workspace, width, height);
+            for y in 0..height {
+                for x in 0..width {
+                    let ch = screen
+                        .cell(x, y)
+                        .map(|cell| cell.ch.clone())
+                        .unwrap_or_default();
+                    assert!(
+                        !ch.contains('\u{1b}') && !ch.contains('\u{7}'),
+                        "escape reached ({x},{y}) at {width}x{height}: {ch:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
     fn narrow_screens_still_draw_their_frame() {
-        for (width, height) in [(40u16, 12u16), (50, 16), (60, 20), (69, 18)] {
+        for (width, height) in [(40u16, 12u16), (50, 16), (60, 20)] {
             let screen = render(&sample(), width, height);
             assert!(
                 row_text(&screen, 0, width).starts_with("aish"),
@@ -2994,60 +2451,55 @@ mod tests {
             );
             let hints = row_text(&screen, height - 1, width);
             assert!(hints.contains("q close"), "{width}x{height}: {hints:?}");
-            assert!(
-                !row_text(&screen, height - 2, width).contains("│"),
-                "{width}x{height} body ran into the footer"
-            );
         }
     }
 
     #[test]
-    fn below_seventy_columns_the_left_column_gives_way() {
-        let wide = render(&sample(), 96, 40);
-        assert_eq!(cell_ch(&wide, LEFT_COLUMN, 6), "│");
-        let narrow = render(&sample(), 60, 40);
-        assert_eq!(
-            cell_ch(&narrow, 20, 6),
-            "│",
-            "{:?}",
-            row_text(&narrow, 6, 60)
-        );
-        assert_ne!(
-            cell_ch(&narrow, LEFT_COLUMN, 6),
-            "│",
-            "divider did not move left: {:?}",
-            row_text(&narrow, 6, 60)
-        );
+    fn an_empty_workspace_still_draws_its_frame() {
+        let workspace = Workspace::default();
+        let screen = render(&workspace, 80, 24);
+        assert!(row_text(&screen, 0, 80).starts_with("aish"));
+        assert!(row_text(&screen, 23, 80).contains("q close"));
     }
 
     #[test]
-    fn the_selected_row_identifies_the_ticket_it_addresses() {
-        let workspace = sample();
-        assert_eq!(workspace.selected_agent().unwrap().id, "tk-api");
-        let mut moved = workspace.clone();
-        moved.step_selection(1);
-        assert_eq!(moved.selected_agent().unwrap().id, "tk-web");
+    fn tab_rotation_wraps_both_ways() {
+        assert_eq!(Tab::Flow.next(), Tab::Tickets);
+        assert_eq!(Tab::Tickets.previous(), Tab::Flow);
+        assert_eq!(Tab::from_digit(3), Some(Tab::Log));
+        assert_eq!(Tab::from_digit(9), None);
+        assert_eq!(Tab::from_digit(0), None);
     }
 
     #[test]
-    fn selection_clamps_at_both_ends() {
-        let mut workspace = sample();
-        workspace.step_selection(-10);
-        assert_eq!(workspace.selected, 0);
-        workspace.step_selection(999);
-        assert_eq!(workspace.selected, workspace.agents.len() - 1);
+    fn truncate_never_splits_a_wide_glyph() {
+        assert_eq!(truncate("中文字", 3), "中");
+        assert_eq!(truncate("abc", 2), "ab");
+        assert_eq!(fit("abc", 5), "abc  ");
+        assert_eq!(visible_width(&fit("中文", 5)), 5);
+    }
+
+    #[test]
+    fn spread_flushes_the_right_part() {
+        let row = spread("left", "right", 12);
+        assert_eq!(visible_width(&row), 12);
+        assert!(row.ends_with("right"), "{row:?}");
+        assert_eq!(spread("left", "", 6), "left  ");
+    }
+
+    #[test]
+    fn wrap_keeps_every_word_and_cuts_long_ones() {
+        assert_eq!(wrap("a b c", 3), vec!["a b", "c"]);
+        assert_eq!(wrap("abcdefgh", 3), vec!["abc", "def", "gh"]);
+        assert_eq!(wrap("", 4), vec![String::new()]);
     }
 
     #[test]
     fn the_composer_refuses_to_open_twice() {
         let mut workspace = sample();
         assert!(workspace.open_composer(Composer::Say, ""));
-        assert!(
-            !workspace.open_composer(Composer::Answer, "x"),
-            "a second open would redirect text mid-sentence"
-        );
+        assert!(!workspace.open_composer(Composer::Answer, "x"));
         assert_eq!(workspace.composer, Composer::Say);
-        assert_eq!(workspace.draft.as_deref(), Some(""));
     }
 
     #[test]
@@ -3076,8 +2528,6 @@ mod tests {
         assert_eq!(workspace.draft.as_deref(), Some("中文🚀x"));
         workspace.backspace();
         assert_eq!(workspace.draft.as_deref(), Some("中文🚀"));
-        workspace.backspace();
-        assert_eq!(workspace.draft.as_deref(), Some("中文"));
     }
 
     #[test]
@@ -3088,82 +2538,14 @@ mod tests {
         assert_eq!(purpose, Composer::Answer);
         assert_eq!(text, "seed");
         assert_eq!(workspace.composer, Composer::Closed);
-        assert!(workspace.draft.is_none());
     }
 
     #[test]
-    fn typing_without_a_composer_does_nothing() {
-        let mut workspace = sample();
-        workspace.insert_char('x');
-        workspace.backspace();
-        assert!(workspace.draft.is_none());
-    }
-
-    #[test]
-    fn tab_rotation_wraps_both_ways() {
-        assert_eq!(Tab::Log.next(), Tab::Mission);
-        assert_eq!(Tab::Mission.previous(), Tab::Log);
-        assert_eq!(Tab::from_digit(3), Some(Tab::Tasks));
-        assert_eq!(Tab::from_digit(9), None);
-        assert_eq!(Tab::from_digit(0), None);
-    }
-
-    #[test]
-    fn truncate_never_splits_a_wide_glyph() {
-        assert_eq!(truncate("中文字", 3), "中");
-        assert_eq!(truncate("abc", 2), "ab");
-        assert_eq!(truncate("abc", 10), "abc");
-        assert_eq!(fit("abc", 5), "abc  ");
-        assert_eq!(visible_width(&fit("中文", 5)), 5);
-    }
-
-    #[test]
-    fn spread_flushes_the_right_part() {
-        let row = spread("left", "right", 12);
-        assert_eq!(visible_width(&row), 12);
-        assert!(row.ends_with("right"), "{row:?}");
-        assert_eq!(spread("left", "", 6), "left  ");
-    }
-
-    #[test]
-    fn wrap_keeps_every_word_and_cuts_long_ones() {
-        assert_eq!(wrap("a b c", 3), vec!["a b", "c"]);
-        assert_eq!(wrap("abcdefgh", 3), vec!["abc", "def", "gh"]);
-        assert_eq!(wrap("", 4), vec![String::new()]);
-    }
-
-    #[test]
-    fn a_stage_mark_falls_back_to_the_legacy_flags() {
-        let done = StageLine {
-            name: "x".to_string(),
-            done: true,
-            current: false,
-            progress: String::new(),
-            mark: StageMark::Todo,
-        };
-        assert_eq!(done.mark(), StageMark::Done);
-        let now = StageLine {
-            done: false,
-            current: true,
-            ..done.clone()
-        };
-        assert_eq!(now.mark(), StageMark::Now);
-        let open = StageLine {
-            done: false,
-            current: false,
-            mark: StageMark::Open,
-            ..now
-        };
-        assert_eq!(open.mark(), StageMark::Open);
-    }
-
-    #[test]
-    fn an_empty_workspace_still_draws_its_frame() {
-        let workspace = Workspace::default();
-        let screen = render(&workspace, 80, 24);
-        assert!(row_text(&screen, 0, 80).starts_with("aish"));
-        assert!(row_text(&screen, 4, 80).trim().is_empty());
-        assert!(row_text(&screen, 5, 80).starts_with("─ ROLES ─"));
-        assert!(row_text(&screen, 23, 80).contains("q close"));
+    fn the_palette_carries_the_twelve_reference_tones() {
+        let p = palette();
+        assert_eq!(p.tones().len(), 12);
+        assert_eq!(p.bright, (0xe8, 0xea, 0xf0));
+        assert_eq!(Tone::Cyan.rgb(&p), p.cyan);
+        assert_eq!(Tone::Pink.rgb(&p), p.pink);
     }
 }

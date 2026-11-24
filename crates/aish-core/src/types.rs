@@ -1,4 +1,21 @@
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+// ---------------------------------------------------------------------------
+// Shared worker output ring
+// ---------------------------------------------------------------------------
+
+/// How many lines of a ticket's window are retained per ticket.
+pub const WORKER_OUTPUT_LINES: usize = 200;
+
+/// Recent worker output per ticket, newest last. Written by worker threads
+/// (through the executors) and read by the supervisor daemon's View responses
+/// and the fullscreen panel; a bounded ring keeps a long task from growing
+/// without bound. Lives here so both the supervisor and the executor crates
+/// can share it without a cycle.
+pub type WorkerOutput = Arc<Mutex<HashMap<String, VecDeque<String>>>>;
 
 // ---------------------------------------------------------------------------
 // Command execution

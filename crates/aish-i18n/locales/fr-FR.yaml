@@ -155,6 +155,16 @@ shell:
   schedule:
     started: "Tâche planifiée {id} enregistrée."
     needs_daemon: "Les tâches planifiées exigent le daemon superviseur résident (supervisor.mode != local)."
+  # HUD du prompt (superviseur en un coup d'œil)
+  hud:
+    line: "\u2805 supervisor : {running} en cours \u00b7 {waiting} t'attendent ({id} {title} \u2014 {action})"
+    line_running: "\u2805 supervisor : {running} en cours \u00b7 {waiting} au travail ({id} {title})"
+    needs_you: "t'attendent"
+    action_answer: "a répondre"
+    action_review: "a vérifier"
+    action_blocked: "a débloquer"
+    action_failed: "a réessayer"
+    exit_summary: "supervisor : {done} terminés \u00b7 {needs} t'attendent"
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(tapez /model pour changer)"

@@ -224,6 +224,37 @@ fn wait_for(predicate: impl Fn() -> bool, budget: Duration) -> bool {
 }
 
 #[test]
+fn delegate_view_reports_worker_output_tail() {
+    let daemon = Daemon::start("output");
+    let mut client = daemon.client();
+
+    client.delegate("task-1", "probe task", "sess-1");
+    let rows = wait_for(
+        || {
+            let mut c = daemon.client();
+            c.view_rows()
+                .iter()
+                .any(|r| r["output_tail"].as_array().is_some_and(|t| !t.is_empty()))
+        },
+        Duration::from_secs(10),
+    )
+    .then(|| daemon.client().view_rows())
+    .expect("row with output tail");
+    let row = rows.iter().find(|r| r["id"] == "tk-task-1").expect("row");
+    let tail: Vec<String> = row["output_tail"]
+        .as_array()
+        .expect("output_tail array")
+        .iter()
+        .map(|l| l.as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(
+        tail.iter().any(|l| l.starts_with("[worker] start:")),
+        "output tail must contain the worker start line: {tail:?}"
+    );
+    client.stop("tk-task-1");
+}
+
+#[test]
 fn delegate_view_stop_flow_over_a_real_socket() {
     let daemon = Daemon::start("flow");
     let mut client = daemon.client();

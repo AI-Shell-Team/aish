@@ -318,6 +318,16 @@ shell:
   schedule:
     started: "已注册定时任务 {id}。"
     needs_daemon: "定时任务需要常驻 supervisor daemon（supervisor.mode ≠ local）。"
+  # 提示符 HUD（supervisor 一览）
+  hud:
+    line: "\u2805 supervisor：{running} 个运行中 \u00b7 {waiting} 个需要你（{id} {title} \u2014 {action}）"
+    line_running: "\u2805 supervisor：{running} 个运行中 \u00b7 {waiting} 个工作中（{id} {title}）"
+    needs_you: "需要你"
+    action_answer: "a 回答"
+    action_review: "a 审查"
+    action_blocked: "a 解除阻塞"
+    action_failed: "a 重试"
+    exit_summary: "supervisor：{done} 个完成 \u00b7 {needs} 个需要你"
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(输入 /model 切换模型)"

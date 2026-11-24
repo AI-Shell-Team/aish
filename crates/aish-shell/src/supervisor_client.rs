@@ -50,6 +50,9 @@ impl From<aish_supervisor::daemon::ClientError> for ClientError {
 /// wire shape is converted before it reaches a caller, so no UI code knows
 /// there is a socket anywhere.
 pub trait SupervisorClient: Send + Sync {
+    /// Whether this host forwards to the resident daemon. The HUD caches only
+    /// daemon reads (2s TTL); the in-process supervisor is a memory read.
+    fn is_daemon(&self) -> bool;
     fn receive(&self, trigger: &Trigger) -> Result<Option<String>, ClientError>;
     /// Register a periodic task (daemon mode only; local mode refuses).
     fn schedule(&self, timer: &aish_supervisor::TimerSpec) -> Result<(), ClientError>;
@@ -82,6 +85,9 @@ impl InProcessClient {
 }
 
 impl SupervisorClient for InProcessClient {
+    fn is_daemon(&self) -> bool {
+        false
+    }
     fn receive(&self, trigger: &Trigger) -> Result<Option<String>, ClientError> {
         Ok(self
             .supervisor
@@ -157,6 +163,9 @@ impl DaemonClientHost {
 }
 
 impl SupervisorClient for DaemonClientHost {
+    fn is_daemon(&self) -> bool {
+        true
+    }
     fn receive(&self, trigger: &Trigger) -> Result<Option<String>, ClientError> {
         self.ipc.delegate(trigger)?;
         Ok(None)
@@ -196,18 +205,20 @@ impl SupervisorClient for DaemonClientHost {
     }
 
     fn output_tail(&self, ticket: &str, max_lines: usize) -> Vec<String> {
-        // The daemon's ViewWire does not carry the output ring (it is the
-        // worker's per-turn log, kept by whichever process ran the worker).
-        // The daemon includes the tail in its own window reads; here we return
-        // the detail line as a single-row fallback so the panel window never
-        // looks broken from stale state.
-        let _ = max_lines;
+        // The daemon carries each row's output tail in the ViewWire (read
+        // from its shared output ring), so the cached last_view is the source.
         let guard = self.last_view.lock();
         guard
             .as_ref()
             .and_then(|wire| wire.rows.iter().find(|row| row.id == ticket))
-            .filter(|row| !row.detail.is_empty())
-            .map(|row| vec![row.detail.clone()])
+            .map(|row| {
+                if max_lines == 0 {
+                    Vec::new()
+                } else {
+                    let skip = row.output_tail.len().saturating_sub(max_lines);
+                    row.output_tail[skip..].to_vec()
+                }
+            })
             .unwrap_or_default()
     }
 }
@@ -312,6 +323,7 @@ mod tests {
                 question: None,
                 thread: "s".into(),
                 worker: "aish".into(),
+                output_tail: vec!["[worker] start: t".into()],
             }],
             pending_effects: 2,
             waiting_count: 0,
@@ -322,5 +334,32 @@ mod tests {
         assert_eq!(view.rows().len(), 1);
         assert_eq!(view.rows()[0].worker, "aish");
         assert_eq!(view.pending_effects(), 2);
+    }
+
+    #[test]
+    fn daemon_client_output_tail_reads_the_cached_wire() {
+        let ipc = aish_supervisor::daemon::DaemonClient::new("nonexistent.sock".into());
+        let host = DaemonClientHost::new(ipc);
+        let wire = ViewWire {
+            rows: vec![aish_supervisor::daemon::TicketRowWire {
+                id: "tk-1".into(),
+                title: "T".into(),
+                stage: "Idle".into(),
+                retryable: false,
+                detail: "d".into(),
+                question: None,
+                thread: "s".into(),
+                worker: "aish".into(),
+                output_tail: vec!["a".into(), "b".into(), "c".into()],
+            }],
+            pending_effects: 0,
+            waiting_count: 0,
+            open_count: 1,
+            summary: "s".into(),
+        };
+        *host.last_view.lock() = Some(wire);
+        assert_eq!(host.output_tail("tk-1", 10), vec!["a", "b", "c"]);
+        assert_eq!(host.output_tail("tk-1", 2), vec!["b", "c"]);
+        assert!(host.output_tail("tk-missing", 5).is_empty());
     }
 }

@@ -96,6 +96,10 @@ pub enum Key {
     Up,
     /// Move the selection down.
     Down,
+    /// Page the list up.
+    PageUp,
+    /// Page the list down.
+    PageDown,
     /// Open the composer to answer the selected ticket's question.
     Answer,
     /// Open the composer to send the selected ticket a message.
@@ -106,6 +110,10 @@ pub enum Key {
     Stop,
     /// Open the selected ticket's window.
     Open,
+    /// Expand or collapse the selected row's inline detail.
+    DetailToggle,
+    /// Show the key-help overlay.
+    Help,
     /// Confirm what was typed.
     Submit,
     /// Abandon what was typed.
@@ -136,7 +144,7 @@ impl Key {
         }
         match key.code {
             KeyCode::Esc => Key::Cancel,
-            KeyCode::Enter => Key::Submit,
+            KeyCode::Enter => Key::DetailToggle,
             KeyCode::Tab => {
                 if key.modifiers.contains(KeyModifiers::SHIFT) {
                     Key::PreviousTab
@@ -147,11 +155,14 @@ impl Key {
             KeyCode::BackTab => Key::PreviousTab,
             KeyCode::Up => Key::Up,
             KeyCode::Down => Key::Down,
+            KeyCode::PageUp => Key::PageUp,
+            KeyCode::PageDown => Key::PageDown,
             KeyCode::Char('q') => Key::Close,
-            KeyCode::Char('1') => Key::Tab(Tab::Mission),
-            KeyCode::Char('2') => Key::Tab(Tab::Agents),
-            KeyCode::Char('3') => Key::Tab(Tab::Tasks),
-            KeyCode::Char('4') => Key::Tab(Tab::Log),
+            KeyCode::Char('?') => Key::Help,
+            KeyCode::Char('1') => Key::Tab(Tab::Tickets),
+            KeyCode::Char('2') => Key::Tab(Tab::Output),
+            KeyCode::Char('3') => Key::Tab(Tab::Log),
+            KeyCode::Char('4') => Key::Tab(Tab::Flow),
             KeyCode::Char('a') => Key::Answer,
             KeyCode::Char('s') => Key::Say,
             KeyCode::Char('r') => Key::Retry,
@@ -411,6 +422,18 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
                 elapsed_since_shell += if moving { FRAME } else { TICK };
                 if elapsed_since_shell >= TICK {
                     elapsed_since_shell = Duration::ZERO;
+                    // Decay the toast on the slow tick: eight ticks (4s) is
+                    // long enough to read, short enough not to feel stale.
+                    if let Some(toast) = workspace.toast.take() {
+                        let next = TOAST_LEFT.with(|left| {
+                            let next = left.get().saturating_sub(1);
+                            left.set(next);
+                            next
+                        });
+                        if next > 0 {
+                            workspace.toast = Some(toast);
+                        }
+                    }
                     if hooks.on_idle() {
                         // Something changed while nobody was typing: repaint
                         // from the shell's new state.
@@ -462,6 +485,12 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
 /// Apply a navigation key. Returns `true` when the app should close.
 fn apply_key<H: AppHooks>(key: Key, workspace: &mut Workspace, hooks: &mut H) -> bool {
     if key == Key::Close {
+        // Ctrl+C (or `q`) with a composer open closes the composer first: the
+        // draft survives, and the second press leaves the panel.
+        if workspace.composer != Composer::Closed {
+            workspace.close_composer();
+            return false;
+        }
         return true;
     }
 
@@ -490,6 +519,11 @@ fn apply_key<H: AppHooks>(key: Key, workspace: &mut Workspace, hooks: &mut H) ->
         }
     }
 
+    // Any key other than `x` itself disarms a pending stop confirm.
+    if workspace.confirm_stop && key != Key::Stop {
+        workspace.confirm_stop = false;
+    }
+
     match key {
         Key::Close => return true,
         Key::Tab(tab) => workspace.tab = tab,
@@ -497,10 +531,15 @@ fn apply_key<H: AppHooks>(key: Key, workspace: &mut Workspace, hooks: &mut H) ->
         Key::PreviousTab => workspace.tab = workspace.tab.previous(),
         Key::Up => workspace.step_selection(-1),
         Key::Down => workspace.step_selection(1),
+        Key::PageUp => workspace.step_selection(-10),
+        Key::PageDown => workspace.step_selection(10),
+        Key::DetailToggle => workspace.toggle_detail(),
+        Key::Help => workspace.toast = Some(help_text().to_string()),
         Key::Answer => {
-            let has_question = workspace
-                .selected_agent()
-                .is_some_and(|agent| agent.state == crate::workspace::AgentState::Waits);
+            let has_question = workspace.selected_agent().is_some_and(|agent| {
+                agent.state
+                    == crate::workspace::AgentState::Waits(crate::workspace::WaitKind::Answer)
+            });
             if has_question {
                 workspace.open_composer(Composer::Answer, "");
             }
@@ -510,10 +549,20 @@ fn apply_key<H: AppHooks>(key: Key, workspace: &mut Workspace, hooks: &mut H) ->
                 workspace.open_composer(Composer::Say, "");
             }
         }
-        // Retry and Stop are gated inside the hook, which knows whether they
-        // apply; the app only routes the key. Open is handled by the main loop
-        // (it needs the terminal writer), so it is a no-op here.
-        Key::Retry | Key::Stop | Key::Open | Key::Submit | Key::Cancel | Key::Ignore => {}
+        Key::Stop => {
+            // Stop needs a second press on the same key: the first arms the
+            // confirm, the second executes and reaches the hook. A key that
+            // navigates away disarms it.
+            if workspace.confirm_stop {
+                workspace.confirm_stop = false;
+            } else {
+                workspace.confirm_stop = true;
+                return false;
+            }
+        }
+        // Retry and Open are gated inside the hook or the main loop; the app
+        // only routes the key. Submit and Cancel are composer keys.
+        Key::Retry | Key::Open | Key::Submit | Key::Cancel | Key::Ignore => {}
     }
     // Exactly one dispatch per key: a hook that mutates state is not
     // idempotent, so calling it here *and* in a match arm would run it twice
@@ -522,6 +571,20 @@ fn apply_key<H: AppHooks>(key: Key, workspace: &mut Workspace, hooks: &mut H) ->
     false
 }
 
+/// The `?` overlay's text: every key that exists, one line.
+fn help_text() -> &'static str {
+    "↑↓/jk select · PgUp/PgDn page · ⏎ detail · a answer · s say · r retry · x stop (twice) · o output · 1-4/Tab tabs · ? help · q close"
+}
+
+// Remaining slow ticks before the current toast clears (8 slow ticks =
+// 4s TTL). Reset whenever the shell's snapshot carries a new toast.
+thread_local! {
+    static TOAST_LEFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How many slow ticks a toast stays on screen (TICK is 500ms, so 8 = 4s).
+const TOAST_TICKS: u32 = 8;
+
 /// Combine a fresh shell snapshot with the app's own editing state.
 ///
 /// The shell owns tickets; the app owns the cursor, the selection and the
@@ -529,16 +592,33 @@ fn apply_key<H: AppHooks>(key: Key, workspace: &mut Workspace, hooks: &mut H) ->
 /// draft mid-sentence (a tick between two keystrokes would erase it), so the
 /// local fields are carried across.
 fn merge_snapshot(fresh: Workspace, local: &Workspace) -> Workspace {
-    Workspace {
+    let mut merged = Workspace {
         draft: local.draft.clone(),
         draft_cursor: local.draft_cursor,
         composer: local.composer,
-        // Keep the selection only while it still points at a row: a ticket
-        // that ended may have shrunk the list.
-        selected: local.selected.min(fresh.agents.len().saturating_sub(1)),
+        // The id is the anchor: after a reorder the same ticket stays
+        // selected, wherever the fresh list put it. A ticket that ended and
+        // dropped off the list falls back to row 0.
+        selected_id: local.selected_id.clone(),
+        expanded: local.expanded,
+        confirm_stop: local.confirm_stop,
         tab: local.tab,
+        // The toast decays in the frame loop, not in the shell: a fresh
+        // snapshot repeats the same note, so the locally decayed value wins
+        // unless the shell raised a new one.
+        toast: match (&fresh.toast, &local.toast) {
+            (Some(new), Some(old)) if new == old => local.toast.clone(),
+            (Some(_), _) => {
+                // A new toast (or the first one): restart its TTL.
+                TOAST_LEFT.with(|left| left.set(TOAST_TICKS));
+                fresh.toast.clone()
+            }
+            (None, _) => None,
+        },
         ..fresh
-    }
+    };
+    merged.reanchor_selection();
+    merged
 }
 
 /// Re-read the terminal size and rebuild the grid when it changed.
@@ -580,11 +660,11 @@ mod tests {
     fn digits_select_tabs() {
         assert_eq!(
             Key::from_key_event(key(KeyCode::Char('1'), KeyModifiers::NONE)),
-            Key::Tab(Tab::Mission)
+            Key::Tab(Tab::Tickets)
         );
         assert_eq!(
             Key::from_key_event(key(KeyCode::Char('4'), KeyModifiers::NONE)),
-            Key::Tab(Tab::Log)
+            Key::Tab(Tab::Flow)
         );
         assert_eq!(
             Key::from_key_event(key(KeyCode::Char('9'), KeyModifiers::NONE)),
@@ -659,7 +739,7 @@ mod tests {
     fn enter_submits_and_escape_cancels() {
         assert_eq!(
             Key::from_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
-            Key::Submit
+            Key::DetailToggle
         );
         assert_eq!(
             Key::from_key_event(key(KeyCode::Esc, KeyModifiers::NONE)),
@@ -672,7 +752,7 @@ mod tests {
         // Regression: Retry and Stop also called the hook inside their match
         // arm, so a single press stopped a ticket and then reported the second
         // attempt as "already ended".
-        use crate::workspace::{AgentLine, AgentState, Workspace};
+        use crate::workspace::{AgentLine, AgentState, WaitKind, Workspace};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct Counting(Arc<AtomicUsize>);
@@ -683,10 +763,11 @@ mod tests {
                         id: "tk-1".to_string(),
                         retryable: true,
                         name: "row".to_string(),
-                        state: AgentState::Waits,
+                        state: AgentState::Waits(WaitKind::Answer),
                         activity: String::new(),
                         elapsed: String::new(),
                         worker: "aish".to_string(),
+                        needs_attention: true,
                     }],
                     ..Workspace::default()
                 }
@@ -696,11 +777,16 @@ mod tests {
             }
         }
 
-        for key in [Key::Stop, Key::Retry, Key::Down, Key::NextTab] {
+        for key in [Key::Stop, Key::Stop, Key::Retry, Key::Down, Key::NextTab] {
             let counter = Arc::new(AtomicUsize::new(0));
             let mut hooks = Counting(Arc::clone(&counter));
             let mut workspace = hooks.snapshot();
+            // Stop arms on the first press and executes on the second; both
+            // presses together are one logical dispatch.
             apply_key(key, &mut workspace, &mut hooks);
+            if key == Key::Stop {
+                apply_key(key, &mut workspace, &mut hooks);
+            }
             assert_eq!(
                 counter.load(Ordering::SeqCst),
                 1,
@@ -717,5 +803,177 @@ mod tests {
         assert_eq!(Key::typed_char(&ctrl), None);
         let enter = Event::Key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(Key::typed_char(&enter), None);
+    }
+
+    #[test]
+    fn page_keys_and_help_and_detail_are_distinct() {
+        assert_eq!(
+            Key::from_key_event(key(KeyCode::PageUp, KeyModifiers::NONE)),
+            Key::PageUp
+        );
+        assert_eq!(
+            Key::from_key_event(key(KeyCode::PageDown, KeyModifiers::NONE)),
+            Key::PageDown
+        );
+        assert_eq!(
+            Key::from_key_event(key(KeyCode::Char('?'), KeyModifiers::NONE)),
+            Key::Help
+        );
+        assert_eq!(
+            Key::from_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+            Key::DetailToggle
+        );
+    }
+
+    #[test]
+    fn stop_arms_on_the_first_press_and_fires_on_the_second() {
+        use crate::workspace::{AgentLine, AgentState, Workspace};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Hooks(Arc<AtomicUsize>);
+        impl AppHooks for Hooks {
+            fn snapshot(&self) -> Workspace {
+                Workspace {
+                    agents: vec![AgentLine {
+                        id: "tk-1".to_string(),
+                        retryable: false,
+                        name: "row".to_string(),
+                        state: AgentState::Running,
+                        activity: String::new(),
+                        elapsed: String::new(),
+                        worker: "aish".to_string(),
+                        needs_attention: false,
+                    }],
+                    ..Workspace::default()
+                }
+            }
+            fn on_key(&mut self, key: Key, workspace: &mut Workspace) {
+                if key == Key::Stop {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    if let Some(agent) = workspace.selected_agent_mut() {
+                        agent.state = AgentState::Stopped;
+                    }
+                }
+            }
+        }
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut hooks = Hooks(Arc::clone(&counter));
+        let mut workspace = hooks.snapshot();
+        // First press: arms, no dispatch.
+        assert!(!apply_key(Key::Stop, &mut workspace, &mut hooks));
+        assert!(workspace.confirm_stop, "the confirm prompt shows");
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        // Second press: executes, disarms.
+        assert!(!apply_key(Key::Stop, &mut workspace, &mut hooks));
+        assert!(!workspace.confirm_stop);
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        // Another key disarms a pending confirm.
+        workspace.confirm_stop = true;
+        apply_key(Key::Down, &mut workspace, &mut hooks);
+        assert!(!workspace.confirm_stop, "a different key disarms");
+    }
+
+    #[test]
+    fn ctrl_c_closes_the_composer_first_and_the_panel_second() {
+        use crate::workspace::{AgentLine, AgentState, Workspace};
+
+        struct Hooks;
+        impl AppHooks for Hooks {
+            fn snapshot(&self) -> Workspace {
+                Workspace {
+                    agents: vec![AgentLine {
+                        id: "tk-1".to_string(),
+                        retryable: false,
+                        name: "row".to_string(),
+                        state: AgentState::Running,
+                        activity: String::new(),
+                        elapsed: String::new(),
+                        worker: "aish".to_string(),
+                        needs_attention: false,
+                    }],
+                    ..Workspace::default()
+                }
+            }
+        }
+
+        let mut hooks = Hooks;
+        let mut workspace = hooks.snapshot();
+        workspace.open_composer(Composer::Say, "half-typed");
+        // First Ctrl+C: the composer closes, the draft goes with it, the panel stays.
+        assert!(!apply_key(Key::Close, &mut workspace, &mut hooks));
+        assert_eq!(workspace.composer, Composer::Closed);
+        assert!(workspace.draft.is_none());
+        // Second Ctrl+C: the panel closes.
+        assert!(apply_key(Key::Close, &mut workspace, &mut hooks));
+    }
+
+    #[test]
+    fn enter_toggles_the_detail_outside_a_composer() {
+        use crate::workspace::{AgentLine, AgentState, Workspace};
+
+        struct Hooks;
+        impl AppHooks for Hooks {
+            fn snapshot(&self) -> Workspace {
+                Workspace {
+                    agents: vec![AgentLine {
+                        id: "tk-1".to_string(),
+                        retryable: false,
+                        name: "row".to_string(),
+                        state: AgentState::Running,
+                        activity: String::new(),
+                        elapsed: String::new(),
+                        worker: "aish".to_string(),
+                        needs_attention: false,
+                    }],
+                    ..Workspace::default()
+                }
+            }
+        }
+
+        let mut hooks = Hooks;
+        let mut workspace = hooks.snapshot();
+        assert!(!workspace.expanded);
+        apply_key(Key::DetailToggle, &mut workspace, &mut hooks);
+        assert!(workspace.expanded);
+        apply_key(Key::DetailToggle, &mut workspace, &mut hooks);
+        assert!(!workspace.expanded);
+    }
+
+    #[test]
+    fn merge_snapshot_reanchors_the_selection_across_a_reorder() {
+        use crate::workspace::{AgentLine, AgentState, Workspace};
+
+        fn row(id: &str) -> AgentLine {
+            AgentLine {
+                id: id.to_string(),
+                retryable: false,
+                name: id.to_string(),
+                state: AgentState::Running,
+                activity: String::new(),
+                elapsed: String::new(),
+                worker: "aish".to_string(),
+                needs_attention: false,
+            }
+        }
+
+        let local = Workspace {
+            agents: vec![row("a"), row("b"), row("c")],
+            selected: 1,
+            selected_id: Some("b".to_string()),
+            ..Workspace::default()
+        };
+        // The fresh snapshot reorders: a needs-you row jumped to the top.
+        let fresh = Workspace {
+            agents: vec![row("b"), row("a"), row("c")],
+            ..Workspace::default()
+        };
+        let merged = merge_snapshot(fresh, &local);
+        assert_eq!(merged.selected_id.as_deref(), Some("b"));
+        assert_eq!(
+            merged.selected, 0,
+            "the cursor followed the id, not the index"
+        );
+        assert_eq!(merged.selected_agent().unwrap().id, "b");
     }
 }

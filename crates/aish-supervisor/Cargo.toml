@@ -18,3 +18,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+aish-supervisor-exec.workspace = true

@@ -155,6 +155,16 @@ shell:
   schedule:
     started: "定时タスク {id} を登録しました。"
     needs_daemon: "定时タスクには常駐 supervisor daemon が必要です。"
+  # プロンプト HUD（supervisor 一覧）
+  hud:
+    line: "\u2805 supervisor：{running} 件実行中 \u00b7 {waiting} 件応答が必要（{id} {title} \u2014 {action}）"
+    line_running: "\u2805 supervisor：{running} 件実行中 \u00b7 {waiting} 件作業中（{id} {title}）"
+    needs_you: "応答が必要"
+    action_answer: "a 回答"
+    action_review: "a 確認"
+    action_blocked: "a 解除"
+    action_failed: "a 再試行"
+    exit_summary: "supervisor：{done} 件完了 \u00b7 {needs} 件応答が必要"
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(/model で切り替え)"

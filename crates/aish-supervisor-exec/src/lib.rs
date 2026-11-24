@@ -21,17 +21,13 @@
 use aish_config::ConfigModel;
 use aish_llm::LlmSession;
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// How many lines of a ticket's window are retained per ticket.
-pub const WORKER_OUTPUT_LINES: usize = 200;
-
-/// Recent worker output per ticket, newest last. Written by worker threads and
-/// read by the fullscreen panel; a bounded ring keeps a long task from growing
-/// without bound.
-pub type WorkerOutput = Arc<Mutex<HashMap<String, VecDeque<String>>>>;
+// The shared output ring lives in `aish-core` (the supervisor crate reads it
+// too and must not depend on this crate); re-exported for existing callers.
+pub use aish_core::types::{WorkerOutput, WORKER_OUTPUT_LINES};
 
 /// Build the LLM session every worker sub-session derives from.
 ///

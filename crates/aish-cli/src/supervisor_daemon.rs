@@ -57,10 +57,13 @@ pub fn run_supervisor_daemon(socket_path: Option<PathBuf>) -> Result<(), String>
         });
     let _ = std::fs::create_dir_all(&work_root);
 
+    let output_ring: aish_supervisor_exec::WorkerOutput =
+        Arc::new(parking_lot::Mutex::new(Default::default()));
     let state = Arc::new(DaemonState {
         supervisor: Arc::clone(&supervisor),
         runtime: Arc::clone(&runtime),
         store: store.clone(),
+        output: Arc::clone(&output_ring),
     });
 
     // Advertise before the loop, so a client polling for startup finds us.
@@ -93,6 +96,10 @@ pub fn run_supervisor_daemon(socket_path: Option<PathBuf>) -> Result<(), String>
     let pass_handle = executor_runtime.handle().clone();
     let pass_work_root = work_root.clone();
     let pass_config = Arc::new(config);
+    // One shared output ring for the daemon's lifetime: every pass's executor
+    // writes into it, and View responses read the tails out of it. A fresh
+    // ring per pass would erase the panel's window history each tick.
+    let pass_output = Arc::clone(&output_ring);
     // Build one worker executor per pass: the session, tool set, and external
     // ladder all come from the config, so a pass has no cross-tick state to
     // drift. (Scripted/fake factories arrive with the test harness; see
@@ -124,7 +131,7 @@ pub fn run_supervisor_daemon(socket_path: Option<PathBuf>) -> Result<(), String>
                 Some(pass_work_root.clone()),
                 agents,
                 check_tools,
-                Arc::new(parking_lot::Mutex::new(Default::default())),
+                Arc::clone(&pass_output),
             ));
         executor
     };

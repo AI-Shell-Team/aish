@@ -31,5 +31,5 @@ pub use render::{prepare_line, prepare_lines, strip_escapes, visible_width, TAB_
 pub use screen::{Cell, CellStyle, Diff, Screen};
 pub use workspace::{
     draw, AgentLine, AgentState, Composer, Drawn, LogLine, Palette, Scene, Slot, StageLine, Tab,
-    TaskLine, Tone, Workspace, LEFT_COLUMN, MIN_HEIGHT, MIN_WIDTH,
+    TaskLine, Tone, WaitKind, Workspace, MIN_HEIGHT, MIN_WIDTH,
 };

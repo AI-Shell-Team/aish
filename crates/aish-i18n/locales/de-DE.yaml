@@ -155,6 +155,16 @@ shell:
   schedule:
     started: "Zeitjob {id} registriert."
     needs_daemon: "Zeitjobs brauchen den residenten Supervisor-Daemon (supervisor.mode != local)."
+  # Prompt-HUD (Supervisor auf einen Blick)
+  hud:
+    line: "\u2805 supervisor: {running} laufen \u00b7 {waiting} warten auf dich ({id} {title} \u2014 {action})"
+    line_running: "\u2805 supervisor: {running} laufen \u00b7 {waiting} arbeiten ({id} {title})"
+    needs_you: "wartet auf dich"
+    action_answer: "a antworten"
+    action_review: "a prüfen"
+    action_blocked: "a entblocken"
+    action_failed: "a wiederholen"
+    exit_summary: "supervisor: {done} fertig \u00b7 {needs} warten auf dich"
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(mit /model wechseln)"
