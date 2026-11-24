@@ -1084,7 +1084,10 @@ fn draw_needs_you(
         if row >= bottom {
             break;
         }
-        let open = "o Open window";
+        // The strip is not selectable; `o` acts on the main list's selection.
+        // Naming the key here sent users to a different ticket's window, so
+        // the row ends with the question instead — the answer path is `a` on
+        // the selected row (the strip mirrors what the list already shows).
         let left = if agent.activity.is_empty() {
             format!("▌ ◆ {}waits on you", fit(&agent.name, 7))
         } else {
@@ -1094,17 +1097,10 @@ fn draw_needs_you(
                 agent.activity
             )
         };
-        let left_room = width.saturating_sub(visible_width(open) + 1);
         screen.put(
             0,
             row,
-            &truncate(&left, left_room),
-            &Tone::Warn.style(palette),
-        );
-        screen.put_right(
-            width.saturating_sub(1),
-            row,
-            open,
+            &truncate(&left, width.saturating_sub(1)),
             &Tone::Warn.style(palette),
         );
         row += 1;
@@ -2012,9 +2008,6 @@ fn draw_hints(workspace: &Workspace, palette: &Palette, screen: &mut Screen, wid
     }
     if selected.is_some_and(|a| !a.state.ended()) {
         parts.push("x stop");
-    }
-    if selected.is_some_and(|a| a.state.waits_on_person()) {
-        parts.push("a answer");
     }
     if selected.is_some() {
         parts.push("⏎ detail");
