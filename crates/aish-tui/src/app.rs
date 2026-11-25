@@ -768,6 +768,7 @@ mod tests {
                         elapsed: String::new(),
                         worker: "aish".to_string(),
                         needs_attention: true,
+                        goal: String::new(),
                     }],
                     ..Workspace::default()
                 }
@@ -843,6 +844,7 @@ mod tests {
                         elapsed: String::new(),
                         worker: "aish".to_string(),
                         needs_attention: false,
+                        goal: String::new(),
                     }],
                     ..Workspace::default()
                 }
@@ -891,6 +893,7 @@ mod tests {
                         elapsed: String::new(),
                         worker: "aish".to_string(),
                         needs_attention: false,
+                        goal: String::new(),
                     }],
                     ..Workspace::default()
                 }
@@ -925,6 +928,7 @@ mod tests {
                         elapsed: String::new(),
                         worker: "aish".to_string(),
                         needs_attention: false,
+                        goal: String::new(),
                     }],
                     ..Workspace::default()
                 }
@@ -954,6 +958,7 @@ mod tests {
                 elapsed: String::new(),
                 worker: "aish".to_string(),
                 needs_attention: false,
+                goal: String::new(),
             }
         }
 

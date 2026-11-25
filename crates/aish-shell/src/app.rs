@@ -1599,6 +1599,27 @@ impl AishShell {
                 }
             }
 
+            /// The selected ticket's recent worker output, whichever mode is
+            /// live. Daemon mode reads the tail the ViewWire carried; local
+            /// mode reads the in-process ring.
+            fn output_tail_of(&self, ticket: &str) -> Vec<String> {
+                if let Some(client) = &self.client {
+                    return client.output_tail(ticket, WINDOW_VISIBLE_LINES);
+                }
+                let guard = self.output.lock();
+                guard
+                    .get(ticket)
+                    .map(|buf| {
+                        buf.iter()
+                            .rev()
+                            .take(WINDOW_VISIBLE_LINES)
+                            .rev()
+                            .cloned()
+                            .collect::<Vec<String>>()
+                    })
+                    .unwrap_or_default()
+            }
+
             /// A mutating action, through the same seam. Returns the refusal
             /// text so the note can show it.
             fn command(
@@ -1729,6 +1750,7 @@ impl AishShell {
                             None => row.detail.clone(),
                         },
                         elapsed: String::new(),
+                        goal: row.goal.clone(),
                     })
                     .collect();
                 // The window shows the selected ticket's recent worker output.
@@ -1737,20 +1759,7 @@ impl AishShell {
                 let rows = view.rows();
                 let index = self.selected.get().min(rows.len().saturating_sub(1));
                 let window = match rows.get(index) {
-                    Some(row) => {
-                        let guard = self.output.lock();
-                        guard
-                            .get(&row.id)
-                            .map(|buf| {
-                                buf.iter()
-                                    .rev()
-                                    .take(WINDOW_VISIBLE_LINES)
-                                    .rev()
-                                    .cloned()
-                                    .collect::<Vec<String>>()
-                            })
-                            .unwrap_or_default()
-                    }
+                    Some(row) => self.output_tail_of(&row.id),
                     None => Vec::new(),
                 };
                 aish_tui::Workspace {

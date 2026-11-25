@@ -342,6 +342,11 @@ fn stray_output_never_reaches_the_panel() {
     // Shift+Tab is a keypress at the prompt; sending it while the shell is
     // still handling the line would drop it.
     session.wait_for_new_prompt(before);
+    // The prompt reappears while the shell is still writing the job's
+    // completion notice (`[1] pid`); a Shift+Tab sent in that window is
+    // echoed as pending input and then swallowed by readline's escape
+    // matcher instead of toggling the front end. Let the notice land first.
+    session.pump(Duration::from_secs(2));
     enter_panel(&mut session);
 
     // Several seconds of a job printing long lines while the panel owns the
@@ -362,6 +367,32 @@ fn stray_output_never_reaches_the_panel() {
     assert!(header < tabs, "the header moved below the tabs:\n{shown}");
 
     session.send(CTRL_C);
+}
+
+/// The dashboard is three zones on the TICKETS tab: the ticket list on top,
+/// the selected ticket's detail bottom-left and its live output bottom-right.
+/// An empty supervisor still draws the section heads — the zones are fixed,
+/// not overflow-driven, so the frame must show all three.
+#[test]
+fn the_dashboard_paints_all_three_zones() {
+    let Some(mut session) = Session::start("zones") else {
+        eprintln!("skipping: build aish-cli first (target/debug/aish missing)");
+        return;
+    };
+    wait_for_prompt(&mut session);
+    enter_panel(&mut session);
+
+    let shown = session.since(ALT_ON);
+    for head in ["TICKETS", "DETAIL", "OUTPUT · live"] {
+        assert!(shown.contains(head), "zone head {head:?} missing:\n{shown}");
+    }
+    // The deck hangs below the list: DETAIL and OUTPUT live after the last
+    // list row in the painted order.
+    let list = shown.find("TICKETS").unwrap_or(0);
+    let detail = shown.find("DETAIL").unwrap_or(usize::MAX);
+    assert!(detail > list, "the deck drew above the list:\n{shown}");
+
+    leave_panel(&mut session);
 }
 
 #[test]

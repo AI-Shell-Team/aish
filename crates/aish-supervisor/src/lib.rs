@@ -50,6 +50,10 @@ pub struct TicketRow {
     /// Which worker did the work is the first thing a person checks when a
     /// result looks wrong, so the panel shows it on the ticket's card.
     pub worker: String,
+    /// The ticket's creating ask (its first input), the goal the worker was
+    /// given. Shown in the detail zone so the report can be judged against
+    /// what was actually asked.
+    pub goal: String,
 }
 
 /// The whole panel state, as data.
@@ -489,6 +493,11 @@ impl Supervisor {
                     .last()
                     .map(|a| a.worker.clone())
                     .unwrap_or_default(),
+                goal: ticket
+                    .inputs
+                    .first()
+                    .map(|input| input.text.clone())
+                    .unwrap_or_default(),
             })
             .collect();
         // Needs-a-person first, then open work, then ended: the panel answers
@@ -805,6 +814,15 @@ mod tests {
         supervisor.set_prereqs(c, vec![a.to_string()]);
         supervisor.set_prereqs(c, vec![b.to_string()]);
         assert_eq!(supervisor.open_prereqs(c), vec![b.to_string()]);
+    }
+
+    #[test]
+    fn a_row_goal_is_the_ticket_creating_ask() {
+        let supervisor = Supervisor::new();
+        supervisor.receive(&ask("rotate the tokens", "t1"));
+        let view = supervisor.view();
+        let row = &view.rows()[0];
+        assert_eq!(row.goal, "rotate the tokens");
     }
 
     #[test]

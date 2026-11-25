@@ -17,3 +17,15 @@ path = "src/bin/workspace-demo.rs"
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[bin]]
+name = "demo-cards"
+path = "src/bin/demo-cards.rs"
+
+[[bin]]
+name = "demo-dashboard"
+path = "src/bin/demo-dashboard.rs"
+
+[[bin]]
+name = "demo-stream"
+path = "src/bin/demo-stream.rs"

@@ -237,6 +237,7 @@ fn wire_to_view(wire: &ViewWire) -> View {
             question: row.question.clone(),
             thread: row.thread.clone(),
             worker: row.worker.clone(),
+            goal: row.goal.clone(),
         })
         .collect();
     View::from_parts(rows, wire.pending_effects)
@@ -323,6 +324,7 @@ mod tests {
                 question: None,
                 thread: "s".into(),
                 worker: "aish".into(),
+                goal: String::new(),
                 output_tail: vec!["[worker] start: t".into()],
             }],
             pending_effects: 2,
@@ -350,6 +352,7 @@ mod tests {
                 question: None,
                 thread: "s".into(),
                 worker: "aish".into(),
+                goal: String::new(),
                 output_tail: vec!["a".into(), "b".into(), "c".into()],
             }],
             pending_effects: 0,

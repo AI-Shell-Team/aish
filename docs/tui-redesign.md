@@ -31,32 +31,48 @@ daemon 模式下 worker 输出根本不过 IPC 线（活窗口恒 "no output yet
   FLOW 图降级为可选（Tab 切换的 overview 页），不再挤占主视图
 ```
 
-### 1.2 面板结构（替代四页）
+### 1.2 面板结构（选定方案 B：三区仪表盘）
+
+demo 评审后用户选定 **B 三区仪表盘**（`demo-dashboard`，实机渲染见下）：
+TICKETS 主页改为固定三区——列表在上，detail 与实时输出在下并排；
+OUTPUT/LOG/FLOW 三个次页不变（`Tab`/`1-4` 切换）。
 
 ```
-┌ aish · fix the parser · 2 running · 1 needs you ───────── 12:07 ┐
-│ ▸ ● tk-3  fix the parser              aish      running   0:42 │  ← 主列表，全宽
-│   ◆ tk-1  rotate tokens              claude  waits·answer 1:03 │
-│   ✓ tk-2  write tests                 omp       done     12:00 │
-│ ┌───────────── 选中行原地展开 detail ─────────────────────────┐ │
-│ │ worker   claude · started 12:01 · 2 turns                  │ │
-│ │ report   created src/api/refresh.ts; 3 tests pass          │ │
-│ │ question Trust this folder? [a answer · s say]             │ │
-│ └────────────────────────────────────────────────────────────┘ │
-│   ◆ tk-4  migrate config              —        queued    —    │
-│ …（滚动：↑↓/PgUp/PgDn，overflow 驱动）                          │
-│                                                                │
-│ ❯ (composer：a/s 打开，Esc 关)                    ctx 42%      │
-│ ↑↓ select ⏎ detail-toggle a answer s say r retry x stop o out  │
-└────────────────────────────────────────────────────────────────┘
+┌ aish  auth-refresh                              ◆ 1 needs you · 12:07 ┐
+│  1 TICKETS   2 OUTPUT   3 LOG   4 FLOW                               │
+│                       Rotate tokens on every use                     │
+├──────────────────────────────────────────────────────────────────────┤
+│ ▌ ◆ rotate waits on you · Trust this folder?                         │
+├──────────────────────────────────────────────────────────────────────┤
+│ ─ TICKETS ────────────────────────────────────────────────────────── │
+│ ▸ ●      tk-3 fix the parser                 aish   running    0:42  │
+│   ◆      tk-1 rotate tokens                claude   waits·answer 1:03│
+│   ✓      tk-2 write tests                    omp   done       12:00  │
+│   ○      tk-4 migrate config                  —    queued        —    │
+├──────────────────────────────────────────────────────────────────────┤
+│ ─ DETAIL ──────────────────────────│─ OUTPUT · live ──────────────── │
+│  worker    aish                    │ [worker] start: rotate tokens   │
+│  question  Trust this folder?      │ read_file src/auth.rs           │
+│  goal      Rotate tokens…          │   → 412 lines                   │
+│  state     waits·answer            │ ▌                               │
+├──────────────────────────────────────────────────────────────────────┤
+│ ❯                                                       ctx 42%      │
+│ ↑↓ select  a answer  s say  x stop  ⏎ detail  o output  ? help  q …  │
+└──────────────────────────────────────────────────────────────────────┘
 ```
 
-| 页 | 内容 | 旧页去向 |
+| 区 | 内容 | 说明 |
 |---|---|---|
-| **TICKETS**（主页） | 全宽票列表 + 选中行内联 detail + 滚动 | MISSION 左栏+FLOW+detail 合并 |
-| **OUTPUT** | 选中票的 worker 输出（200 行环，PgUp/PgDn，跟随最新） | live window + `o` 挂起窗口 |
-| **LOG** | 真事件流：dispatch/escalate/report/verify/answer，带时间戳 | ACTIVITY + notices |
-| **FLOW** | 依赖图（Tab 第 4 页，纯预览，不再承载 detail） | MISSION 右栏 |
+| **票列表**（上，55% 高） | 每票一行紧凑摘要：`▸ glyph id title worker state elapsed`，全部票始终可见，滚动 ↑↓/PgUp/PgDn | 状态一览不需要选中 |
+| **DETAIL**（下左 45%） | 选中票的 worker/question/report/goal/after/state/elapsed 字段 | 原"选中行内联展开"改为固定区，`⏎` 不再改变布局 |
+| **OUTPUT · live**（下右 55%） | 选中票的 worker 输出尾部 + 活动光标 | 不切页即看输出；`o` 仍可全屏接管（run_window） |
+
+| 页 | 内容 | 变化 |
+|---|---|---|
+| **TICKETS**（主页） | 三区仪表盘（上列表 / 下 detail+output） | **重排**：inline detail → 固定 detail 区 |
+| **OUTPUT** | 选中票的 worker 输出全宽（200 行环，PgUp/PgDn，跟随最新） | 不变 |
+| **LOG** | 真事件流：dispatch/escalate/report/verify/answer，带时间戳 | 不变 |
+| **FLOW** | 依赖图（Tab 第 4 页，纯预览） | 不变 |
 
 AGENTS/TASKS 页删除（TASKS 是空壳，AGENTS 与 TICKETS 重复）。
 
@@ -94,7 +110,7 @@ AGENTS/TASKS 页删除（TASKS 是空壳，AGENTS 与 TICKETS 重复）。
 |---|---|---|
 | `↑↓`/`jk` | 移动选中 | 锚定 id |
 | `PgUp/PgDn` | 列表翻页 | **新增** |
-| `Enter` | 展开/收起选中行 detail | **新增** |
+| `Enter` | 保留键位（detail 已是固定区，不再切换布局） | 语义随布局 B 变化 |
 | `o` | 切到 OUTPUT 页（不再全屏挂起） | **语义变更** |
 | `a`/`s` | composer（waits·answer / 任意未结束） | 增加拦截语义 |
 | `r`/`x` | retry / stop（stop 需 `x` 再按一次确认） | **新增确认** |

@@ -344,6 +344,9 @@ pub struct TicketRowWire {
     pub question: Option<String>,
     pub thread: String,
     pub worker: String,
+    /// The ticket's creating ask, as the detail zone shows it.
+    #[serde(default)]
+    pub goal: String,
     /// Recent worker output lines (tail of the shared ring); empty when the
     /// ticket has produced no output yet.
     #[serde(default)]
@@ -401,6 +404,7 @@ impl From<&crate::TicketRow> for TicketRowWire {
             question: row.question.clone(),
             thread: row.thread.clone(),
             worker: row.worker.clone(),
+            goal: row.goal.clone(),
             output_tail: Vec::new(),
         }
     }

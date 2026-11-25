@@ -6,11 +6,11 @@
 //! [`Workspace`] and gets cells back, which is what makes a golden-row test
 //! possible.
 //!
-//! The shape follows the reference panel (`troupe`): a title bar, the tabs,
-//! the goal, a full-width rule, the needs-you strip, then on the MISSION tab a
-//! left column of ROLES / STAGES / ACTIVITY beside the FLOW diagram and the
-//! selected agent's detail with its live window; the composer and the key
-//! hints keep the last two rows.
+//! The shape is the three-zone dashboard (`docs/tui-redesign.md` §1.2, demo B):
+//! a title bar, the tabs, the goal, a full-width rule, the needs-you strip,
+//! then the TICKETS tab — every ticket in a compact top list, the selected
+//! ticket's detail bottom-left and its live output bottom-right; the composer
+//! and the key hints keep the last two rows.
 
 use crate::render::{visible_width, TAB_WIDTH};
 use crate::screen::{CellStyle, Screen};
@@ -230,6 +230,9 @@ pub struct AgentLine {
     /// The HUD and the needs-you strip key off this rather than re-deriving
     /// it from the state, so the definition of "needs you" lives in one place.
     pub needs_attention: bool,
+    /// The ticket's creating ask, as the detail zone's `goal` field. Empty
+    /// when the caller has nothing better than the session-wide goal line.
+    pub goal: String,
 }
 
 /// Agent lifecycle, the five states the redesign names
@@ -952,6 +955,8 @@ pub fn draw(workspace: &Workspace, palette: &Palette, screen: &mut Screen) -> Dr
 
     let overflow = match workspace.tab {
         Tab::Tickets => draw_tickets(
+            // The dashboard: compact ticket list on top, detail+output deck
+            // below. `draw_tickets` scrolls internally.
             &workspace,
             palette,
             screen,
@@ -1110,10 +1115,20 @@ fn draw_needs_you(
 
 // ---- the TICKETS tab --------------------------------------------------------
 
-/// One full-width row per ticket, the selected row's detail inline beneath it.
+/// Split between the ticket list and the detail+output deck.
 ///
-/// Rows above [`Workspace::scroll`] are scrolled off; the selection is kept in
-/// view by adjusting the scroll, never by moving the selection.
+/// The list takes a bit over half; the deck below needs enough rows for the
+/// detail fields and a few lines of output to be worth showing at all.
+const LIST_SHARE: u16 = 55; // percent of the body height
+/// Minimum list rows so three tickets stay visible on a short terminal.
+const MIN_LIST_ROWS: u16 = 4;
+
+/// The three-zone dashboard: every ticket in a compact top list, the selected
+/// ticket's detail bottom-left and its live output bottom-right.
+///
+/// The zones are fixed — no page switching to see a worker's output while
+/// still seeing who else is running. The list scrolls; the deck shows the
+/// selection whatever row it sits on.
 fn draw_tickets(
     workspace: &Workspace,
     palette: &Palette,
@@ -1123,8 +1138,58 @@ fn draw_tickets(
     scene: &mut Scene,
 ) -> u16 {
     let width = screen.width();
-    let mut row = top;
-    let bottom = top.saturating_add(height);
+    // Keep the selection inside the visible list by moving the scroll, never
+    // the selection: the anchor is the id, the scroll is only the viewport.
+    let mut workspace = workspace.clone();
+    workspace.follow_selection(list_rows(height));
+
+    let list_height = list_rows(height);
+    let list_bottom = top.saturating_add(list_height);
+    let overflow = draw_ticket_list(
+        &workspace,
+        palette,
+        screen,
+        top,
+        list_height,
+        list_bottom,
+        scene,
+    );
+
+    // The split rule belongs to the deck: it is the line the two bottom zones
+    // hang from, drawn even when the list is empty.
+    let split_row = list_bottom.min(top.saturating_add(height.saturating_sub(1)));
+    screen.fill_row(0, split_row, width, '─', &Tone::Chrome.style(palette));
+
+    let deck_top = split_row.saturating_add(1);
+    let deck_height = top.saturating_add(height).saturating_sub(deck_top);
+    if deck_height == 0 {
+        return overflow;
+    }
+    draw_deck(&workspace, palette, screen, deck_top, deck_height, width);
+    overflow
+}
+
+/// List rows the body of `height` gives the top zone.
+fn list_rows(height: u16) -> u16 {
+    let body = height.saturating_sub(1); // the split rule takes one row
+    let rows = body * LIST_SHARE / 100;
+    rows.clamp(MIN_LIST_ROWS.min(body), body)
+}
+
+/// The top zone: one compact row per ticket, marker/glyph/id/title/worker/
+/// state/elapsed, the selected one lit. Everything always visible.
+fn draw_ticket_list(
+    workspace: &Workspace,
+    palette: &Palette,
+    screen: &mut Screen,
+    top: u16,
+    height: u16,
+    bottom: u16,
+    scene: &mut Scene,
+) -> u16 {
+    let width = screen.width();
+    draw_section("TICKETS", palette, screen, 0, top, width);
+    let mut row = top.saturating_add(1);
     let mut needed = 0u16;
 
     for (index, agent) in workspace.agents.iter().enumerate() {
@@ -1157,22 +1222,11 @@ fn draw_tickets(
             });
         }
         row += 1;
-        if selected && workspace.expanded {
-            let detail = inline_detail(workspace, agent, index, width);
-            needed += detail.len() as u16;
-            for line in &detail {
-                if row >= bottom {
-                    break;
-                }
-                put_runs(screen, 0, row, width, line, palette);
-                row += 1;
-            }
-        }
     }
-    needed.saturating_sub(height)
+    needed.saturating_sub(height.saturating_sub(1))
 }
 
-/// One ticket's full-width summary: `▸ glyph id title worker state elapsed`.
+/// One ticket's compact summary: `▸ glyph id title worker state elapsed`.
 fn ticket_row(agent: &AgentLine, selected: bool, width: u16) -> Line {
     let marker = if selected { "▸" } else { " " };
     let state = agent.state.phrase();
@@ -1206,22 +1260,91 @@ fn ticket_row(agent: &AgentLine, selected: bool, width: u16) -> Line {
     ]
 }
 
-/// The inline detail block under the selected row: the fields the row itself
-/// has no room for, as `label value` pairs.
-fn inline_detail(workspace: &Workspace, agent: &AgentLine, index: usize, width: u16) -> Vec<Line> {
-    let mut lines: Vec<Line> = Vec::new();
-    let field = |lines: &mut Vec<Line>, name: &str, text: &str, tone: Tone| {
+/// The bottom deck: the selected ticket's detail on the left, its live output
+/// on the right. Two views of one ticket, no page switch between them.
+fn draw_deck(
+    workspace: &Workspace,
+    palette: &Palette,
+    screen: &mut Screen,
+    top: u16,
+    height: u16,
+    width: u16,
+) {
+    let detail_w = deck_detail_width(width);
+    let bottom = top.saturating_add(height);
+
+    draw_section(
+        "DETAIL",
+        palette,
+        screen,
+        0,
+        top,
+        detail_w.saturating_sub(1),
+    );
+    // The divider column the two zones share.
+    for row in top..bottom {
+        screen.put(
+            detail_w.saturating_sub(1),
+            row,
+            "│",
+            &Tone::Chrome.style(palette),
+        );
+    }
+    draw_section("OUTPUT · live", palette, screen, detail_w, top, width);
+
+    let body_top = top.saturating_add(1);
+    if let Some(agent) = workspace.selected_agent() {
+        draw_detail_fields(
+            workspace,
+            agent,
+            palette,
+            screen,
+            body_top,
+            detail_w.saturating_sub(1),
+            bottom,
+        );
+    }
+    draw_output_lines(
+        workspace, palette, screen, body_top, detail_w, width, bottom,
+    );
+}
+
+/// Columns the detail zone takes; the output zone gets the rest.
+fn deck_detail_width(width: u16) -> u16 {
+    width * 45 / 100
+}
+
+/// The detail fields of the selected ticket, in the left zone.
+fn draw_detail_fields(
+    workspace: &Workspace,
+    agent: &AgentLine,
+    palette: &Palette,
+    screen: &mut Screen,
+    top: u16,
+    width: u16,
+    bottom: u16,
+) {
+    let mut row = top;
+    let mut field = |row: &mut u16, name: &str, text: &str, tone: Tone| {
+        if text.is_empty() {
+            return;
+        }
         let room = width.saturating_sub(DETAIL_VALUE_COLUMN).max(8);
-        for (offset, part) in wrap(text, room).into_iter().take(3).enumerate() {
+        for (offset, part) in wrap(text, room).into_iter().take(2).enumerate() {
+            if *row >= bottom {
+                return;
+            }
             let label = if offset == 0 {
                 format!(" {name}")
             } else {
                 String::new()
             };
-            lines.push(vec![
+            let line = vec![
                 run(fit(&label, DETAIL_VALUE_COLUMN), Tone::Dim),
                 run(part, tone),
-            ]);
+            ];
+            put_runs(screen, 0, *row, width, &line, palette);
+            *row += 1;
         }
     };
 
@@ -1230,14 +1353,15 @@ fn inline_detail(workspace: &Workspace, agent: &AgentLine, index: usize, width: 
     } else {
         agent.worker.clone()
     };
-    field(&mut lines, "worker", &worker, Tone::AccentBright);
+    field(&mut row, "worker", &worker, Tone::AccentBright);
+    let index = workspace.selected;
     if agent.state.waits_on_person() {
-        field(&mut lines, "question", &agent.activity, Tone::Warn);
+        field(&mut row, "question", &agent.activity, Tone::Warn);
     } else if !agent.activity.is_empty() {
-        field(&mut lines, "report", &agent.activity, Tone::Bright);
+        field(&mut row, "report", &agent.activity, Tone::Bright);
     }
-    if !workspace.goal.is_empty() {
-        field(&mut lines, "goal", &workspace.goal, Tone::Dim);
+    if !agent.goal.is_empty() {
+        field(&mut row, "goal", &agent.goal, Tone::Dim);
     }
     let waits_on = workspace
         .prerequisites_of(index)
@@ -1247,9 +1371,40 @@ fn inline_detail(workspace: &Workspace, agent: &AgentLine, index: usize, width: 
         .collect::<Vec<_>>()
         .join(" ");
     if !waits_on.is_empty() {
-        field(&mut lines, "after", &waits_on, Tone::Dim);
+        field(&mut row, "after", &waits_on, Tone::Dim);
     }
-    lines
+    // The state column the compact row has no room to spell out.
+    field(&mut row, "state", agent.state.phrase(), Tone::Dim);
+    field(&mut row, "elapsed", &agent.elapsed, Tone::Dim);
+}
+
+/// The output zone: the selected ticket's recent worker output, newest last,
+/// with the live cursor under it. Blank when the ticket has not spoken.
+fn draw_output_lines(
+    workspace: &Workspace,
+    palette: &Palette,
+    screen: &mut Screen,
+    top: u16,
+    x: u16,
+    width: u16,
+    bottom: u16,
+) {
+    let mut row = top;
+    for text in &workspace.window {
+        if row >= bottom {
+            break;
+        }
+        screen.put(
+            x + 1,
+            row,
+            &truncate(text, width.saturating_sub(x + 2)),
+            &Tone::Bright.style(palette),
+        );
+        row += 1;
+    }
+    if row < bottom && !workspace.window.is_empty() {
+        screen.put(x + 1, row, "▌", &Tone::Accent.style(palette).bolded());
+    }
 }
 
 /// The OUTPUT tab: the selected ticket's worker output. R2 fills it; the frame
@@ -1262,19 +1417,39 @@ fn draw_output(
     height: u16,
 ) -> u16 {
     let width = screen.width();
-    let _ = height;
     let who = workspace
         .selected_agent()
-        .map(|agent| agent.name.as_str())
-        .unwrap_or("no ticket selected");
+        .map(|agent| format!("{} · {}", agent.id, agent.name))
+        .unwrap_or_else(|| "no ticket selected".to_string());
     draw_section("OUTPUT", palette, screen, 0, top, width);
     screen.put(
         1,
         top.saturating_add(1),
-        &truncate(who, width.saturating_sub(2)),
+        &truncate(&who, width.saturating_sub(2)),
         &Tone::Dim.style(palette),
     );
-    0
+    // The tail that fits, newest last: a page of the same stream the deck
+    // shows, with room to actually read it.
+    let first_line = top.saturating_add(2);
+    let rows = height.saturating_sub(2) as usize;
+    let skip = workspace.window.len().saturating_sub(rows);
+    let mut row = first_line;
+    for text in workspace.window.iter().skip(skip) {
+        if row >= top.saturating_add(height) {
+            break;
+        }
+        screen.put(
+            1,
+            row,
+            &truncate(text, width.saturating_sub(2)),
+            &Tone::Bright.style(palette),
+        );
+        row += 1;
+    }
+    if row < top.saturating_add(height) && !workspace.window.is_empty() {
+        screen.put(1, row, "▌", &Tone::Accent.style(palette).bolded());
+    }
+    skip as u16
 }
 
 /// The FLOW tab: the dependency diagram, read-only, nothing else on the page.
@@ -2063,6 +2238,7 @@ mod tests {
             retryable: false,
             worker: "aish".to_string(),
             needs_attention: state.waits_on_person(),
+            goal: String::new(),
         }
     }
 
@@ -2152,8 +2328,14 @@ mod tests {
         assert_eq!(row_text(&screen, 3, 110), "─".repeat(110));
 
         // The first ticket row: marker, glyph, id, title, worker, state, elapsed.
-        // One needs-you strip row plus the blank row push the body to row 6.
-        let first = row_text(&screen, 6, 110);
+        // One needs-you strip row plus the blank row push the body to row 6;
+        // row 6 is the TICKETS section head, the first ticket row 7.
+        assert!(
+            row_text(&screen, 6, 110).starts_with("─ TICKETS "),
+            "{:?}",
+            row_text(&screen, 6, 110)
+        );
+        let first = row_text(&screen, 7, 110);
         assert!(
             first.starts_with("▸ ● ") && first.contains("tk-3"),
             "{first:?}"
@@ -2298,16 +2480,31 @@ mod tests {
     }
 
     #[test]
-    fn expanded_detail_renders_inline_under_the_selected_row() {
-        let mut workspace = sample();
-        workspace.expanded = true;
-        let screen = render(&workspace, 110, 24);
-        let body: Vec<String> = (4..20).map(|y| row_text(&screen, y, 110)).collect();
-        let joined = body.join("\n");
+    fn the_detail_zone_shows_the_selected_ticket_fields() {
+        let screen = render(&sample(), 110, 24);
+        let deck: Vec<String> = (14..22).map(|y| row_text(&screen, y, 110)).collect();
+        let joined = deck.join("\n");
+        assert!(joined.contains("─ DETAIL "), "{joined}");
         assert!(joined.contains("worker"), "{joined}");
         assert!(joined.contains("report"), "{joined}");
-        // The row under the detail is the next ticket, not a lost row.
-        assert!(joined.contains("tk-1"), "{joined}");
+    }
+
+    #[test]
+    fn the_goal_field_comes_from_the_ticket_not_the_session() {
+        let mut workspace = sample();
+        workspace.goal = "session-wide goal line".to_string();
+        workspace.agents[0].goal = "the ask the worker was given".to_string();
+        let screen = render(&workspace, 110, 24);
+        let deck: Vec<String> = (15..22).map(|y| row_text(&screen, y, 110)).collect();
+        let joined = deck.join("\n");
+        assert!(
+            joined.contains("the ask the worker was given"),
+            "the ticket's own goal missing: {joined}"
+        );
+        assert!(
+            !joined.contains("session-wide goal line"),
+            "the session goal leaked into the detail: {joined}"
+        );
     }
 
     #[test]
@@ -2315,12 +2512,80 @@ mod tests {
         let mut workspace = sample();
         workspace.selected_id = Some("tk-1".to_string());
         workspace.reanchor_selection();
-        workspace.expanded = true;
         let screen = render(&workspace, 110, 24);
-        let body: Vec<String> = (4..20).map(|y| row_text(&screen, y, 110)).collect();
-        let joined = body.join("\n");
+        let deck: Vec<String> = (14..22).map(|y| row_text(&screen, y, 110)).collect();
+        let joined = deck.join("\n");
         assert!(joined.contains("question"), "{joined}");
         assert!(joined.contains("Trust this folder?"), "{joined}");
+    }
+
+    #[test]
+    fn the_output_zone_shows_the_selected_ticket_window() {
+        let mut workspace = sample();
+        workspace.window = vec![
+            "[worker] start: fix the parser".to_string(),
+            "read_file src/input.rs".to_string(),
+        ];
+        let screen = render(&workspace, 110, 24);
+        let deck: Vec<String> = (15..22).map(|y| row_text(&screen, y, 110)).collect();
+        let joined = deck.join("\n");
+        assert!(joined.contains("OUTPUT · live"), "{joined}");
+        assert!(joined.contains("[worker] start"), "{joined}");
+        assert!(joined.contains("read_file src/input.rs"), "{joined}");
+        // The live cursor under the newest line.
+        assert!(joined.contains("▌"), "{joined}");
+    }
+
+    #[test]
+    fn the_deck_follows_the_selection() {
+        let mut workspace = sample();
+        workspace.selected_id = Some("tk-1".to_string());
+        workspace.reanchor_selection();
+        let screen = render(&workspace, 110, 24);
+        let detail: Vec<String> = (15..22).map(|y| row_text(&screen, y, 60)).collect();
+        let joined = detail.join("\n");
+        // tk-1 waits on the person: the question field, not a report.
+        assert!(joined.contains("question"), "{joined}");
+        assert!(!joined.contains("report"), "{joined}");
+    }
+
+    #[test]
+    fn detail_and_output_zones_keep_their_divider() {
+        let screen = render(&sample(), 110, 24);
+        // The shared divider column at 45% width.
+        let divider = (110 * 45 / 100 - 1) as usize;
+        for y in 15..20 {
+            let row = row_text(&screen, y, 110);
+            assert_eq!(
+                row.chars().nth(divider),
+                Some('│'),
+                "divider missing at {y}: {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_terminal_still_draws_the_deck() {
+        // 14 rows: 5 chrome + strip + blank + section head + 4 list rows.
+        let screen = render(&sample(), 80, 14);
+        let text: Vec<String> = (0..14).map(|y| row_text(&screen, y, 80)).collect();
+        let joined = text.join("\n");
+        assert!(joined.contains("─ TICKETS "), "{joined}");
+        assert!(joined.contains("─ DETAIL "), "{joined}");
+        assert!(joined.contains("OUTPUT · live"), "{joined}");
+        assert!(text[13].contains("q close"), "{:?}", text[13]);
+    }
+
+    #[test]
+    fn enter_no_longer_changes_the_layout() {
+        // The detail is a fixed zone now; Enter must not collapse it.
+        let mut workspace = sample();
+        workspace.toggle_detail();
+        let screen = render(&workspace, 110, 24);
+        assert!(
+            row_text(&screen, 15, 110).contains("─ DETAIL"),
+            "detail zone vanished on Enter"
+        );
     }
 
     #[test]
@@ -2345,14 +2610,20 @@ mod tests {
     }
 
     #[test]
-    fn the_output_page_is_a_titled_placeholder() {
+    fn the_output_page_shows_the_window_full_width() {
         let mut workspace = sample();
         workspace.tab = Tab::Output;
+        workspace.window = vec![
+            "[worker] start: fix the parser".to_string(),
+            "read_file src/input.rs".to_string(),
+        ];
         let screen = render(&workspace, 100, 24);
         let body: Vec<String> = (4..22).map(|y| row_text(&screen, y, 100)).collect();
         let joined = body.join("\n");
         assert!(joined.contains("─ OUTPUT "), "{joined}");
-        assert!(joined.contains("fix the parser"), "{joined}");
+        assert!(joined.contains("tk-3 · fix the parser"), "{joined}");
+        assert!(joined.contains("[worker] start"), "{joined}");
+        assert!(joined.contains("read_file src/input.rs"), "{joined}");
         assert!(
             row_text(&screen, 23, 100).contains("q close"),
             "footer intact"
