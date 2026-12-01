@@ -1,0 +1,2357 @@
+//! The supervisor's own conversation: one planner round per user turn, and
+//! the rolling summary that keeps it inside budget.
+//!
+//! `docs/tui-board.md` §1.2 is the contract this module implements:
+//!
+//! - The supervisor's context is the rolling summary, the agenda, the
+//!   monitored values and the person's current request. A worker's execution
+//!   never enters it — only `you`/`sup` turns are recorded at all.
+//! - At [`COMPRESS_AT_PERCENT`] of the context budget the dialogue is
+//!   compressed: a no-tool summary round folds the oldest turns into the
+//!   rolling summary, and the original words go to the durable archive
+//!   ([`ArchiveSink`]) *before* they leave the context. Nothing is ever
+//!   dropped silently, and a refused archive write leaves the dialogue
+//!   untouched.
+//! - The context keeps one rolling summary plus a few recent turns; the
+//!   archive keeps every folded turn, tagged with the summary that replaced
+//!   it, so the dialogue can be replayed round by round.
+//!
+//! The conversation is delimited by *turns*, not tokens: a turn is one
+//! `you`/`sup` line, capped at [`MAX_INPUT`] bytes (a prompt-assembly budget,
+//! not a judgement on what the person typed — the reply-side limits are the
+//! ones in characters). Percentages are byte ratios against
+//! [`CONTEXT_BUDGET`], which is the conservative stand-in for the model's own
+//! window (the supervisor always has room left for the agenda and the
+//! monitored values).
+//!
+//! The current request is never part of the compressed history: the shell
+//! creates it only when its planner round starts, which is after any
+//! compression. The planner prompt then names it once, in its own section, and
+//! [`planner_context`] additionally strips a copy that a caller recorded
+//! first, so the model never reads the same ask twice.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use aish_llm::LlmSession;
+use aish_supervisor::{watch::WatchItem, PlanStep, View};
+use serde::Deserialize;
+
+/// The planner's system prompt.
+///
+/// The watch example is inlined rather than referenced: `concat!` only folds
+/// literals, and a documented example that does not parse is worse than none.
+/// `WatchKind` is a serde unit enum, so `"kind":"disk"` is the wire form —
+/// `{"kind":"disk"}` would not deserialize. A test parses the example back
+/// out of this string, so the two cannot drift.
+const SYSTEM: &str = concat!(
+    "You are the user's supervisor in an AI shell. You do not execute tools. ",
+    "Reply in the user's language. ",
+    "When the person only wants an answer — a status question, an explanation — reply in plain text with no JSON. ",
+    "Whenever the turn asks for work or changes the board, return exactly one JSON object: ",
+    r#"{"message":"...","steps":[]}"#,
+    " for conversation, or ",
+    r#"{"message":"...","steps":[{"id":"stable-short-id","title":"short title","prompt":"worker instructions","depends_on":[],"priority":0,"acceptance":[]}]}"#,
+    " for requested work. Express prerequisites with depends_on. ",
+    "At most 16 steps per reply; a longer plan is refused whole, so split it into phases. ",
+    "To propose monitoring, include an optional ",
+    r#"watch: {"spec":{...},"why":"..."}"#,
+    " with the spec shaped like ",
+    r#"{"spec":{"id":"disk-warning","name":"disk usage","kind":"disk","limit":90},"why":"root filesystem is filling up"}"#,
+    ". Supported kinds: disk, load, memory, failed_units, command_failures, work_disk. ",
+    "Do not invent an unsupported probe. All watches need human approval. ",
+    "To manage an existing session, add a `sessions` array of ",
+    r#"{"action":"resume|stop|delete|query","id":"<session id>"}"#,
+    " or ",
+    r#"{"action":"create","goal":"..."}"#,
+    " objects, using only ids listed under Sessions. ",
+    "`stop` cancels the running turn and keeps the session resumable; `delete` removes it for good, with no tombstone and no resume afterwards. ",
+    "Use `delete` only when the person asks for the session to be removed; a request to stop, cancel or pause is a `stop`. ",
+    "At most 8 session operations per reply; a longer list is refused whole and none of it runs, so split a bigger clean-up into several turns. ",
+    "Set `message` to one or two sentences the person reads in the chat, and describe only what this reply does — ",
+    "do not narrate an operation, step or watch you did not include, and do not repeat its fields as prose. ",
+    "A reply that carries steps or session operations may leave `message` empty; never send an empty reply with nothing else. ",
+    "When the turn asks nothing and only wants an answer, plain text is accepted as the `message`; ",
+    "any plan, session operation, watch or schedule must still be the JSON object above, because prose is never parsed for structure. ",
+    "Never wrap an action object in a sentence: it is refused rather than run. ",
+    "Only when the person explicitly asks for something to happen periodically, add ",
+    r#"schedule: {"every":"30m","kind":"command|goal","task":"..."}"#,
+    ". Never schedule on your own initiative: a recurring job bills forever, so it must be the person's own words. ",
+    "Never claim work has started or a watch is enabled. ",
+    "Do not include tool output or hidden reasoning.",
+);
+
+/// The compression round's system prompt.
+///
+/// A summary is a rewrite, not a decision: it may not ask for work, may not
+/// invent a watch, and must not copy a worker's output (it has none to copy).
+const COMPRESS_SYSTEM: &str = concat!(
+    "You maintain the rolling summary of a supervisor's conversation in an AI shell. ",
+    "You are given the summary so far and the turns that no longer fit. ",
+    "Return one plain-text summary that merges them, in the user's language. ",
+    "Keep: what the person asked for, decisions already taken, open questions, ",
+    "the state of the agenda and the monitored conditions. ",
+    "Drop: greetings, repetitions, and anything already resolved. ",
+    "Do not invent facts, do not ask questions, do not use tools, and do not ",
+    "quote worker output. Output the summary only.",
+);
+
+/// Bytes of recent turns the planner is shown.
+///
+/// Equal to [`CONTEXT_BUDGET`] so the prompt view never truncates before the
+/// compression trigger fires: a turn that leaves the prompt only leaves it
+/// because a compression archived it first.
+const MAX_RECENT_TURNS: usize = CONTEXT_BUDGET;
+/// Bytes of rolling summary.
+const MAX_SUMMARY: usize = 4_000;
+/// Longest request the planner prompt carries, in bytes.
+///
+/// Bytes here, unlike the reply-side limits, because this bounds *what is sent
+/// to a model* — a transport and token budget, not a person's sentence. A
+/// Chinese request therefore gets fewer characters than an English one, which
+/// is the safe direction for a request that is being truncated into a prompt
+/// section; the reply-side limits (message, goals, step text) are the ones
+/// measured in characters, because those are judged as the person's own words.
+const MAX_INPUT: usize = 8_000;
+/// Longest reply line, in characters.
+///
+/// Characters, not bytes: a Chinese reply is three bytes per character, so a
+/// byte budget would clip it at a third of the length an English reply gets.
+/// The line is display material only (nothing executes from it), so it is
+/// clipped rather than refused — see [`reply_message`].
+const MAX_MESSAGE: usize = 2_000;
+/// Longest worker prompt inside a plan step, in characters.
+///
+/// Characters because a step's prompt is the worker's instructions, written in
+/// the person's language: a byte budget would halve a Chinese prompt that says
+/// the same thing as an English one.
+const MAX_PROMPT: usize = 4_000;
+/// Most steps one planner reply may dispatch.
+///
+/// A plan is refused whole past this: its dependency edges are the point, and a
+/// truncated graph is a different plan. The prompt states the number so a model
+/// that needs more splits the work into phases instead of losing all of it.
+const MAX_STEPS: usize = 16;
+/// Bytes of agenda the planner is shown.
+const MAX_AGENDA: usize = 4_000;
+/// Bytes of monitored values the planner is shown.
+const MAX_WATCH: usize = 2_000;
+/// Bytes of session list the planner is shown.
+///
+/// A session row is id, lifecycle and one bounded card line; the budget is
+/// what keeps a long-lived daemon from turning "resume s3" into a prompt the
+/// model never reaches the request in.
+const MAX_SESSIONS: usize = 2_400;
+/// Most sessions the planner is shown.
+const MAX_SESSION_ROWS: usize = 24;
+/// Hard limit on the assembled prompt, above which the round is refused
+/// rather than sent.
+///
+/// It is the sum of the section budgets (`MAX_RECENT_TURNS + MAX_SUMMARY`
+/// for the dialogue, `MAX_AGENDA`, `MAX_WATCH`, `MAX_INPUT` for the request)
+/// with headroom for the labels, so the per-section caps are what actually
+/// bound a prompt — this one only catches a section that forgot its own.
+/// The section caps add up to 16 000 + 4 000 (dialogue) + 4 000 (agenda) +
+/// 2 400 (sessions) + 2 000 (monitors) + 1 500 (durable memory) +
+/// 8 000 (request) = 37 900, so there is 2 100 of headroom
+/// for the fixed labels and separators.
+const MAX_CONTEXT: usize = 40_000;
+
+/// The supervisor conversation's budget, in bytes.
+///
+/// The header's context bar and the 60% compression trigger both read this,
+/// so "half full" means the same thing to the person and to the shell.
+pub const CONTEXT_BUDGET: usize = 16_000;
+
+/// Percentage of [`CONTEXT_BUDGET`] at which the dialogue is compressed.
+pub const COMPRESS_AT_PERCENT: usize = 60;
+
+/// Bytes one summary call may fold in.
+///
+/// The same constant bounds that call's input, so a fold is exactly what the
+/// summary covered. A dialogue bigger than this is folded in consecutive
+/// rounds, and [`MAX_COMPRESSION_ROUNDS`] bounds how many of them one request
+/// may spend before the answer goes out anyway.
+const MAX_FOLD_BYTES: usize = MAX_RECENT_TURNS;
+
+/// Summary rounds one request may spend getting the dialogue under budget.
+///
+/// Without a cap, one enormous paste could turn a single question into an
+/// unbounded model bill; with it, a dialogue that is still too big after this
+/// many rounds answers first and keeps shrinking on later requests. Each round
+/// removes at least one turn, so the sequence always converges.
+pub const MAX_COMPRESSION_ROUNDS: u8 = 4;
+
+/// Turns kept verbatim after a compression.
+///
+/// The summary carries everything older; these keep the immediate
+/// back-and-forth — the request and the reply it is still answering — which is
+/// what a follow-up like "and then?" needs.
+const KEEP_RECENT_TURNS: usize = 2;
+
+/// A watch the supervisor proposes; a person still has to approve it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct WatchProposal {
+    pub spec: aish_supervisor::watch::WatchSpec,
+    pub why: String,
+}
+
+/// A validated reply from the supervisor planner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    /// The line the person reads in CHAT.
+    ///
+    /// Empty only when the reply carries structure (a plan, a session
+    /// operation, a watch, a schedule, or a review's `accept`); prose replies
+    /// fill it with their own words. Either way it can execute nothing — the
+    /// line is display material, and every action beside it was validated
+    /// first.
+    pub message: String,
+    pub steps: Vec<PlanStep>,
+    pub watch: Option<WatchProposal>,
+    /// Session lifecycle operations this turn asked for (`create` / `resume`
+    /// / `stop` / `delete` / `query`).
+    ///
+    /// Separate from [`Self::steps`] because they are different kinds of
+    /// request: a step is *new work* for a worker, while an operation changes
+    /// the life of work that already exists. The shell executes them through
+    /// the same client a person's key press uses, in the order the model wrote
+    /// them, so "stop s2 then resume s3" is one deterministic sequence.
+    ///
+    /// `delete` is here too, and it is the one operation nothing undoes: the
+    /// session leaves the board and the store with no tombstone, so the prompt
+    /// and the CHAT line both keep it distinct from the resumable `stop`.
+    ///
+    /// A [`SessionBatch`](aish_supervisor::hub::SessionBatch) rather than a
+    /// list because an unusable batch is a *reported* outcome, not a parse
+    /// error: a model that listed too many operations used to make the whole
+    /// reply unreadable, so the person saw no answer at all for a turn whose
+    /// message and plan were perfectly good.
+    pub sessions: aish_supervisor::hub::SessionBatch,
+    /// A periodic task this turn asked to register.
+    ///
+    /// Only ever present when the person's request *explicitly* asked for a
+    /// recurring job ("every 30 minutes check the CI", "每小时跑一次测试").
+    /// The planner cannot schedule on its own initiative: a model that could
+    /// turn any request into a repeating job would bill forever from a single
+    /// sentence, and the person would have no way to predict it. See
+    /// [`parse_schedule_request`] for the guard.
+    pub schedule: Option<ScheduleRequest>,
+    /// Lines for CHAT about something this turn asked for and did not get.
+    ///
+    /// The turn still runs: these are never actions, so a field the guard
+    /// refused must not discard the message, the plan or the session
+    /// operations beside it. What it must never be is *silent* — a reply that
+    /// asked for a timer and registered none would read as "scheduled" to
+    /// anyone who only saw the prose.
+    pub refused: Vec<String>,
+}
+
+/// A recurring task the planner asked for, already validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleRequest {
+    /// The period, in seconds.
+    pub every_seconds: u64,
+    /// What fires: a command line or a goal.
+    pub kind: aish_supervisor::TimerKind,
+    /// The task text.
+    pub task: String,
+}
+
+#[derive(Deserialize)]
+struct ModelReply {
+    /// The line for CHAT. Defaulted so a reply that only carries structure
+    /// (a plan, a session operation) still deserializes: `reply_message`
+    /// decides whether an absent line is acceptable for *this* reply, which
+    /// serde cannot know.
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    steps: Vec<serde_json::Value>,
+    watch: Option<WatchProposal>,
+    /// Session operations. Defaulted so a reply written by an older prompt
+    /// still parses.
+    #[serde(default)]
+    sessions: Vec<serde_json::Value>,
+    /// A recurring task. Defaulted for the same reason.
+    #[serde(default)]
+    schedule: Option<ModelSchedule>,
+}
+
+/// The wire shape of a schedule request.
+#[derive(Deserialize)]
+struct ModelSchedule {
+    /// `every 30m` / `30m` / `1800`.
+    #[serde(default)]
+    every: String,
+    /// `command` or `goal`; omitted means `goal`.
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    task: String,
+}
+
+/// Durable home for the raw turns a compression removes.
+///
+/// `docs/tui-board.md` §1.2 promises the original words stay recoverable
+/// after they leave the context, so a compression only completes once the
+/// archive has accepted them: a sink that fails freezes the conversation
+/// instead of losing it. Implementations must be idempotent per call and
+/// must not block on anything but local storage.
+pub trait ArchiveSink: Send + Sync {
+    /// Append `turns` to the archive, tagged with the `summary` that
+    /// replaces them.
+    fn archive(&self, summary: &str, turns: &[(String, String)]) -> Result<(), String>;
+}
+
+/// The turns a compression is folding away.
+///
+/// Produced by [`Conversation::begin_compression`] and handed to
+/// [`compress`]; the summary it returns is installed by
+/// [`Conversation::commit_compression`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Compression {
+    /// The rolling summary produced by the previous round (`""` for the first).
+    pub previous: String,
+    /// The turns this round folds in, oldest first, including their speakers.
+    pub turns: Vec<(String, String)>,
+}
+
+impl Compression {
+    /// The turns as the compression round reads them: one `speaker: text`
+    /// line each, bounded so the round's prompt cannot grow past the budget.
+    pub fn transcript(&self) -> String {
+        let mut out = String::new();
+        for (speaker, text) in &self.turns {
+            let line = format!("{speaker}: {text}\n");
+            if out.len() + line.len() > MAX_RECENT_TURNS {
+                break;
+            }
+            out.push_str(&line);
+        }
+        out
+    }
+}
+
+/// The supervisor's dialogue: a rolling summary plus the turns since.
+///
+/// Only `record`, compression, and the percent getter mutate or read state;
+/// every other method is a projection, so the panel can call them freely
+/// while a round is in flight.
+#[derive(Default)]
+pub struct Conversation {
+    /// Everything older than [`Self::turns`], already summarized.
+    summary: String,
+    /// Turns since the last compression, oldest first.
+    turns: VecDeque<(String, String)>,
+    /// Bytes the summary and the turns occupy; what [`Self::percent`] reads.
+    bytes: usize,
+    /// Durable archive of folded-away turns. `None` for a scratch conversation
+    /// (a read-only filesystem, a bare test), which then never compresses:
+    /// turns are only folded away once the archive has accepted them.
+    archive: Option<Arc<dyn ArchiveSink>>,
+    /// Applied to every turn as it is recorded, and to every summary as it is
+    /// installed. The planner prompt and the archive both read from here, so
+    /// this is the one place a credential typed on the panel can be stopped
+    /// from reaching either.
+    redactor: Option<Arc<dyn Fn(&str) -> String + Send + Sync>>,
+    /// Completed compression rounds, for diagnostics and tests.
+    rounds: u32,
+}
+
+impl Conversation {
+    /// A conversation whose folded-away turns survive in `archive`.
+    pub fn with_archive(archive: Option<Arc<dyn ArchiveSink>>) -> Self {
+        Self {
+            archive,
+            ..Self::default()
+        }
+    }
+
+    /// Give the conversation somewhere to archive folded-away turns.
+    ///
+    /// Idempotent: an already attached archive is kept, so opening the panel
+    /// twice does not open a second database connection. Passing `None` is a
+    /// no-op rather than a way to detach: a conversation that lost its
+    /// archive would quietly stop compressing.
+    pub fn attach_archive(&mut self, archive: Option<Arc<dyn ArchiveSink>>) {
+        if self.archive.is_none() {
+            self.archive = archive;
+        }
+    }
+
+    /// Whether folded-away turns can be archived.
+    pub fn has_archive(&self) -> bool {
+        self.archive.is_some()
+    }
+
+    /// Install the redactor every recorded turn and installed summary passes
+    /// through.
+    ///
+    /// Same shape and same rule as `AiHandler::set_secret_redactor`: the
+    /// panel's dialogue is model input *and* durable archive content, so one
+    /// scanner has to sit in front of both. It is a setter rather than a
+    /// constructor argument because the shell builds the conversation before
+    /// it builds its security manager.
+    pub fn set_redactor(&mut self, redactor: Arc<dyn Fn(&str) -> String + Send + Sync>) {
+        self.redactor = Some(redactor);
+    }
+
+    /// Whether recorded turns are being redacted.
+    pub fn has_redactor(&self) -> bool {
+        self.redactor.is_some()
+    }
+
+    /// A turn after the redactor has had it.
+    ///
+    /// Applied on the way in as well as on the way out: the archive keeps the
+    /// words a compression removed, and a redactor that only ran when the
+    /// prompt was assembled would leave the credential on disk.
+    fn sanitize(&self, text: &str) -> String {
+        match &self.redactor {
+            Some(redact) => redact(text),
+            None => text.to_string(),
+        }
+    }
+
+    /// Append one turn.
+    ///
+    /// Only the two supervisors' voices are conversation: anything else is
+    /// worker material and must not reach the planner's context
+    /// (`docs/tui-board.md` §1.2).
+    pub fn record(&mut self, speaker: &str, text: &str) {
+        if !matches!(speaker, "you" | "sup") {
+            return;
+        }
+        let text = bounded(text, MAX_INPUT);
+        if text.is_empty() {
+            return;
+        }
+        let text = self.sanitize(text);
+        if text.is_empty() {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(speaker.len() + text.len() + 3);
+        self.turns.push_back((speaker.to_owned(), text));
+    }
+
+    /// The dialogue as the planner reads it: the rolling summary first, then
+    /// the turns, oldest first.
+    ///
+    /// Truncation is a last resort, for a dialogue that has passed
+    /// [`MAX_RECENT_TURNS`] with no compression available (no archive, or a
+    /// refused write): the newest turns are kept, because the oldest are the
+    /// ones a compression will fold first. With an archive, a compression
+    /// fires at [`COMPRESS_AT_PERCENT`] long before that.
+    ///
+    /// Callers must read this *before* recording the turn they are about to
+    /// send; [`planner_context`] additionally strips a request that was
+    /// recorded first, so the request appears exactly once either way.
+    pub fn recent(&self) -> String {
+        let mut out = String::new();
+        if !self.summary.is_empty() {
+            out.push_str("summary: ");
+            out.push_str(&self.summary);
+            out.push('\n');
+        }
+        // Newest first while the budget lasts, then flipped back: an old turn
+        // is the one a compression is about to summarize, so it is the one a
+        // tight prompt may leave out.
+        let mut kept: Vec<&(String, String)> = Vec::new();
+        let mut used = 0usize;
+        for turn in self.turns.iter().rev() {
+            let line = turn.0.len() + turn.1.len() + 3;
+            if used + line > MAX_RECENT_TURNS && !kept.is_empty() {
+                break;
+            }
+            used += line;
+            kept.push(turn);
+        }
+        for (speaker, text) in kept.iter().rev() {
+            out.push_str(speaker);
+            out.push_str(": ");
+            out.push_str(text);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// How full the supervisor's context is, in whole percent.
+    pub fn percent(&self) -> u8 {
+        let used = self.bytes.min(CONTEXT_BUDGET);
+        ((used * 100) / CONTEXT_BUDGET) as u8
+    }
+
+    /// Whether the next planner round should be preceded by a compression.
+    pub fn needs_compression(&self) -> bool {
+        self.bytes * 100 >= CONTEXT_BUDGET * COMPRESS_AT_PERCENT
+    }
+
+    /// The turns a compression folds in, or `None` when none is due.
+    ///
+    /// One round folds a contiguous prefix of the dialogue, because a summary
+    /// is a running rewrite: folding turns 0..k and keeping k..n is the only
+    /// split where the summary is a faithful account of everything older than
+    /// what the prompt shows.
+    ///
+    /// The prefix ends at whichever comes first:
+    ///
+    /// - [`KEEP_RECENT_TURNS`] turns short of the end, so the immediate
+    ///   back-and-forth survives verbatim (a dialogue shorter than that is
+    ///   folded whole: keeping nothing is better than a meter that can never
+    ///   fall);
+    /// - [`MAX_FOLD_BYTES`], the largest input one summary call accepts. A
+    ///   longer dialogue shrinks over consecutive rounds, oldest first, instead
+    ///   of handing a summary more than it can read.
+    ///
+    /// Pure: nothing is removed here. The main thread later hands the same
+    /// [`Compression`] back to [`Self::commit_compression`], so what the
+    /// archive receives is exactly what leaves the context.
+    ///
+    /// Without an archive nothing is offered: a round whose result could never
+    /// be installed would only cost a model call.
+    pub fn begin_compression(&self) -> Option<Compression> {
+        if self.archive.is_none() || self.turns.is_empty() || !self.needs_compression() {
+            return None;
+        }
+        // Leave the newest turns verbatim — unless that is the whole dialogue,
+        // in which case all of it folds: two huge turns must still be able to
+        // shrink, otherwise the meter would sit above the trigger with nothing
+        // a round could do about it.
+        let wanted = if self.turns.len() > KEEP_RECENT_TURNS {
+            self.turns.len() - KEEP_RECENT_TURNS
+        } else {
+            self.turns.len()
+        };
+        let mut bytes = 0usize;
+        let mut fold = 0usize;
+        for turn in self.turns.iter().take(wanted) {
+            let line = turn.0.len() + turn.1.len() + 3;
+            if bytes + line > MAX_FOLD_BYTES {
+                break;
+            }
+            bytes += line;
+            fold += 1;
+        }
+        if fold == 0 {
+            // A single turn larger than one summary call's input: it cannot be
+            // folded without being archived unread, so the round is refused
+            // and the turn stays in context. `MAX_INPUT` keeps this
+            // unreachable by construction, and the test below pins it.
+            return None;
+        }
+        Some(Compression {
+            previous: self.summary.clone(),
+            turns: self.turns.iter().take(fold).cloned().collect(),
+        })
+    }
+
+    /// Archive one completed compression and only then drop its turns.
+    ///
+    /// The archive write comes first: a failed write leaves the dialogue
+    /// exactly as it was, so a compression can never be the reason words are
+    /// lost. The turns removed are the ones actually in front of the queue,
+    /// not a count: a turn recorded while the round was in flight must
+    /// survive.
+    pub fn commit_compression(
+        &mut self,
+        compression: &Compression,
+        summary: &str,
+    ) -> Result<(), String> {
+        let summary = summary.trim();
+        if summary.is_empty() {
+            return Err("compression summary is empty".to_string());
+        }
+        if summary.len() > MAX_SUMMARY {
+            return Err("compression summary is too long".to_string());
+        }
+        if compression.turns.is_empty() {
+            return Err("compression folded no turns".to_string());
+        }
+        // A summary is model output written from turns that were already
+        // redacted on the way in, but it is also the text every later planner
+        // prompt starts with, so it passes the redactor again before it is
+        // stored. Cheap, and it closes the gap where the summarizer itself
+        // reproduces a credential it inferred from context.
+        let summary = self.sanitize(summary);
+        let summary = summary.trim();
+        if summary.is_empty() {
+            return Err("compression summary is empty".to_string());
+        }
+        // No archive, no compression: dropping turns with nowhere to keep
+        // them is exactly the silent loss this module exists to prevent.
+        let Some(archive) = &self.archive else {
+            return Err("no archive is configured for the supervisor dialogue".to_string());
+        };
+        archive.archive(summary, &compression.turns)?;
+        let matched = self
+            .turns
+            .iter()
+            .zip(&compression.turns)
+            .take_while(|(here, there)| here == there)
+            .count();
+        for _ in 0..matched {
+            self.turns.pop_front();
+        }
+        self.summary = summary.to_string();
+        self.rounds = self.rounds.saturating_add(1);
+        self.recount();
+        Ok(())
+    }
+
+    /// Start a new conversation on the session that is now active.
+    ///
+    /// Called from `/resume` and `/fork`: the turns a person was reading belong
+    /// to the session they left, and a planner that kept them would answer a
+    /// new session with the old one's words (the cross-talk in the supervisor
+    /// memory evidence). The **archive is deliberately kept**: its
+    /// [`crate::session_transcript::TranscriptSessionHandle`] already points at
+    /// the session just resumed, so clearing it would leave the conversation
+    /// with nowhere to put folded turns — it would stop compressing, the
+    /// meter would climb past the trigger, and `recent()` would then truncate
+    /// the oldest turns *without* archiving them.
+    pub fn reset(&mut self) {
+        self.summary.clear();
+        self.turns.clear();
+        self.bytes = 0;
+        self.rounds = 0;
+    }
+
+    /// How many compressions this conversation has completed.
+    pub fn compression_rounds(&self) -> u32 {
+        self.rounds
+    }
+
+    /// The rolling summary, as the archive last recorded it.
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    /// Turns currently held in context (summary excluded).
+    pub fn turn_count(&self) -> usize {
+        self.turns.len()
+    }
+
+    fn recount(&mut self) {
+        self.bytes = self.summary.len()
+            + self
+                .turns
+                .iter()
+                .map(|(speaker, text)| speaker.len() + text.len() + 3)
+                .sum::<usize>();
+    }
+}
+
+/// One supervisor planner round.
+///
+/// `recent` is [`Conversation::recent`] taken *before* the current request
+/// was recorded; a request that was recorded anyway is stripped by
+/// [`planner_context`], so the model never reads the same sentence twice.
+pub async fn respond(
+    base: &LlmSession,
+    text: &str,
+    recent: &str,
+    view: &View,
+    watches: &[WatchItem],
+    sessions: &[aish_supervisor::hub::HubSession],
+    memory: &str,
+) -> Result<Reply, String> {
+    let context = planner_context(text, recent, view, watches, sessions, memory)?;
+    let session = base.create_subsession();
+    if !session.tool_specs().is_empty() {
+        return Err("supervisor session unexpectedly has tools".into());
+    }
+    let raw = session
+        .completion(&context, Some(SYSTEM), false)
+        .await
+        .map_err(|error| error.to_string())?;
+    parse_reply(&raw)
+}
+
+/// Accept bare JSON or one explicitly labelled JSON block with optional prose.
+///
+/// `Ok(None)` is a reply that carries no object at all: prose. Whether prose
+/// answers the turn is the caller's decision — a conversational turn's answer
+/// *is* words ([`parse_reply`]), while a review's answer is a decision and
+/// therefore still requires the object
+/// ([`parse_review`](crate::board_review::parse_review)) — but every
+/// *malformed* attempt at an object is an error here, because guessing which of
+/// two blocks the model meant is how a plan gets silently dropped.
+///
+/// Only a `json` fence is structure. A reply that quotes a config in a `yaml`
+/// or unlabelled block is prose: it is a conversational answer that happens to
+/// contain a fence, and refusing it would lose the answer over its formatting.
+/// Prose that *wraps* an action object is refused later, by
+/// [`parse_reply_allowing`] — not here, because this function's job is to find
+/// the body, not to judge the turn.
+pub(crate) fn response_json_body(raw: &str) -> Result<Option<&str>, String> {
+    let raw = raw.trim();
+    // A reply that opens `{` has promised the reply object, so it is parsed
+    // strictly: a malformed one is reported (`invalid supervisor object`)
+    // instead of being shown to the person as chat prose. Nothing else is
+    // structure — not a leading `[` (`"[1/3] s1 done"` is a sentence), and not
+    // a fence labelled anything but `json`.
+    if raw.starts_with('{') {
+        return Ok(Some(raw));
+    }
+    let Some((prefix, fenced)) = raw.split_once("```json") else {
+        return Ok(None);
+    };
+    let close = fenced
+        .find("```")
+        .ok_or("supervisor JSON block is incomplete")?;
+    let suffix = fenced[close + 3..].trim();
+    if prefix.contains("```") || suffix.contains("```") {
+        return Err("supervisor response contains multiple code blocks".into());
+    }
+    let body = fenced[..close].trim();
+    if body.is_empty() {
+        return Err("supervisor JSON block is empty".into());
+    }
+    Ok(Some(body))
+}
+
+/// Whether `text` carries an action-shaped JSON object somewhere inside it.
+///
+/// The reply shape is the whole object, one `json` fence, or words. An object
+/// embedded mid-sentence is none of those, and it is detected only in order to
+/// refuse the turn: showing it as prose would put a plan in CHAT that the board
+/// never ran, and pulling it out would be the extraction this module promises
+/// never to do. Only action keys count, so a sentence that quotes unrelated
+/// JSON — or a `yaml` fence — stays prose.
+pub(crate) fn embeds_action(text: &str) -> bool {
+    const ACTION_KEYS: [&str; 4] = ["steps", "sessions", "watch", "schedule"];
+    // Cheap reject first: a sentence that never names one of the four keys
+    // cannot wrap an action, so the parser below never runs on ordinary prose
+    // that happens to contain braces.
+    if !ACTION_KEYS.iter().any(|key| text.contains(*key)) {
+        return false;
+    }
+    // `serde_json`'s streaming reader is what makes the brace scan correct: it
+    // skips braces inside strings (`{"prompt":"use { here"}`) and stops at the
+    // end of the first value, so no hand-written depth counter has to agree
+    // with the JSON grammar.
+    for (start, _) in text.match_indices('{') {
+        let mut values =
+            serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde_json::Value>();
+        let Some(Ok(serde_json::Value::Object(fields))) = values.next() else {
+            continue;
+        };
+        if ACTION_KEYS.iter().any(|key| fields.contains_key(*key)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate a planner or review reply before dispatching any action.
+///
+/// Every field is checked before anything runs, and the checks are all
+/// *recoverable or whole*: a plan is refused whole (a truncated dependency
+/// graph is a different plan), a session batch is refused whole and reported,
+/// and prose is bounded rather than treated as a defect. What is never done is
+/// executing part of a batch and quietly dropping the rest — the person would
+/// have no way to tell which operations took effect.
+///
+/// A conversational turn may answer in plain prose: a status question ("what is
+/// running?") has a sentence for an answer, and refusing it made the supervisor
+/// report "规划失败" for a turn that had nothing to plan. Prose is accepted
+/// **only** as a message — it can carry no step, session operation, watch or
+/// schedule, so a plain-text answer cannot execute anything. Anything that
+/// *looks* like structure (a reply that opens `{`, or a `json` fence) is still
+/// parsed and validated strictly; a malformed object is an error, never
+/// silently demoted to prose. A sentence that quotes *unrelated* JSON keeps its
+/// words, while a sentence — or a JSON array — that wraps an action object (one
+/// with `steps` / `sessions` / `watch` / `schedule`) is refused rather than
+/// shown as chat prose the board never acted on: see [`embeds_action`].
+pub(crate) fn parse_reply(raw: &str) -> Result<Reply, String> {
+    parse_reply_allowing(raw, false)
+}
+
+/// [`parse_reply`], told whether the caller's own field says what the turn does.
+///
+/// A review carries `accept`, which is a decision even when there is no
+/// narration and no plan; `extra_structure` is how that reaches the message
+/// check without this module having to know about reviews.
+pub(crate) fn parse_reply_allowing(raw: &str, extra_structure: bool) -> Result<Reply, String> {
+    let Some(body) = response_json_body(raw)? else {
+        // No object at all: the reply is prose. It answers the turn as a
+        // message and nothing else — the empty structure below is what makes
+        // that a guarantee rather than a convention.
+        //
+        // Structure that arrived as part of a sentence is a different thing.
+        // Reading it as prose would show a plan in CHAT that the board never
+        // ran, and extracting it would be guessing structure out of arbitrary
+        // text — so the reply is reported with the fix ("as the whole reply or
+        // inside one ```json block") instead of being either executed or
+        // silently displayed.
+        if embeds_action(raw) {
+            return Err(
+                "supervisor response embeds a JSON action outside a json fence; return it as the whole reply or inside one ```json block, or send words only"
+                    .into(),
+            );
+        }
+        return Ok(Reply {
+            message: reply_message(raw.trim(), extra_structure)?,
+            steps: Vec::new(),
+            watch: None,
+            sessions: aish_supervisor::hub::SessionBatch::default(),
+            schedule: None,
+            refused: Vec::new(),
+        });
+    };
+    let parsed: ModelReply = serde_json::from_str(body).map_err(|err| {
+        format!(
+            "invalid supervisor object at line {}, column {}",
+            err.line(),
+            err.column()
+        )
+    })?;
+    if parsed.steps.len() > MAX_STEPS {
+        return Err(format!(
+            "supervisor plan has too many steps (max {MAX_STEPS})"
+        ));
+    }
+    let steps = if parsed.steps.is_empty() {
+        Vec::new()
+    } else {
+        let encoded = serde_json::to_string(&parsed.steps).map_err(|error| error.to_string())?;
+        aish_supervisor::parse_plan_detailed(&encoded)
+            .map_err(|error| format!("supervisor plan rejected: {}", error.reason()))?
+    };
+    if steps.iter().any(|step| {
+        step.id.chars().count() > 64
+            || step.title.chars().count() > 200
+            || step.prompt.trim().is_empty()
+            || step.prompt.chars().count() > MAX_PROMPT
+            || step.depends_on.len() > MAX_STEPS
+            || step.acceptance.len() > 16
+            || step
+                .acceptance
+                .iter()
+                .any(|line| line.chars().count() > 500)
+    }) {
+        return Err("supervisor plan exceeds its safety limits".into());
+    }
+    if let Some(watch) = &parsed.watch {
+        // The kind is a closed set enforced by `WatchKind`'s own serde
+        // implementation; `validate` covers the spec (id shape, finite limit,
+        // percent range, name length), and the justification is checked here
+        // because a card with no reason asks a person to approve a mystery.
+        watch.spec.validate()?;
+        if watch.why.trim().is_empty() || watch.why.chars().count() > 500 {
+            return Err("invalid monitoring proposal".into());
+        }
+    }
+    // Session operations are validated by shape and budget here; whether the
+    // named session exists or may be resumed belongs to the supervisor command
+    // the operation becomes, which is the only place with the live state. An
+    // unusable batch comes back *refused* rather than as an error, so the plan
+    // and the message of the same turn are not thrown away with it.
+    let sessions = aish_supervisor::hub::parse_session_actions(&parsed.sessions);
+    let structured = extra_structure
+        || !steps.is_empty()
+        || !sessions.is_empty()
+        || parsed.watch.is_some()
+        || parsed.schedule.is_some();
+    let message = reply_message(parsed.message.trim(), structured)?;
+    // A schedule is the one reply field that outlives the turn, so it is
+    // validated against the person's own words rather than trusted: a model
+    // that could turn any request into a repeating job would bill forever from
+    // a single sentence. The intent check reads the *unclipped* message so a
+    // long reply cannot lose the "every …" that justified the timer.
+    //
+    // A refusal drops the timer and keeps the turn. Both halves matter: the
+    // guard's whole job is to *not* register the job, and reporting why is what
+    // stops a reply that said "check the CI hourly" from being read as though
+    // the timer exists. The message and plan beside it are unaffected, because
+    // neither of them is the recurring job the guard just refused.
+    let mut refused = Vec::new();
+    let schedule = match parsed.schedule {
+        Some(schedule) => match parse_schedule_request(&schedule, parsed.message.trim()) {
+            Ok(request) => Some(request),
+            Err(reason) => {
+                refused.push(format!("▲ 未注册定时任务：{reason}"));
+                None
+            }
+        },
+        None => None,
+    };
+    Ok(Reply {
+        message,
+        steps,
+        watch: parsed.watch,
+        sessions,
+        schedule,
+        refused,
+    })
+}
+
+/// The reply line, or a refusal when the reply says nothing at all.
+///
+/// Two defects used to share one error here, and both discarded the whole
+/// turn:
+///
+/// - **Too long** is a display problem, not a defect. The line is one CHAT
+///   entry, so it is clipped at a character boundary and the turn's plan still
+///   runs. Clipping prose is safe in a way clipping a worker prompt would not
+///   be: nothing executes from `message`.
+/// - **Empty** is only a defect when the reply carries nothing else. A model
+///   that writes a plan, a session operation, a watch or a schedule and no
+///   narration has said what it is doing through the structure; inventing a
+///   sentence for it would put words in the supervisor's mouth, and refusing
+///   the turn would throw away real work over missing prose. A question nobody
+///   can answer is the one reply that must still carry words, so that case —
+///   `structured == false` — stays an error.
+fn reply_message(raw: &str, structured: bool) -> Result<String, String> {
+    if raw.is_empty() {
+        if !structured {
+            return Err(
+                "supervisor response carries nothing: no message, no plan and no session operation"
+                    .into(),
+            );
+        }
+        return Ok(String::new());
+    }
+    Ok(clip_chars(raw, MAX_MESSAGE))
+}
+
+/// Clip `text` to at most `max` characters, marking the cut.
+///
+/// Character-based on purpose: a Chinese reply is three bytes per character, so
+/// a byte budget would clip it at a third of the length an English reply gets.
+/// The marker is what keeps a clipped line from reading as a complete sentence.
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let keep = max.saturating_sub(1);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+/// The CHAT line for a session batch that was not run.
+///
+/// The wording lives here, not in `aish-supervisor`: that crate's errors are
+/// English by contract, and this line is read by a person in the panel. What
+/// both share is the fact — nothing in the batch ran — so the last clause is
+/// not decoration, it is the point: a message that only described the list
+/// would read as "done".
+pub fn session_refusal_line(refusal: &aish_supervisor::hub::SessionRefusal) -> String {
+    use aish_supervisor::hub::SessionRefusal;
+    match refusal {
+        SessionRefusal::TooMany { requested, limit } => format!(
+            "▲ 会话操作过多（{requested} 个，单轮上限 {limit}），这一轮没有执行任何会话操作；请分批再发"
+        ),
+        SessionRefusal::Malformed(reason) => {
+            format!("▲ 会话操作无法解析：{reason}；这一轮没有执行任何会话操作")
+        }
+    }
+}
+
+/// Longest task text a schedule may carry, in characters.
+///
+/// Characters for the same reason as [`MAX_MESSAGE`]: the task is the person's
+/// own words, and a byte budget would refuse a Chinese one at a third of the
+/// length an English one gets.
+const MAX_SCHEDULE_TASK: usize = 2_000;
+/// Shortest period a schedule may have, in seconds.
+///
+/// A one-second timer would fire on every pass and turn the board into a
+/// runaway worker: the daemon ticks at 500 ms, so this is the smallest period
+/// that still leaves the person time to read the row.
+const MIN_SCHEDULE_SECONDS: u64 = 30;
+/// Longest period a schedule may have, in seconds (30 days).
+const MAX_SCHEDULE_SECONDS: u64 = 30 * 86_400;
+
+/// Words that ask for something to happen repeatedly.
+///
+/// The guard is deliberately *narrow*: a schedule is only accepted when the
+/// person's message contains one of these. A model that schedules without them
+/// is inventing a recurring job, which is exactly the failure this prevents —
+/// the person says "check the CI", and a timer bills every thirty minutes
+/// forever. Matching is on the lowercased message, so it is a keyword check
+/// and not an understanding of intent; that is the point, because the failure
+/// mode of a false negative is a refused schedule the person can retype, while
+/// a false positive is an unbounded bill.
+const SCHEDULE_INTENT: &[&str] = &[
+    "every",
+    "each",
+    "hourly",
+    "daily",
+    "weekly",
+    "monthly",
+    "periodically",
+    "recurring",
+    "cron",
+    "schedule",
+    "定时",
+    "每隔",
+    "每",
+    "周期",
+    "每天",
+    "每小时",
+    "每周",
+    "每月",
+    "regelmäßig",
+    "jede",
+    "cada",
+    "chaque",
+    "toutes",
+    "定期的",
+];
+
+/// Whether `message` asks for a recurring job.
+pub fn schedule_intent_clear(message: &str) -> bool {
+    let lowered = message.to_lowercase();
+    SCHEDULE_INTENT.iter().any(|word| lowered.contains(word))
+}
+
+/// Validate one schedule request against the person's own message.
+///
+/// Three checks, all of which must pass:
+///
+/// 1. The message asks for something recurring ([`schedule_intent_clear`]).
+/// 2. The period parses and sits inside the allowed range.
+/// 3. The task is non-empty and bounded.
+///
+/// A failure is an error rather than a silent drop: a reply that asked for a
+/// schedule and did not get one must not read as "planned".
+fn parse_schedule_request(
+    schedule: &ModelSchedule,
+    message: &str,
+) -> Result<ScheduleRequest, String> {
+    if !schedule_intent_clear(message) {
+        return Err(
+            "schedule refused: the request does not ask for anything recurring".to_string(),
+        );
+    }
+    let every_seconds = parse_schedule_period(schedule.every.trim())
+        .ok_or_else(|| format!("invalid schedule period: {}", schedule.every.trim()))?;
+    if !(MIN_SCHEDULE_SECONDS..=MAX_SCHEDULE_SECONDS).contains(&every_seconds) {
+        return Err(format!(
+            "schedule period out of range: {every_seconds}s (allowed {MIN_SCHEDULE_SECONDS}..={MAX_SCHEDULE_SECONDS})"
+        ));
+    }
+    let task = schedule.task.trim();
+    if task.is_empty() {
+        return Err("schedule needs a task".to_string());
+    }
+    if task.chars().count() > MAX_SCHEDULE_TASK {
+        return Err(format!(
+            "schedule task is too long (max {MAX_SCHEDULE_TASK} characters)"
+        ));
+    }
+    let kind = match schedule.kind.as_deref().map(str::trim) {
+        None | Some("") => aish_supervisor::TimerKind::Goal,
+        Some(raw) => raw
+            .parse()
+            .map_err(|error: String| format!("invalid schedule kind: {error}"))?,
+    };
+    Ok(ScheduleRequest {
+        every_seconds,
+        kind,
+        task: task.to_string(),
+    })
+}
+
+/// `30s` / `5m` / `2h` / `1d` / `1800` → seconds.
+///
+/// A bare number is seconds, which is what a model writes when it does not
+/// pick a unit. Days are accepted because "daily" is a schedule a person asks
+/// for by name.
+fn parse_schedule_period(text: &str) -> Option<u64> {
+    if text.is_empty() {
+        return None;
+    }
+    let (digits, unit) = match text.char_indices().last() {
+        Some((index, ch)) if ch.is_ascii_alphabetic() => (&text[..index], &text[index..]),
+        _ => (text, ""),
+    };
+    let count: u64 = digits.trim().parse().ok()?;
+    match unit {
+        "" | "s" => Some(count),
+        "m" => count.checked_mul(60),
+        "h" => count.checked_mul(3_600),
+        "d" => count.checked_mul(86_400),
+        _ => None,
+    }
+}
+
+/// One compression round: merge the summary so far with the turns that no
+/// longer fit.
+///
+/// A plain completion, not a tool loop: a summary that could run something
+/// would be a second, unapproved worker.
+pub async fn compress(base: &LlmSession, previous: &str, turns: &str) -> Result<String, String> {
+    let previous = bounded(previous, MAX_SUMMARY);
+    let turns = bounded(turns, MAX_RECENT_TURNS);
+    let prompt = format!(
+        "Rolling summary so far (may be empty):\n{previous}\n\nTurns to fold in (oldest first):\n{turns}"
+    );
+    if prompt.len() > MAX_CONTEXT {
+        return Err("supervisor compression input exceeds its safety limit".into());
+    }
+    let session = base.create_subsession();
+    if !session.tool_specs().is_empty() {
+        return Err("supervisor session unexpectedly has tools".into());
+    }
+    let raw = session
+        .completion(&prompt, Some(COMPRESS_SYSTEM), false)
+        .await
+        .map_err(|error| error.to_string())?;
+    checked_summary(&raw)
+}
+
+/// The context one planner round reads, assembled under every budget.
+///
+/// Split out so the assembly — request once, agenda and monitors capped
+/// independently — is testable without a model.
+fn planner_context(
+    text: &str,
+    recent: &str,
+    view: &View,
+    watches: &[WatchItem],
+    sessions: &[aish_supervisor::hub::HubSession],
+    memory: &str,
+) -> Result<String, String> {
+    let text = bounded(text, MAX_INPUT);
+    // `recent` is already bounded by its own section budgets; truncating it
+    // again would cut the newest turns, which are the ones worth keeping.
+    let recent = strip_current_request(recent, text);
+    // The memory section sits between the dialogue and the agenda, and is
+    // omitted whole when empty: a store with no entries must leave the prompt
+    // byte-identical to one from a build without this section.
+    let memory = memory_section(memory);
+    let context = format!(
+        "Recent supervisor conversation (may be empty):\n{recent}\n{memory}Agenda and result summaries:\n{}\nSessions (id, lifecycle, result card):\n{}\nActive monitors:\n{}\n\nUser request:\n{text}",
+        agenda(view),
+        session_list(sessions),
+        monitor_list(watches),
+    );
+    if context.len() > MAX_CONTEXT {
+        return Err("supervisor context exceeds its safety limit".into());
+    }
+    Ok(context)
+}
+
+/// The durable-memory section, or `""` when the store had nothing to say.
+///
+/// The block is built by [`aish_supervisor::memory::SupervisorMemory`], which
+/// already applies its own byte budget and redaction; this adds the one line
+/// naming the section and bounds the result again, because `MAX_CONTEXT` is a
+/// hard error rather than a truncation. A char-boundary cut is the only safe
+/// one: the facts are written in the person's own language.
+pub(crate) fn memory_section(block: &str) -> String {
+    let block = block.trim();
+    if block.is_empty() {
+        return String::new();
+    }
+    let block = bounded(block, aish_supervisor::memory::CONTEXT_BLOCK_BYTES);
+    format!("\n{}\n{block}\n", aish_supervisor::memory::SECTION_HEADER)
+}
+
+/// Drop the current request from the tail of `recent` when the caller
+/// recorded it before reading.
+///
+/// The planner prompt names the request once, in its own section; a second
+/// copy in the dialogue history reads as two identical asks, which is how a
+/// model ends up planning the same work twice.
+fn strip_current_request<'a>(recent: &'a str, text: &str) -> &'a str {
+    let mut tail = String::with_capacity(text.len() + 6);
+    tail.push_str("you: ");
+    tail.push_str(text);
+    tail.push('\n');
+    recent.strip_suffix(&tail).unwrap_or(recent)
+}
+
+/// A compression result, checked against the summary budget.
+///
+/// The summary is the only durable account of the turns it replaced, so an
+/// empty or oversized one is refused here rather than installed: a summary
+/// that cannot be read next round would take the folded turns with it.
+pub fn checked_summary(raw: &str) -> Result<String, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("compression summary is empty".to_string());
+    }
+    if text.len() > MAX_SUMMARY {
+        return Err("compression summary is too long".to_string());
+    }
+    Ok(text.to_string())
+}
+
+fn bounded(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn agenda(view: &View) -> String {
+    let mut out = String::new();
+    for row in view.rows().iter().take(32) {
+        let criteria = if row.acceptance.is_empty() {
+            String::new()
+        } else {
+            format!(" [acceptance: {}]", row.acceptance.join("; "))
+        };
+        let line = format!(
+            "{} [{}] {} — {}{}\n",
+            bounded(&row.id, 64),
+            row.stage.label(),
+            bounded(&row.title, 160),
+            bounded(&row.detail, 400),
+            bounded(&criteria, 800)
+        );
+        if out.len() + line.len() > MAX_AGENDA {
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
+/// The session list the planner reads: id, lifecycle, and the card's own
+/// one-line summary, so a resume/stop/delete action names a session that
+/// exists instead of a hallucinated id.
+fn session_list(sessions: &[aish_supervisor::hub::HubSession]) -> String {
+    let mut out = String::new();
+    for session in sessions.iter().take(MAX_SESSION_ROWS) {
+        let line = format!(
+            "{} [{}]{}\n",
+            bounded(&session.id, 128),
+            session.lifecycle.as_str(),
+            if session.title.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", bounded(&session.title, 120))
+            },
+        );
+        if out.len() + line.len() > MAX_SESSIONS {
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
+fn monitor_list(watches: &[WatchItem]) -> String {
+    let mut out = String::new();
+    for watch in watches.iter().take(32) {
+        let line = format!(
+            "{} = {}\n",
+            bounded(&watch.name, 100),
+            watch.display_value()
+        );
+        if out.len() + line.len() > MAX_WATCH {
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aish_supervisor::stage::Stage;
+    use aish_supervisor::watch::{WatchItem, WatchKind, WatchOrigin};
+    use aish_supervisor::{TicketRow, View};
+
+    /// An archive that records what it was handed, or refuses to.
+    #[derive(Default)]
+    struct RecordingArchive {
+        calls: parking_lot::Mutex<Vec<(String, Vec<(String, String)>)>>,
+        fail: bool,
+    }
+
+    impl ArchiveSink for RecordingArchive {
+        fn archive(&self, summary: &str, turns: &[(String, String)]) -> Result<(), String> {
+            if self.fail {
+                return Err("disk full".to_string());
+            }
+            self.calls
+                .lock()
+                .push((summary.to_string(), turns.to_vec()));
+            Ok(())
+        }
+    }
+
+    fn ticket(id: &str, title: &str, detail: &str) -> TicketRow {
+        TicketRow {
+            id: id.to_string(),
+            title: title.to_string(),
+            stage: Stage::Idle,
+            retryable: false,
+            detail: detail.to_string(),
+            question: None,
+            thread: String::new(),
+            worker: String::new(),
+            goal: String::new(),
+            acceptance: Vec::new(),
+            review_body: String::new(),
+            priority: 0,
+            blocked_by: String::new(),
+            dependency_held: false,
+            waiting_on: Vec::new(),
+        }
+    }
+
+    fn watch(name: &str) -> WatchItem {
+        WatchItem {
+            id: format!("w-{name}"),
+            name: name.to_string(),
+            value: 42.0,
+            unit: "%".to_string(),
+            limit: 90.0,
+            above_is_bad: true,
+            history: vec![42.0],
+            at: 1,
+            origin: WatchOrigin::Default,
+            kind: WatchKind::Disk,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn context_keeps_latest_dialogue_and_excludes_worker_output() {
+        let mut history = Conversation::default();
+        for n in 0..90 {
+            history.record("you", &format!("turn-{n}: {}", "答".repeat(380)));
+        }
+        history.record("worker", "private transcript");
+        let recent = history.recent();
+        assert!(recent.contains("turn-89:"));
+        assert!(!recent.contains("turn-0:"));
+        assert!(!recent.contains("private transcript"));
+        assert!(
+            recent.len() <= MAX_RECENT_TURNS + 8,
+            "summary is empty here"
+        );
+    }
+
+    /// The dialogue never shows a turn twice, and an archived turn is never
+    /// still in the prompt.
+    #[test]
+    fn a_compressed_turn_leaves_the_prompt_exactly_once() {
+        let sink: Arc<dyn ArchiveSink> = Arc::new(RecordingArchive::default());
+        let mut history = Conversation::with_archive(Some(sink));
+        for n in 0..6 {
+            history.record("you", &format!("unique-{n} {}", "x".repeat(2_000)));
+        }
+        while let Some(compression) = history.begin_compression() {
+            let summary = format!("sum-{}", history.compression_rounds());
+            history
+                .commit_compression(&compression, &summary)
+                .expect("archive accepts");
+        }
+        let recent = history.recent();
+        for n in 0..6 {
+            let marker = format!("unique-{n} ");
+            let in_prompt = recent.matches(&marker).count();
+            assert!(in_prompt <= 1, "{marker} appears {in_prompt} times");
+        }
+        assert!(!history.needs_compression(), "the loop reached the budget");
+    }
+
+    #[test]
+    fn percent_reads_the_shared_context_budget() {
+        let mut history = Conversation::default();
+        assert_eq!(history.percent(), 0);
+        // A turn costs its text plus `"you: "` and the newline.
+        let turn = 4_000;
+        for _ in 0..2 {
+            history.record("you", &"x".repeat(turn));
+        }
+        // 8012 of 16000 bytes: half full, below the trigger.
+        assert_eq!(history.percent(), 50);
+        assert!(!history.needs_compression());
+        history.record("you", &"y".repeat(turn));
+        // 12018 bytes: 75%, past the 60% trigger.
+        assert_eq!(history.percent(), 75);
+        assert!(history.needs_compression());
+        // The bar never exceeds the budget's own scale.
+        for _ in 0..10 {
+            history.record("you", &"z".repeat(MAX_INPUT));
+        }
+        assert_eq!(history.percent(), 100);
+    }
+
+    #[test]
+    fn compression_archives_the_original_and_keeps_the_recent_turns() {
+        let archive = Arc::new(RecordingArchive::default());
+        let sink: Arc<dyn ArchiveSink> = archive.clone();
+        let mut history = Conversation::with_archive(Some(sink));
+        for n in 0..10 {
+            history.record("you", &format!("request-{n} {}", "x".repeat(1_500)));
+            history.record("sup", &format!("reply-{n} {}", "y".repeat(1_500)));
+        }
+        assert!(history.needs_compression());
+        let before = history.turn_count();
+        let compression = history.begin_compression().expect("due at 60%");
+        let folded = compression.turns.len();
+        let kept = before - folded;
+        let folded_bytes: usize = compression
+            .turns
+            .iter()
+            .map(|(speaker, text)| speaker.len() + text.len() + 3)
+            .sum();
+        assert!(
+            folded > 0 && folded_bytes <= MAX_FOLD_BYTES,
+            "one summary call's worth: {folded} turns / {folded_bytes} bytes"
+        );
+        assert!(kept > 0, "the newest turns stay verbatim");
+        assert!(
+            history.begin_compression().is_some(),
+            "begin is a pure read"
+        );
+        history
+            .commit_compression(&compression, "the person asked for ten things")
+            .expect("archive accepts");
+        assert_eq!(history.turn_count(), kept);
+        assert_eq!(history.summary(), "the person asked for ten things");
+        assert_eq!(history.compression_rounds(), 1);
+        let recent = history.recent();
+        assert!(recent.starts_with("summary: the person asked for ten things\n"));
+        // The newest turn is always the last of the kept ones.
+        assert!(recent.contains("reply-9 "), "the newest turn survives");
+        assert!(
+            !recent.contains("request-0 "),
+            "the folded turn left context"
+        );
+        let calls = archive.calls.lock();
+        assert_eq!(calls.len(), 1);
+        let (summary, turns) = &calls[0];
+        assert_eq!(summary, "the person asked for ten things");
+        assert_eq!(turns.len(), folded, "every folded turn was archived");
+        assert_eq!(turns[0].0, "you");
+        assert!(turns[0].1.starts_with("request-0 "));
+    }
+
+    #[test]
+    fn compression_keeps_the_turns_when_the_archive_refuses() {
+        let archive = Arc::new(RecordingArchive {
+            fail: true,
+            ..RecordingArchive::default()
+        });
+        let sink: Arc<dyn ArchiveSink> = archive;
+        let mut history = Conversation::with_archive(Some(sink));
+        for n in 0..10 {
+            history.record("you", &format!("request-{n} {}", "x".repeat(1_500)));
+        }
+        let before = history.turn_count();
+        let compression = history.begin_compression().expect("due at 60%");
+        assert_eq!(
+            history
+                .commit_compression(&compression, "summary")
+                .unwrap_err(),
+            "disk full"
+        );
+        assert_eq!(history.turn_count(), before, "no turn is lost");
+        assert!(history.summary().is_empty());
+        assert!(
+            history.needs_compression(),
+            "still over budget, so the next round retries"
+        );
+    }
+
+    #[test]
+    fn compression_requires_a_usable_summary() {
+        let sink: Arc<dyn ArchiveSink> = Arc::new(RecordingArchive::default());
+        let mut history = Conversation::with_archive(Some(sink));
+        for n in 0..10 {
+            history.record("you", &format!("request-{n} {}", "x".repeat(1_500)));
+        }
+        let compression = history.begin_compression().expect("due at 60%");
+        assert!(history.commit_compression(&compression, "   ").is_err());
+        assert!(history.commit_compression(&compression, "ok").is_ok());
+    }
+
+    #[test]
+    fn compression_needs_an_archive() {
+        let mut history = Conversation::default();
+        for n in 0..10 {
+            history.record("you", &format!("request-{n} {}", "x".repeat(1_500)));
+        }
+        assert!(history.needs_compression(), "the budget is exceeded");
+        assert!(
+            history.begin_compression().is_none(),
+            "no archive, so no round is worth a model call"
+        );
+        let before = history.turn_count();
+        // A round handed in from elsewhere is still refused: the archive
+        // write is the gate, not the caller's optimism.
+        let compression = Compression {
+            previous: String::new(),
+            turns: vec![("you".to_string(), "request-0".to_string())],
+        };
+        assert!(history
+            .commit_compression(&compression, "summary")
+            .unwrap_err()
+            .contains("no archive"));
+        assert_eq!(history.turn_count(), before);
+        assert!(history.summary().is_empty());
+    }
+
+    #[test]
+    fn commit_compression_survives_a_turn_arriving_mid_round() {
+        let sink: Arc<dyn ArchiveSink> = Arc::new(RecordingArchive::default());
+        let mut history = Conversation::with_archive(Some(sink));
+        for n in 0..10 {
+            history.record("you", &format!("request-{n} {}", "x".repeat(1_500)));
+        }
+        let compression = history.begin_compression().expect("due at 60%");
+        let kept = history.turn_count() - compression.turns.len();
+        // A reply lands while the summary round is on the reactor.
+        history.record("sup", "late answer");
+        history
+            .commit_compression(&compression, "ten requests")
+            .unwrap();
+        let recent = history.recent();
+        assert!(recent.contains("late answer"), "the new turn survived");
+        assert_eq!(history.turn_count(), kept + 1);
+    }
+
+    #[test]
+    fn a_two_turn_dialogue_can_still_shrink() {
+        let sink: Arc<dyn ArchiveSink> = Arc::new(RecordingArchive::default());
+        let mut history = Conversation::with_archive(Some(sink));
+        history.record("you", &"x".repeat(MAX_INPUT));
+        history.record("sup", &"y".repeat(MAX_INPUT));
+        assert!(history.needs_compression());
+        let compression = history.begin_compression().expect("the oldest folds");
+        // Two `MAX_INPUT` turns overflow one summary call's input, so this
+        // round folds the oldest and keeps the newest.
+        assert_eq!(compression.turns.len(), 1);
+        assert_eq!(history.turn_count(), 2, "begin does not remove anything");
+        history
+            .commit_compression(&compression, "one exchange")
+            .unwrap();
+        assert_eq!(history.turn_count(), 1, "the newest turn survives");
+        assert!(!history.needs_compression());
+    }
+
+    #[test]
+    fn a_reset_lets_the_dialogue_compress_again_after_a_session_switch() {
+        // Regression for the trap a naive `*self = Self::default()` would set:
+        // dropping the archive would leave the meter above the trigger with no
+        // round able to move it, and `recent()` would then cut the oldest turns
+        // without archiving them.
+        let sink: Arc<dyn ArchiveSink> = Arc::new(RecordingArchive::default());
+        let mut history = Conversation::with_archive(Some(sink));
+        // `record` caps one turn at `MAX_INPUT`, so the trigger needs two.
+        history.record("you", &"x".repeat(MAX_INPUT));
+        history.record("sup", &"x".repeat(MAX_INPUT));
+        assert!(history.needs_compression());
+        history.reset();
+        // New session, same archive: a dialogue that grows again can still be
+        // folded, and nothing is left over from the previous session.
+        history.record("you", &"y".repeat(MAX_INPUT));
+        history.record("sup", &"y".repeat(MAX_INPUT));
+        assert!(history.needs_compression());
+        assert!(history.begin_compression().is_some());
+    }
+
+    #[test]
+    fn a_turn_too_large_for_one_summary_call_is_never_folded() {
+        // Unreachable through `record` (which caps a turn at `MAX_INPUT`), so
+        // the invariant is pinned at the queue level: a turn bigger than one
+        // summary call's input stays in context instead of being archived by a
+        // summary that never read it.
+        let sink: Arc<dyn ArchiveSink> = Arc::new(RecordingArchive::default());
+        let mut history = Conversation::with_archive(Some(sink));
+        history
+            .turns
+            .push_back(("you".to_string(), "x".repeat(MAX_FOLD_BYTES + 1)));
+        history.record("sup", "short reply");
+        history.recount();
+        assert!(history.needs_compression());
+        assert!(
+            history.begin_compression().is_none(),
+            "nothing fits one call, so no round is worth a model call"
+        );
+    }
+
+    #[test]
+    fn a_store_with_entries_adds_one_memory_section_between_dialogue_and_agenda() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut memory = aish_supervisor::memory::SupervisorMemory::at(
+            dir.path()
+                .join(aish_supervisor::memory::SUPERVISOR_MEMORY_FILE),
+            aish_security::secret::SecretScanner::new(&[]),
+        )
+        .expect("store");
+        memory
+            .remember(
+                aish_supervisor::memory::MemoryKind::Preference,
+                "prefers short diffs",
+                aish_supervisor::memory::MemorySource::Person,
+                None,
+                None,
+            )
+            .expect("remember");
+        let block = memory.context_block(aish_supervisor::memory::CONTEXT_BLOCK_BYTES);
+        let view = View::from_parts(Vec::new(), 0);
+        let context = planner_context("keep going", "you: older\n", &view, &[], &[], &block)
+            .expect("context");
+
+        assert!(context.contains("<supervisor-memory>"), "{context}");
+        assert!(
+            context.contains(aish_supervisor::memory::SECTION_HEADER),
+            "{context}"
+        );
+        assert!(context.contains("[pref] prefers short diffs"), "{context}");
+        // Exactly one section, and it sits between the dialogue and the agenda.
+        assert_eq!(context.matches("<supervisor-memory>").count(), 1);
+        let dialogue = context.find("Recent supervisor conversation").unwrap();
+        let memory_at = context
+            .find(aish_supervisor::memory::SECTION_HEADER)
+            .unwrap();
+        let agenda = context.find("Agenda and result summaries").unwrap();
+        assert!(dialogue < memory_at && memory_at < agenda, "{context}");
+    }
+
+    #[test]
+    fn an_empty_memory_block_leaves_the_prompt_unchanged() {
+        let view = View::from_parts(Vec::new(), 0);
+        let with_empty =
+            planner_context("keep going", "you: older\n", &view, &[], &[], "").expect("context");
+        assert!(
+            !with_empty.contains(aish_supervisor::memory::SECTION_HEADER),
+            "{with_empty}"
+        );
+        assert!(!with_empty.contains("<supervisor-memory>"), "{with_empty}");
+    }
+
+    #[test]
+    fn a_reset_clears_the_dialogue_and_keeps_the_archive() {
+        let sink: Arc<dyn ArchiveSink> = Arc::new(RecordingArchive::default());
+        let mut history = Conversation::with_archive(Some(sink));
+        history.record("you", "ALPHA-SECRET-BUDGET");
+        history.record("sup", "noted");
+        assert!(history.has_archive());
+
+        history.reset();
+
+        assert_eq!(history.turn_count(), 0);
+        assert_eq!(history.bytes, 0);
+        assert_eq!(history.compression_rounds(), 0);
+        assert!(history.summary().is_empty());
+        assert!(history.recent().is_empty(), "{}", history.recent());
+        // The archive survives: without it the conversation could never
+        // compress again, and the next `recent()` would truncate silently.
+        assert!(history.has_archive());
+    }
+
+    #[test]
+    fn planner_context_names_the_request_once() {
+        // `respond` builds this context; the assembly is what must not repeat
+        // the request, so it is exercised directly.
+        let mut history = Conversation::default();
+        history.record("you", "older question");
+        history.record("sup", "older answer");
+        // The caller recorded the request before reading `recent`: the
+        // context builder strips the duplicate.
+        history.record("you", "rotate the token");
+        let recent = history.recent();
+        let view = View::from_parts(Vec::new(), 0);
+        let context = planner_context("rotate the token", &recent, &view, &[], &[], "").unwrap();
+        assert_eq!(context.matches("rotate the token").count(), 1);
+        assert!(context.contains("older question"));
+
+        // The documented order (read, then record) needs no stripping.
+        let mut history = Conversation::default();
+        history.record("you", "rotate the token");
+        let without = planner_context("rotate the token", "", &view, &[], &[], "").unwrap();
+        assert_eq!(without.matches("rotate the token").count(), 1);
+        assert_eq!(history.turn_count(), 1);
+    }
+
+    #[test]
+    fn planner_agenda_includes_existing_acceptance_criteria() {
+        let mut row = ticket("tk-criteria", "verify", "done");
+        row.acceptance = vec!["all rows are present".into()];
+        let agenda = agenda(&View::from_parts(vec![row], 0));
+        assert!(agenda.contains("acceptance: all rows are present"));
+    }
+    #[test]
+    fn agenda_and_monitors_have_independent_budgets() {
+        let rows: Vec<_> = (0..40)
+            .map(|n| {
+                ticket(
+                    &format!("t{n}"),
+                    &"title ".repeat(40),
+                    &"detail ".repeat(80),
+                )
+            })
+            .collect();
+        let view = View::from_parts(rows, 0);
+        let rendered = agenda(&view);
+        assert!(rendered.len() <= MAX_AGENDA);
+        assert!(!rendered.is_empty());
+
+        let watches: Vec<_> = (0..40).map(|_| watch(&"name ".repeat(30))).collect();
+        let rendered = monitor_list(&watches);
+        assert!(rendered.len() <= MAX_WATCH);
+        assert!(!rendered.is_empty());
+    }
+
+    #[test]
+    fn the_prompt_example_parses_as_a_watch_proposal() {
+        use std::str::FromStr as _;
+
+        // The example is read back out of the prompt itself, so a doc example
+        // that stops parsing fails here rather than in a model's reply.
+        let example = SYSTEM
+            .split("with the spec shaped like ")
+            .nth(1)
+            .and_then(|rest| rest.split(". Supported kinds").next())
+            .expect("the prompt documents a watch example");
+        let proposal: WatchProposal = serde_json::from_str(example).unwrap();
+        proposal.spec.validate().unwrap();
+        assert_eq!(proposal.spec.kind, WatchKind::Disk);
+        assert_eq!(proposal.spec.limit, 90.0);
+        assert!(!proposal.why.trim().is_empty());
+
+        // Every advertised kind is on the wire as a unit variant, including
+        // the work-root disk.
+        for kind in WatchKind::ALL {
+            assert!(SYSTEM.contains(kind.as_str()), "{kind} is advertised");
+            let json = format!(
+                r#"{{"spec":{{"id":"id","name":"name","kind":"{}","limit":1}},"why":"why"}}"#,
+                kind.as_str()
+            );
+            let parsed: WatchProposal = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.spec.kind, kind);
+        }
+        // An invented probe never deserializes into a spec.
+        assert!(serde_json::from_str::<WatchProposal>(
+            r#"{"spec":{"id":"x","name":"x","kind":"http_probe","limit":1},"why":"why"}"#
+        )
+        .is_err());
+        assert!(WatchKind::from_str("work_disk").is_ok());
+    }
+
+    #[test]
+    fn checked_summary_bounds_the_round() {
+        assert_eq!(checked_summary("  ok  ").unwrap(), "ok");
+        assert!(checked_summary("").is_err());
+        assert!(checked_summary(&"x".repeat(MAX_SUMMARY + 1)).is_err());
+        assert_eq!(
+            checked_summary(&"x".repeat(MAX_SUMMARY)).unwrap().len(),
+            MAX_SUMMARY
+        );
+    }
+
+    #[test]
+    fn compression_transcript_is_bounded() {
+        let compression = Compression {
+            previous: String::new(),
+            turns: (0..20)
+                .map(|n| ("you".to_string(), format!("{n}: {}", "x".repeat(1_000))))
+                .collect(),
+        };
+        let transcript = compression.transcript();
+        assert!(transcript.len() <= MAX_RECENT_TURNS);
+        assert!(transcript.starts_with("you: 0: "));
+    }
+
+    #[test]
+    fn a_reply_parses_session_actions_alongside_a_plan() {
+        let raw = r#"{"message":"ok","steps":[],"sessions":[
+            {"action":"resume","id":"tk-s-abc"},
+            {"action":"create","goal":"write the changelog"},
+            {"action":"stop","id":"tk-s-old"},
+            {"action":"delete","id":"tk-s-gone"}]}"#;
+        let reply = parse_reply(raw).expect("parsed");
+        assert_eq!(reply.sessions.actions.len(), 4);
+        assert!(reply.sessions.refusal.is_none());
+        assert!(reply.refused.is_empty());
+        assert!(matches!(
+            reply.sessions.actions[0],
+            aish_supervisor::hub::SessionAction::Resume { .. }
+        ));
+        assert!(matches!(
+            reply.sessions.actions[1],
+            aish_supervisor::hub::SessionAction::Create { .. }
+        ));
+        assert!(matches!(
+            reply.sessions.actions[2],
+            aish_supervisor::hub::SessionAction::Stop { .. }
+        ));
+        // A delete travels the same batch as the rest, with the same id check:
+        // the model may remove a session the board showed it, and nothing else.
+        assert_eq!(
+            reply.sessions.actions[3],
+            aish_supervisor::hub::SessionAction::Delete {
+                id: "tk-s-gone".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_delete_is_its_own_verb_and_still_subject_to_the_id_check() {
+        // `stop` is the resumable one, so an explicit `delete` must not be
+        // silently read as a stop, and an id the model invented is refused
+        // before anything irreversible runs.
+        let reply =
+            parse_reply(r#"{"sessions":[{"action":"delete","id":"tk-s-gone"}]}"#).expect("parsed");
+        assert_eq!(reply.sessions.actions.len(), 1);
+        assert_eq!(
+            reply.sessions.actions[0],
+            aish_supervisor::hub::SessionAction::Delete {
+                id: "tk-s-gone".into()
+            }
+        );
+
+        let bad = r#"{"message":"removed","sessions":[{"action":"delete","id":"../etc"}]}"#;
+        let reply = parse_reply(bad).expect("the turn survives");
+        assert!(reply.sessions.actions.is_empty(), "nothing may run");
+        assert!(reply.sessions.refusal.is_some());
+    }
+
+    #[test]
+    fn accepts_one_complete_json_fence_after_prose_and_rejects_ambiguous_text() {
+        let wrapped = "准备好了。\n\n```json\n{\"message\":\"ok\",\"steps\":[]}\n```";
+        assert_eq!(parse_reply(wrapped).unwrap().message, "ok");
+        assert!(parse_reply("说明\n```json\n{}\n```").is_err());
+        assert!(parse_reply("说明\n```json\n{\"message\":\"ok\",\"steps\":[]}\n").is_err());
+        assert_eq!(
+            parse_reply(&format!("{wrapped}\n已完成")).unwrap().message,
+            "ok"
+        );
+    }
+
+    #[test]
+    fn a_plain_text_status_answer_is_a_message_and_nothing_else() {
+        // A status question ("what is running?") has a sentence for an answer.
+        // This used to be a parse error, so the panel printed "规划失败" for a
+        // turn that had nothing to plan.
+        let reply = parse_reply("三个会话在跑：s1 已完成，s2 在等审批，s3 空闲。")
+            .expect("prose answers a conversational turn");
+        assert_eq!(
+            reply.message,
+            "三个会话在跑：s1 已完成，s2 在等审批，s3 空闲。"
+        );
+        // Prose carries no structure, so it can execute nothing: no step, no
+        // session operation, no watch, no timer.
+        assert!(reply.steps.is_empty());
+        assert!(reply.sessions.is_empty());
+        assert!(reply.watch.is_none());
+        assert!(reply.schedule.is_none());
+        assert!(reply.refused.is_empty());
+
+        // Leading and trailing whitespace is not part of the answer.
+        assert_eq!(
+            parse_reply("\n  all quiet  \n").unwrap().message,
+            "all quiet"
+        );
+        // A sentence that merely *starts* with a bracket is prose: no leading
+        // `[` is structure, only a leading `{` or a `json` fence.
+        let progress = "[1/3] s1 done, s2 waiting";
+        assert_eq!(parse_reply(progress).unwrap().message, progress);
+        // A long prose answer is clipped, not refused, exactly like a JSON one.
+        let long = "说".repeat(MAX_MESSAGE + 10);
+        assert_eq!(
+            parse_reply(&long).unwrap().message.chars().count(),
+            MAX_MESSAGE
+        );
+    }
+
+    #[test]
+    fn prose_cannot_smuggle_structure_past_the_validator() {
+        // An action object wrapped in a sentence is refused rather than shown
+        // as chat words: reading it as prose would display a plan the board
+        // never ran, and extracting it would be guessing structure from text.
+        let step =
+            r#"{"id":"a","title":"t","prompt":"p","depends_on":[],"priority":0,"acceptance":[]}"#;
+        let raw = format!("I could plan this: {{\"steps\":[{step}]}}");
+        let error = parse_reply(&raw).unwrap_err();
+        assert!(error.contains("embeds a JSON action"), "{error}");
+        assert!(error.contains("```json"), "the fix is named: {error}");
+
+        // A fence that is not labelled `json` is prose when it holds no action:
+        // a reply that quotes configuration must not lose its answer.
+        let quoted = "配置如下：\n```yaml\nsteps: []\n```\n需要我改吗？";
+        let reply = parse_reply(quoted).expect("a yaml fence is prose");
+        assert_eq!(reply.message, quoted);
+        assert!(reply.steps.is_empty());
+
+        // Unrelated JSON in a sentence stays prose too: only the four action
+        // keys make an object an action.
+        let menu = r#"the build prints {"status":"ok","files":12} when it passes"#;
+        let reply = parse_reply(menu).expect("ordinary JSON is words");
+        assert_eq!(reply.message, menu);
+        assert!(reply.steps.is_empty());
+        assert!(reply.sessions.is_empty());
+
+        // A brace inside a JSON string must not cut the object short, so the
+        // scan cannot be a naive depth count.
+        let inner = r#"I would run {"steps":[{"id":"a","title":"t","prompt":"print {x} and }","depends_on":[],"priority":0,"acceptance":[]}]} now"#;
+        let error = parse_reply(inner).unwrap_err();
+        assert!(error.contains("embeds a JSON action"), "{error}");
+
+        // An action object that never closes is a sentence fragment, not a
+        // plan: it has no closing brace to parse, so it stays words.
+        let fragment = "the plan starts {\"steps\": [ and then I stopped";
+        let reply = parse_reply(fragment).expect("a fragment is not a plan");
+        assert_eq!(reply.message, fragment);
+        assert!(reply.steps.is_empty());
+    }
+
+    #[test]
+    fn a_malformed_object_is_still_an_error_not_prose() {
+        // Structure is never guessed at: a reply that opens an object has
+        // promised one, so a broken one is a defect rather than a sentence.
+        let truncated = r#"{"message":"ok","steps":["#;
+        let error = parse_reply(truncated).unwrap_err();
+        assert!(error.contains("invalid supervisor object"), "{error}");
+        // A schema the validator rejects stays rejected — prose is not a
+        // fallback for a plan that failed its checks.
+        let unknown_dep = r#"{"message":"x","steps":[{"id":"a","title":"t","prompt":"p","depends_on":["nope"],"priority":0,"acceptance":[]}]}"#;
+        assert!(parse_reply(unknown_dep).unwrap_err().contains("unknown"));
+        // A reply that is a JSON array is not the wire shape, and its elements
+        // name action keys, so the embedded-action rule reports it instead of
+        // letting a plan through as words.
+        assert!(parse_reply(r#"[{"steps":[]}]"#)
+            .unwrap_err()
+            .contains("embeds a JSON action"));
+        // An empty reply is still not an answer, prose or not.
+        assert!(parse_reply("   ").unwrap_err().contains("no message"));
+    }
+
+    #[test]
+    fn an_unreadable_session_operation_refuses_the_batch_but_keeps_the_turn() {
+        // The reply's own words and plan are fine; only one operation is not.
+        // Refusing the whole *reply* would read as the supervisor answering
+        // nothing, and running the readable half would leave a board nobody
+        // asked for.
+        let bad = r#"{"message":"cleaned up","steps":[],"sessions":[
+            {"action":"resume","id":"tk-1"},
+            {"action":"reboot","id":"tk-2"}]}"#;
+        let reply = parse_reply(bad).expect("the turn still parses");
+        assert_eq!(reply.message, "cleaned up");
+        assert!(reply.sessions.actions.is_empty(), "nothing may run");
+        let line = session_refusal_line(&reply.sessions.refusal.expect("refused"));
+        assert!(line.contains("reboot"), "{line}");
+        assert!(line.contains("没有执行"), "{line}");
+    }
+
+    #[test]
+    fn an_over_budget_session_batch_is_reported_and_does_not_eat_the_plan() {
+        let values: Vec<String> = (0..9)
+            .map(|n| format!(r#"{{"action":"query","id":"tk-{n}"}}"#))
+            .collect();
+        let raw = format!(
+            r#"{{"message":"清理一轮","steps":[{{"id":"a","title":"t","prompt":"p","depends_on":[],"priority":0,"acceptance":[]}}],"sessions":[{}]}}"#,
+            values.join(",")
+        );
+        let reply = parse_reply(&raw).expect("the plan is still usable");
+        assert_eq!(reply.steps.len(), 1);
+        assert_eq!(reply.message, "清理一轮");
+        assert!(reply.sessions.actions.is_empty(), "no operation runs");
+        let refusal = reply.sessions.refusal.expect("refused");
+        assert_eq!(
+            refusal,
+            aish_supervisor::hub::SessionRefusal::TooMany {
+                requested: 9,
+                limit: 8
+            }
+        );
+        // The batch's own reporting path is what the panel prints, so assert on
+        // the line the person reads rather than on the enum.
+        let line = session_refusal_line(&refusal);
+        assert!(line.contains("9"), "{line}");
+
+        // The cap is not bypassed by the irreversible verb: a clean-up that
+        // lists nine deletes is refused whole exactly like nine queries, so a
+        // model cannot turn an over-budget turn into a mass removal by naming
+        // the operation differently.
+        let deletes: Vec<String> = (0..9)
+            .map(|n| format!(r#"{{"action":"delete","id":"tk-{n}"}}"#))
+            .collect();
+        let raw = format!(
+            r#"{{"message":"purge","sessions":[{}]}}"#,
+            deletes.join(",")
+        );
+        let reply = parse_reply(&raw).expect("the turn still parses");
+        assert!(reply.sessions.actions.is_empty(), "no delete may run");
+        assert_eq!(
+            reply.sessions.refusal,
+            Some(aish_supervisor::hub::SessionRefusal::TooMany {
+                requested: 9,
+                limit: 8
+            })
+        );
+    }
+
+    #[test]
+    fn a_reply_without_sessions_still_parses_and_an_unknown_verb_is_refused() {
+        let reply = parse_reply(r#"{"message":"hi","steps":[]}"#).expect("parsed");
+        assert!(reply.sessions.is_empty());
+        let bad = r#"{"message":"hi","steps":[],"sessions":[{"action":"reboot","id":"tk-1"}]}"#;
+        // The turn survives; the operation does not run and is reported.
+        let reply = parse_reply(bad).expect("parsed");
+        assert!(reply.sessions.actions.is_empty());
+        assert!(reply.sessions.refusal.is_some());
+    }
+
+    #[test]
+    fn a_long_message_is_clipped_in_characters_not_refused() {
+        // A Chinese reply is three bytes per character: clipping by bytes would
+        // cut it at a third the length, and refusing it would throw away the
+        // plan beside it.
+        let long = "说".repeat(MAX_MESSAGE + 500);
+        let raw = format!(
+            r#"{{"message":"{long}","steps":[{{"id":"a","title":"t","prompt":"p","depends_on":[],"priority":0,"acceptance":[]}}]}}"#
+        );
+        let reply = parse_reply(&raw).expect("clipped, not refused");
+        assert_eq!(reply.message.chars().count(), MAX_MESSAGE);
+        assert!(reply.message.ends_with('…'), "the cut is marked");
+        assert_eq!(reply.steps.len(), 1, "the plan still dispatches");
+        // A message at the limit is left exactly as written.
+        let at_limit = "说".repeat(MAX_MESSAGE);
+        let raw = format!(r#"{{"message":"{at_limit}","steps":[]}}"#);
+        assert_eq!(
+            parse_reply(&raw).unwrap().message.chars().count(),
+            MAX_MESSAGE
+        );
+    }
+
+    #[test]
+    fn a_structural_reply_may_omit_its_narration_but_an_empty_one_may_not() {
+        // A model that listed work and wrote no prose has still answered; a
+        // model that sent nothing at all has not.
+        let step =
+            r#"{"id":"a","title":"t","prompt":"p","depends_on":[],"priority":0,"acceptance":[]}"#;
+        let reply = parse_reply(&format!(r#"{{"steps":[{step}]}}"#))
+            .expect("a plan with no narration is a valid answer");
+        assert!(reply.message.is_empty());
+        assert_eq!(reply.steps.len(), 1);
+
+        let reply = parse_reply(r#"{"sessions":[{"action":"query","id":"tk-1"}]}"#)
+            .expect("an operation with no narration is a valid answer");
+        assert!(reply.message.is_empty());
+        assert_eq!(reply.sessions.actions.len(), 1);
+
+        // Nothing to say and nothing to do: that is a failed turn.
+        let error = parse_reply(r#"{"message":"   ","steps":[]}"#).unwrap_err();
+        assert!(error.contains("no message"), "{error}");
+    }
+
+    #[test]
+    fn a_refused_schedule_is_reported_and_keeps_the_turn() {
+        // The guard's job is to not register the timer. It must not also eat
+        // the message and steps of the turn that asked for it.
+        let raw = r#"{"message":"check the CI","steps":[{"id":"a","title":"t","prompt":"p","depends_on":[],"priority":0,"acceptance":[]}],"schedule":{"every":"30m","task":"check the CI"}}"#;
+        let reply = parse_reply(raw).expect("the turn parses");
+        assert!(reply.schedule.is_none(), "no timer without intent");
+        assert_eq!(reply.steps.len(), 1);
+        assert_eq!(reply.refused.len(), 1);
+        assert!(
+            reply.refused[0].contains("recurring"),
+            "{:?}",
+            reply.refused
+        );
+    }
+
+    #[test]
+    fn a_session_created_with_a_chinese_goal_passes_the_character_budget() {
+        // Three bytes per character: a byte budget would refuse a goal the
+        // person could legitimately write.
+        let goal = "修".repeat(3_000);
+        let raw = format!(r#"{{"sessions":[{{"action":"create","goal":"{goal}"}}]}}"#);
+        let reply = parse_reply(&raw).expect("parsed");
+        assert!(reply.sessions.refusal.is_none(), "{:?}", reply.sessions);
+        assert_eq!(reply.sessions.actions.len(), 1);
+    }
+
+    #[test]
+    fn a_chinese_plan_step_passes_the_character_budget() {
+        // The same rule for the other side of a turn: a step prompt and a
+        // schedule task are the worker's instructions and the person's words,
+        // so they are measured in characters too.
+        let prompt = "改".repeat(3_500);
+        let raw = format!(
+            r#"{{"steps":[{{"id":"a","title":"{title}","prompt":"{prompt}","depends_on":[],"priority":0,"acceptance":["{accept}"]}}]}}"#,
+            title = "题".repeat(150),
+            accept = "过".repeat(400),
+        );
+        let reply = parse_reply(&raw).expect("parsed");
+        assert_eq!(reply.steps.len(), 1);
+        assert_eq!(reply.steps[0].prompt.chars().count(), 3_500);
+
+        // A Chinese schedule task is bounded in characters as well.
+        let task = "查".repeat(1_800);
+        let raw = format!(
+            r#"{{"message":"每小时检查一次","schedule":{{"every":"1h","task":"{task}"}}}}"#
+        );
+        let reply = parse_reply(&raw).expect("parsed");
+        assert!(reply.schedule.is_some(), "{:?}", reply.refused);
+        assert_eq!(reply.schedule.unwrap().task.chars().count(), 1_800);
+    }
+
+    #[test]
+    fn the_planner_prompt_lists_sessions_and_the_action_shape() {
+        // The prompt names the only actions a model may emit and the wire shape
+        // it must use, so a reply that invents a verb is a parse error rather
+        // than a silently dropped command.
+        assert!(SYSTEM.contains("\"action\":\"resume|stop|delete|query\""));
+        // A delete is irreversible, so the prompt has to draw the line the
+        // parser and the CHAT line draw: stop is the resumable one, and the
+        // model may not turn "cancel that" into a removal.
+        assert!(SYSTEM.contains("`delete` removes it for good"), "{SYSTEM}");
+        assert!(
+            SYSTEM.contains("a request to stop, cancel or pause is a `stop`"),
+            "{SYSTEM}"
+        );
+        assert!(SYSTEM.contains("using only ids listed under Sessions"));
+        // It also documents the batch cap the parser enforces and the fact that
+        // an over-budget list runs nothing, so a model that needs ten clean-ups
+        // splits them instead of losing all ten to a refusal.
+        assert!(
+            SYSTEM.contains("At most 8 session operations per reply"),
+            "{SYSTEM}"
+        );
+        assert!(SYSTEM.contains("refused whole"), "{SYSTEM}");
+        // And the narration rule the validator implements: no prose is required
+        // when the reply carries structure, but nothing at all is not an answer.
+        assert!(SYSTEM.contains("may leave `message` empty"), "{SYSTEM}");
+        assert!(SYSTEM.contains("never send an empty reply"), "{SYSTEM}");
+        // The numbers in the prompt are literals (`concat!` only folds
+        // literals), so they are tied back to the constants here: a raised cap
+        // with a stale prompt would have the model write batches the parser
+        // refuses.
+        assert!(
+            SYSTEM.contains(&format!(
+                "At most {} session operations",
+                aish_supervisor::hub::MAX_ACTIONS
+            )),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains(&format!("At most {MAX_STEPS} steps")),
+            "{SYSTEM}"
+        );
+        let context = planner_context(
+            "clean up",
+            "",
+            &View::from_parts(Vec::new(), 0),
+            &[],
+            &[aish_supervisor::hub::HubSession {
+                id: "tk-s-abc".to_string(),
+                title: "fix the parser".to_string(),
+                lifecycle: aish_supervisor::hub::SessionLifecycle::Done,
+                wait: None,
+                goal: "fix the parser".to_string(),
+                worker: "aish-exec".to_string(),
+                card: None,
+                relays: 0,
+                ctx_percent: 0,
+                updated_at: 0,
+            }],
+            "",
+        )
+        .expect("context");
+        assert!(
+            context.contains("tk-s-abc [done] fix the parser"),
+            "{context}"
+        );
+    }
+
+    #[test]
+    fn the_session_section_has_its_own_budget() {
+        let sessions: Vec<_> = (0..60)
+            .map(|n| aish_supervisor::hub::HubSession {
+                id: format!("tk-s-{n}"),
+                title: "title ".repeat(40),
+                lifecycle: aish_supervisor::hub::SessionLifecycle::Idle,
+                wait: None,
+                goal: String::new(),
+                worker: String::new(),
+                card: None,
+                relays: 0,
+                ctx_percent: 0,
+                updated_at: 0,
+            })
+            .collect();
+        let rendered = session_list(&sessions);
+        assert!(rendered.len() <= MAX_SESSIONS, "{}", rendered.len());
+        assert!(!rendered.is_empty());
+    }
+
+    fn schedule(every: &str, kind: Option<&str>, task: &str) -> ModelSchedule {
+        ModelSchedule {
+            every: every.to_string(),
+            kind: kind.map(str::to_string),
+            task: task.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_schedule_without_recurring_intent_is_refused() {
+        // The person said "check the CI", not "check it every 30 minutes". A
+        // model that schedules anyway would bill forever from one sentence.
+        let refused =
+            parse_schedule_request(&schedule("30m", None, "check the CI"), "check the CI");
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(refused.unwrap_err().contains("recurring"));
+    }
+
+    #[test]
+    fn an_explicit_recurring_request_is_accepted() {
+        let request = parse_schedule_request(
+            &schedule("30m", Some("goal"), "check the CI"),
+            "every 30 minutes check the CI",
+        )
+        .expect("explicit intent");
+        assert_eq!(request.every_seconds, 1_800);
+        assert_eq!(request.kind, aish_supervisor::TimerKind::Goal);
+        assert_eq!(request.task, "check the CI");
+    }
+
+    #[test]
+    fn a_period_outside_the_allowed_range_is_refused() {
+        // One second would fire on every pass; a year would never fire.
+        assert!(parse_schedule_request(&schedule("1s", None, "x"), "every 1s x").is_err());
+        assert!(parse_schedule_request(&schedule("365d", None, "x"), "every year x").is_err());
+        // The floor and ceiling themselves are accepted.
+        assert!(parse_schedule_request(&schedule("30s", None, "x"), "every 30s x").is_ok());
+    }
+
+    #[test]
+    fn schedule_periods_parse_with_and_without_units() {
+        assert_eq!(parse_schedule_period("30s"), Some(30));
+        assert_eq!(parse_schedule_period("30"), Some(30));
+        assert_eq!(parse_schedule_period("5m"), Some(300));
+        assert_eq!(parse_schedule_period("2h"), Some(7_200));
+        assert_eq!(parse_schedule_period("1d"), Some(86_400));
+        assert_eq!(parse_schedule_period(""), None);
+        assert_eq!(parse_schedule_period("xm"), None);
+    }
+
+    #[test]
+    fn an_unknown_schedule_kind_is_refused() {
+        let refused = parse_schedule_request(
+            &schedule("30m", Some("explode"), "check"),
+            "every 30m check",
+        );
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn the_planner_prompt_documents_the_schedule_field() {
+        // The example must be the wire shape the parser reads, or the model
+        // writes a field that is silently dropped.
+        assert!(SYSTEM.contains(r#"schedule: {"every":"30m""#), "{SYSTEM}");
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+    use parking_lot::Mutex;
+
+    /// Stands in for `aish_security::secret::redact_secrets`: the assertions
+    /// below are about *where* the redactor is applied, not about which
+    /// patterns it knows.
+    fn redactor() -> Arc<dyn Fn(&str) -> String + Send + Sync> {
+        Arc::new(|text: &str| text.replace("SECRET-VALUE", "[REDACTED:api_key]"))
+    }
+
+    struct Sink {
+        calls: Mutex<Vec<(String, Vec<(String, String)>)>>,
+    }
+
+    impl ArchiveSink for Sink {
+        fn archive(&self, summary: &str, turns: &[(String, String)]) -> Result<(), String> {
+            self.calls
+                .lock()
+                .push((summary.to_string(), turns.to_vec()));
+            Ok(())
+        }
+    }
+
+    fn with_redactor() -> (Conversation, Arc<Sink>) {
+        let sink = Arc::new(Sink {
+            calls: Mutex::new(Vec::new()),
+        });
+        let mut conversation =
+            Conversation::with_archive(Some(Arc::clone(&sink) as Arc<dyn ArchiveSink>));
+        conversation.set_redactor(redactor());
+        (conversation, sink)
+    }
+
+    #[test]
+    fn a_recorded_turn_is_redacted_before_the_planner_can_read_it() {
+        let (mut conversation, _sink) = with_redactor();
+        conversation.record("you", "connect with SECRET-VALUE now");
+        let recent = conversation.recent();
+        assert!(!recent.contains("SECRET-VALUE"), "{recent}");
+        assert!(recent.contains("[REDACTED:api_key]"), "{recent}");
+    }
+
+    /// Fill the dialogue past the compression trigger without a credential in
+    /// every turn, so the assertions are about the turns that do carry one.
+    fn fill(conversation: &mut Conversation) {
+        for n in 0..8 {
+            conversation.record("you", &format!("turn {n} {}", "padding ".repeat(200)));
+            conversation.record("sup", &format!("ack {n}"));
+        }
+    }
+
+    #[test]
+    fn the_archived_copy_is_redacted_too_not_only_the_prompt() {
+        // The archive outlives the context, so a redactor that only ran when
+        // the prompt was assembled would still leave the credential on disk.
+        let (mut conversation, sink) = with_redactor();
+        conversation.record("you", "token is SECRET-VALUE");
+        conversation.record("sup", "noted");
+        fill(&mut conversation);
+        let compression = conversation.begin_compression().expect("due");
+        conversation
+            .commit_compression(&compression, "the person mentioned a token")
+            .expect("commit");
+        let calls = sink.calls.lock();
+        let (_, turns) = &calls[0];
+        assert!(
+            turns.iter().all(|(_, text)| !text.contains("SECRET-VALUE")),
+            "{turns:?}"
+        );
+    }
+
+    #[test]
+    fn an_installed_summary_is_redacted_before_it_becomes_the_prompt_prefix() {
+        let (mut conversation, _sink) = with_redactor();
+        conversation.record("you", "hello");
+        conversation.record("sup", "hi");
+        fill(&mut conversation);
+        let compression = conversation.begin_compression().expect("due");
+        conversation
+            .commit_compression(&compression, "the key is SECRET-VALUE")
+            .expect("commit");
+        assert!(!conversation.summary().contains("SECRET-VALUE"));
+        assert!(!conversation.recent().contains("SECRET-VALUE"));
+    }
+
+    #[test]
+    fn a_conversation_without_a_redactor_is_byte_identical_to_the_old_shape() {
+        let mut conversation = Conversation::default();
+        assert!(!conversation.has_redactor());
+        conversation.record("you", "plain words");
+        assert_eq!(conversation.recent(), "you: plain words\n");
+    }
+
+    #[test]
+    fn worker_material_is_still_not_recorded_with_a_redactor_present() {
+        let (mut conversation, _sink) = with_redactor();
+        conversation.record("worker", "SECRET-VALUE");
+        assert_eq!(conversation.turn_count(), 0);
+    }
+}

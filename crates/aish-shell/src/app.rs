@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
@@ -9,7 +9,7 @@ use aish_context::{
     context_window_hard_min_tokens, context_window_warn_below_tokens,
     effective_reserved_output_tokens, resolve_context_window_tokens, ContextBudgetPolicy,
 };
-use aish_core::{AuditEventType, AuditSink, LlmEvent, LlmEventType, MemoryCategory, MemoryScope};
+use aish_core::{AuditEventType, AuditSink, LlmEvent, LlmEventType, MemoryScope};
 use aish_i18n::{t, t_with_args};
 use aish_llm::{
     langfuse::{LangfuseClient, LangfuseConfig},
@@ -20,7 +20,9 @@ use aish_security::{load_policy, SecurityManager};
 use aish_session::{SessionContextMessage, SessionRecord, SessionStateSnapshot, SessionStore};
 use aish_skills::hotreload::SkillHotReloader;
 use aish_skills::SkillManager;
+use aish_supervisor::daemon::DaemonClient as IpcClient;
 use aish_tools::ToolRegistry;
+use aish_tui::app::Submission;
 use std::path::{Path, PathBuf};
 
 use crate::ai_handler::{AiHandler, SharedMemoryManager};
@@ -34,25 +36,39 @@ use crate::renderer::ShellRenderer;
 use crate::resume_selector::{select_resume_session, ResumeSessionItem};
 use crate::security_panel::{build_security_panel, security_panel_rows, security_panel_title};
 use crate::theme;
-use crate::types::ShellState;
 
-/// How many lines the window routine pulls out of the ring at a time. The
-/// panel clips whatever it is handed to the space it has, so this is only an
-/// upper bound on the work done per frame.
-const WINDOW_VISIBLE_LINES: usize = 60;
-
-/// Begin/end the terminal's synchronized-output block, so a window repaint is
-/// applied as one frame instead of a visible scroll.
-const WINDOW_SYNC_BEGIN: &str = "\x1b[?2026h";
-const WINDOW_SYNC_END: &str = "\x1b[?2026l";
-
-/// Clip a line to `width` columns for display.
+/// The console's lifecycle for one durable session.
 ///
-/// The window is a log, not a layout: a coarse character count is enough, and
-/// the terminal wraps anything that slips through.
-fn clip_line(text: &str, width: usize) -> String {
-    text.chars().take(width).collect()
+/// A pure mapping, kept apart from the panel's row builder so the one decision
+/// that matters — a `ready` report is a *review*, not an approval wait — is
+/// testable without a snapshot, a socket or a terminal.
+///
+/// `Waiting` alone cannot say what the person has to do: a session parked on a
+/// question is answered, and one holding a `ready` report is accepted. The hub
+/// names which (`SessionWait`), and that is what selects the row's label and the
+/// action its key offers.
+fn session_row_state(
+    lifecycle: aish_supervisor::hub::SessionLifecycle,
+    wait: Option<aish_supervisor::SessionWait>,
+) -> aish_tui::SessionState {
+    use aish_supervisor::hub::SessionLifecycle as Lifecycle;
+    match lifecycle {
+        Lifecycle::Running => aish_tui::SessionState::Running,
+        Lifecycle::Waiting => match wait {
+            Some(aish_supervisor::SessionWait::Review) => aish_tui::SessionState::Review,
+            Some(aish_supervisor::SessionWait::Answer) => aish_tui::SessionState::Answer,
+            // No wait recorded (an older daemon): the generic approval word is
+            // the conservative label, because it does not promise that typing a
+            // line resumes the session.
+            None => aish_tui::SessionState::Waiting,
+        },
+        Lifecycle::Idle => aish_tui::SessionState::Idle,
+        Lifecycle::Done => aish_tui::SessionState::Done,
+        Lifecycle::Failed => aish_tui::SessionState::Failed,
+    }
 }
+
+use crate::types::ShellState;
 
 // The detached worker executor moved to `aish-supervisor-exec` so the
 // resident daemon and the in-process supervisor share one implementation.
@@ -92,31 +108,412 @@ fn spawn_supervisor_daemon() -> Result<(), String> {
     Ok(())
 }
 
+// --- supervisor store ownership --------------------------------------------
+//
+// `Store::save` rewrites every table in one transaction, so two writers do not
+// merge: the later one erases the tickets, decisions and notices the earlier one
+// committed. That is how accepted work and pending approvals disappeared after a
+// restart — a second shell (or a shell racing the daemon) held a store handle of
+// its own. The daemon is one writer by construction; the helpers below are what
+// keep *this* process from becoming a second one.
+
+/// The supervisor store's file, taken from the one place that names it.
+///
+/// `Location` owns the default path (`~/.local/share/aish/supervisor.db`);
+/// deriving it a second time here would let the two drift the day the store
+/// moves.
+fn supervisor_store_path() -> Option<PathBuf> {
+    match aish_supervisor::Location::default_file() {
+        aish_supervisor::Location::File(path) => Some(path),
+        aish_supervisor::Location::Memory => None,
+    }
+}
+
+/// `supervisor.db` → `supervisor.db.<suffix>`, in the same directory.
+///
+/// The locks live in sidecars rather than on the database file, so merely
+/// starting a shell never creates or touches `supervisor.db`: a zero-byte
+/// database is legal to SQLite but confusing to a person looking at their data
+/// directory, and the lease must not depend on the store opening successfully.
+fn lock_path(store: &Path, suffix: &str) -> PathBuf {
+    let mut name = store
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("supervisor.db"));
+    name.push(format!(".{suffix}"));
+    store.with_file_name(name)
+}
+
+/// `supervisor.db` → `supervisor.db.spawn` (daemon-start serialization).
+fn spawn_lock_path(store: &Path) -> PathBuf {
+    lock_path(store, "spawn")
+}
+
+/// `supervisor.db` → `supervisor.db.lease` (single-writer election).
+fn lease_lock_path(store: &Path) -> PathBuf {
+    lock_path(store, "lease")
+}
+
+/// Open `path` (creating it and its directory) for locking only.
+fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+}
+
+/// Take the single-writer lease for a store.
+///
+/// The lease is an exclusive `flock` on a sidecar next to the database: every
+/// aish that wants to write the store can name the same file, and nothing has to
+/// be cleaned up afterwards (the kernel drops the lock when the descriptor
+/// closes, so a crashed shell never wedges the next one).
+///
+/// `Ok(None)` means another process holds it — a normal state, a second shell —
+/// and the caller must keep the board in memory. `Err` means exclusivity could
+/// not even be established (a read-only directory, a deleted parent): that is
+/// not proof of ownership either, so the caller must not write.
+fn acquire_store_lease(store: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::io::AsRawFd;
+    let file = open_lock_file(&lease_lock_path(store))?;
+    // SAFETY: [Category 8 — FFI] `flock` takes a valid fd from a live `File`
+    // and a flag word; `LOCK_NB` reports a busy lease instead of blocking, and
+    // a failure return leaves the `File` usable for the error path.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(code) if code == libc::EWOULDBLOCK => Ok(None),
+        _ => Err(err),
+    }
+}
+
+/// Whether another aish process currently writes the store.
+///
+/// Taken and released immediately: the answer is only used to decide whether
+/// spawning a daemon is safe, and a daemon writes the same file that a local
+/// writer is rewriting wholesale. Absence of the lease (`Err`) is read as "no
+/// evidence of a local writer", because refusing to start a daemon then would
+/// leave the board with no pass loop at all.
+fn another_shell_owns_store(store: &Path) -> bool {
+    match acquire_store_lease(store) {
+        Ok(Some(lease)) => {
+            drop(lease);
+            false
+        }
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+/// Serialize "start the resident daemon" across shells.
+///
+/// Two shells starting together would each spawn one, and the second
+/// `bind_socket` replaces the socket file: the first daemon keeps its store
+/// connection with nothing able to reach it. Waiting here is bounded and cannot
+/// deadlock — the holder is a live shell inside its own 8 s readiness wait — and
+/// giving up only means "use whatever it started, or stay local".
+fn lock_daemon_spawn(store: &Path, attempts: u32) -> Option<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let file = open_lock_file(&spawn_lock_path(store)).ok()?;
+    for _ in 0..attempts {
+        // SAFETY: [Category 8 — FFI] valid fd from a live `File`, non-blocking
+        // flag, and a failure return is retried with the same descriptor.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Some(file);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    None
+}
+
+/// How long the opening shell waits for another shell's daemon decision.
+///
+/// The holder spends up to eight seconds waiting for its own daemon, but a
+/// *startup* that stalls that long costs more than the race it avoids. Three
+/// seconds is enough to cover a normal spawn and short enough to stay invisible;
+/// giving up only means this session keeps its board in memory.
+const SPAWN_LOCK_WAIT_TRIES: u32 = 30;
+
+/// The resident daemon, if one is actually answering.
+///
+/// The sidecar alone is not proof: it outlives a killed daemon whose pid can be
+/// recycled, so the socket is pinged before anything is handed out.
+fn live_daemon() -> Option<IpcClient> {
+    let ipc = IpcClient::discover()?;
+    ipc.ping().ok().map(|_| ipc)
+}
+
+/// A startup notice about the ticket store, with the volume to show it at.
+///
+/// "Another session owns the store" is a normal consequence of running two
+/// shells and belongs in dim text; "a daemon owns it while your socket is dead"
+/// and "the file cannot be read" mean accepted work may look lost, so they are
+/// warnings.
+pub(crate) struct StoreNotice {
+    pub text: String,
+    /// `true` → warning colour; `false` → dim.
+    pub loud: bool,
+}
+
+impl StoreNotice {
+    /// A condition the person should notice: durability was lost unexpectedly.
+    fn warn(text: String) -> Self {
+        Self { text, loud: true }
+    }
+
+    /// An expected consequence of a second session, shown quietly.
+    fn quiet(text: String) -> Self {
+        Self { text, loud: false }
+    }
+
+    /// The line as it should be printed.
+    fn render(&self) -> String {
+        if self.loud {
+            theme::warning(&self.text)
+        } else {
+            theme::dim(&self.text)
+        }
+    }
+}
+
+/// A one-off notice that a write fault was latched and has not recovered yet.
+///
+/// The text says what the person loses (durable tickets), not which syscall
+/// failed: the error itself is in the log and in the returned message.
+fn store_write_fault_notice(error: &str) -> String {
+    format!(
+        "supervisor: could not save ticket state ({error}); \
+         this session's tickets and decisions are memory-only"
+    )
+}
+
+/// The notice for a store whose lease could not be established.
+fn store_lease_notice() -> String {
+    "supervisor: ticket store is locked by another process or unwritable; \
+     this session's tickets and decisions are memory-only"
+        .to_string()
+}
+
+/// The notice for a store another shell already owns.
+///
+/// Two shells, two boards, one file: `Store::save` rewrites the whole table set,
+/// so the only honest option for the second one is to stay in memory and say so.
+fn store_busy_notice() -> String {
+    "supervisor: another aish session owns the ticket store; this session keeps \
+     its board and decisions in memory (close that session to make this one \
+     durable)"
+        .to_string()
+}
+
+/// The notice for a store a live daemon owns.
+///
+/// The shell reached its local path either because the ping failed or because
+/// the config asked for it; in both cases the daemon is still a writer of the
+/// same file, so silence is not an option.
+fn store_daemon_owns_notice(pid: u32) -> String {
+    format!(
+        "supervisor: daemon {pid} owns the ticket store; this session keeps its \
+         board and decisions in memory so they cannot overwrite the daemon's \
+         (stop the daemon to take the store over locally)"
+    )
+}
+
+/// The notice for a daemon this shell started but never reached.
+///
+/// Its child may still be coming up and about to own the store, so a local board
+/// stays in memory: the alternative is two writers on a file that is rewritten
+/// wholesale, which is what loses tickets.
+fn unconfirmed_daemon_notice() -> String {
+    "supervisor: the supervisor daemon did not answer; this session keeps its \
+     board and decisions in memory (restart aish once it is up to get a durable \
+     board again)"
+        .to_string()
+}
+
+/// The notice for a store whose fate another process is deciding.
+fn spawn_pending_notice() -> String {
+    "supervisor: another aish session is starting the supervisor daemon; this \
+     session keeps its board and decisions in memory"
+        .to_string()
+}
+
+/// The notice for a store that opened but could not be read.
+///
+/// The board keeps running from an empty state, and *nothing is written*: a save
+/// here would overwrite the rows the broken read never returned.
+fn store_load_notice(error: &str) -> String {
+    format!(
+        "supervisor: could not read the saved ticket state ({error}); \
+         keeping it on disk untouched and running this session in memory"
+    )
+}
+
+/// The pid of a live supervisor daemon: another writer of the store.
+///
+/// The sidecar is read directly rather than through `discover_daemon`, because
+/// that helper drops any record whose protocol version differs — and a daemon
+/// from another build is exactly as much a writer of this file as one from this
+/// build. Version skew is a reason not to *talk* to it, not a reason to write
+/// over its tickets.
+///
+/// A pid alone proves nothing (numbers get recycled), so the candidate's command
+/// line is checked for the daemon flag. `/proc/<pid>/cmdline` is the only Linux
+/// interface for that; when it cannot be read the answer is `None` (no evidence)
+/// and the store lease is the last line of defence.
+fn daemon_owning_store_pid() -> Option<u32> {
+    let raw = std::fs::read_to_string(aish_supervisor::daemon::sidecar_path()).ok()?;
+    let info: aish_supervisor::daemon::DaemonInfo = serde_json::from_str(&raw).ok()?;
+    // SAFETY: [Category 8 — FFI] `kill(pid, 0)` only probes for a live process;
+    // it sends no signal.
+    if unsafe { libc::kill(info.pid as i32, 0) } != 0 {
+        return None;
+    }
+    let cmdline = std::fs::read(format!("/proc/{}/cmdline", info.pid)).ok()?;
+    let is_daemon = cmdline
+        .split(|byte| *byte == 0)
+        .any(|arg| arg == b"--supervisor-daemon");
+    is_daemon.then_some(info.pid)
+}
+
+/// How often a running shell re-checks that it still owns the store.
+///
+/// The probe costs a sidecar read plus two `/proc` accesses; a takeover needs a
+/// person to start a daemon by hand, so five seconds is far finer than the event
+/// it watches for.
+const STORE_GUARD_INTERVAL_SECS: u64 = 5;
+
+/// Detect a store this process no longer owns.
+///
+/// The lease excludes other *shells*, and the opener refuses a store a daemon
+/// already owned. Neither covers a daemon that appears later — started by hand,
+/// or by a build that predates the lease — because a daemon takes no lease and
+/// asks nobody. Writing then is exactly the two-writer corruption this whole
+/// path exists to stop, so the check repeats while the shell runs and the first
+/// daemon seen stops every later save.
+#[derive(Default)]
+pub(crate) struct StoreGuard {
+    /// Unix seconds of the last probe; `0` means "never probed".
+    last_probe: AtomicU64,
+    /// A daemon owns the store from here on.
+    superseded: AtomicBool,
+    /// The takeover has already been shown to the person.
+    reported: AtomicBool,
+    /// The daemon that took it, for the message. `0` = unknown.
+    owner_pid: AtomicU32,
+}
+
+impl StoreGuard {
+    /// Whether this process may still write the store.
+    ///
+    /// The probe is throttled because it sits on the prompt loop's path; once a
+    /// daemon is seen the answer is final (`false`) and free.
+    fn writable(&self) -> bool {
+        if self.superseded.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let last = self.last_probe.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < STORE_GUARD_INTERVAL_SECS {
+            return true;
+        }
+        self.last_probe.store(now, Ordering::Relaxed);
+        match daemon_owning_store_pid() {
+            Some(pid) => {
+                self.owner_pid.store(pid, Ordering::Relaxed);
+                self.superseded.store(true, Ordering::Relaxed);
+                false
+            }
+            None => true,
+        }
+    }
+
+    /// `true` exactly once, when a takeover still needs to be reported.
+    fn take_notice(&self) -> bool {
+        self.superseded.load(Ordering::Relaxed) && !self.reported.swap(true, Ordering::Relaxed)
+    }
+
+    /// The pid behind a takeover, when it was read.
+    fn owner_pid(&self) -> Option<u32> {
+        match self.owner_pid.load(Ordering::Relaxed) {
+            0 => None,
+            pid => Some(pid),
+        }
+    }
+}
+
+/// One-shot reporting for a ticket store that cannot be written.
+///
+/// `persist` runs on every prompt iteration, so printing per failure would bury
+/// the prompt. The fault is latched, reported once, and cleared by the first
+/// write that succeeds — a recovery is silent, which is the right volume for
+/// "it works again".
+#[derive(Default)]
+pub(crate) struct StoreWriteFault {
+    failed: AtomicBool,
+    reported: AtomicBool,
+}
+
+impl StoreWriteFault {
+    /// Latch a failed write; the message itself is logged by the caller.
+    pub(crate) fn record(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+    }
+
+    /// A write landed: forget the fault so a later one is reported afresh.
+    pub(crate) fn clear(&self) {
+        self.failed.store(false, Ordering::Relaxed);
+        self.reported.store(false, Ordering::Relaxed);
+    }
+
+    /// `true` exactly once per fault episode, and only while it is active.
+    pub(crate) fn take_report(&self) -> bool {
+        self.failed.load(Ordering::Relaxed) && !self.reported.swap(true, Ordering::Relaxed)
+    }
+}
+
 /// Parse `/schedule` arguments into a timer spec + display task.
 ///
-/// Shape: `every <Ns|Nm|Nh> <task words...>`. The id is content-addressed
-/// (schedule + task), so re-registering the same line updates the timer
-/// instead of stacking a second one. `None` = not parseable; the caller
-/// prints usage.
+/// Shapes:
+///
+/// - `every <Ns|Nm|Nh> <task words...>` — a goal: the worker interprets it.
+/// - `run <Ns|Nm|Nh> <command...>` — a command: the worker runs it verbatim.
+///
+/// The verb is what decides the kind, because it is the one word that says
+/// whether the text is an instruction or a line to execute. A command is
+/// *explicit*, not *pre-approved*: the fired ticket's worker still goes
+/// through the same approval gate as work a person typed, so `run 5m rm -rf /`
+/// asks about the deletion instead of performing it silently.
+///
+/// The id is content-addressed (verb + schedule + task), so re-registering the
+/// same line updates the timer instead of stacking a second one. `None` = not
+/// parseable; the caller prints usage.
 fn parse_schedule_args(
     parts: &[&str],
     session: &str,
 ) -> Option<(aish_supervisor::TimerSpec, String)> {
-    let task_words = parts.strip_prefix(["every"].as_slice())?;
-    let (period, task_words) = match task_words.split_first() {
-        Some((first, rest)) => (first, rest),
-        None => return None,
+    use aish_supervisor::TimerKind;
+    let (kind, rest) = match parts.split_first() {
+        Some((verb, rest)) if *verb == "every" => (TimerKind::Goal, rest),
+        Some((verb, rest)) if *verb == "run" => (TimerKind::Command, rest),
+        _ => return None,
     };
+    let (period, task_words) = rest.split_first()?;
     let seconds = parse_period(period)?;
     let task = task_words.join(" ");
     if task.trim().is_empty() {
         return None;
     }
-    let id = format!(
-        "{:016x}",
-        std::collections::hash_map::DefaultHasher::new()
-            .finish_with(&format!("{session}:{period}:{task}"))
-    );
+    let id = schedule_id(session, kind, seconds, &task);
     let timer = aish_supervisor::TimerSpec {
         id,
         task: task.clone(),
@@ -128,8 +525,38 @@ fn parse_schedule_args(
             .unwrap_or_default()
             .as_secs()
             + seconds,
+        kind,
     };
     Some((timer, format!("every {period}: {task}")))
+}
+
+/// The content-addressed id of a timer.
+///
+/// blake3, not `DefaultHasher`: the id is persisted, so it has to be the same
+/// bytes on every build. `DefaultHasher`'s algorithm is explicitly unstable
+/// across Rust versions, which would make an upgrade silently re-register
+/// every timer under a new id and leave the old ones firing.
+///
+/// The parts are separated so no two different registrations can hash the same
+/// bytes, and the kind is included so `every 30m check` and `run 30m check`
+/// are two timers rather than one that overwrites the other. The period is
+/// hashed in *seconds*, not as its display label: `90s` and `89s` both read
+/// `1m`, and two different schedules must not share an id.
+fn schedule_id(
+    session: &str,
+    kind: aish_supervisor::TimerKind,
+    every_seconds: u64,
+    task: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(session.as_bytes());
+    hasher.update(b"\x00");
+    hasher.update(kind.as_str().as_bytes());
+    hasher.update(b"\x00");
+    hasher.update(every_seconds.to_string().as_bytes());
+    hasher.update(b"\x00");
+    hasher.update(task.as_bytes());
+    hasher.finalize().to_hex()[..16].to_string()
 }
 
 /// `30s` / `5m` / `2h` → seconds.
@@ -144,17 +571,208 @@ fn parse_period(text: &str) -> Option<u64> {
     }
 }
 
-trait FinishWith {
-    fn finish_with(&self, data: &str) -> u64;
+/// The wall clock as the panel shows it (`HH:MM`).
+///
+/// A log row or a title bar without a real time is decoration; the panel's
+/// whole job while work is in flight is telling a person what happened when.
+fn clock_now() -> String {
+    clock_at(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
 }
 
-impl FinishWith for std::collections::hash_map::DefaultHasher {
-    fn finish_with(&self, data: &str) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        data.hash(&mut hasher);
-        hasher.finish()
+/// Unix seconds as the panel's `HH:MM`, in local time.
+///
+/// The supervisor stores times as unix seconds (a pure state crate has no
+/// clock), so every row the console draws converts here instead of each mapper
+/// doing its own arithmetic.
+fn clock_at(at: u64) -> String {
+    match i64::try_from(at).ok().and_then(|secs| {
+        chrono::DateTime::from_timestamp(secs, 0).map(|utc| utc.with_timezone(&chrono::Local))
+    }) {
+        Some(local) => local.format("%H:%M").to_string(),
+        None => String::new(),
     }
+}
+
+/// The console's short label for one ticket (`①`, `②`, …).
+///
+/// The board numbers the agenda rather than printing ticket ids: an ordinal is
+/// what a person refers to ("stop ②"), and it is the column the agenda and the
+/// session rows share.
+fn ordinal(index: usize) -> String {
+    const DIGITS: [char; 20] = [
+        '①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩', '⑪', '⑫', '⑬', '⑭', '⑮', '⑯', '⑰', '⑱',
+        '⑲', '⑳',
+    ];
+    match DIGITS.get(index) {
+        Some(glyph) => (*glyph).to_string(),
+        // Past twenty the glyphs run out; a plain number still orders the list.
+        None => format!("({})", index + 1),
+    }
+}
+
+/// A decision's risk as the card shows it: `LOW`, `MED`, `HIGH`.
+fn risk_label(risk: aish_supervisor::decision::RiskTier) -> &'static str {
+    use aish_supervisor::decision::RiskTier;
+    match risk {
+        RiskTier::Low => "LOW",
+        RiskTier::Medium => "MED",
+        RiskTier::High => "HIGH",
+    }
+}
+
+/// Now, in unix seconds.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// A session id short enough for one CHAT line.
+///
+/// Ticket ids are `tk-<hash12>` (or `tk-s-<hash12>` for a created session), so
+/// the display form keeps the discriminating tail and the prefix that says what
+/// kind of id it is; a pair of ids that would collide is what the full id is
+/// for, and it stays in the detail overlay.
+fn short_id(id: &str) -> String {
+    let tail: String = id
+        .chars()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("…{tail}")
+}
+
+/// The translation arguments for a session action line.
+///
+/// A named helper rather than two `HashMap::from` literals at every call site:
+/// the keys are part of the locale templates, so a typo here would render an
+/// unsubstituted brace into CHAT, and one definition can be checked once.
+fn session_args(id: &str) -> std::collections::HashMap<String, String> {
+    std::collections::HashMap::from([("id".to_string(), id.to_string())])
+}
+
+/// The same, for a line that also carries why the action was refused.
+fn session_args_err(id: &str, error: &str) -> std::collections::HashMap<String, String> {
+    std::collections::HashMap::from([
+        ("id".to_string(), id.to_string()),
+        ("error".to_string(), error.to_string()),
+    ])
+}
+
+/// A watch figure rendered with its unit (`90%`, `512MB`).
+///
+/// The item's own `display_value` is the current sample; a threshold or a
+/// range bound needs the same formatting, so it goes through here.
+fn with_unit(value: f64, unit: &str) -> String {
+    if value.fract() == 0.0 {
+        format!("{value:.0}{unit}")
+    } else {
+        format!("{value:.1}{unit}")
+    }
+}
+
+/// One line the console holds in CHAT.
+///
+/// The panel replaces its timeline wholesale on every snapshot, so anything the
+/// shell itself says (the person's own line, a verdict, a refusal) has to live
+/// here or it would vanish on the next frame.
+#[derive(Debug, Clone)]
+struct Notice {
+    /// Unix seconds; `0` until the clock is read at merge time.
+    at: u64,
+    /// Speaker.
+    who: aish_tui::Who,
+    /// The words.
+    text: String,
+}
+
+/// How many shell-owned CHAT lines are kept.
+///
+/// The supervisor's own state is the long history; these are the console's
+/// additions, and a bounded ring is what keeps a session open for hours from
+/// growing one Vec without limit.
+const NOTICE_KEEP: usize = 200;
+
+/// Ticket id → the console's short session label, and back.
+///
+/// Both directions are needed: the board draws `s1` and the supervisor's API
+/// speaks ticket ids, so a key press has to cross back. A label is assigned on
+/// first sight and never moves afterwards: renumbering when a session ends
+/// would point `s1` at different work from one frame to the next, which is
+/// exactly what a person reading the board cannot afford.
+#[derive(Debug, Default)]
+struct SessionLabels {
+    by_ticket: HashMap<String, String>,
+    /// The next number to hand out; monotonic within one panel.
+    next: usize,
+}
+
+impl SessionLabels {
+    /// The label for `ticket`, minting one on first sight.
+    fn assign(&mut self, ticket: &str) -> String {
+        if let Some(label) = self.by_ticket.get(ticket) {
+            return label.clone();
+        }
+        self.next += 1;
+        let label = format!("s{}", self.next);
+        self.by_ticket.insert(ticket.to_string(), label.clone());
+        label
+    }
+
+    /// The ticket a label stands for.
+    fn ticket_of(&self, label: &str) -> Option<&str> {
+        self.by_ticket
+            .iter()
+            .find(|(_, minted)| minted.as_str() == label)
+            .map(|(ticket, _)| ticket.as_str())
+    }
+
+    /// Mint labels for every ticket on the board, in the order the board lists
+    /// them, so the numbering follows what a person watches appear.
+    fn prime(
+        &mut self,
+        view: &aish_supervisor::View,
+        console: &crate::supervisor_client::ConsoleData,
+    ) {
+        for row in console.sessions.iter() {
+            self.assign(&row.ticket);
+        }
+        for row in view.rows() {
+            self.assign(&row.id);
+        }
+        for decision in console.decisions.iter() {
+            if !decision.ticket.is_empty() {
+                self.assign(&decision.ticket);
+            }
+        }
+    }
+
+    /// Forget labels nothing on the board refers to any more.
+    ///
+    /// A finished session is gone from every later frame, so remembering it
+    /// would only grow the map for the life of the panel.
+    fn retain(&mut self, alive: impl Fn(&str) -> bool) {
+        self.by_ticket.retain(|ticket, _| alive(ticket));
+    }
+}
+
+/// The content address of a delegation's text.
+///
+/// A delegation's identity is what it asks for, not where it sits in the
+/// history: the same request repeated must be recognisable as the same request,
+/// so a duplicate can be refused and a finished one can be re-run without
+/// inventing a second ticket for the same words.
+fn delegate_content_hash(task: &str) -> String {
+    blake3::hash(task.trim().as_bytes()).to_hex()[..12].to_string()
 }
 
 /// Build the trigger a `/delegate` invocation stands for.
@@ -165,7 +783,6 @@ impl FinishWith for std::collections::hash_map::DefaultHasher {
 fn delegate_trigger(
     parts: &[&str],
     session_uuid: &str,
-    history_len: usize,
 ) -> Option<aish_supervisor::domain::Trigger> {
     let task = parts
         .get(1..)
@@ -175,9 +792,9 @@ fn delegate_trigger(
         return None;
     }
     Some(aish_supervisor::domain::Trigger {
-        // The counter keeps two identical delegations distinct; the trigger id
-        // is what the supervisor content-addresses on.
-        id: format!("delegate-{history_len}"),
+        // Content-addressed: the supervisor uses this to tell a duplicate
+        // request from a follow-up on the same thread.
+        id: format!("delegate-{}", delegate_content_hash(&task)),
         kind: aish_supervisor::domain::TriggerKind::UserAsk,
         actor: aish_supervisor::domain::Actor::User,
         text: task,
@@ -740,6 +1357,52 @@ fn mcp_server_is_on(
 }
 
 #[cfg(test)]
+mod session_row_state_tests {
+    use super::session_row_state;
+    use aish_supervisor::hub::SessionLifecycle;
+    use aish_supervisor::SessionWait;
+
+    /// The one label a finished card must never get is the approval one: a
+    /// `ready` report asks to be accepted, not granted.
+    #[test]
+    fn a_review_wait_is_not_an_approval_wait() {
+        assert_eq!(
+            session_row_state(SessionLifecycle::Waiting, Some(SessionWait::Review)),
+            aish_tui::SessionState::Review
+        );
+        assert_eq!(
+            session_row_state(SessionLifecycle::Waiting, Some(SessionWait::Answer)),
+            aish_tui::SessionState::Answer
+        );
+        // An older daemon sends no `wait`; the generic word is the safe one
+        // because it does not promise that typing resumes the session.
+        assert_eq!(
+            session_row_state(SessionLifecycle::Waiting, None),
+            aish_tui::SessionState::Waiting
+        );
+    }
+
+    #[test]
+    fn the_other_lifecycles_map_one_to_one() {
+        for (lifecycle, expected) in [
+            (SessionLifecycle::Running, aish_tui::SessionState::Running),
+            (SessionLifecycle::Idle, aish_tui::SessionState::Idle),
+            (SessionLifecycle::Done, aish_tui::SessionState::Done),
+            (SessionLifecycle::Failed, aish_tui::SessionState::Failed),
+        ] {
+            assert_eq!(session_row_state(lifecycle, None), expected);
+            // A stray wait on a non-waiting lifecycle cannot change the state:
+            // the wire defaults it, and a daemon bug must not relabel a running
+            // worker as parked.
+            assert_eq!(
+                session_row_state(lifecycle, Some(SessionWait::Review)),
+                expected
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod mcp_server_options_tests {
     use super::*;
 
@@ -1254,6 +1917,13 @@ pub struct AishShell {
     pub skill_manager: SkillManager,
     pub skill_hot_reloader: Option<SkillHotReloader>,
     pub memory_manager: SharedMemoryManager,
+    /// The supervisor's own durable memory (task outcomes, decisions,
+    /// preferences, environment facts), separate from `MEMORY.md`: it is
+    /// board-scoped, so it survives a session switch and a restart, and it is
+    /// injected into the planner and review prompts rather than offered as a
+    /// tool. `None` when the config directory is not writable — the board then
+    /// runs exactly as it did before this existed.
+    pub supervisor_memory: Option<aish_supervisor::memory::SharedSupervisorMemory>,
     pub version: String,
     pub operation_in_progress: bool,
     /// Persistent PTY session for executing all external commands.
@@ -1277,9 +1947,32 @@ pub struct AishShell {
     /// The shell's tokio runtime handle, kept so the fullscreen UI can run a
     /// worker turn on the same reactor the interactive path uses.
     tokio_runtime_for_ui: Option<tokio::runtime::Handle>,
+    board_conversation: crate::board_brain::Conversation,
     /// Durable supervisor state. `None` means the supervisor is a scratch pad
-    /// (a test, a one-shot run, a read-only filesystem).
+    /// (a test, a one-shot run, a read-only filesystem, or a store another
+    /// process is writing).
     supervisor_store: Option<aish_supervisor::Store>,
+    /// The exclusive lease that makes this process the store's writer.
+    ///
+    /// Held for the shell's whole life: dropping it is what lets another
+    /// process (or the next shell) take over, so it must outlive every save.
+    /// `None` whenever `supervisor_store` is `None`.
+    _supervisor_lease: Option<std::fs::File>,
+    /// One-shot reporting for failed supervisor writes. A full disk or a
+    /// revoked lease must tell the person once, not on every prompt line.
+    supervisor_write_fault: Arc<StoreWriteFault>,
+    /// A daemon spawn was started but never answered its ping.
+    ///
+    /// Such a process may still be coming up, and it writes the same store. So
+    /// the local board stays memory-only for this session rather than taking the
+    /// file out from under a daemon that is about to claim it.
+    supervisor_spawn_unconfirmed: bool,
+    /// Detects a daemon that took the store over after this shell opened it.
+    ///
+    /// The lease settles the race at startup; this settles it for the rest of
+    /// the session, because a daemon started by hand later takes no lease and
+    /// would otherwise be overwritten by the next prompt iteration.
+    supervisor_store_guard: Arc<StoreGuard>,
     /// Recent worker output per ticket, shared with every `DetachedExecutor` and
     /// read by the fullscreen window.
     worker_output: WorkerOutput,
@@ -1369,35 +2062,92 @@ impl AishShell {
             return None;
         }
         // Already running?
-        if let Some(ipc) = aish_supervisor::daemon::DaemonClient::discover() {
-            if ipc.ping().is_ok() {
-                tracing::info!("supervisor: using resident daemon");
-                return Some(Arc::new(crate::supervisor_client::DaemonClientHost::new(
-                    ipc,
-                )));
-            }
+        if let Some(ipc) = live_daemon() {
+            tracing::info!("supervisor: using resident daemon");
+            return Some(Arc::new(crate::supervisor_client::DaemonClientHost::new(
+                ipc,
+            )));
         }
         if mode == aish_config::SupervisorMode::Daemon {
             tracing::warn!("supervisor daemon requested but not reachable; staying local");
             return None;
         }
+        // Everything below decides who writes supervisor.db, so it happens
+        // under one lock across the whole machine:
+        //
+        // - a daemon must not start while a local writer holds the store (each
+        //   rewrites the whole table set, so the second erases the first's
+        //   tickets and approval cards);
+        // - two shells must not both start a daemon (`bind_socket` replaces the
+        //   socket file, so the first daemon keeps saving with nothing able to
+        //   reach it);
+        // - a local writer must not take the lease while a daemon is starting.
+        //
+        // Losing the lock means someone else is mid-decision; this shell then
+        // declines to spawn *and* declines the store (the local opener takes the
+        // same lock), so a daemon the other shell started is never raced.
+        let store_path = supervisor_store_path();
+        let spawn_lock = store_path
+            .as_deref()
+            .and_then(|path| lock_daemon_spawn(path, SPAWN_LOCK_WAIT_TRIES));
+        if store_path.is_some() && spawn_lock.is_none() {
+            // Another shell is starting a daemon right now. Not waiting here
+            // keeps startup bounded, but its child may still come up and take
+            // the store — so this session must not own the file. Flagging the
+            // spawn as unconfirmed is what makes the local path memory-only.
+            tracing::warn!(
+                "supervisor: another shell is starting the daemon; keeping this board in memory"
+            );
+            self.supervisor_spawn_unconfirmed = true;
+            return None;
+        }
+
+        // A daemon writes the store, so it must not be started while a local
+        // writer holds it. That state is ordinary — a second shell in `local`
+        // mode, or one that fell back here — and the answer is to stay local
+        // (memory-only) rather than to spawn.
+        if let Some(path) = store_path.as_deref() {
+            if another_shell_owns_store(path) {
+                tracing::warn!(
+                    path = %path.display(),
+                    "supervisor: a local writer owns the store; not starting a daemon"
+                );
+                return None;
+            }
+        }
+        // A daemon writes the store without taking a lease, so the check above
+        // cannot see it. The sidecar names it, and its pid is only accepted when
+        // the process really is a supervisor daemon: a live one that failed its
+        // ping is wedged or mid-restart, and spawning a second one would replace
+        // the socket file under it while it kept saving. Staying local is
+        // recoverable; two daemons rewriting one table set is not.
+        if let Some(pid) = daemon_owning_store_pid() {
+            tracing::warn!(
+                pid,
+                "supervisor: daemon is alive but not answering; not starting a second one"
+            );
+            return None;
+        }
         // Auto: spawn one, bounded by the same 8 s startup window the PTY
         // daemon uses. Failure falls back silently — the in-process path is
         // always there.
+        let _spawn_lock = spawn_lock;
         match spawn_supervisor_daemon() {
             Ok(()) => {
                 for _ in 0..40 {
                     std::thread::sleep(std::time::Duration::from_millis(200));
-                    if let Some(ipc) = aish_supervisor::daemon::DaemonClient::discover() {
-                        if ipc.ping().is_ok() {
-                            tracing::info!("supervisor: daemon spawned and reachable");
-                            return Some(Arc::new(
-                                crate::supervisor_client::DaemonClientHost::new(ipc),
-                            ));
-                        }
+                    if let Some(ipc) = live_daemon() {
+                        tracing::info!("supervisor: daemon spawned and reachable");
+                        return Some(Arc::new(crate::supervisor_client::DaemonClientHost::new(
+                            ipc,
+                        )));
                     }
                 }
                 tracing::warn!("supervisor daemon did not come up in 8s; staying local");
+                // The child may still wake up and open the store. Treat the
+                // store as not-ours for this run: a process that starts writing
+                // seconds later would otherwise erase what this shell saved.
+                self.supervisor_spawn_unconfirmed = true;
                 None
             }
             Err(err) => {
@@ -1416,9 +2166,7 @@ impl AishShell {
     /// Daemon mode forwards the trigger and stops there: the daemon owns the
     /// store and the pass loop. Local mode is unchanged (receive + persist).
     fn handle_delegate_command(&mut self, parts: &[&str]) {
-        let Some(trigger) =
-            delegate_trigger(parts, self.session_uuid.as_str(), self.state.history.len())
-        else {
+        let Some(trigger) = delegate_trigger(parts, self.session_uuid.as_str()) else {
             println!("{}", t("shell.delegate.usage"));
             return;
         };
@@ -1465,21 +2213,34 @@ impl AishShell {
                 println!("usage: /schedule unschedule <id>");
                 return;
             };
-            let _ = client.unschedule(id);
-            println!("unscheduled {id}");
+            // A refused unschedule is reported, not swallowed: printing
+            // "unscheduled" for a timer that is still registered is the worst
+            // kind of feedback — the person stops watching a job that will
+            // still fire.
+            match client.unschedule(id) {
+                Ok(true) => println!("unscheduled {id}"),
+                Ok(false) => println!("{}", theme::warning(&format!("没有 {id} 这个定时任务"))),
+                Err(err) => println!("{}", theme::error(&format!("unschedule failed: {err}"))),
+            }
             return;
         }
         let parse = parse_schedule_args(&rest, self.session_uuid.as_str());
         let Some((timer, task)) = parse else {
             println!("usage: /schedule every <Ns|Nm|Nh> <task...>");
+            println!("       /schedule run <Ns|Nm|Nh> <command...>");
+            println!("       /schedule unschedule <id>");
             return;
+        };
+        let kind = match timer.kind {
+            aish_supervisor::TimerKind::Command => "命令",
+            aish_supervisor::TimerKind::Goal => "目标",
         };
         match client.schedule(&timer) {
             Ok(()) => {
                 let mut args = std::collections::HashMap::new();
                 args.insert("id".to_string(), timer.id.clone());
                 println!("{}", t_with_args("shell.schedule.started", &args));
-                println!("{}", theme::dim(&task));
+                println!("{}", theme::dim(&format!("{kind} · {task}")));
             }
             Err(err) => println!("{}", theme::error(&format!("schedule failed: {err}"))),
         }
@@ -1500,16 +2261,205 @@ impl AishShell {
         Some(base)
     }
 
+    /// Open the supervisor store for this process, if this process may write it.
+    ///
+    /// Returns the notice to show a person when the board cannot be durable, or
+    /// `None` when the store was taken (or there is nothing to take).
+    ///
+    /// Outcomes, all of them recoverable:
+    ///
+    /// - The lease is taken and the store reads completely → the in-process
+    ///   supervisor is rebuilt from disk and every later pass saves.
+    /// - Another process holds the lease → this shell keeps the board in memory.
+    ///   Writing would erase that process's tickets: `Store::save` rewrites the
+    ///   whole table set, so "two writers" here means "one writer plus data
+    ///   loss", not a merge.
+    /// - A live daemon owns the file → same, because it never takes the lease
+    ///   and so is invisible to it.
+    /// - The file cannot be opened or read → same, plus a notice, because a
+    ///   start that silently forgets a person's accepted work is the bug this
+    ///   whole path exists to prevent.
+    ///
+    /// Nothing here panics: a read-only `$XDG_DATA_HOME`, a full disk or a
+    /// foreign user's file must not make the shell unusable — the supervisor is
+    /// an enhancement, and the shell around it works without durable tickets.
+    fn open_local_supervisor_store(&mut self) -> Option<StoreNotice> {
+        let path = supervisor_store_path()?;
+
+        // Serialized against daemon spawning: `build_supervisor_client` either
+        // decides to spawn or gives up, and only one of the two outcomes may own
+        // the file. Without this lock the decisions interleave — this shell
+        // takes the lease while another shell has already passed its "is a
+        // local writer around" check — and the result is a daemon and a local
+        // writer at once, which is the corruption, not a slower start.
+        //
+        // Not getting the lock means someone else is deciding right now, and
+        // their daemon may come up and take the file. This session stays in
+        // memory: the only answer that cannot lose their work. One attempt
+        // only — a person who chose `local` should not wait for a daemon they
+        // did not ask for, and the spawn decision already waited its turn.
+        let Some(_spawn_lock) = lock_daemon_spawn(&path, 1) else {
+            tracing::warn!(
+                path = %path.display(),
+                "supervisor: another aish is starting the daemon; keeping this board in memory"
+            );
+            return Some(StoreNotice::warn(spawn_pending_notice()));
+        };
+
+        // Take the lease before opening the store: `Location::open` creates the
+        // file and its schema, so a shell that lost the race would be mutating
+        // the winner's store from the moment it started. Held in a local until
+        // the very end: a lease without a working store handle would be a
+        // promise this process cannot keep.
+        let lease = match acquire_store_lease(&path) {
+            Ok(Some(lease)) => lease,
+            Ok(None) => {
+                // Another aish holds it. Saying so is not noise: without it the
+                // person delegates, reads "started", and wonders on the next
+                // launch why the ticket is gone.
+                tracing::info!(
+                    path = %path.display(),
+                    "supervisor: another process owns the store; keeping this board in memory"
+                );
+                return Some(StoreNotice::quiet(store_busy_notice()));
+            }
+            Err(err) => {
+                tracing::warn!(%err, path = %path.display(), "supervisor: store lease unavailable");
+                return Some(StoreNotice::warn(store_lease_notice()));
+            }
+        };
+
+        // A daemon is a writer the lease cannot see: it never takes one, so a
+        // successful lease here proves only that no other *shell* is writing.
+        // That makes this the one owner an in-process supervisor cannot share a
+        // file with — and the fallback path lands here routinely, because
+        // `build_supervisor_client` degrades to local whenever the ping fails.
+        // A slow or wedged daemon keeps saving; a local board then rewrites the
+        // same tables and the daemon's next save erases this shell's tickets and
+        // approvals, or vice versa. So: memory only, and say why.
+        //
+        // Checked after the lease on purpose: whichever shell spawned a daemon
+        // waits here while it comes up, so the answer is about a daemon that
+        // exists now rather than one about to.
+        if let Some(pid) = daemon_owning_store_pid() {
+            tracing::warn!(
+                pid,
+                path = %path.display(),
+                "supervisor: local fallback while a daemon owns the store"
+            );
+            return Some(StoreNotice::warn(store_daemon_owns_notice(pid)));
+        }
+
+        let store = match aish_supervisor::Location::File(path.clone()).open() {
+            Ok(store) => store,
+            Err(err) => {
+                tracing::warn!(%err, path = %path.display(), "supervisor: store open failed");
+                // Exclusivity is not ownership of a usable store: `lease` is
+                // dropped here, so the next process may try.
+                return Some(StoreNotice::warn(store_lease_notice()));
+            }
+        };
+
+        // A partial read is not a state to build on: `try_load` reports the
+        // failing table instead of handing back an empty one, and `save` would
+        // then delete every row this read never saw.
+        let restored = match store.try_load() {
+            Ok(state) => state,
+            Err(err) => {
+                tracing::warn!(%err, path = %path.display(), "supervisor: store load failed");
+                return Some(StoreNotice::warn(store_load_notice(&err)));
+            }
+        };
+
+        if restored != aish_supervisor::Persisted::default() {
+            let queued = self.supervisor.export().effects;
+            let merged = aish_supervisor::Persisted {
+                tickets: restored.tickets,
+                // Effects already queued in this process win; the stored ones
+                // are appended so nothing decided earlier is dropped.
+                effects: restored.effects.into_iter().chain(queued).collect(),
+                timers: restored.timers,
+                decisions: restored.decisions,
+                watch: restored.watch,
+                notices: restored.notices,
+                explore: restored.explore,
+            };
+            self.supervisor =
+                std::sync::Arc::new(aish_supervisor::Supervisor::from_persisted(merged));
+            // `from_persisted` builds a fresh supervisor, so the policy the
+            // constructor installed is not carried over; without this a
+            // restarted shell would retry with the compiled-in defaults while
+            // the config says otherwise.
+            self.supervisor
+                .set_retry_policy(aish_supervisor::RetryPolicy::new(
+                    self.config.supervisor.max_attempts,
+                    self.config.supervisor.retry_backoff_secs,
+                ));
+        }
+        // `supervisor_runtime` is built after this call and captures the new
+        // `Arc`, so restoring here reaches the pass loop too. Store and lease
+        // are installed together: from here on this process is the writer, and
+        // the lease is what the next shell's opener will see.
+        self.supervisor_store = Some(store);
+        self._supervisor_lease = Some(lease);
+        None
+    }
+
     /// Write the supervisor's state to disk, if a store is configured.
     ///
-    /// Failure is logged, never fatal: a read-only or full disk must not stop
-    /// the shell from working, it only loses durability.
+    /// Failure stays non-fatal — a full disk or a revoked lease must not stop
+    /// the shell — but it is reported once per fault episode instead of only
+    /// being logged: a board that silently stops being durable is exactly how
+    /// accepted work appears to disappear on the next start.
     fn persist_supervisor(&self) {
         let Some(store) = self.supervisor_store.as_ref() else {
             return;
         };
-        if let Err(err) = self.supervisor.save(store) {
-            tracing::warn!(%err, "failed to persist supervisor state");
+        // A daemon that appeared after startup owns the file now. Writing would
+        // erase whatever it has accepted; the local board keeps working in
+        // memory, which is the only honest option left.
+        if !self.supervisor_store_guard.writable() {
+            if self.supervisor_store_guard.take_notice() {
+                let line = match self.supervisor_store_guard.owner_pid() {
+                    Some(pid) => store_daemon_owns_notice(pid),
+                    None => store_lease_notice(),
+                };
+                tracing::warn!("supervisor: store taken over by a daemon; saving disabled");
+                println!("{}", theme::warning(&line));
+            }
+            return;
+        }
+        match self.supervisor.save(store) {
+            Ok(()) => self.supervisor_write_fault.clear(),
+            Err(err) => {
+                self.supervisor_write_fault.record();
+                if self.supervisor_write_fault.take_report() {
+                    tracing::warn!(%err, "failed to persist supervisor state");
+                    println!("{}", theme::warning(&store_write_fault_notice(&err)));
+                } else {
+                    // A latched fault still failing: the person already knows,
+                    // and a warning per prompt line would bury the prompt.
+                    tracing::debug!(%err, "supervisor state still not persisted");
+                }
+            }
+        }
+    }
+
+    /// Report one shell command's outcome to whoever owns the `cmdfail` watch.
+    ///
+    /// The shell runs commands whether or not a supervisor exists, so a missing
+    /// seam is not an error: the watch simply has no rate to show. Failure is
+    /// logged at debug because it happens once per prompt line.
+    fn report_command_outcome(&self, ok: bool) {
+        match self.supervisor_client.as_ref() {
+            Some(client) => {
+                if let Err(err) = client.record_command(ok) {
+                    tracing::debug!(%err, "supervisor: could not report the command outcome");
+                }
+            }
+            // No daemon: the in-process supervisor owns the same window, and
+            // reaching it directly keeps local mode's rate identical.
+            None => self.supervisor.record_command_outcome(ok),
         }
     }
 
@@ -1519,6 +2469,9 @@ impl AishShell {
     /// user's scrollback comes back untouched. This is a pure view: it reads
     /// the supervisor's projection and never mutates shell state.
     fn run_fullscreen_mode(&mut self) {
+        use crate::supervisor_client::SupervisorClient as _;
+        use aish_supervisor::decision::{Decision as DecisionRecord, DecisionKind, DecisionState};
+
         /// Bridges the panel to the supervisor and the AI handler.
         ///
         /// It borrows both rather than cloning: a worker turn needs the real
@@ -1532,44 +2485,217 @@ impl AishShell {
             daemon_mode: bool,
             /// The seam; `Some` exactly when `daemon_mode`.
             client: Option<Arc<dyn crate::supervisor_client::SupervisorClient>>,
+            conversation: &'a mut crate::board_brain::Conversation,
+            planning: Option<std::sync::mpsc::Receiver<Result<crate::board_brain::Reply, String>>>,
+            /// A compression round running on the reactor: the turns it folds
+            /// in and, once it returns, the summary that replaces them. The
+            /// main thread installs it here because the archive lives on this
+            /// side; the panel keeps drawing while it runs.
+            compressing: Option<
+                std::sync::mpsc::Receiver<(
+                    crate::board_brain::Compression,
+                    Result<String, String>,
+                )>,
+            >,
+            /// The request that triggered the compression round in flight. It
+            /// is handed to the planner as soon as the summary is installed; a
+            /// refused summary still plans with it against the untrimmed
+            /// dialogue, so an archive failure delays the answer, never loses
+            /// the question.
+            pending_request: Option<String>,
+            /// Compression rounds this request has already spent. Bounded by
+            /// `board_brain::MAX_COMPRESSION_ROUNDS`, so one oversized dialogue
+            /// answers after a fixed amount of work instead of billing
+            /// forever.
+            compression_rounds: u8,
+            /// What this panel has already reviewed on its own, and what it may
+            /// still review.
+            ///
+            /// The ledger is what makes an autonomous round finite and
+            /// idempotent: `board_review::ReviewLedger::next` reserves the event
+            /// it returns, so the same finished card can never buy two rounds and
+            /// the session allowance bounds the whole board.
+            reviewer: crate::board_review::ReviewLedger,
+            /// Whether the session's review allowance has been reported as
+            /// spent, so the 2 Hz tick says it once instead of every frame.
+            budget_reported: bool,
+            /// The autonomous review round on the reactor: the event it is
+            /// about, so a broken channel still names the ticket, and its answer.
+            reviewing: Option<(
+                crate::board_review::ReviewEvent,
+                std::sync::mpsc::Receiver<Result<crate::board_review::ReviewReply, String>>,
+            )>,
+            goal: String,
+            reactor: tokio::runtime::Handle,
+            /// The shell's own AI handler, read for the title bar's context
+            /// meter. It is only ever read: a worker turn runs on its own
+            /// detach`ed session, so this cannot borrow anything away.
+            handler: &'a AiHandler,
             /// Workers run detached, so the panel never blocks on a model call.
             executor: &'a Arc<dyn aish_supervisor::Executor>,
-            notices: Vec<String>,
+            /// The dispatch ladder this machine can use, newest probe. Shown in
+            /// the title bar so "who is going to run this" is answerable
+            /// before the work finishes, not after it looks wrong.
+            backends: String,
+            /// Panel events, each stamped when it happened. A log row without
+            /// a real time is not a log: the old code numbered rows, so two
+            /// events minutes apart looked adjacent.
+            notices: Vec<Notice>,
+            /// The session thread a delegation belongs to, so the panel starts
+            /// work in the same conversation `/delegate` uses.
+            thread: &'a str,
+            /// The supervisor's durable memory, when the config directory is
+            /// writable. Read on the main thread to build a prompt section
+            /// before anything is spawned; written from the panel's action
+            /// handlers, never from inside a reactor future.
+            memory: Option<aish_supervisor::memory::SharedSupervisorMemory>,
+            /// Short session labels (`s1`, `s2`, …), assigned on first sight.
+            labels: parking_lot::Mutex<SessionLabels>,
             /// Set when a key did something the panel should show at once.
             acted: bool,
             /// Durable state; panel actions must reach disk too, not just the
             /// ones taken at the prompt.
             store: Option<aish_supervisor::Store>,
-            /// Recent worker output per ticket, for filling the window.
+            /// The shell's latch for store write faults, shared so a failure
+            /// seen at the prompt and one seen in the panel report once
+            /// between them.
+            write_fault: &'a StoreWriteFault,
+            /// The shell's takeover detector: a daemon that owns the store now
+            /// makes the panel's saves no-ops too, not just the prompt loop's.
+            store_guard: &'a StoreGuard,
+            /// Recent worker output per ticket. The panel no longer has a
+            /// window to fill, but the pass still needs the ring to tell a
+            /// working ticket from a stalled one.
             output: WorkerOutput,
-            /// The row the user last selected. `snapshot` is pulled without the
-            /// panel's selection (`merge_snapshot` keeps `selected` in the
-            /// panel's own copy), so the last value seen in `on_key` is the only
-            /// way to know which ticket the window should show.
-            selected: std::cell::Cell<usize>,
-            /// The view when the panel opened, for the exit summary.
-            entry_view: aish_supervisor::View,
+            /// Watchdog knobs from `supervisor:` config, so a panel pass reaps
+            /// a stalled worker exactly as the prompt-loop pass does.
+            stall_timeout: std::time::Duration,
+            max_attempts: u8,
+            /// The same InputGuard the prompt runs, so a line typed on the
+            /// panel clears the gate the `;` path clears. Without it the panel
+            /// was a second, ungated door into the model: a destructive
+            /// instruction or an unanalyzable one went straight to the planner.
+            input_guard: &'a aish_security::input_guard::InputGuard,
+            /// The shell's secret scanner. A prompt is redacted in place rather
+            /// than refused — the person asked the model something, and
+            /// dropping the request would lose the question — while the fact
+            /// that it happened is said in CHAT so nobody believes a
+            /// credential was sent.
+            scanner: &'a aish_security::secret::SecretScanner,
         }
 
         impl Hooks<'_> {
+            /// Say one line in CHAT, as the supervisor.
             fn note(&mut self, text: impl Into<String>) {
-                self.notices.push(text.into());
+                self.push_notice(aish_tui::Who::Sup, text);
                 self.acted = true;
             }
 
+            /// Screen one line the person typed on the panel.
+            ///
+            /// The REPL gates its AI prompts twice — InputGuard on the text,
+            /// then the secret check — and the panel used to do neither, so a
+            /// line typed here reached the planner, the dialogue and the
+            /// archive with nothing in front of it. This runs both gates and
+            /// returns the text to use, or `None` when the line must not be
+            /// sent.
+            ///
+            /// The two gates differ in kind on purpose:
+            ///
+            /// - InputGuard's `Block` refuses the line. A request that a rule
+            ///   names as destructive has no safe redaction, and the person is
+            ///   told which rule refused it.
+            /// - The secret check redacts instead of refusing, like the `;`
+            ///   prompt's "redact and continue" choice. Losing the question
+            ///   because it mentioned a token would be worse than sending it
+            ///   with `[REDACTED:…]`, and the line saying so is what keeps the
+            ///   substitution visible.
+            ///
+            /// `Block` and `Unknown` both refuse the line, and neither opens a
+            /// terminal dialog: the panel owns the screen while it runs, so
+            /// reading stdin from here would fight the alternate screen for
+            /// every keystroke. Refusing is the fail-closed answer, and the
+            /// message names the prompt as the place that *can* ask.
+            ///
+            /// In `AiPrompt` context the confirm rules are skipped by the guard
+            /// itself (natural language is full of words like "kill"), so the
+            /// only prompts this can produce are the analyzer's own "I cannot
+            /// tell" cases — an overlong line, an unparseable wrapper.
+            fn screen(&mut self, text: &str) -> Option<String> {
+                use aish_security::input_guard::{InputContext, InputVerdict};
+                match self.input_guard.check(text, InputContext::AiPrompt) {
+                    InputVerdict::Allow => {}
+                    InputVerdict::Block { reason, .. } => {
+                        let mut args = std::collections::HashMap::new();
+                        args.insert("reason".to_string(), reason);
+                        let line = aish_i18n::t_with_args("shell.board.input_refused", &args);
+                        self.note(line);
+                        return None;
+                    }
+                    InputVerdict::Confirm { reason, .. } | InputVerdict::Unknown { reason, .. } => {
+                        let mut args = std::collections::HashMap::new();
+                        args.insert("reason".to_string(), reason);
+                        let line = aish_i18n::t_with_args("shell.board.input_needs_prompt", &args);
+                        self.note(line);
+                        return None;
+                    }
+                }
+                let (clean, hits) =
+                    aish_security::secret::redact_secrets_with_hits(text, self.scanner);
+                if hits > 0 {
+                    let mut args = std::collections::HashMap::new();
+                    args.insert("count".to_string(), hits.to_string());
+                    let line = aish_i18n::t_with_args("shell.board.input_redacted", &args);
+                    self.note(line);
+                }
+                Some(clean)
+            }
+
             /// Write state to disk after a mutating action.
-            fn persist(&self) {
+            ///
+            /// Same contract as [`AishShell::persist_supervisor`]: the panel's
+            /// writes go through the one store handle, report a latched fault
+            /// to CHAT once, and stay silent while it holds — a failing save on
+            /// every key press would bury the board it is trying to protect.
+            fn persist(&mut self) {
                 // Daemon mode: the daemon persists after every state change on
                 // its side; the local supervisor here is empty and must never
                 // write over the daemon's store.
                 if self.daemon_mode {
                     return;
                 }
-                let Some(store) = self.store.as_ref() else {
+                if self.store.is_none() {
                     return;
+                }
+                // A daemon owns the file now; this board keeps its own state in
+                // memory and stops writing over it. Checked before the save so
+                // the notice branch never runs while the store is borrowed.
+                if !self.store_guard.writable() {
+                    if self.store_guard.take_notice() {
+                        let line = match self.store_guard.owner_pid() {
+                            Some(pid) => store_daemon_owns_notice(pid),
+                            None => store_lease_notice(),
+                        };
+                        self.note(line);
+                    }
+                    return;
+                }
+                let outcome = match self.store.as_ref() {
+                    Some(store) => self.supervisor.save(store),
+                    None => return,
                 };
-                if let Err(err) = self.supervisor.save(store) {
-                    tracing::warn!(%err, "failed to persist supervisor state");
+                match outcome {
+                    Ok(()) => self.write_fault.clear(),
+                    Err(err) => {
+                        self.write_fault.record();
+                        if self.write_fault.take_report() {
+                            tracing::warn!(%err, "failed to persist supervisor state");
+                            let line = store_write_fault_notice(&err);
+                            self.note(line);
+                        } else {
+                            tracing::debug!(%err, "supervisor state still not persisted");
+                        }
+                    }
                 }
             }
 
@@ -1587,6 +2713,21 @@ impl AishShell {
                 if self.daemon_mode {
                     return;
                 }
+                // Between the prompt loop's passes the panel is the only thing
+                // advancing the board, so the watchdog runs here too: without
+                // it a worker that wedged while the panel was open would spin
+                // until the person left the panel.
+                self.supervisor.observe_output(&self.output);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let reaped =
+                    self.supervisor
+                        .reap_stalled(now, self.stall_timeout, self.max_attempts);
+                if !reaped.is_empty() {
+                    tracing::warn!(tickets = ?reaped, "supervisor panel: reaped stalled tickets");
+                }
                 self.runtime.pass_detached(Arc::clone(self.executor));
             }
 
@@ -1599,30 +2740,28 @@ impl AishShell {
                 }
             }
 
-            /// The selected ticket's recent worker output, whichever mode is
-            /// live. Daemon mode reads the tail the ViewWire carried; local
-            /// mode reads the in-process ring.
-            fn output_tail_of(&self, ticket: &str) -> Vec<String> {
-                if let Some(client) = &self.client {
-                    return client.output_tail(ticket, WINDOW_VISIBLE_LINES);
+            /// The console's board data: the ticket projection plus the live
+            /// halves (cards, auto verdicts, sessions, monitored values).
+            ///
+            /// One call per host, so a daemon read costs one round trip per
+            /// frame instead of two.
+            fn console_state(
+                &self,
+            ) -> (aish_supervisor::View, crate::supervisor_client::ConsoleData) {
+                match &self.client {
+                    Some(client) => client.console_state().unwrap_or_default(),
+                    None => crate::supervisor_client::InProcessClient::new(
+                        Arc::clone(&self.supervisor),
+                        Arc::clone(&self.output),
+                    )
+                    .console_state()
+                    .unwrap_or_default(),
                 }
-                let guard = self.output.lock();
-                guard
-                    .get(ticket)
-                    .map(|buf| {
-                        buf.iter()
-                            .rev()
-                            .take(WINDOW_VISIBLE_LINES)
-                            .rev()
-                            .cloned()
-                            .collect::<Vec<String>>()
-                    })
-                    .unwrap_or_default()
             }
 
             /// A mutating action, through the same seam. Returns the refusal
             /// text so the note can show it.
-            fn command(
+            fn client_command(
                 &self,
                 action: impl FnOnce(
                     &dyn crate::supervisor_client::SupervisorClient,
@@ -1632,329 +2771,1905 @@ impl AishShell {
                 match &self.client {
                     Some(client) => action(client.as_ref()).map_err(|e| e.to_string()),
                     None => action(&crate::supervisor_client::InProcessClient::new(
-                        std::sync::Arc::clone(&self.supervisor),
-                        std::sync::Arc::clone(&self.output),
+                        Arc::clone(&self.supervisor),
+                        Arc::clone(&self.output),
                     ))
                     .map_err(|e| e.to_string()),
                 }
             }
 
-            /// Render the whole window body: a header naming the ticket, the
-            /// tail of its output buffer, and a footer with the key hint or the
-            /// draft being typed. Pure string building, so the caller can skip
-            /// the redraw when the result is unchanged.
-            fn window_frame(
+            /// A mutating action that reports something back (a delegation's
+            /// decision), through the same seam.
+            fn client_command_ok<T>(
                 &self,
-                ticket: &str,
-                width: usize,
-                height: usize,
-                draft: &str,
-            ) -> String {
-                let mut text = String::new();
-
-                // Header: id, title, worker and stage, so the window says what
-                // it is showing even after the user has scrolled away.
-                let header = match self
-                    .current_view()
-                    .rows()
-                    .iter()
-                    .find(|row| row.id == ticket)
-                {
-                    Some(row) => format!(
-                        "{}  ·  {}  ·  {}  ·  {}",
-                        row.id,
-                        row.title,
-                        row.worker,
-                        row.stage.label()
-                    ),
-                    None => ticket.to_string(),
-                };
-                text.push_str("\x1b[1m");
-                text.push_str(&clip_line(&header, width));
-                text.push_str("\x1b[0m\x1b[K\r\n");
-
-                // Body: the bottom of the ticket's output buffer. One row is
-                // spent on the header and one on the footer.
-                let body_rows = height.saturating_sub(2);
-                let lines = {
-                    let guard = self.output.lock();
-                    guard
-                        .get(ticket)
-                        .map(|buf| {
-                            buf.iter()
-                                .rev()
-                                .take(body_rows)
-                                .rev()
-                                .cloned()
-                                .collect::<Vec<String>>()
-                        })
-                        .unwrap_or_default()
-                };
-                let pad = body_rows.saturating_sub(lines.len());
-                for row in 0..body_rows {
-                    if let Some(line) = row.checked_sub(pad).and_then(|index| lines.get(index)) {
-                        text.push_str(&clip_line(line, width));
-                    }
-                    text.push_str("\x1b[K\r\n");
+                action: impl FnOnce(
+                    &dyn crate::supervisor_client::SupervisorClient,
+                ) -> Result<T, crate::supervisor_client::ClientError>,
+            ) -> Result<T, String> {
+                match &self.client {
+                    Some(client) => action(client.as_ref()).map_err(|e| e.to_string()),
+                    None => action(&crate::supervisor_client::InProcessClient::new(
+                        Arc::clone(&self.supervisor),
+                        Arc::clone(&self.output),
+                    ))
+                    .map_err(|e| e.to_string()),
                 }
+            }
 
-                // Footer: the key hint, or the message the user is composing.
-                let footer = if draft.is_empty() {
-                    "q/Esc detach  ·  type a message + Enter to send".to_string()
-                } else {
-                    format!("> {draft}")
+            /// Execute the session lifecycle operations a planner turn asked
+            /// for.
+            ///
+            /// Every operation goes through the same client a person's key
+            /// press reaches, so local and daemon mode land in one supervisor
+            /// command. The order the model wrote decides the order here: a
+            /// turn that says "stop the old one, then resume it" must not be
+            /// reordered into a no-op.
+            ///
+            /// A refused batch runs *nothing* and says so. That is the whole
+            /// reason the parameter is a batch rather than a list: an
+            /// over-budget clean-up used to be either truncated (a board
+            /// nobody asked for) or an outright parse error (no answer at all
+            /// for a turn whose message and plan were fine). A batch that
+            /// fails part-way keeps going — a refused stop must not hide the
+            /// resume that came before it — but the failure stays visible on
+            /// its own CHAT line.
+            ///
+            /// `delete` travels through the same seam and the same cap as
+            /// every other verb: it is never a side effect of a stop, and its
+            /// CHAT line says the one thing the person has to know — the
+            /// session is gone for good. The batch rules are unchanged; the
+            /// only difference is that a failed delete cannot be retried by
+            /// resuming what it removed.
+            fn apply_session_actions(&mut self, batch: &aish_supervisor::hub::SessionBatch) {
+                use aish_supervisor::hub::SessionAction;
+                if let Some(refusal) = &batch.refusal {
+                    self.note(crate::board_brain::session_refusal_line(refusal));
+                    return;
+                }
+                for action in &batch.actions {
+                    let outcome = match action {
+                        SessionAction::Create { goal } => {
+                            let thread = aish_supervisor::domain::ThreadKey(self.thread.to_owned());
+                            self.client_command_ok(|client| client.create_session(&thread, goal, 0))
+                                .map(|id| format!("会话 {} 已开始", short_id(&id)))
+                        }
+                        SessionAction::Resume { id } => self
+                            .client_command_ok(|client| client.resume_session(id))
+                            .map(|resumed| {
+                                format!("▶ {} 已恢复（从结果卡继续）", short_id(&resumed))
+                            }),
+                        SessionAction::Stop { id } => self
+                            .client_command_ok(|client| client.stop_session(id))
+                            .map(|()| format!("■ {} 已停止，可随时恢复", short_id(id))),
+                        // A delete is the one operation that cannot be undone:
+                        // the session and its durable row are gone, so the line
+                        // says so instead of reusing the stop's "resumable"
+                        // promise. Nothing else about the batch changes — the
+                        // cap and the whole-or-nothing rule still bound it.
+                        SessionAction::Delete { id } => self
+                            .client_command_ok(|client| client.delete_session(id))
+                            .map(|()| format!("␡ {} 已永久删除，不可恢复", short_id(id))),
+                        SessionAction::Query { id } => self
+                            .client_command_ok(|client| client.sessions())
+                            .map(|sessions| {
+                                match sessions.iter().find(|session| &session.id == id) {
+                                    Some(session) => {
+                                        let line = session.summary_line();
+                                        if line.is_empty() {
+                                            format!(
+                                                "{} [{}] {}",
+                                                short_id(id),
+                                                session.lifecycle.as_str(),
+                                                session.title
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} [{}] {} — {}",
+                                                short_id(id),
+                                                session.lifecycle.as_str(),
+                                                session.title,
+                                                line
+                                            )
+                                        }
+                                    }
+                                    None => format!("没有 {} 这个会话", short_id(id)),
+                                }
+                            }),
+                    };
+                    match outcome {
+                        Ok(line) => {
+                            self.persist();
+                            self.note(line);
+                        }
+                        Err(error) => self.note(format!("▲ {} 失败：{error}", action.verb())),
+                    }
+                }
+            }
+
+            /// Register the periodic task a planner turn asked for.
+            ///
+            /// The spec is already validated (`board_brain::parse_schedule_request`
+            /// checked the person's own words, the period range and the task
+            /// length), so this only has to build the id and hand it to the
+            /// same client `/schedule` uses. The id is content-addressed on
+            /// the thread, kind, period and task, so re-planning the same
+            /// sentence updates the timer instead of stacking a second one.
+            fn apply_schedule(&mut self, schedule: crate::board_brain::ScheduleRequest) {
+                let id = schedule_id(
+                    self.thread,
+                    schedule.kind,
+                    schedule.every_seconds,
+                    schedule.task.as_str(),
+                );
+                let timer = aish_supervisor::TimerSpec {
+                    id,
+                    task: schedule.task.clone(),
+                    every_seconds: schedule.every_seconds,
+                    thread: self.thread.to_string(),
+                    // One period from now: the daemon's scheduler takes over
+                    // from there, exactly as `/schedule` does.
+                    next_due: aish_supervisor::now_secs() + schedule.every_seconds,
+                    kind: schedule.kind,
                 };
-                text.push_str(&clip_line(&footer, width));
-                text.push_str("\x1b[K");
-                text
+                match self.client_command(|client| client.schedule(&timer)) {
+                    Ok(()) => {
+                        self.persist();
+                        self.note(format!(
+                            "◷ 已排入定时任务：每 {} {} — {}",
+                            aish_supervisor::period_label(schedule.every_seconds),
+                            schedule.kind.label(),
+                            schedule.task
+                        ));
+                    }
+                    Err(error) => self.note(format!("▲ 定时任务未注册：{error}")),
+                }
+            }
+
+            /// Append one line to CHAT and drop the oldest past the ring's cap.
+            fn push_notice(&mut self, who: aish_tui::Who, text: impl Into<String>) {
+                let text = text.into();
+                if text.is_empty() {
+                    return;
+                }
+                self.notices.push(Notice {
+                    at: unix_now(),
+                    who,
+                    text,
+                });
+                let excess = self.notices.len().saturating_sub(NOTICE_KEEP);
+                if excess > 0 {
+                    self.notices.drain(..excess);
+                }
+            }
+
+            /// Hand `text` to the supervisor as a task.
+            ///
+            /// Only explicit `/delegate` bypasses the conversational planner.
+            ///
+            /// The thread is the shell's session, exactly as the prompt's
+            /// `/delegate` uses it: a second task in the same session is a
+            /// follow-up on that session's ticket rather than a competing one.
+            ///
+            /// The person's line enters CHAT only once the supervisor has
+            /// taken it: an echo pushed before a refused dispatch would leave
+            /// the sentence on screen *and* in the composer, and the panel
+            /// would show two copies the moment the person pressed Enter
+            /// again.
+            fn delegate(&mut self, text: &str) -> Submission {
+                // `/delegate` skips the planner but not the gates: the text
+                // becomes a worker's goal, which is model input all the same.
+                let screened = match self.screen(text) {
+                    Some(text) => text.trim().to_string(),
+                    None => return Submission::Rejected(String::new()),
+                };
+                if screened.is_empty() {
+                    return Submission::Rejected(String::new());
+                }
+                let text = screened.as_str();
+                let Some(trigger) = delegate_trigger(&["/delegate", text], self.thread) else {
+                    return Submission::Rejected(String::new());
+                };
+                // The reply decides whether the person's line joins CHAT: a
+                // dispatch the supervisor refused was never a message, so
+                // pushing it here would leave the sentence on the board with
+                // no ticket behind it — and with the draft still in the
+                // composer, the next Enter would post it twice.
+                let outcome = match self.client_command_ok(|client| client.receive(&trigger)) {
+                    Ok(reply) => {
+                        let status = match reply {
+                            Some(decision) => format!("→ {decision}"),
+                            None => {
+                                let mut args = std::collections::HashMap::new();
+                                args.insert("id".to_string(), format!("tk-{}", trigger.id));
+                                aish_i18n::t_with_args("shell.delegate.started", &args)
+                            }
+                        };
+                        // Taken: the line is part of the conversation, and
+                        // `snapshot` replaces CHAT wholesale, so the shell has
+                        // to hold it.
+                        self.push_notice(aish_tui::Who::You, text);
+                        self.note(status);
+                        Submission::Accepted(String::new())
+                    }
+                    // The dispatch never happened, so the line never entered
+                    // the conversation: the panel keeps the draft, and the
+                    // refusal goes into CHAT through the same ring `screen`
+                    // uses for every other refused line.
+                    Err(refusal) => {
+                        self.note(format!("派发失败：{refusal}"));
+                        Submission::Rejected(String::new())
+                    }
+                };
+                // The pass still runs either way: a refused dispatch may be a
+                // duplicate of work already in flight, and the board's own
+                // advance is what the person is waiting for.
+                self.persist();
+                self.run_pass();
+                outcome
+            }
+
+            /// Run a compression round on the reactor.
+            ///
+            /// The summary round is a plain completion: a summarizer that
+            /// could call tools would be a second unapproved worker. The
+            /// main thread installs the result in [`Self::poll_compression`]
+            /// — this method only starts it.
+            fn start_compression(
+                &mut self,
+                compression: crate::board_brain::Compression,
+                request: String,
+            ) {
+                let session = self.handler.supervisor_session();
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.compressing = Some(rx);
+                self.pending_request = Some(request);
+                self.compression_rounds = self.compression_rounds.saturating_add(1);
+                let previous = compression.previous.clone();
+                let transcript = compression.transcript();
+                self.reactor.spawn(async move {
+                    let summary =
+                        crate::board_brain::compress(&session, &previous, &transcript).await;
+                    let _ = tx.send((compression, summary));
+                });
+            }
+
+            /// Start the planner round for `text`.
+            fn start_planning(&mut self, text: String) {
+                let (view, console) = self.console_state();
+                // Read the dialogue *before* recording the request: the
+                // request is named once, in the prompt's own section.
+                let recent = self.conversation.recent();
+                self.conversation.record("you", &text);
+                // Assembled here, on the main thread: a store handle (file,
+                // lock) must never be captured into the reactor future, and the
+                // block is bounded, so building it eagerly costs nothing.
+                let memory = self.memory_block();
+                let session = self.handler.supervisor_session();
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.planning = Some(rx);
+                self.reactor.spawn(async move {
+                    let reply = crate::board_brain::respond(
+                        &session,
+                        &text,
+                        &recent,
+                        &view,
+                        &console.watch,
+                        &console.hub,
+                        &memory,
+                    )
+                    .await;
+                    let _ = tx.send(reply);
+                });
+            }
+
+            /// The memory block one prompt carries.
+            ///
+            /// Built from the store at call time rather than cached on the
+            /// conversation: the dialogue is reset when the person switches
+            /// sessions, and this memory must outlive exactly that reset.
+            fn memory_block(&self) -> String {
+                let Some(memory) = &self.memory else {
+                    return String::new();
+                };
+                memory
+                    .lock()
+                    .context_block(aish_supervisor::memory::CONTEXT_BLOCK_BYTES)
+            }
+
+            /// Record one fact in the supervisor's durable memory.
+            ///
+            /// Called from the panel's action handlers, on this thread: the
+            /// store is a plain mutex over a small local file, so a write is
+            /// neither slow nor something to defer into a reactor future.
+            fn remember(
+                &self,
+                kind: aish_supervisor::memory::MemoryKind,
+                text: &str,
+                source: aish_supervisor::memory::MemorySource,
+                thread: Option<&str>,
+            ) {
+                let Some(memory) = &self.memory else {
+                    return;
+                };
+                // `thread` is the session uuid: the panel's thread is the
+                // shell's session, and the store records it as provenance.
+                let uuid = self.thread.to_string();
+                if let Err(error) =
+                    memory
+                        .lock()
+                        .remember(kind, text, source, Some(uuid.as_str()), thread)
+                {
+                    tracing::debug!(%error, "supervisor memory write failed");
+                }
+            }
+
+            /// Install a finished compression, then start the planner round
+            /// it was holding up.
+            ///
+            /// A summary that cannot be archived is reported and the round
+            /// still runs: the dialogue is unchanged (the archive is written
+            /// before anything is removed), and the person's request must not
+            /// be lost to a full disk.
+            fn poll_compression(&mut self) {
+                let Some(rx) = self.compressing.as_ref() else {
+                    return;
+                };
+                let outcome = match rx.try_recv() {
+                    Ok(outcome) => Some(outcome),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+                };
+                self.compressing = None;
+                self.acted = true;
+                let installed = match outcome {
+                    Some((compression, Ok(summary))) => {
+                        match self.conversation.commit_compression(&compression, &summary) {
+                            // Say so in CHAT: the turns just left the context,
+                            // and the person has to be able to tell that from a
+                            // reply that suddenly forgot them (§1.2 of the
+                            // board spec).
+                            Ok(()) => {
+                                self.note(format!(
+                                    "→ 对话已压缩为滚动摘要（第 {} 轮，{} 条原文已存档）",
+                                    self.conversation.compression_rounds(),
+                                    compression.turns.len()
+                                ));
+                                true
+                            }
+                            Err(error) => {
+                                self.note(format!("▲ 对话压缩未保存：{error}"));
+                                false
+                            }
+                        }
+                    }
+                    Some((_, Err(error))) => {
+                        self.note(format!("▲ 对话压缩未完成：{error}"));
+                        false
+                    }
+                    None => {
+                        self.note("▲ 对话压缩中断");
+                        false
+                    }
+                };
+                let Some(text) = self.pending_request.take() else {
+                    return;
+                };
+                // Chain another round only behind a round that actually
+                // installed: a failure cannot shrink the dialogue, so retrying
+                // it would spend the budget on the same defect. Each installed
+                // round removes at least one turn, so the chain always ends.
+                if installed && self.compression_rounds < crate::board_brain::MAX_COMPRESSION_ROUNDS
+                {
+                    if let Some(compression) = self.conversation.begin_compression() {
+                        self.start_compression(compression, text);
+                        return;
+                    }
+                }
+                self.start_planning(text);
+            }
+
+            /// Run one autonomous review round on the reactor.
+            ///
+            /// The round is a plain completion on a tool-less sub-session (see
+            /// `board_review::review`), so nothing here can execute: the panel
+            /// keeps painting while the model reads the card.
+            fn start_review(&mut self, event: crate::board_review::ReviewEvent) {
+                let (view, console) = self.console_state();
+                // The dialogue *without* the review's own line: a round reads
+                // the conversation as it stood when the card landed, which is
+                // what the person saw when they walked away.
+                let recent = self.conversation.recent();
+                // Same rule as a planner round: the block is assembled on this
+                // thread, before the future owns anything.
+                let memory = self.memory_block();
+                let session = self.handler.supervisor_session();
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.reviewing = Some((event.clone(), rx));
+                // The header's thinking glyph is the only sign a round is on
+                // the reactor; without this the panel would look idle until
+                // the verdict lands.
+                self.acted = true;
+                self.reactor.spawn(async move {
+                    let reply = crate::board_review::review(
+                        &session,
+                        &event,
+                        &recent,
+                        &view,
+                        &console.watch,
+                        &console.hub,
+                        &memory,
+                    )
+                    .await;
+                    let _ = tx.send(reply);
+                });
+            }
+
+            /// Install a finished review round: accept the work, arrange what
+            /// follows, or send the session back with an instruction.
+            ///
+            /// Everything a person would have read in CHAT goes through
+            /// `Supervisor::note_*` (via the client) instead of the local ring,
+            /// because a verdict is board history: it has to survive a restart
+            /// and be visible to a daemon that owns the tickets. The local ring
+            /// is only for this panel's own action feedback.
+            fn poll_review(&mut self) {
+                let Some((_, rx)) = self.reviewing.as_ref() else {
+                    return;
+                };
+                let outcome = match rx.try_recv() {
+                    Ok(outcome) => outcome,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Err("复盘轮中断".to_string())
+                    }
+                };
+                let Some((event, _)) = self.reviewing.take() else {
+                    return;
+                };
+                self.acted = true;
+                let reply = match outcome {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        // A round that never reached a verdict is given back: the
+                        // model failing is not a judgement on the card, and
+                        // charging the allowance for it would let one provider
+                        // outage look like "the board reviewed everything it may".
+                        // The card is still finished, so a later tick can try it
+                        // again; the line says why this attempt did not happen.
+                        self.reviewer.refund(&event);
+                        self.say_sup(&event.ticket, format!("▲ 复盘未完成：{error}"));
+                        return;
+                    }
+                };
+                let sink = ClientReviewSink {
+                    client: self.client.clone(),
+                    supervisor: &self.supervisor,
+                    output: &self.output,
+                };
+                let outcome = crate::board_review::apply(&event, &reply, &sink, &mut self.reviewer);
+                if outcome.accepted || outcome.returned || !outcome.created.is_empty() {
+                    self.persist();
+                }
+                // Persist the reviewer verdict and its concrete reason, not worker output.
+                if outcome.accepted || outcome.returned {
+                    let verdict = if outcome.accepted {
+                        "accepted".to_string()
+                    } else {
+                        let reason: String = reply
+                            .reply
+                            .message
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .chars()
+                            .take(280)
+                            .collect();
+                        if reason.is_empty() {
+                            "sent back".to_string()
+                        } else {
+                            format!("sent back: {reason}")
+                        }
+                    };
+                    let line = format!("{} — {verdict}", event.title);
+                    self.remember(
+                        aish_supervisor::memory::MemoryKind::Task,
+                        &line,
+                        aish_supervisor::memory::MemorySource::Planner,
+                        Some(&event.thread),
+                    );
+                }
+                if !outcome.lines.is_empty() {
+                    // One line per notice: each is a separate fact (an
+                    // acceptance, a hand-back, a plan), and the panel's CHAT
+                    // ordering is then the order the round acted in.
+                    for line in outcome.lines {
+                        self.say_sup(&event.ticket, line);
+                    }
+                }
+                // The conclusion is part of the conversation the person reads,
+                // so a later "why?" has it. Only the supervisor's own words are
+                // recorded: a worker's card stays a card in the board.
+                let spoken = if outcome.accepted || outcome.returned {
+                    reply.verdict_line(&event, outcome.accepted)
+                } else {
+                    reply.reply.message.trim().to_string()
+                };
+                if !spoken.is_empty() {
+                    self.conversation.record("sup", &spoken);
+                }
+                // `on_idle` runs the pass right after this, which is where the
+                // tickets this round created or released are dispatched.
+            }
+
+            /// Post one line as the supervisor, durably when possible.
+            ///
+            /// The durable log is preferred because a verdict is board history;
+            /// the local ring is the fallback for a scratch supervisor (a
+            /// one-shot run, a refused socket) so the line still reaches CHAT.
+            fn say_sup(&mut self, ticket: &str, text: impl Into<String>) {
+                let text = text.into();
+                if text.is_empty() {
+                    return;
+                }
+                match self.client_command_ok(|client| client.note(ticket, &text)) {
+                    Ok(_) => self.persist(),
+                    Err(_) => self.note(text),
+                }
+            }
+
+            /// Look for work nobody asked about: a finished card or a stuck
+            /// session, reviewed once, within the ledger's budget.
+            ///
+            /// Runs only when the panel is otherwise quiet. A review started
+            /// while a planner round is in flight would put two model calls on
+            /// the same dialogue and let the second answer a question the first
+            /// has not asked yet.
+            ///
+            /// `view` is the projection the caller already read for this tick,
+            /// so picking a card costs no second round trip.
+            fn maybe_review(&mut self, view: &aish_supervisor::View) {
+                if self.planning.is_some()
+                    || self.compressing.is_some()
+                    || self.reviewing.is_some()
+                    || self.pending_request.is_some()
+                {
+                    return;
+                }
+                let Some(event) = self.reviewer.next(view, unix_now()) else {
+                    // Nothing to spend now. If the allowance is what ran out and
+                    // cards are still waiting, say so once: otherwise a finished
+                    // ticket sitting on the board reads as "nobody noticed" and
+                    // the person never learns the reviewer stopped.
+                    if !self.budget_reported
+                        && self.reviewer.exhausted()
+                        && self.reviewer.has_pending(view)
+                    {
+                        self.budget_reported = true;
+                        let line = format!(
+                            "▲ 复盘轮次已用尽（{}/{}），完成的卡片留给你确认",
+                            self.reviewer.rounds(),
+                            self.reviewer.budget().max_rounds
+                        );
+                        self.note(line);
+                    }
+                    return;
+                };
+                self.start_review(event);
+            }
+
+            /// The console's short name for `ticket`, minting one on first
+            /// sight.
+            fn label(&self, ticket: &str) -> String {
+                self.labels.lock().assign(ticket)
+            }
+
+            /// The ticket a console name stands for.
+            ///
+            /// AGENDA rows are named by their ticket id, so an id arrives here
+            /// as often as a minted label; both resolve.
+            fn ticket_of_label(&self, label: &str) -> String {
+                match self.labels.lock().ticket_of(label) {
+                    Some(ticket) => ticket.to_string(),
+                    None => label.to_string(),
+                }
+            }
+
+            /// The SESSIONS name of a decision's ticket, or `supervisor` for a
+            /// proposal raised outside any ticket.
+            fn session_name(&self, ticket: &str) -> String {
+                if ticket.is_empty() {
+                    "supervisor".to_string()
+                } else {
+                    self.label(ticket)
+                }
             }
         }
 
         impl aish_tui::AppHooks for Hooks<'_> {
-            fn snapshot(&self) -> aish_tui::Workspace {
-                use aish_supervisor::stage::Stage;
-                let view = self.current_view();
-                let agents = view
-                    .rows()
-                    .iter()
-                    .map(|row| aish_tui::AgentLine {
-                        id: row.id.clone(),
-                        worker: row.worker.clone(),
-                        retryable: row.retryable,
-                        name: row.title.clone(),
-                        needs_attention: row.stage.needs_person(),
-                        state: match row.stage {
-                            Stage::Person(action) => match action {
-                                aish_supervisor::stage::PersonAction::Answer => {
-                                    aish_tui::AgentState::Waits(aish_tui::WaitKind::Answer)
-                                }
-                                aish_supervisor::stage::PersonAction::Review => {
-                                    aish_tui::AgentState::Waits(aish_tui::WaitKind::Review)
-                                }
-                                aish_supervisor::stage::PersonAction::Blocked => {
-                                    aish_tui::AgentState::Waits(aish_tui::WaitKind::Blocked)
-                                }
-                                aish_supervisor::stage::PersonAction::Failed => {
-                                    aish_tui::AgentState::Waits(aish_tui::WaitKind::Failed)
-                                }
-                            },
-                            Stage::Working { queued: true } => aish_tui::AgentState::Queued,
-                            Stage::Working { queued: false } => aish_tui::AgentState::Running,
-                            Stage::Idle => aish_tui::AgentState::Idle,
-                            Stage::Ended => aish_tui::AgentState::Done,
-                        },
-                        activity: match row.question.as_deref() {
-                            Some(question) => question.to_string(),
-                            // The report summary is the row's activity; the
-                            // elapsed slot is no longer used to carry it (M2).
-                            None => row.detail.clone(),
-                        },
-                        elapsed: String::new(),
-                        goal: row.goal.clone(),
-                    })
-                    .collect();
-                // The window shows the selected ticket's recent worker output.
-                // The row index is clamped because the selection the panel
-                // holds may outlive the rows it was taken from.
-                let rows = view.rows();
-                let index = self.selected.get().min(rows.len().saturating_sub(1));
-                let window = match rows.get(index) {
-                    Some(row) => self.output_tail_of(&row.id),
-                    None => Vec::new(),
-                };
-                aish_tui::Workspace {
-                    title: view.summary(),
-                    goal: String::new(),
-                    agents,
-                    stages: Vec::new(),
-                    tasks: Vec::new(),
-                    log: self
-                        .notices
-                        .iter()
-                        .rev()
-                        .take(6)
-                        .enumerate()
-                        .map(|(index, text)| aish_tui::LogLine {
-                            at: format!("{}", index + 1),
-                            text: text.clone(),
-                        })
-                        .collect(),
-                    clock: String::new(),
-                    context_percent: 0,
-                    selected: 0,
-                    expanded: false,
-                    scroll: 0,
-                    confirm_stop: false,
-                    selected_id: None,
-                    tab: aish_tui::Tab::Tickets,
-                    draft: None,
-                    draft_cursor: 0,
-                    composer: aish_tui::Composer::Closed,
-                    // The dependency edges the MISSION tab draws. Tickets are
-                    // independent today (each is its own delegation), so there
-                    // is nothing to wire yet; the fields exist so the layout
-                    // has one shape to draw whether or not they are filled.
-                    prerequisites: Vec::new(),
-                    reviews: Vec::new(),
-                    window,
-                    // The newest note doubles as the toast: retry/stop/answer
-                    // results should be visible at once, not only in the log.
-                    // The panel's frame loop decays it after 4s.
-                    toast: self.notices.last().cloned(),
+            fn snapshot(&self) -> aish_tui::Snapshot {
+                let (view, console) = self.console_state();
+                {
+                    // Labels are minted on first sight and never move; the map is
+                    // pruned here too, so a long-lived panel forgets sessions the
+                    // board no longer shows.
+                    let mut labels = self.labels.lock();
+                    labels.prime(&view, &console);
+                    labels.retain(|ticket| {
+                        console.sessions.iter().any(|row| row.ticket == ticket)
+                            || view.rows().iter().any(|row| row.id == ticket)
+                            || console.decisions.iter().any(|card| card.ticket == ticket)
+                    });
                 }
+
+                let live = console
+                    .sessions
+                    .iter()
+                    .filter(|row| {
+                        !matches!(row.state, aish_supervisor::session::SessionState::Idle)
+                    })
+                    .count();
+                let needs_you = console
+                    .decisions
+                    .iter()
+                    .filter(|decision| decision.is_pending())
+                    .count();
+                // The phase is read off the rounds actually in flight, not
+                // guessed from the board: a planner round and a worker turn
+                // look identical on the tickets, and only one of them is
+                // waiting on the model.
+                let phase = aish_tui::Phase::of(
+                    self.planning.is_some(),
+                    self.compressing.is_some(),
+                    self.reviewing.is_some(),
+                    console
+                        .sessions
+                        .iter()
+                        .any(|row| row.state == aish_supervisor::session::SessionState::Running),
+                );
+
+                aish_tui::Snapshot {
+                    header: aish_tui::Header {
+                        phase,
+                        sessions_live: live,
+                        sessions_max: aish_supervisor::MAX_WORKERS,
+                        needs_you,
+                        // Both hosts cap the auto list at `AUTO_KEEP`, so this is
+                        // the count the columns can actually show.
+                        auto_total: console.auto.len(),
+                        ctx_percent: self.conversation.percent(),
+                        // In daemon mode the daemon is the process that
+                        // dispatches, so its ladder is the only one that can
+                        // answer "who will run this ticket": the shell holds no
+                        // probe of its own there (`backends` is empty for
+                        // exactly that reason), and the header would otherwise
+                        // be blank on the default `auto` configuration.
+                        backends: if self.daemon_mode {
+                            console.backends.clone()
+                        } else {
+                            self.backends.clone()
+                        },
+                        clock: clock_now(),
+                    },
+                    timeline: self.timeline(&console),
+                    auto: self.auto_rows(&console),
+                    agenda: self.agenda(&view, &console),
+                    sessions: self.sessions(&console),
+                    watch: console.watch.iter().map(watch_row).collect(),
+                }
+            }
+            fn submit(&mut self, text: &str) -> Submission {
+                if let Some(task) = text.strip_prefix("/delegate ") {
+                    return self.delegate(task);
+                }
+                // A review round reads the same conversation a planner round
+                // would: starting one while another model call is on the
+                // reactor makes the second answer a question the first has not
+                // finished asking (§1.4 of the board spec). The refusal is the
+                // same "one round at a time" rule the planner enforces.
+                if self.planning.is_some() || self.compressing.is_some() || self.reviewing.is_some()
+                {
+                    // Refused, not sent: the panel keeps the draft, and the
+                    // explanation goes into CHAT through the shell's own ring
+                    // so the next snapshot carries it. An empty notice means
+                    // there is nothing extra to say under the timeline.
+                    self.note("请等待当前回合完成");
+                    return Submission::Rejected(String::new());
+                }
+                let text = text.trim();
+                if text.is_empty() {
+                    return Submission::Rejected(String::new());
+                }
+                // Same two gates the `;` prompt clears: InputGuard may refuse
+                // the line outright, and the secret scanner rewrites whatever
+                // it finds. Everything downstream — the dialogue, the archive,
+                // the planner prompt and the memory store — sees only the
+                // screened text, so there is no second place to remember to
+                // redact.
+                let screened = match self.screen(text) {
+                    Some(text) => text.trim().to_string(),
+                    // `screen` already said why in CHAT; the draft stays so
+                    // the person can edit it instead of retyping it.
+                    None => return Submission::Rejected(String::new()),
+                };
+                if screened.is_empty() {
+                    return Submission::Rejected(String::new());
+                }
+                let text = screened.as_str();
+                // The person's own words are the only source of preferences
+                // and environment facts this memory accepts: a planner turn
+                // must not fill durable memory with things nobody asked to
+                // keep. Only explicit forms count (`requested_facts`), and
+                // the store redacts before it writes.
+                let facts = aish_supervisor::memory::requested_facts(text);
+                for (kind, fact) in facts {
+                    self.remember(
+                        kind,
+                        &fact,
+                        aish_supervisor::memory::MemorySource::Person,
+                        None,
+                    );
+                }
+                // CHAT shows the line at once; the dialogue records it when
+                // the planner round starts, after any compression. Recording
+                // it here would let a compression fold the question into the
+                // summary and then send it again as "User request".
+                self.push_notice(aish_tui::Who::You, text);
+                self.goal = text.to_owned();
+                // Compression first: the planner must read the summary, not
+                // the turns it replaces (`docs/tui-board.md` §1.2). A refused
+                // summary leaves the dialogue untouched, so the only thing an
+                // archive failure costs is the answer's latency.
+                self.compression_rounds = 0;
+                match self.conversation.begin_compression() {
+                    Some(compression) => self.start_compression(compression, text.to_owned()),
+                    None => self.start_planning(text.to_owned()),
+                }
+                // The line is the shell's now; the panel may consume the draft.
+                Submission::Accepted(String::new())
             }
 
             fn on_idle(&mut self) -> bool {
-                // The panel is the only thing running while it owns the screen,
-                // so this is where persistent work advances. `acted` makes the
-                // frame repaint when a key changed something the snapshot
-                // alone would not show.
                 let before = self.current_view();
+                // A compression that finished releases the request it was
+                // holding and starts the planner round, so this runs before
+                // the planner is polled.
+                self.poll_compression();
+                // A finished review installs its verdict before the pass runs:
+                // accepting a ticket releases the plan steps that waited on
+                // it, and those must be dispatchable in this same tick.
+                self.poll_review();
+                if let Some(result) = self.planning.as_ref().and_then(|rx| match rx.try_recv() {
+                    Ok(reply) => Some(reply),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(_) => Some(Err("planner disconnected".into())),
+                }) {
+                    self.planning = None;
+                    match result {
+                        Err(error) => self.note(format!("规划失败：{error}")),
+                        Ok(reply) => {
+                            self.conversation.record("sup", &reply.message);
+                            self.note(reply.message);
+                            // Anything the reply asked for and did not get is
+                            // said here, before the actions that did run: the
+                            // person reads the turn top-down, and a refusal
+                            // mentioned after the successes reads as a
+                            // footnote to work it actually cancelled. It is
+                            // also recorded, so the next turn knows the timer
+                            // was refused rather than registered.
+                            for line in &reply.refused {
+                                self.conversation.record("sup", line);
+                                self.note(line.clone());
+                            }
+                            if let Some(watch) = reply.watch {
+                                match self.client_command_ok(|client| {
+                                    client.propose_watch(&watch.spec, &watch.why)
+                                }) {
+                                    Ok(_) => {
+                                        // The card is visible in the panel's
+                                        // approval column, but a reply is no
+                                        // longer required to carry prose, so
+                                        // CHAT still needs its own line: a
+                                        // proposal nobody noticed is the same
+                                        // as no proposal.
+                                        self.note(format!(
+                                            "▲ 监视提议待批准：{} — {}",
+                                            watch.spec.name, watch.why
+                                        ));
+                                        self.persist();
+                                    }
+                                    Err(error) => self.note(format!("监视提议失败：{error}")),
+                                }
+                            }
+                            if !reply.steps.is_empty() {
+                                let thread =
+                                    aish_supervisor::domain::ThreadKey(self.thread.to_owned());
+                                match self.client_command_ok(|client| {
+                                    client.accept_plan(&thread, &self.goal, &reply.steps)
+                                }) {
+                                    Ok(ids) => {
+                                        self.persist();
+                                        self.note(format!("新增 {} 项议程", ids.len()));
+                                    }
+                                    Err(error) => self.note(format!("提交失败：{error}")),
+                                }
+                            }
+                            // Session operations run after the plan so a turn
+                            // that both plans and prunes acts on the state the
+                            // plan produced. Each one reports its own outcome: a
+                            // refused stop must not be hidden behind the success
+                            // of the resume before it, and a batch that was
+                            // refused whole reports the refusal instead of
+                            // pretending it ran.
+                            if !reply.sessions.is_empty() {
+                                self.apply_session_actions(&reply.sessions);
+                            }
+                            // A schedule is the one action that outlives the
+                            // turn, so it is registered last and reported on
+                            // its own line: "scheduled every 30m" is a fact
+                            // the person has to be able to see and undo.
+                            if let Some(schedule) = reply.schedule {
+                                self.apply_schedule(schedule);
+                            }
+                        }
+                    }
+                }
                 self.run_pass();
                 let after = self.current_view();
+                // Only after the pass: a ticket that just finished is the newest
+                // thing to look at, and the ledger's reservation is what keeps
+                // the 2 Hz tick from starting two rounds for one card.
+                self.maybe_review(&after);
                 let changed = before != after || self.acted;
                 self.acted = false;
                 changed
             }
 
-            fn on_key(&mut self, key: aish_tui::Key, workspace: &mut aish_tui::Workspace) {
-                // Remember the selection: `snapshot` is pulled without it, so
-                // this is how the window learns which ticket is current.
-                self.selected.set(workspace.selected);
-                let Some(agent) = workspace.selected_agent().cloned() else {
-                    return;
-                };
-                match key {
-                    aish_tui::Key::Retry => match self.command(|c| c.retry(&agent.id)) {
-                        Ok(()) => {
-                            self.note(format!("retry {}", agent.id));
-                            self.run_pass();
-                        }
-                        Err(refusal) => self.note(format!("retry refused: {refusal:?}")),
-                    },
-                    aish_tui::Key::Stop => match self.command(|c| c.stop(&agent.id)) {
-                        Ok(()) => {
-                            self.note(format!("stopped {}", agent.id));
-                            self.run_pass();
-                        }
-                        Err(refusal) => self.note(format!("stop refused: {refusal:?}")),
-                    },
-                    _ => {}
-                }
+            fn new_task(&mut self, text: &str) -> Submission {
+                self.submit(text)
             }
 
-            fn on_composer(&mut self, ticket: &str, purpose: aish_tui::Composer, text: &str) {
-                let result = match purpose {
-                    aish_tui::Composer::Answer => self.command(|c| c.answer(ticket, text)),
-                    aish_tui::Composer::Say => self.command(|c| c.say(ticket, text)),
-                    aish_tui::Composer::Closed => return,
+            fn decide(&mut self, card: &str, approve: bool) -> String {
+                let verdict = if approve {
+                    "✓ 已批准"
+                } else {
+                    "✗ 已拒绝"
                 };
-                match result {
+                match self.client_command(|client| client.decide(card, approve)) {
                     Ok(()) => {
-                        self.note(format!("{} {}", ticket, text));
-                        self.persist();
-                        // Deliver immediately: waiting for the next tick would
-                        // make the answer look ignored for half a second.
-                        self.run_pass();
-                    }
-                    Err(refusal) => self.note(format!("refused: {refusal:?}")),
-                }
-            }
-
-            /// Open the selected ticket's window. The app suspends the panel
-            /// around `run_window`, so this only has to say yes.
-            fn open_window(&mut self, _ticket: &str) -> bool {
-                true
-            }
-
-            /// Own the terminal while the user watches a ticket's output.
-            ///
-            /// The panel keeps raw mode on across the suspension, so a single
-            /// `q` already leaves the window. Everything is written to `out`
-            /// (the panel's own handle to the real terminal), never
-            /// `std::io::stdout()`: fd 1 is diverted to a pipe for as long as
-            /// the panel owns the screen.
-            ///
-            /// A worker has no attachable PTY yet — `spawn` exposes only the
-            /// final turn text — so this is a per-turn log rather than a
-            /// keystroke stream. Once a worker grows a real PTY this should
-            /// become `aish_pty::AttachedBackend::attach(...)` plus a byte
-            /// relay, the way `crates/aish-cli/src/main.rs::run_pty_raw_attach`
-            /// does it.
-            fn run_window(
-                &mut self,
-                ticket: &str,
-                out: &mut dyn std::io::Write,
-            ) -> std::io::Result<()> {
-                use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
-
-                let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-                let width = cols.max(20) as usize;
-                let height = rows.max(3) as usize;
-                let mut draft = String::new();
-                let mut last_frame = String::new();
-                let mut ticks: u32 = 0;
-                loop {
-                    // Nudge the workers so the buffer keeps growing, but not on
-                    // every frame: a pass starts detached turns, and doing that
-                    // five times a second is pure overhead.
-                    ticks = ticks.wrapping_add(1);
-                    if ticks.is_multiple_of(4) {
-                        self.run_pass();
-                    }
-
-                    // Repaint only when the frame actually changed; a static
-                    // window should cost nothing.
-                    let frame = self.window_frame(ticket, width, height, &draft);
-                    if frame != last_frame {
-                        let mut bytes = String::new();
-                        bytes.push_str(WINDOW_SYNC_BEGIN);
-                        bytes.push_str("\x1b[H");
-                        bytes.push_str(&frame);
-                        bytes.push_str(WINDOW_SYNC_END);
-                        out.write_all(bytes.as_bytes())?;
-                        out.flush()?;
-                        last_frame = frame;
-                    }
-
-                    if !crossterm::event::poll(std::time::Duration::from_millis(200))? {
-                        continue;
-                    }
-                    let crossterm::event::Event::Key(key) = crossterm::event::read()? else {
-                        continue;
-                    };
-                    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                        continue;
-                    }
-                    match key.code {
-                        // `q` detaches only when nothing is being typed, so a
-                        // message may still contain the letter.
-                        KeyCode::Char('q') if draft.is_empty() => return Ok(()),
-                        KeyCode::Esc => return Ok(()),
-                        KeyCode::Enter => {
-                            let text = draft.trim();
-                            if !text.is_empty() {
-                                if let Err(err) = self.command(|c| c.say(ticket, text)) {
-                                    self.note(format!("send refused: {err:?}"));
-                                }
-                                self.run_pass();
-                            }
-                            draft.clear();
-                        }
-                        KeyCode::Backspace => {
-                            draft.pop();
-                        }
-                        KeyCode::Char(ch)
-                            if !key
-                                .modifiers
-                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        self.note(format!("{verdict} {card}"));
+                        // A verdict is one of the four facts this memory keeps:
+                        // "what did we decide about that tool" has to answer
+                        // after the card is gone. The tool and the reason come
+                        // from the card itself, never from the person's prose.
+                        if let Some(decision) = self
+                            .console_state()
+                            .1
+                            .decisions
+                            .iter()
+                            .find(|decision| decision.id == card)
                         {
-                            draft.push(ch);
+                            let line = format!(
+                                "{} {} — {}",
+                                if approve { "approved" } else { "denied" },
+                                decision.tool,
+                                decision.why
+                            );
+                            self.remember(
+                                aish_supervisor::memory::MemoryKind::Decision,
+                                &line,
+                                aish_supervisor::memory::MemorySource::Event,
+                                None,
+                            );
                         }
-                        _ => {}
+                        self.persist();
+                        // Deliver at once: the waiting worker is parked on this
+                        // answer, and a tick's delay reads as a stuck turn.
+                        self.run_pass();
+                    }
+                    Err(refusal) => self.note(format!("▲ {card} 无法答复：{refusal}")),
+                }
+                // Everything user-visible goes to CHAT through the shell's own
+                // ring: a returned line is dropped by the next snapshot.
+                String::new()
+            }
+
+            fn undo_auto(&mut self, id: &str) -> String {
+                match self.client_command(|client| client.undo(id)) {
+                    Ok(()) => {
+                        self.note(format!("↶ 已撤销 {id}，重新交给你决定"));
+                        self.persist();
+                        self.run_pass();
+                    }
+                    Err(refusal) => self.note(format!("▲ {id} 无法撤销：{refusal}")),
+                }
+                String::new()
+            }
+
+            /// `x` in SIDE on a scheduled task: remove the timer.
+            ///
+            /// Reaches the same `unschedule` `/schedule unschedule` does, so
+            /// the panel and the command line cannot disagree about which
+            /// timers exist. A timer that is not there is reported as such:
+            /// printing "removed" for a typo would leave the person watching
+            /// a job that will still fire.
+            fn unschedule(&mut self, id: &str) -> String {
+                match self.client_command_ok(|client| client.unschedule(id)) {
+                    Ok(true) => {
+                        self.note(format!("◷ 已取消定时任务 {id}"));
+                        self.persist();
+                        self.run_pass();
+                    }
+                    Ok(false) => self.note(format!("▲ 没有 {id} 这个定时任务")),
+                    Err(refusal) => self.note(format!("▲ {id} 无法取消：{refusal}")),
+                }
+                String::new()
+            }
+
+            /// `x` in SIDE: stop the running worker.
+            ///
+            /// A session stop, not a ticket end: the turn is cancelled and the
+            /// session stays on the board, resumable from its result card. Using
+            /// the ticket-level `stop` here ended the row for good, so a person
+            /// who stopped a mistaken turn had no way back to it.
+            fn stop_session(&mut self, id: &str) -> String {
+                let session = self.ticket_of_label(id);
+                match self.client_command(|client| client.stop_session(&session)) {
+                    Ok(()) => {
+                        self.note(aish_i18n::t_with_args(
+                            "shell.board.action_stopped",
+                            &session_args(id),
+                        ));
+                        self.persist();
+                        self.run_pass();
+                    }
+                    Err(refusal) => self.note(aish_i18n::t_with_args(
+                        "shell.board.stop_failed",
+                        &session_args_err(id, &refusal),
+                    )),
+                }
+                String::new()
+            }
+
+            /// `d` in SIDE: remove the session for good.
+            ///
+            /// Not a stronger stop: the ticket, its durable row, its assignment
+            /// history and its live row all go, with no tombstone, so there is
+            /// nothing left to resume. The panel asked twice and said so; this
+            /// side only has to name the label the person pressed and hand the
+            /// ticket id to the same client a stop uses, so local and daemon
+            /// mode land in one supervisor command.
+            fn delete_session(&mut self, id: &str) -> String {
+                let session = self.ticket_of_label(id);
+                match self.client_command(|client| client.delete_session(&session)) {
+                    Ok(()) => {
+                        self.note(aish_i18n::t_with_args(
+                            "shell.board.deleted_ok",
+                            &session_args(id),
+                        ));
+                        self.persist();
+                        self.run_pass();
+                    }
+                    Err(refusal) => self.note(aish_i18n::t_with_args(
+                        "shell.board.deleted_fail",
+                        &session_args_err(id, &refusal),
+                    )),
+                }
+                String::new()
+            }
+
+            /// `r` in the hub: revive a settled session from its result card.
+            fn revive_session(&mut self, id: &str) -> String {
+                let session = self.ticket_of_label(id);
+                match self.client_command_ok(|client| client.resume_session(&session)) {
+                    Ok(resumed) => {
+                        self.note(aish_i18n::t_with_args(
+                            "shell.board.action_revived",
+                            &session_args(&short_id(&resumed)),
+                        ));
+                        self.persist();
+                        self.run_pass();
+                    }
+                    Err(refusal) => self.note(aish_i18n::t_with_args(
+                        "shell.board.revive_failed",
+                        &session_args_err(id, &refusal),
+                    )),
+                }
+                String::new()
+            }
+
+            /// The hub inspector's `Output` section: the worker's recent lines.
+            ///
+            /// In daemon mode the ring lives on the daemon's side, so the read
+            /// goes through the same client every other panel read uses; the
+            /// in-process fallback reads the shared ring directly.
+            fn output_tail(&self, id: &str) -> Vec<String> {
+                let session = self.ticket_of_label(id);
+                match self.client.as_ref() {
+                    Some(client) => client.output_tail(&session, aish_tui::hub::OUTPUT_TAIL),
+                    None => {
+                        let guard = self.output.lock();
+                        guard
+                            .get(&session)
+                            .map(|buf| {
+                                buf.iter()
+                                    .rev()
+                                    .take(aish_tui::hub::OUTPUT_TAIL)
+                                    .rev()
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default()
                     }
                 }
             }
+
+            fn open_detail(&self, id: &str) -> Option<aish_tui::Detail> {
+                let (view, console) = self.console_state();
+                if let Some(decision) = console.decisions.iter().find(|card| card.id == id) {
+                    return Some(decision_detail(
+                        decision,
+                        &self.session_name(&decision.ticket),
+                    ));
+                }
+                if let Some(timer) = console.schedule.iter().find(|timer| timer.id == id) {
+                    return Some(schedule_detail(timer, &self.session_name(&timer.thread)));
+                }
+                if let Some(entry) = console.auto.iter().find(|entry| entry.id == id) {
+                    let undoable = console.undoable.iter().any(|undo| undo == id);
+                    return Some(auto_detail(
+                        entry,
+                        &self.session_name(&entry.ticket),
+                        undoable,
+                    ));
+                }
+                // SESSIONS rows are named by their minted label, so the id
+                // arrives as `s1` and has to be resolved to the ticket behind
+                // it before the table can be searched.
+                let ticket = self.ticket_of_label(id);
+                if let Some(row) = console.sessions.iter().find(|row| row.ticket == ticket) {
+                    // The durable half comes from the hub projection: a live
+                    // row cannot say what card the session left, and the
+                    // overlay is where a person checks exactly that before
+                    // resuming it.
+                    let hub = console.hub.iter().find(|session| session.id == ticket);
+                    return Some(session_detail(row, id, hub));
+                }
+                // A session with no live row (idle, done) still has a record,
+                // and SESSIONS lists it: opening it must show that record
+                // rather than "no details".
+                if let Some(session) = console.hub.iter().find(|session| session.id == ticket) {
+                    return Some(hub_session_detail(session, id));
+                }
+                if let Some(row) = view.rows().iter().find(|row| row.id == id) {
+                    return Some(ticket_detail(row));
+                }
+                console
+                    .watch
+                    .iter()
+                    .find(|item| item.id == id)
+                    .map(watch_detail)
+            }
+        }
+
+        /// The three review commands, over the same client a key press uses.
+        ///
+        /// Local and daemon mode both land in one supervisor command, so a
+        /// verdict cannot mean one thing on the panel and another over a socket.
+        /// The in-process fallback exists for the same reason it does everywhere
+        /// else: a scratch supervisor (no daemon, no socket) still reviews.
+        struct ClientReviewSink<'a> {
+            client: Option<Arc<dyn crate::supervisor_client::SupervisorClient>>,
+            supervisor: &'a Arc<aish_supervisor::Supervisor>,
+            output: &'a WorkerOutput,
+        }
+
+        impl ClientReviewSink<'_> {
+            fn with<T>(
+                &self,
+                action: impl FnOnce(
+                    &dyn crate::supervisor_client::SupervisorClient,
+                ) -> Result<T, crate::supervisor_client::ClientError>,
+            ) -> Result<T, String> {
+                match &self.client {
+                    Some(client) => action(client.as_ref()).map_err(|e| e.to_string()),
+                    None => action(&crate::supervisor_client::InProcessClient::new(
+                        Arc::clone(self.supervisor),
+                        Arc::clone(self.output),
+                    ))
+                    .map_err(|e| e.to_string()),
+                }
+            }
+        }
+
+        impl crate::board_review::ReviewSink for ClientReviewSink<'_> {
+            fn accept(&self, ticket: &str) -> Result<(), String> {
+                self.with(|client| client.accept(ticket))
+            }
+
+            fn send_back(&self, ticket: &str, text: &str) -> Result<(), String> {
+                self.with(|client| client.say(ticket, text))
+            }
+
+            fn plan(
+                &self,
+                thread: &str,
+                goal: &str,
+                steps: &[aish_supervisor::PlanStep],
+            ) -> Result<Vec<String>, String> {
+                let thread = aish_supervisor::domain::ThreadKey(thread.to_owned());
+                self.with(|client| client.accept_plan(&thread, goal, steps))
+            }
+        }
+
+        /// The console's board mappings.
+        ///
+        /// Split from the trait impl because each one is a plain translation
+        /// between two data shapes, and a reader checking "does AGENDA show
+        /// what the supervisor says" should not have to read past six action
+        /// methods to find it.
+        impl Hooks<'_> {
+            /// CHAT: the supervisor's own lines, the shell's notes and its
+            /// cards, merged in the order they happened.
+            ///
+            /// Cards are not a pane of their own on purpose: who wants what,
+            /// and in which context, only reads correctly beside the
+            /// conversation that surrounded it (`docs/tui-board.md` §2.2).
+            ///
+            /// Two sources speak as `sup`. [`console.notices`] is the
+            /// supervisor's durable log — a monitor breach, a dispatch — and is
+            /// the only one that survives a restart, which is why it is read
+            /// first. `self.notices` is what *this* process said since the panel
+            /// opened (a verdict, a refusal); it is never persisted.
+            ///
+            /// The two are separate rings with separate writers, so a line is
+            /// never in both: [`Hooks::say_sup`] posts durably and mirrors into
+            /// the local ring only when the durable write was refused. That is
+            /// why there is no text-based de-duplication here — it used to drop
+            /// a *legitimately* repeated line (the same refusal twice in one
+            /// second), which is a worse bug than the one it guarded against.
+            fn timeline(
+                &self,
+                console: &crate::supervisor_client::ConsoleData,
+            ) -> Vec<aish_tui::TimelineItem> {
+                // `(at, rank, arrival, item)`: `at` is the second the event
+                // happened, `rank` keeps a message ahead of a card stamped in
+                // the same second, and `arrival` is a single counter across both
+                // sources so the merge is a total order — two entries can never
+                // compare equal, which is what keeps the timeline from swapping
+                // rows between frames.
+                let mut entries: Vec<(u64, u8, usize, aish_tui::TimelineItem)> = Vec::new();
+                let mut arrival = 0usize;
+                for notice in console.notices.iter() {
+                    entries.push((
+                        notice.at,
+                        0,
+                        arrival,
+                        aish_tui::TimelineItem::Message {
+                            who: aish_tui::Who::Sup,
+                            // The text was written by whoever acted; the board
+                            // repeats it verbatim rather than re-wording it.
+                            text: notice.text.clone(),
+                            at: clock_at(notice.at),
+                        },
+                    ));
+                    arrival += 1;
+                }
+                for notice in self.notices.iter() {
+                    entries.push((
+                        notice.at,
+                        0,
+                        arrival,
+                        aish_tui::TimelineItem::Message {
+                            who: notice.who,
+                            text: notice.text.clone(),
+                            at: clock_at(notice.at),
+                        },
+                    ));
+                    arrival += 1;
+                }
+                for decision in console.decisions.iter() {
+                    entries.push((
+                        decision.at,
+                        1,
+                        arrival,
+                        aish_tui::TimelineItem::Card(self.decision_card(decision)),
+                    ));
+                    arrival += 1;
+                }
+                entries.sort_by_key(|(at, rank, arrival, _)| (*at, *rank, *arrival));
+                entries.into_iter().map(|(_, _, _, item)| item).collect()
+            }
+
+            /// One approval card, as CHAT shows it.
+            fn decision_card(&self, decision: &DecisionRecord) -> aish_tui::DecisionCard {
+                let kind = match decision.kind {
+                    DecisionKind::DangerousTool => aish_tui::CardKind::DangerousTool,
+                    DecisionKind::ProposedWatch => aish_tui::CardKind::ProposedWatch,
+                };
+                // A watch proposal carries its monitor, so the card shows the
+                // condition and the line it would cross (`prod token < 7d`)
+                // instead of parsing them back out of `tool`/`args_summary`.
+                // Parsing a display string is how a card ends up disagreeing
+                // with what an approval actually installs.
+                let what = match (kind, &decision.spec) {
+                    (aish_tui::CardKind::ProposedWatch, Some(spec)) => spec.describe(),
+                    _ => {
+                        if decision.args_summary.is_empty() {
+                            decision.tool.clone()
+                        } else {
+                            format!("{} {}", decision.tool, decision.args_summary)
+                        }
+                    }
+                };
+                // The shell words the justification so the card's second row
+                // speaks in the same voice as the rest of CHAT.
+                let why = match (decision.kind, decision.why.is_empty()) {
+                    (_, true) => String::new(),
+                    (DecisionKind::DangerousTool, false) => format!("为什么：{}", decision.why),
+                    (DecisionKind::ProposedWatch, false) => format!("依据：{}", decision.why),
+                };
+                aish_tui::DecisionCard {
+                    id: decision.id.clone(),
+                    kind,
+                    ticket: if decision.ticket.is_empty() {
+                        String::new()
+                    } else {
+                        self.label(&decision.ticket)
+                    },
+                    risk: match kind {
+                        // A watch proposal has no risk tier: it asks about a
+                        // condition, not about running something.
+                        aish_tui::CardKind::DangerousTool => risk_label(decision.risk).to_string(),
+                        aish_tui::CardKind::ProposedWatch => String::new(),
+                    },
+                    what,
+                    why,
+                    state: match decision.state {
+                        DecisionState::Pending => aish_tui::CardState::Pending,
+                        DecisionState::Approved => aish_tui::CardState::Approved,
+                        DecisionState::Denied => aish_tui::CardState::Denied,
+                    },
+                    at: clock_at(decision.at),
+                }
+            }
+
+            /// The AUTO column: scheduled future work, then the recent
+            /// automatic verdicts.
+            ///
+            /// Two questions, one column. The schedule half answers "what will
+            /// run next" — the timers a person registered, soonest first — and
+            /// the verdicts half answers "what did the supervisor already
+            /// decide". They are separated by a heading so neither can be
+            /// mistaken for the other: a timer has not run yet, and a verdict
+            /// will not run again.
+            ///
+            /// A half with nothing in it contributes no heading: an empty
+            /// section with a label reads as a section that failed to load.
+            fn auto_rows(
+                &self,
+                console: &crate::supervisor_client::ConsoleData,
+            ) -> Vec<aish_tui::AutoRow> {
+                use aish_tui::{AutoHeading, AutoRow};
+                let mut rows = Vec::with_capacity(console.schedule.len() + console.auto.len() + 2);
+                if !console.schedule.is_empty() {
+                    rows.push(AutoRow::Heading(AutoHeading::Schedule));
+                    rows.extend(
+                        console
+                            .schedule
+                            .iter()
+                            .map(|timer| AutoRow::Schedule(self.schedule_row(timer))),
+                    );
+                }
+                if !console.auto.is_empty() {
+                    rows.push(AutoRow::Heading(AutoHeading::Verdicts));
+                    // Newest first: the column's top is the most recent thing
+                    // that happened, which is what a person glances at.
+                    rows.extend(
+                        console
+                            .auto
+                            .iter()
+                            .rev()
+                            .map(|decision| AutoRow::Verdict(self.auto_entry(console, decision))),
+                    );
+                }
+                rows
+            }
+
+            /// One scheduled task, as AUTO shows it.
+            fn schedule_row(
+                &self,
+                timer: &crate::supervisor_client::ScheduledRow,
+            ) -> aish_tui::ScheduleRow {
+                aish_tui::ScheduleRow {
+                    id: timer.id.clone(),
+                    // The task text is the person's own words; the row
+                    // truncates it for width, never rewrites it.
+                    task: timer.task.clone(),
+                    kind: match timer.kind {
+                        aish_supervisor::TimerKind::Command => aish_tui::ScheduleKind::Command,
+                        aish_supervisor::TimerKind::Goal => aish_tui::ScheduleKind::Goal,
+                    },
+                    period: timer.period.clone(),
+                    due_in: timer.due_in,
+                    session: if timer.thread.is_empty() {
+                        String::new()
+                    } else {
+                        self.label(&timer.thread)
+                    },
+                }
+            }
+
+            /// One AUTO row: a verdict the risk policy reached by itself.
+            fn auto_entry(
+                &self,
+                console: &crate::supervisor_client::ConsoleData,
+                decision: &DecisionRecord,
+            ) -> aish_tui::AutoEntry {
+                let approved = decision.state == DecisionState::Approved;
+                aish_tui::AutoEntry {
+                    id: decision.id.clone(),
+                    ok: approved,
+                    session: if decision.ticket.is_empty() {
+                        String::new()
+                    } else {
+                        self.label(&decision.ticket)
+                    },
+                    tool: decision.tool.clone(),
+                    arg: decision.args_summary.clone(),
+                    risk: risk_label(decision.risk).to_string(),
+                    // The reason belongs on the row that has no verdict: a
+                    // denial is the one line a person needs to understand.
+                    why: if approved {
+                        String::new()
+                    } else {
+                        decision.why.clone()
+                    },
+                    at: clock_at(decision.at),
+                    undoable: console.undoable.iter().any(|id| id == &decision.id),
+                }
+            }
+
+            /// SESSIONS: the durable session list, with live-turn data joined
+            /// in where a worker is running.
+            ///
+            /// Driven from [`ConsoleData::hub`] rather than the live table
+            /// because the live table only has rows for workers that ran in
+            /// this process: an idle or done session has none, so a board
+            /// reading it alone made every finished session invisible. The
+            /// lifecycle is the hub's, the tool/context detail is the live
+            /// row's, and they join on the ticket id — one id namespace, as
+            /// `aish_supervisor::hub` guarantees.
+            fn sessions(
+                &self,
+                console: &crate::supervisor_client::ConsoleData,
+            ) -> Vec<aish_tui::SessionRow> {
+                let live: std::collections::HashMap<&str, &aish_supervisor::session::SessionRow> =
+                    console
+                        .sessions
+                        .iter()
+                        .map(|row| (row.ticket.as_str(), row))
+                        .collect();
+                console
+                    .hub
+                    .iter()
+                    .map(|session| {
+                        self.hub_session_row(session, live.get(session.id.as_str()).copied())
+                    })
+                    .collect()
+            }
+
+            /// One SESSIONS row, from the durable session and its live turn
+            /// (when there is one).
+            fn hub_session_row(
+                &self,
+                session: &aish_supervisor::hub::HubSession,
+                live: Option<&aish_supervisor::session::SessionRow>,
+            ) -> aish_tui::SessionRow {
+                let label = self.label(&session.id);
+                // The live turn's own state outranks the derived one while a
+                // worker is actually running: the hub says "running" from the
+                // ticket's assignment, the row says which tool the process is
+                // in, and the row is the more specific fact.
+                let state = session_row_state(session.lifecycle, session.wait);
+                let parked = live
+                    .and_then(|row| row.approval.as_ref())
+                    .is_some_and(|approval| !approval.is_empty());
+                aish_tui::SessionRow {
+                    id: label,
+                    backend: live
+                        .map(|row| &row.worker)
+                        .filter(|worker| !worker.is_empty())
+                        .unwrap_or(&session.worker)
+                        .clone(),
+                    task: live
+                        .map(|row| row.task.clone())
+                        .filter(|task| !task.is_empty())
+                        .unwrap_or_else(|| session.title.clone()),
+                    // A parked approval is what a person has to act on, so it
+                    // is shown as waiting even when the derived state says
+                    // running: a turn blocked in preflight is not running.
+                    state: if parked {
+                        aish_tui::SessionState::Waiting
+                    } else {
+                        state
+                    },
+                    ctx_percent: live
+                        .map(|row| f32::from(row.ctx_percent) / 100.0)
+                        .unwrap_or(0.0),
+                    tools: live
+                        .map(|row| {
+                            row.tools
+                                .iter()
+                                .map(|call| aish_tui::ToolCallRow {
+                                    name: if call.target.is_empty() {
+                                        call.name.clone()
+                                    } else {
+                                        format!("{} · {}", call.name, call.target)
+                                    },
+                                    ok: call.ok,
+                                    at: clock_at(call.at),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    tool: if parked {
+                        live.and_then(|row| row.approval.clone())
+                            .unwrap_or_default()
+                    } else {
+                        live.and_then(|row| {
+                            row.tools
+                                .iter()
+                                .rev()
+                                .find(|call| call.ok.is_none())
+                                .map(|call| call.name.clone())
+                        })
+                        .unwrap_or_default()
+                    },
+                    // No idle clock exists anywhere in the supervisor, and an
+                    // invented duration is worse than none.
+                    idle: String::new(),
+                }
+            }
+
+            /// AGENDA: open work plus the two most recently finished items.
+            fn agenda(
+                &self,
+                view: &aish_supervisor::View,
+                console: &crate::supervisor_client::ConsoleData,
+            ) -> Vec<aish_tui::AgendaItem> {
+                use aish_supervisor::stage::{PersonAction, Stage};
+
+                let mut display: Vec<&aish_supervisor::TicketRow> = view
+                    .rows()
+                    .iter()
+                    .filter(|row| !matches!(row.stage, Stage::Ended))
+                    .collect();
+                let ended: Vec<&aish_supervisor::TicketRow> = view
+                    .rows()
+                    .iter()
+                    .filter(|row| matches!(row.stage, Stage::Ended))
+                    .collect();
+                display.extend(ended.iter().rev().take(2).rev().copied());
+
+                // The board names work by its ordinal, while a dependency is a
+                // ticket id: resolve that once instead of at every row.
+                let ordinals: Vec<String> = (0..display.len()).map(ordinal).collect();
+                let by_id: std::collections::HashMap<&str, &str> = display
+                    .iter()
+                    .zip(ordinals.iter())
+                    .map(|(row, n)| (row.id.as_str(), n.as_str()))
+                    .collect();
+
+                display
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| aish_tui::AgendaItem {
+                        id: row.id.clone(),
+                        n: ordinals[index].clone(),
+                        title: row.title.clone(),
+                        // The session column names the worker on this item; a
+                        // ticket nobody has picked up has none.
+                        session: if console.sessions.iter().any(|s| s.ticket == row.id) {
+                            self.label(&row.id)
+                        } else {
+                            String::new()
+                        },
+                        state: match row.stage {
+                            Stage::Ended => aish_tui::AgendaState::Done,
+                            Stage::Working { queued: false } => aish_tui::AgendaState::Run,
+                            Stage::Person(PersonAction::Blocked)
+                            | Stage::Person(PersonAction::Failed) => aish_tui::AgendaState::Fail,
+                            Stage::Person(_)
+                            | Stage::Working { queued: true }
+                            | Stage::Interrupted
+                            | Stage::Idle => aish_tui::AgendaState::Wait,
+                        },
+                        // Two different dependencies, one column: a
+                        // prerequisite that will never deliver (`blocked_by`,
+                        // drawn as an arrow to its ordinal) and one still on
+                        // its way (`waiting_on`, the ordinary case for queued
+                        // plan steps).
+                        dep: {
+                            let waiting: Vec<String> = row
+                                .waiting_on
+                                .iter()
+                                .map(|id| {
+                                    by_id
+                                        .get(id.as_str())
+                                        .map(|n| (*n).to_string())
+                                        .unwrap_or_else(|| self.label(id))
+                                })
+                                .collect();
+                            if !waiting.is_empty() {
+                                waiting.join(" ")
+                            } else if row.blocked_by.is_empty() {
+                                String::new()
+                            } else {
+                                by_id
+                                    .get(row.blocked_by.as_str())
+                                    .map(|n| (*n).to_string())
+                                    .unwrap_or_else(|| self.label(&row.blocked_by))
+                            }
+                        },
+                        // Only unmet prerequisites are drawn: `← ②` for one
+                        // still on its way, `← ④` for one that will never
+                        // deliver. The satisfied case (`╰→`, §5's handoff
+                        // sweep) needs the id of the prerequisite that just
+                        // released this row, and neither `waiting_on` nor
+                        // `blocked_by` carries a released edge — claiming one
+                        // from "it is running now" would invent an event
+                        // nobody recorded, so the arrow stays a wait.
+                        dep_met: false,
+                        progress: None,
+                    })
+                    .collect()
+            }
+        }
+
+        /// One WATCH row: a monitored value with its last samples.
+        fn watch_row(item: &aish_supervisor::watch::WatchItem) -> aish_tui::WatchRow {
+            aish_tui::WatchRow {
+                id: item.id.clone(),
+                name: item.name.clone(),
+                // `display_value` renders `--` for a watch that exists but has
+                // never been sampled; formatting `value` directly would show a
+                // just-approved monitor as `0%`.
+                value: item.display_value(),
+                history: item.history.iter().map(|sample| *sample as f32).collect(),
+                bad: item.is_bad(),
+                // The supervisor stamps what it did when a watch crossed its
+                // threshold; empty means nothing was done, which the row shows
+                // by printing nothing rather than inventing a reaction.
+                note: item.note.clone(),
+                at: clock_at(item.at),
+            }
+        }
+
+        /// The detail overlay for one approval card.
+        fn decision_detail(decision: &DecisionRecord, session: &str) -> aish_tui::Detail {
+            // A monitor proposal is not a tool call, so it has no risk tier and
+            // no command: what a person is agreeing to is the condition and the
+            // threshold, both of which are on the spec.
+            let is_watch = decision.kind == DecisionKind::ProposedWatch;
+            let mut lines = vec![(
+                if is_watch { "监视" } else { "会话" }.to_string(),
+                if is_watch {
+                    decision
+                        .spec
+                        .as_ref()
+                        .map(|spec| spec.describe())
+                        .unwrap_or_else(|| decision.tool.clone())
+                } else {
+                    session.to_string()
+                },
+                false,
+            )];
+            if !is_watch {
+                lines.push((
+                    "动作".to_string(),
+                    if decision.args_summary.is_empty() {
+                        decision.tool.clone()
+                    } else {
+                        format!("{} {}", decision.tool, decision.args_summary)
+                    },
+                    false,
+                ));
+                lines.push((
+                    "风险".to_string(),
+                    risk_label(decision.risk).to_string(),
+                    false,
+                ));
+            } else {
+                if let Some(spec) = &decision.spec {
+                    lines.push(("监视项".to_string(), spec.name.clone(), false));
+                    lines.push(("阈值".to_string(), spec.describe_limit(), false));
+                    // The kind is a closed set of read-only readings, so its name explains what will be sampled.
+                    lines.push((
+                        "读取".to_string(),
+                        match spec.kind {
+                            aish_supervisor::watch::WatchKind::Disk => "根文件系统使用率",
+                            aish_supervisor::watch::WatchKind::Load => "1 分钟负载",
+                            aish_supervisor::watch::WatchKind::Memory => "可用内存",
+                            aish_supervisor::watch::WatchKind::FailedUnits => {
+                                "失败的 systemd unit 数"
+                            }
+                            aish_supervisor::watch::WatchKind::CommandFailures => {
+                                "近期 shell 命令失败率"
+                            }
+                            aish_supervisor::watch::WatchKind::WorkDisk => {
+                                "工作目录所在文件系统使用率"
+                            }
+                        }
+                        .to_string(),
+                        false,
+                    ));
+                }
+                lines.push(("答复".to_string(), "y 启用监视   n 忽略".to_string(), false));
+            }
+            if !decision.why.is_empty() {
+                lines.push(("理由".to_string(), decision.why.clone(), true));
+            }
+            lines.push((
+                "状态".to_string(),
+                // A watch's verdict reads 已启用/已忽略, not 已批准: approving a
+                // monitor switches it on, which is what the card already says.
+                match (is_watch, decision.state) {
+                    (false, DecisionState::Pending) => "待审批",
+                    (false, DecisionState::Approved) => "已批准",
+                    (false, DecisionState::Denied) => "已拒绝",
+                    (true, DecisionState::Pending) => "等你的答复",
+                    (true, DecisionState::Approved) => "已启用",
+                    (true, DecisionState::Denied) => "已忽略",
+                }
+                .to_string(),
+                false,
+            ));
+            lines.push(("时间".to_string(), clock_at(decision.at), true));
+            aish_tui::Detail::new(
+                if is_watch {
+                    "监视详情"
+                } else {
+                    "审批详情"
+                },
+                lines,
+            )
+        }
+
+        /// The detail overlay for one automatic decision.
+        fn auto_detail(entry: &DecisionRecord, session: &str, undoable: bool) -> aish_tui::Detail {
+            let approved = entry.state == DecisionState::Approved;
+            let mut lines = vec![
+                ("会话".to_string(), session.to_string(), false),
+                ("工具".to_string(), entry.tool.clone(), false),
+                ("参数".to_string(), entry.args_summary.clone(), false),
+                (
+                    "风险".to_string(),
+                    risk_label(entry.risk).to_string(),
+                    false,
+                ),
+                (
+                    "结果".to_string(),
+                    if approved {
+                        "自动批准"
+                    } else {
+                        "自动拒绝"
+                    }
+                    .to_string(),
+                    false,
+                ),
+            ];
+            if !entry.why.is_empty() {
+                lines.push(("理由".to_string(), entry.why.clone(), true));
+            }
+            lines.push((
+                "可撤销".to_string(),
+                if undoable { "是（按 u）" } else { "否" }.to_string(),
+                !undoable,
+            ));
+            lines.push(("时间".to_string(), clock_at(entry.at), true));
+            aish_tui::Detail::new("自动决策", lines)
+        }
+
+        /// The detail overlay for one scheduled task.
+        ///
+        /// The row is one line, so the overlay is where the full task text
+        /// lives: a command truncated to fit the column is not something a
+        /// person can approve leaving alone.
+        fn schedule_detail(
+            timer: &crate::supervisor_client::ScheduledRow,
+            session: &str,
+        ) -> aish_tui::Detail {
+            let kind = match timer.kind {
+                aish_supervisor::TimerKind::Command => "命令（原样执行）",
+                aish_supervisor::TimerKind::Goal => "目标（交给 worker 理解）",
+            };
+            let countdown = if timer.due_in == 0 {
+                "即将触发".to_string()
+            } else {
+                format!("{} 后", aish_supervisor::period_label(timer.due_in))
+            };
+            aish_tui::Detail::new(
+                "定时任务",
+                vec![
+                    ("会话".to_string(), session.to_string(), false),
+                    ("类型".to_string(), kind.to_string(), false),
+                    ("周期".to_string(), format!("每 {}", timer.period), false),
+                    ("下次".to_string(), countdown, false),
+                    ("任务".to_string(), timer.task.clone(), false),
+                    (
+                        "取消".to_string(),
+                        format!("/schedule unschedule {}", timer.id),
+                        true,
+                    ),
+                ],
+            )
+        }
+
+        /// The detail overlay for one live session.
+        ///
+        /// `hub` supplies what the live row cannot know — the durable
+        /// lifecycle and the result card — so the overlay answers "what did
+        /// this session do" without a second command.
+        fn session_detail(
+            row: &aish_supervisor::session::SessionRow,
+            label: &str,
+            hub: Option<&aish_supervisor::hub::HubSession>,
+        ) -> aish_tui::Detail {
+            let tools = row
+                .tools
+                .iter()
+                .map(|call| {
+                    let verdict = match call.ok {
+                        None => "…",
+                        Some(true) => "✓",
+                        Some(false) => "✗",
+                    };
+                    // The target is the one-line argument summary: without it
+                    // `edit_file` says nothing about which file.
+                    if call.target.is_empty() {
+                        format!("{} {}", call.name, verdict)
+                    } else {
+                        format!("{} {} {}", call.name, call.target, verdict)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let mut lines = vec![
+                ("票据".to_string(), row.ticket.clone(), true),
+                ("后端".to_string(), row.worker.clone(), false),
+                ("任务".to_string(), row.task.clone(), false),
+                ("状态".to_string(), row.state.as_str().to_string(), false),
+                ("上下文".to_string(), format!("{}%", row.ctx_percent), false),
+            ];
+            if let Some(approval) = &row.approval {
+                lines.push(("等审批".to_string(), approval.clone(), false));
+            }
+            if row.relays > 0 {
+                lines.push(("交接".to_string(), format!("{} 次", row.relays), false));
+            }
+            if let Some(session) = hub {
+                lines.push((
+                    "生命周期".to_string(),
+                    session.lifecycle.as_str().to_string(),
+                    false,
+                ));
+                let card = session.summary_line();
+                if !card.is_empty() {
+                    lines.push(("结果".to_string(), card, true));
+                }
+            }
+            lines.push((
+                "工具".to_string(),
+                if tools.is_empty() {
+                    "—".to_string()
+                } else {
+                    tools
+                },
+                true,
+            ));
+            aish_tui::Detail::new(format!("会话 {label}"), lines)
+        }
+
+        /// The detail overlay for a session with no live worker.
+        ///
+        /// Everything here comes from the durable record: id, lifecycle,
+        /// worker, goal, and the bounded card. No tool calls are listed because
+        /// there are none — inventing an empty "工具 —" row would claim the
+        /// session ran nothing, which a done session contradicts.
+        fn hub_session_detail(
+            session: &aish_supervisor::hub::HubSession,
+            label: &str,
+        ) -> aish_tui::Detail {
+            let mut lines = vec![
+                ("票据".to_string(), session.id.clone(), true),
+                (
+                    "生命周期".to_string(),
+                    session.lifecycle.as_str().to_string(),
+                    false,
+                ),
+            ];
+            if !session.worker.is_empty() {
+                lines.push(("后端".to_string(), session.worker.clone(), false));
+            }
+            if !session.title.is_empty() {
+                lines.push(("任务".to_string(), session.title.clone(), false));
+            }
+            if !session.goal.is_empty() {
+                lines.push(("目标".to_string(), session.goal.clone(), false));
+            }
+            if session.relays > 0 {
+                lines.push(("交接".to_string(), format!("{} 次", session.relays), false));
+            }
+            let card = session.summary_line();
+            if !card.is_empty() {
+                lines.push(("结果".to_string(), card, true));
+            } else {
+                lines.push(("结果".to_string(), "（还没有结果）".to_string(), false));
+            }
+            aish_tui::Detail::new(format!("会话 {label}"), lines)
+        }
+
+        /// The detail overlay for one agenda item.
+        fn ticket_detail(row: &aish_supervisor::TicketRow) -> aish_tui::Detail {
+            let mut lines = vec![
+                ("票据".to_string(), row.id.clone(), true),
+                ("状态".to_string(), row.stage.label().to_string(), false),
+                ("线程".to_string(), row.thread.clone(), true),
+                ("优先级".to_string(), row.priority.to_string(), false),
+            ];
+            if !row.worker.is_empty() {
+                lines.push(("后端".to_string(), row.worker.clone(), false));
+            }
+            if !row.goal.is_empty() {
+                lines.push(("目标".to_string(), row.goal.clone(), false));
+            }
+            if !row.detail.is_empty() {
+                lines.push(("结果".to_string(), row.detail.clone(), true));
+            }
+            if let Some(question) = &row.question {
+                lines.push(("等你回答".to_string(), question.clone(), false));
+            }
+            if !row.blocked_by.is_empty() {
+                lines.push(("被阻塞".to_string(), row.blocked_by.clone(), true));
+            }
+            aish_tui::Detail::new(format!("议程 · {}", row.title), lines)
+        }
+
+        /// The detail overlay for one monitored value.
+        fn watch_detail(item: &aish_supervisor::watch::WatchItem) -> aish_tui::Detail {
+            let (low, high) = item.range();
+            aish_tui::Detail::new(
+                format!("监视 · {}", item.name),
+                vec![
+                    ("当前".to_string(), item.display_value(), false),
+                    ("阈值".to_string(), with_unit(item.limit, &item.unit), false),
+                    (
+                        "方向".to_string(),
+                        if item.above_is_bad {
+                            "高于即异常"
+                        } else {
+                            "低于即异常"
+                        }
+                        .to_string(),
+                        false,
+                    ),
+                    (
+                        "判定".to_string(),
+                        if item.is_bad() { "越界" } else { "正常" }.to_string(),
+                        false,
+                    ),
+                    (
+                        "区间".to_string(),
+                        format!(
+                            "{}..{}",
+                            with_unit(low, &item.unit),
+                            with_unit(high, &item.unit)
+                        ),
+                        true,
+                    ),
+                    ("最近".to_string(), clock_at(item.at), true),
+                ],
+            )
         }
 
         // The AI handler cannot be borrowed mutably alongside the shell's other
@@ -1978,24 +4693,57 @@ impl AishShell {
                 return;
             }
         };
-        // A detached executor owns its session, so the panel can start turns
-        // without borrowing the shell's handler. Daemon mode has no local
-        // executor: every Arc below still needs a value, so the local
-        // supervisor (empty, unused) satisfies the types.
+        // The local ladder, built only when a local executor will use it. In
+        // daemon mode the daemon dispatches and publishes its own ladder on
+        // `View`, so a probe here would be a second, unused answer — and with
+        // `AISH_AGENT_PREFLIGHT=1` a *billable* one, because the opt-in runs
+        // every agent found once.
+        let agents: Option<Arc<aish_supervisor::escalate::EscalatingExecutor>> = if daemon_mode {
+            None
+        } else {
+            let agents = Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(
+                self.supervisor_work_root(),
+            ));
+            // The approval policy reaches the external rung as a permission
+            // level: these processes cannot ask, so `ask`/`off` must mean
+            // read-only there.
+            aish_supervisor_exec::apply_agent_consent(&agents, &self.config);
+            Some(agents)
+        };
         let executor: Arc<dyn aish_supervisor::Executor> = if daemon_mode {
             Arc::new(aish_supervisor::daemon::NoopExecutor)
         } else {
-            Arc::new(DetachedExecutor::new(
-                Arc::new(self.ai_handler.worker_session()),
-                Arc::new(self.ai_handler.worker_tools_for_ui()),
-                handle.clone(),
-                self.supervisor_work_root(),
-                Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(
-                    self.supervisor_work_root(),
-                )),
-                Arc::new(self.ai_handler.read_only_tools()),
-                self.worker_output.clone(),
-            ))
+            let base = Arc::new(self.ai_handler.worker_session());
+            Arc::new(
+                aish_supervisor_exec::apply_autonomy(
+                    DetachedExecutor::new(
+                        Arc::clone(&base),
+                        Arc::new(self.ai_handler.worker_tools_for_ui()),
+                        handle.clone(),
+                        self.supervisor_work_root(),
+                        // Present exactly when this branch is: see `agents`.
+                        agents
+                            .clone()
+                            .expect("a local executor always has a local ladder"),
+                        Arc::new(self.ai_handler.read_only_tools()),
+                        self.worker_output.clone(),
+                        Some(Arc::new(aish_supervisor::approvals::SupervisorApprovals {
+                            supervisor: self.supervisor.clone(),
+                            timeout: self.config.supervisor.stall_timeout(),
+                        })),
+                    ),
+                    &self.config,
+                    base,
+                    handle.clone(),
+                )
+                .with_worker_memory(self.supervisor_memory.clone())
+                .with_sessions(self.supervisor.sessions())
+                .with_session_generations(self.supervisor.session_generations())
+                // Only the in-process supervisor has a local runtime to
+                // register process workers with; daemon mode's pass loop lives
+                // in the daemon and registers there.
+                .with_optional_runtime(runtime.clone()),
+            )
         };
         let _ = &self.ai_handler;
         // Daemon mode has no local runtime: the pass loop lives in the daemon.
@@ -2011,35 +4759,78 @@ impl AishShell {
             Some(runtime) => runtime,
             None => &DAEMON_PANEL_RUNTIME,
         };
+        // The archive for compressed dialogue lives in the session database,
+        // next to the transcript but in its own table: a summary may only
+        // replace turns once they are written there (§1.2 of the board spec).
+        // Attaching is idempotent, so re-opening the panel reuses the handle.
+        if !self.board_conversation.has_archive() {
+            let archive: Option<Arc<dyn crate::board_brain::ArchiveSink>> =
+                crate::board_archive::SupervisorArchive::open(
+                    self.config
+                        .session_db_path
+                        .as_ref()
+                        .map(|path| std::path::Path::new(path)),
+                    self.transcript_session.clone(),
+                )
+                .map(|archive| archive as Arc<dyn crate::board_brain::ArchiveSink>);
+            if archive.is_none() {
+                tracing::warn!(
+                    "supervisor dialogue archive unavailable; the panel will not compress"
+                );
+            }
+            self.board_conversation.attach_archive(archive);
+        }
+
         let hooks = Hooks {
             supervisor: std::sync::Arc::clone(&self.supervisor),
             runtime: runtime_ref,
             daemon_mode,
             client: self.supervisor_client.clone(),
+            conversation: &mut self.board_conversation,
+            planning: None,
+            compressing: None,
+            pending_request: None,
+            compression_rounds: 0,
+            // `supervisor.autonomy: off` means nothing acts without a person, so
+            // an autonomous round would contradict the setting. `ask` still
+            // reviews: the person is already asked about risky tool calls, and
+            // summarising a finished result authorizes nothing.
+            reviewer: crate::board_review::ReviewLedger::with_enabled(!matches!(
+                self.config.supervisor.autonomy,
+                aish_config::SupervisorAutonomy::Off
+            )),
+            budget_reported: false,
+            reviewing: None,
+            goal: String::new(),
+            reactor: handle,
+            handler: &self.ai_handler,
             executor: &executor,
+            // The local ladder. Daemon mode has none by construction (the
+            // probe is skipped there), and the snapshot reads the daemon's own
+            // chain instead.
+            backends: agents
+                .as_ref()
+                .map(|agents| agents.backend_chain())
+                .unwrap_or_default(),
             notices: Vec::new(),
+            thread: self.session_uuid.as_str(),
+            memory: self.supervisor_memory.clone(),
+            labels: parking_lot::Mutex::new(SessionLabels::default()),
             acted: false,
             store: self.supervisor_store.clone(),
+            write_fault: self.supervisor_write_fault.as_ref(),
+            store_guard: self.supervisor_store_guard.as_ref(),
             output: self.worker_output.clone(),
-            selected: std::cell::Cell::new(0),
-            // The snapshot the exit summary diffs against, taken before the
-            // panel touches anything.
-            entry_view: match self.supervisor_client.as_ref() {
-                Some(client) => client.view().unwrap_or_default(),
-                None => self.supervisor.view(),
-            },
+            stall_timeout: self.config.supervisor.stall_timeout(),
+            max_attempts: self.config.supervisor.max_attempts,
+            // The prompt's own guard and scanner, borrowed rather than
+            // rebuilt: one policy, one rule set, so the panel cannot drift
+            // from what the `;` path enforces.
+            input_guard: &self.input_guard,
+            scanner: self.security_manager.secret_scanner(),
         };
-        let entry_view = hooks.entry_view.clone();
         if let Err(err) = aish_tui::run(hooks) {
             tracing::warn!(%err, "fullscreen supervisor UI failed");
-        }
-        // Exit summary: one line about what changed while the panel was open.
-        let after = match self.supervisor_client.as_ref() {
-            Some(client) => client.view().unwrap_or_default(),
-            None => self.supervisor.view(),
-        };
-        if let Some(summary) = exit_summary(&entry_view, &after) {
-            println!("{}", theme::faint(&summary));
         }
     }
 
@@ -2423,52 +5214,32 @@ impl AishShell {
         let policy_slot: aish_tools::bash::PolicySlot =
             std::sync::Arc::new(std::sync::Mutex::new(Some(policy)));
 
-        // Register tools
+        // Register tools. The set itself lives in `aish_tools::build_tools`, so
+        // the shell, the supervisor daemon and the verification turn cannot
+        // drift apart; this block only wires the shell's live slots into it.
         let mut tool_registry = ToolRegistry::new();
         // Shared PTY slot — will be populated after PersistentPty starts.
         let pty_slot: aish_tools::bash::PtySlot = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let mut bash_tool = aish_tools::bash::BashTool::new();
-        bash_tool.set_cancellation_token(llm_session.cancellation_token_arc());
-        bash_tool.set_pty_slot(pty_slot.clone());
-        bash_tool.set_policy_slot(policy_slot.clone());
-
         // Shared secret vault slot — populated after AishShell construction.
         let vault_slot: aish_tools::bash::VaultSlot =
             std::sync::Arc::new(std::sync::Mutex::new(None));
-        bash_tool.set_secret_vault(vault_slot.clone());
-        tool_registry.register(Box::new(bash_tool));
         let snapshot_store: aish_tools::fs::SharedSnapshotStore =
             std::sync::Arc::new(std::sync::Mutex::new(aish_tools::fs::SnapshotStore::new()));
-        tool_registry.register(Box::new(aish_tools::fs::ReadFileTool::with_store(
+        let tool_slots = aish_tools::build::ToolSlots::interactive(
+            pty_slot.clone(),
+            policy_slot.clone(),
+            vault_slot.clone(),
             snapshot_store.clone(),
-        )));
-        tool_registry.register(Box::new(aish_tools::fs::WriteFileTool::with_store(
-            snapshot_store.clone(),
-        )));
-        tool_registry.register(Box::new(aish_tools::fs::EditFileTool::with_store(
-            snapshot_store.clone(),
-        )));
-        tool_registry.register(Box::new(aish_tools::fs::UndoEditTool::new(
-            snapshot_store.clone(),
-        )));
-        tool_registry.register(Box::new(aish_tools::AskUserTool::with_runtime(Arc::new(
-            crate::tui::run_ask_user_request,
-        ))));
-        tool_registry.register(Box::new(aish_tools::PythonTool::new()));
-        tool_registry.register(Box::new(aish_tools::GlobTool::new()));
-        tool_registry.register(Box::new(aish_tools::GrepTool::new()));
-        tool_registry.register(Box::new(aish_tools::WebFetchTool::new(
-            &config.api_base,
-            &config.api_key,
-            &config.model,
-            Some(config.temperature),
-            config.max_tokens,
-        )));
-        tool_registry.register(Box::new(aish_tools::WebSearchTool::from_config(
-            &aish_tools::WebSearchConfig::from_env(),
-        )));
-        tool_registry.register(Box::new(aish_tools::EnterPlanModeTool::new()));
-        tool_registry.register(Box::new(aish_tools::ExitPlanModeTool::new()));
+            Arc::new(crate::tui::run_ask_user_request),
+            llm_session.cancellation_token_arc(),
+        );
+        for tool in aish_tools::build::build_tools(
+            &config,
+            &tool_slots,
+            aish_tools::build::ToolProfile::Shell,
+        ) {
+            tool_registry.register(tool);
+        }
         // AgentTool is registered after skill loading so the parent session already
         // has SkillTool when general-purpose / troubleshoot inherit the tool pool.
 
@@ -2511,103 +5282,32 @@ impl AishShell {
         let memory_manager: SharedMemoryManager = Arc::new(Mutex::new(
             MemoryManager::new(MemoryManager::default_path()).ok(),
         ));
+        // The supervisor's own memory, next to `config.yaml` and `MEMORY.md`.
+        // Built here so the panel, the prompt loop and the worker path share
+        // one handle; a config directory that cannot be written yields `None`
+        // and the board simply runs without memory (`AISH_CONFIG_DIR` is
+        // honoured by `ConfigLoader::config_dir`, so an isolated profile never
+        // writes into the real one).
+        let supervisor_memory: Option<aish_supervisor::memory::SharedSupervisorMemory> =
+            match aish_supervisor::memory::SupervisorMemory::open(
+                &aish_config::ConfigLoader::config_dir(),
+                security_manager.secret_scanner().clone(),
+            ) {
+                Ok(memory) => Some(Arc::new(parking_lot::Mutex::new(memory))),
+                Err(error) => {
+                    tracing::warn!(%error, "supervisor memory unavailable");
+                    None
+                }
+            };
 
-        // Create MemoryTool with real callbacks connected to the shared MemoryManager
-        let mm_for_search = memory_manager.clone();
-        let mm_for_store = memory_manager.clone();
-        let mm_for_delete = memory_manager.clone();
-        let mm_for_list = memory_manager.clone();
-        let mem_session_uuid = session_uuid.clone();
-        let mem_audit_host = audit_host.clone();
-
-        let memory_tool = aish_tools::MemoryTool::new(
-            // search callback
-            Box::new(move |query, limit| {
-                let mut guard = mm_for_search.lock().unwrap();
-                if let Some(ref mut mm) = *guard {
-                    let results = mm.recall(query, limit);
-                    results
-                        .into_iter()
-                        .map(|e| aish_tools::MemorySearchResult {
-                            id: e.id as usize,
-                            content: e.content.clone(),
-                            category: format!("{:?}", e.category).to_lowercase(),
-                            source: e.source.clone(),
-                            scope: format!("{:?}", e.scope).to_lowercase(),
-                            created_at: e.created_at.clone(),
-                            expires_at: e.expires_at.clone(),
-                            expired: aish_memory::MemoryManager::is_expired(&e),
-                        })
-                        .collect()
-                } else {
-                    vec![]
-                }
-            }),
-            // store callback — extended signature with scope and ttl
-            Box::new(
-                move |content, category, source, importance, scope, ttl_seconds| {
-                    let mut guard = mm_for_store.lock().unwrap();
-                    if let Some(ref mut mm) = *guard {
-                        let cat = parse_category_str(category);
-                        let mem_scope = parse_scope_str(scope);
-                        let mem_source = aish_memory::MemorySource {
-                            label: source.to_string(),
-                            session_uuid: Some(mem_session_uuid.clone()),
-                            host: mem_audit_host.clone(),
-                        };
-                        match mm.store_with_provenance(
-                            content,
-                            cat,
-                            mem_scope,
-                            mem_source,
-                            importance as f64,
-                            ttl_seconds,
-                        ) {
-                            Ok(id) => id.to_string(),
-                            Err(e) => {
-                                let mut args = std::collections::HashMap::new();
-                                args.insert("error".to_string(), e.to_string());
-                                t_with_args("shell.general_error", &args)
-                            }
-                        }
-                    } else {
-                        "memory not available".to_string()
-                    }
-                },
-            ),
-            // delete callback
-            Box::new(move |id| {
-                let mut guard = mm_for_delete.lock().unwrap();
-                if let Some(ref mut mm) = *guard {
-                    mm.remove(id as i64).unwrap_or(false)
-                } else {
-                    false
-                }
-            }),
-            // list callback — enriched with source/scope/expiry
-            Box::new(move |limit| {
-                let guard = mm_for_list.lock().unwrap();
-                if let Some(ref mm) = *guard {
-                    mm.list()
-                        .iter()
-                        .rev()
-                        .take(limit)
-                        .map(|e| aish_tools::MemorySearchResult {
-                            id: e.id as usize,
-                            content: e.content.clone(),
-                            category: format!("{:?}", e.category).to_lowercase(),
-                            source: e.source.clone(),
-                            scope: format!("{:?}", e.scope).to_lowercase(),
-                            created_at: e.created_at.clone(),
-                            expires_at: e.expires_at.clone(),
-                            expired: aish_memory::MemoryManager::is_expired(&e),
-                        })
-                        .collect()
-                } else {
-                    vec![]
-                }
-            }),
-        );
+        // The memory tool's callbacks live in `aish_tools` so the shell, the
+        // supervisor daemon and its workers share one implementation.
+        let memory_tool = aish_tools::MemoryTool::wire(aish_tools::MemoryWiring {
+            mm: memory_manager.clone(),
+            session_uuid: Some(session_uuid.clone()),
+            audit_host: audit_host.clone(),
+            scanner: Some(security_manager.secret_scanner().clone()),
+        });
         tool_registry.register(Box::new(memory_tool));
         // Load skills (passive SKILL.md content, not executable scripts).
         // Skills always load regardless of `enable_scripts` — that flag only
@@ -2891,6 +5591,13 @@ impl AishShell {
         // supervisor's own commands (a ticket per accepted request), not by
         // scraping LLM events: a raw event stream has no ticket to attach to.
         let supervisor = Arc::new(aish_supervisor::Supervisor::new());
+        // The same budget and backoff the daemon installs, so a ticket retried
+        // by the in-process supervisor waits exactly as long as one retried by
+        // the daemon for the same config.
+        supervisor.set_retry_policy(aish_supervisor::RetryPolicy::new(
+            config.supervisor.max_attempts,
+            config.supervisor.retry_backoff_secs,
+        ));
         // Capture the cancellation token so the event callback can check
         // is_cancelled() before starting animations — late LLM events
         // arriving after Ctrl+C would otherwise restart the animation
@@ -3616,6 +6323,10 @@ impl AishShell {
             context_budget_policy,
             config.skills.auto_search,
         );
+        // The same store the panel reads: a worker gets the person's standing
+        // rules and the environment facts, never decisions or other threads'
+        // outcomes (`aish_supervisor::memory::MemoryKind::is_work_rule`).
+        ai_handler.set_supervisor_memory(supervisor_memory.clone());
 
         // Project instruction loading (issue #562): config-driven limits and
         // enable switch; content passes the secret redactor before entering
@@ -3800,6 +6511,19 @@ impl AishShell {
             rss_mb: config.pty_resource_rss_mb,
         };
 
+        // The panel's dialogue is model input and archive content, so it gets
+        // the same scanner the audit path and the tool outputs get. Built
+        // before the struct literal because `security_manager` is moved into
+        // `Self` below.
+        let board_conversation = {
+            let scanner = security_manager.secret_scanner().clone();
+            let mut conversation = crate::board_brain::Conversation::default();
+            conversation.set_redactor(Arc::new(move |text: &str| {
+                aish_security::secret::redact_secrets(text, &scanner)
+            }));
+            conversation
+        };
+
         Ok(Self {
             state,
             config,
@@ -3819,6 +6543,7 @@ impl AishShell {
             skill_manager: shell_skill_manager,
             skill_hot_reloader,
             memory_manager: memory_manager.clone(),
+            supervisor_memory,
             version,
             operation_in_progress: false,
             pty,
@@ -3827,7 +6552,12 @@ impl AishShell {
             supervisor_client: None,
             supervisor_runtime: None,
             tokio_runtime_for_ui: None,
+            board_conversation,
             supervisor_store: None,
+            _supervisor_lease: None,
+            supervisor_write_fault: Arc::new(StoreWriteFault::default()),
+            supervisor_spawn_unconfirmed: false,
+            supervisor_store_guard: Arc::new(StoreGuard::default()),
             worker_output: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             transcript_session: transcript_session.clone(),
             resumed_snapshot_for_seed: None,
@@ -3991,30 +6721,34 @@ impl AishShell {
         //
         // Daemon mode skips all of it: the resident daemon owns supervisor.db,
         // and two writers on one SQLite file is corruption waiting to happen.
+        //
+        // Local mode is not automatically the only writer either. A second
+        // shell, a daemon that lost its socket, or a leftover process all want
+        // the same file, and `Store::save` rewrites every table: the loser of
+        // that race erases the winner's tickets and approval cards. So the
+        // in-process supervisor only gets a store handle after taking an
+        // exclusive lease on the file, and only after a *complete* read — a
+        // partial read must never be written back over the rows it did not see.
         let supervisor_mode = self.config.supervisor.mode();
         self.supervisor_client = self.build_supervisor_client(supervisor_mode);
         let daemon_mode = self.supervisor_client.is_some();
         if daemon_mode {
             tracing::info!("supervisor: resident daemon owns ticket state");
-        } else if let Ok(store) = aish_supervisor::Location::default_file().open() {
-            let restored = store.load();
-            if !restored.tickets.is_empty() {
-                let persisted = self.supervisor.export();
-                let merged = aish_supervisor::Persisted {
-                    tickets: restored.tickets,
-                    // Effects already queued in this process win; the stored
-                    // ones are appended so nothing decided earlier is dropped.
-                    effects: restored
-                        .effects
-                        .into_iter()
-                        .chain(persisted.effects)
-                        .collect(),
-                    timers: restored.timers,
-                };
-                self.supervisor =
-                    std::sync::Arc::new(aish_supervisor::Supervisor::from_persisted(merged));
+        } else if self.supervisor_spawn_unconfirmed {
+            // A spawn that never answered: the safest reading is "a daemon may
+            // own this store any moment". Memory-only, and say so.
+            tracing::warn!("supervisor: unconfirmed daemon; keeping this board in memory");
+            if crate::animation::animation_allowed() {
+                println!("{}", theme::warning(&unconfirmed_daemon_notice()));
+                let _ = io::stdout().flush();
             }
-            self.supervisor_store = Some(store);
+        } else if let Some(notice) = self.open_local_supervisor_store() {
+            // A non-interactive caller wants the answer and nothing else; the
+            // notice is for the person at the terminal.
+            if crate::animation::animation_allowed() {
+                println!("{}", notice.render());
+                let _ = io::stdout().flush();
+            }
         }
 
         // The resident supervisor. A pass runs inline at each prompt iteration
@@ -4031,10 +6765,26 @@ impl AishShell {
         let hook: Arc<dyn Fn() + Send + Sync> = {
             let store_for_hook = self.supervisor_store.clone();
             let supervisor_for_hook = std::sync::Arc::clone(&self.supervisor);
+            let fault = Arc::clone(&self.supervisor_write_fault);
+            let guard = Arc::clone(&self.supervisor_store_guard);
             Arc::new(move || {
+                // A daemon that took the store over must not be overwritten by
+                // a worker finishing in this process either.
+                if !guard.writable() {
+                    return;
+                }
                 if let Some(store) = store_for_hook.as_ref() {
-                    if let Err(err) = supervisor_for_hook.save(store) {
-                        tracing::warn!(%err, "failed to persist after a worker report");
+                    match supervisor_for_hook.save(store) {
+                        Ok(()) => fault.clear(),
+                        Err(err) => {
+                            // Only latch here: this runs on a worker thread, and
+                            // printing from it would land in the middle of the
+                            // prompt. The prompt loop's own persist runs on the
+                            // next iteration and reports the latch once, with
+                            // the prompt free to redraw.
+                            fault.record();
+                            tracing::debug!(%err, "failed to persist after a worker report");
+                        }
                     }
                 }
             })
@@ -4170,34 +6920,83 @@ impl AishShell {
             // worker turn twice.
             if !daemon_mode {
                 if let Some(supervisor_runtime) = self.supervisor_runtime.clone() {
+                    // Worker output is the only liveness signal between a
+                    // dispatch and its report, so the watchdog's clock advances
+                    // from the ring the executors already write into — before
+                    // the reap, so a turn that just printed is not reaped.
+                    self.supervisor.observe_output(&self.worker_output);
+                    // The watchdog, from the same config the daemon reads: a
+                    // worker that has gone quiet past the stall timeout is
+                    // stopped and relaunched instead of spinning forever.
+                    let supervisor_config = &self.config.supervisor;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let reaped = self.supervisor.reap_stalled(
+                        now,
+                        supervisor_config.stall_timeout(),
+                        supervisor_config.max_attempts,
+                    );
+                    if !reaped.is_empty() {
+                        tracing::warn!(tickets = ?reaped, "supervisor: reaped stalled tickets");
+                    }
                     // Same executor as the panel: one code path means the
                     // unexecuted-tool-call check applies whether work was
                     // started from the prompt or from inside the fullscreen UI.
-                    let executor: Arc<dyn aish_supervisor::Executor> =
-                        Arc::new(DetachedExecutor::new(
-                            Arc::new(self.ai_handler.worker_session()),
-                            Arc::new(self.ai_handler.worker_tools_for_ui()),
-                            runtime.handle().clone(),
-                            self.supervisor_work_root(),
-                            Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(
+                    let base = Arc::new(self.ai_handler.worker_session());
+                    let agents = Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(
+                        self.supervisor_work_root(),
+                    ));
+                    // One policy for both worker kinds: see
+                    // `apply_agent_consent`.
+                    aish_supervisor_exec::apply_agent_consent(&agents, &self.config);
+                    let executor: Arc<dyn aish_supervisor::Executor> = Arc::new(
+                        aish_supervisor_exec::apply_autonomy(
+                            DetachedExecutor::new(
+                                Arc::clone(&base),
+                                Arc::new(self.ai_handler.worker_tools_for_ui()),
+                                runtime.handle().clone(),
                                 self.supervisor_work_root(),
-                            )),
-                            Arc::new(self.ai_handler.read_only_tools()),
-                            self.worker_output.clone(),
-                        ));
+                                agents,
+                                Arc::new(self.ai_handler.read_only_tools()),
+                                self.worker_output.clone(),
+                                Some(Arc::new(aish_supervisor::approvals::SupervisorApprovals {
+                                    supervisor: self.supervisor.clone(),
+                                    timeout: supervisor_config.stall_timeout(),
+                                })),
+                            ),
+                            &self.config,
+                            base,
+                            runtime.handle().clone(),
+                        )
+                        .with_worker_memory(self.supervisor_memory.clone())
+                        .with_sessions(self.supervisor.sessions())
+                        .with_session_generations(self.supervisor.session_generations())
+                        .with_optional_runtime(Some(Arc::clone(&supervisor_runtime))),
+                    );
                     supervisor_runtime.pass_detached(executor);
                 }
                 self.persist_supervisor();
             }
 
-            // Prompt HUD: one dim line above the prompt when the supervisor
-            // has active tickets. Local mode reads the supervisor directly;
-            // daemon mode serves a cached reading (2s TTL), so typing never
-            // blocks on the socket.
-            if let Some(client) = self.supervisor_client.as_ref() {
-                if let Some(line) = crate::supervisor_hud::refresh(client.as_ref()) {
-                    println!("{}", theme::faint(&line));
-                }
+            // Prompt reminder: one yellow line, only when something new needs a
+            // person. Running work is not a request for anything and stays in
+            // the panel; each item is announced once, and the line names the
+            // panel because that is the only front end that can act on it.
+            //
+            // The HUD is a projection of the supervisor, so it must not depend
+            // on which process owns it: local mode used to print nothing, which
+            // made the one place a person sees background work disappear
+            // exactly when the daemon was not running.
+            let hud_client = self.supervisor_client.clone().unwrap_or_else(|| {
+                std::sync::Arc::new(crate::supervisor_client::InProcessClient::new(
+                    std::sync::Arc::clone(&self.supervisor),
+                    std::sync::Arc::clone(&self.worker_output),
+                ))
+            });
+            if let Some(line) = crate::supervisor_hud::refresh(hud_client.as_ref()) {
+                println!("{}", theme::warning(&line));
             }
 
             // Render prompt and read input via rustyline
@@ -5067,6 +7866,10 @@ impl AishShell {
         self.state.last_command = Some(command.to_string());
         self.state.last_exit_code = exit_code;
         self.state.can_correct_error = exit_code != 0 && exit_code != 130;
+        // The `cmdfail` watch measures the person's own shell, so this is the
+        // one place an outcome belongs: a worker's failing test runs on its own
+        // session and never passes through the prompt's command tracking.
+        self.report_command_outcome(exit_code == 0);
         if exit_code != 0 && exit_code != 130 {
             let hint = t(crate::failure_hint::hint_key(
                 command,
@@ -10062,6 +12865,14 @@ impl AishShell {
             ai.update_opencode_session_id(&opencode_session_id);
         }
         self.transcript_session.set(session.session_uuid.clone());
+        // The supervisor's dialogue belongs to the session being left. Reset it
+        // here, in the same block that retargets the transcript/archive handle,
+        // so `/resume`, `/fork` and `/sessions` all start from the new
+        // session's own turns instead of the previous one's (the cross-talk
+        // measured in `reports/supervisor-evidence/memory/FINDINGS.md`).
+        // Durable supervisor memory is deliberately *not* reset: it is
+        // board-scoped, so facts outlive a session switch.
+        self.board_conversation.reset();
         if transcript_is_empty {
             if let Some(snapshot_messages) = self.resumed_snapshot_for_seed.take() {
                 self.ai_handler
@@ -15086,30 +17897,6 @@ impl AishShell {
     }
 }
 
-/// One line summarizing what changed while the fullscreen panel was open:
-/// tickets that finished and tickets that now need a person.
-fn exit_summary(before: &aish_supervisor::View, after: &aish_supervisor::View) -> Option<String> {
-    let done = after
-        .rows()
-        .iter()
-        .filter(|row| {
-            matches!(row.stage, aish_supervisor::stage::Stage::Ended)
-                && !before
-                    .rows()
-                    .iter()
-                    .any(|old| old.id == row.id && old.stage == row.stage)
-        })
-        .count();
-    let needs = after.waiting_count();
-    if done == 0 && needs == 0 {
-        return None;
-    }
-    let mut args = std::collections::HashMap::new();
-    args.insert("done".to_string(), done.to_string());
-    args.insert("needs".to_string(), needs.to_string());
-    Some(aish_i18n::t_with_args("shell.hud.exit_summary", &args))
-}
-
 /// Cached regex for stripping complete XML tags from tool output.
 static TOOL_XML_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
 /// Cached regex for removing trailing tool metadata blocks.
@@ -16482,29 +19269,6 @@ fn truncate_resume_field(value: &str, max_chars: usize) -> String {
     truncated
 }
 
-/// Parse a category string (from the LLM tool call) into a MemoryCategory.
-/// Falls back to `Other` for unrecognized values.
-fn parse_category_str(s: &str) -> MemoryCategory {
-    match s.to_lowercase().as_str() {
-        "preference" => MemoryCategory::Preference,
-        "environment" => MemoryCategory::Environment,
-        "solution" => MemoryCategory::Solution,
-        "pattern" => MemoryCategory::Pattern,
-        _ => MemoryCategory::Other,
-    }
-}
-
-/// Parse a scope string (from the LLM tool call) into a MemoryScope.
-/// Falls back to `User` for unrecognized values — never promote host facts
-/// to global scope by default.
-fn parse_scope_str(s: &str) -> MemoryScope {
-    match s.to_lowercase().as_str() {
-        "host" => MemoryScope::Host,
-        "project" => MemoryScope::Project,
-        _ => MemoryScope::User,
-    }
-}
-
 /// Format a MemoryScope as a short lowercase string for display.
 fn format_scope_short(scope: &MemoryScope) -> &'static str {
     match scope {
@@ -17317,6 +20081,32 @@ mod schedule_tests {
             "bad period"
         );
     }
+
+    #[test]
+    fn run_registers_a_command_and_every_registers_a_goal() {
+        use aish_supervisor::TimerKind;
+        let (goal, _) =
+            parse_schedule_args(&["every", "30m", "check", "the", "CI"], "s").expect("goal");
+        assert_eq!(goal.kind, TimerKind::Goal);
+        let (command, _) =
+            parse_schedule_args(&["run", "5m", "cargo", "test"], "s").expect("command");
+        assert_eq!(command.kind, TimerKind::Command);
+        assert_eq!(command.task, "cargo test");
+        // The same text under the two verbs is two timers: one runs the line,
+        // the other hands it to a worker to interpret.
+        let (same_goal, _) = parse_schedule_args(&["every", "5m", "cargo", "test"], "s").unwrap();
+        assert_ne!(command.id, same_goal.id);
+    }
+
+    #[test]
+    fn a_command_timer_hands_the_worker_the_literal_line() {
+        let (timer, _) = parse_schedule_args(&["run", "10m", "rm", "-rf", "/tmp/x"], "s").unwrap();
+        let text = timer.trigger_text();
+        // The command is quoted verbatim, and the wrapper says what it is for:
+        // a worker that paraphrased it would be running something else.
+        assert!(text.contains("rm -rf /tmp/x"), "{text}");
+        assert!(text.contains("exactly"), "{text}");
+    }
 }
 
 #[cfg(test)]
@@ -17326,27 +20116,45 @@ mod delegate_tests {
 
     #[test]
     fn a_delegation_becomes_a_user_ask_on_the_session_thread() {
-        let trigger = delegate_trigger(&["/delegate", "fix", "the", "parser"], "sess-1", 3)
+        let trigger = delegate_trigger(&["/delegate", "fix", "the", "parser"], "sess-1")
             .expect("a task was given");
         assert_eq!(trigger.kind, TriggerKind::UserAsk);
         assert_eq!(trigger.actor, Actor::User);
         assert_eq!(trigger.text, "fix the parser");
         assert_eq!(trigger.thread.0, "delegate-sess-1");
-        assert_eq!(trigger.id, "delegate-3");
+        // Content-addressed: the identity is the task text, not where it sits
+        // in the history.
+        assert_eq!(
+            trigger.id,
+            format!(
+                "delegate-{}",
+                super::delegate_content_hash("fix the parser")
+            )
+        );
     }
 
     #[test]
     fn an_empty_delegation_creates_nothing() {
         // A bare `/delegate` must not put an empty ticket in the panel.
-        assert!(delegate_trigger(&["/delegate"], "s", 0).is_none());
-        assert!(delegate_trigger(&["/delegate", "   "], "s", 0).is_none());
+        assert!(delegate_trigger(&["/delegate"], "s").is_none());
+        assert!(delegate_trigger(&["/delegate", "   "], "s").is_none());
     }
 
     #[test]
-    fn two_delegations_on_the_same_thread_stay_distinct() {
-        let first = delegate_trigger(&["/delegate", "same"], "s", 1).unwrap();
-        let second = delegate_trigger(&["/delegate", "same"], "s", 2).unwrap();
-        assert_ne!(first.id, second.id, "ids must not collide");
+    fn a_delegation_is_addressed_by_its_text() {
+        let first = delegate_trigger(&["/delegate", "same"], "s").unwrap();
+        let second = delegate_trigger(&["/delegate", "same"], "s").unwrap();
+        assert_eq!(
+            first.id, second.id,
+            "the same request must be the same request"
+        );
+        let other = delegate_trigger(&["/delegate", "different"], "s").unwrap();
+        assert_ne!(first.id, other.id, "different requests must differ");
+        assert!(
+            first.id.starts_with("delegate-") && first.id.len() == "delegate-".len() + 12,
+            "content address shape: {}",
+            first.id
+        );
     }
 
     #[test]
@@ -17354,7 +20162,7 @@ mod delegate_tests {
         // End-to-end through the domain: the trigger creates a ticket whose
         // first input is the request itself.
         let supervisor = aish_supervisor::Supervisor::new();
-        let trigger = delegate_trigger(&["/delegate", "echo hi"], "s", 0).unwrap();
+        let trigger = delegate_trigger(&["/delegate", "echo hi"], "s").unwrap();
         let decision = supervisor.receive(&trigger);
         assert!(matches!(
             decision,
@@ -17778,6 +20586,119 @@ mod resume_audit_uuid_tests {
             .filter(|e| e.ai_tool.as_deref() == Some("audit_probe"))
             .count();
         assert_eq!(probe_events, 2, "expected one ai_tool event per probe");
+    }
+
+    #[tokio::test]
+    // Same reason as the audit test above: `AishShell::new` reads the process
+    // environment, so this test holds the shared env lock for its whole life.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_session_switch_resets_the_dialogue_but_keeps_durable_memory() {
+        let _lock = crate::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let config_dir = tmp.path().join("config");
+        let data_dir = tmp.path().join("data");
+        let cache_dir = tmp.path().join("cache");
+        for dir in [&home, &config_dir, &data_dir, &cache_dir] {
+            std::fs::create_dir_all(dir).expect("create temp dir");
+        }
+
+        let _env = EnvGuard::apply(&[
+            ("HOME", home),
+            ("XDG_CONFIG_HOME", config_dir.clone()),
+            ("XDG_DATA_HOME", data_dir),
+            ("XDG_CACHE_HOME", cache_dir),
+            ("AISH_CONFIG_DIR", config_dir.join("aish")),
+            (
+                "AISH_SYSTEM_POLICY_PATH",
+                tmp.path().join("absent-system-policy.yaml"),
+            ),
+        ]);
+
+        let config = ConfigModel {
+            model: "test-model".into(),
+            api_base: "http://127.0.0.1:1/v1".into(),
+            api_key: "test-key".into(),
+            session_db_path: Some(
+                tmp.path()
+                    .join("aish")
+                    .join("sessions.db")
+                    .display()
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+
+        let mut shell = AishShell::new(config.clone(), None).expect("shell construction");
+        // Isolated config dir: the store was built there, not in the real one.
+        let memory = shell
+            .supervisor_memory
+            .clone()
+            .expect("supervisor memory in a writable isolated config dir");
+        assert!(
+            memory.lock().path().starts_with(&config_dir),
+            "memory must live under AISH_CONFIG_DIR: {:?}",
+            memory.lock().path()
+        );
+
+        // A turn of the old session, then a fact learned while it was active.
+        shell
+            .board_conversation
+            .record("you", "ALPHA-SECRET-BUDGET");
+        shell.board_conversation.record("sup", "noted the budget");
+        memory
+            .lock()
+            .remember(
+                aish_supervisor::memory::MemoryKind::Preference,
+                "always use the staging cluster first",
+                aish_supervisor::memory::MemorySource::Person,
+                Some(shell.session_uuid.as_str()),
+                None,
+            )
+            .expect("remember");
+
+        let other_uuid = shell
+            .session_store
+            .as_ref()
+            .expect("session store")
+            .create_session(&config.model, Some(&config.api_base))
+            .expect("create second session")
+            .session_uuid;
+
+        shell
+            .resume_session_with_options(&other_uuid, false, false)
+            .expect("resume must succeed");
+
+        // The dialogue starts over: the planner of the new session cannot see
+        // the previous session's turns (the `/fork` cross-talk defect).
+        assert_eq!(shell.board_conversation.turn_count(), 0);
+        assert!(
+            !shell
+                .board_conversation
+                .recent()
+                .contains("ALPHA-SECRET-BUDGET"),
+            "{}",
+            shell.board_conversation.recent()
+        );
+        // Durable memory is board-scoped: the fact outlives the switch, and it
+        // is still recoverable by its own words (not by a session filter).
+        let recalled: Vec<String> = memory
+            .lock()
+            .recall("staging cluster", 5)
+            .into_iter()
+            .map(|entry| entry.text.clone())
+            .collect();
+        assert!(
+            recalled.iter().any(|text| text.contains("staging cluster")),
+            "{recalled:?}"
+        );
+        let block = memory
+            .lock()
+            .context_block(aish_supervisor::memory::CONTEXT_BLOCK_BYTES);
+        assert!(block.contains("staging cluster"), "{block}");
     }
 }
 
@@ -18371,5 +21292,197 @@ mod diff_preview_tests {
         let path = dir.path().join("missing.txt");
         let err = read_diff_preview(&path).expect_err("missing file");
         assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+}
+
+#[cfg(test)]
+mod supervisor_store_tests {
+    use super::{
+        acquire_store_lease, another_shell_owns_store, lease_lock_path, lock_daemon_spawn,
+        spawn_lock_path, store_busy_notice, store_daemon_owns_notice, store_lease_notice,
+        store_load_notice, store_write_fault_notice, StoreGuard, StoreWriteFault,
+    };
+
+    /// The lease exists to stop a second writer, so "one holder at a time" is
+    /// the property under test, not the file layout.
+    #[test]
+    fn a_second_lease_on_the_same_store_is_refused_while_the_first_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("supervisor.db");
+
+        let first = acquire_store_lease(&store).expect("lease can be taken");
+        assert!(first.is_some(), "the first holder must get the lease");
+        assert!(
+            acquire_store_lease(&store)
+                .expect("lease can be probed")
+                .is_none(),
+            "a second writer on one store must be refused, not queued"
+        );
+
+        // Dropping the descriptor is the whole release protocol: no cleanup
+        // call, no stale file that blocks the next shell.
+        drop(first);
+        assert!(
+            acquire_store_lease(&store)
+                .expect("lease can be retaken")
+                .is_some(),
+            "the lease must be available again once its holder exits"
+        );
+    }
+
+    /// A lease path is derived from the store it protects, so two stores in the
+    /// same directory must never share one lock.
+    #[test]
+    fn leases_on_different_stores_do_not_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("a.db");
+        let two = dir.path().join("b.db");
+        let held = acquire_store_lease(&one)
+            .expect("first lease")
+            .expect("taken");
+        assert!(acquire_store_lease(&two).expect("second lease").is_some());
+        drop(held);
+    }
+
+    #[test]
+    fn the_spawn_lock_lives_beside_the_store_it_serializes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("supervisor.db");
+        let lock = spawn_lock_path(&store);
+        assert_eq!(lock.parent(), store.parent());
+        assert_ne!(lock, store, "the spawn lock must not be the store itself");
+
+        let held = lock_daemon_spawn(&store, 1).expect("spawn lock is takeable");
+        drop(held);
+        // Released on drop, so the next shell can spawn after a crash.
+        assert!(lock_daemon_spawn(&store, 1).is_some());
+    }
+
+    /// The fault latch is what keeps a full disk from printing on every prompt
+    /// line: one report per episode, and a fresh one after a recovery.
+    #[test]
+    fn a_store_write_fault_is_reported_once_and_rearmed_by_a_success() {
+        let fault = StoreWriteFault::default();
+        assert!(!fault.take_report(), "a healthy store reports nothing");
+
+        fault.record();
+        fault.record();
+        assert!(fault.take_report(), "the first failure is reported");
+        assert!(!fault.take_report(), "repeats stay silent");
+
+        fault.clear();
+        assert!(!fault.take_report(), "a recovered store reports nothing");
+
+        fault.record();
+        assert!(fault.take_report(), "a later fault is reported afresh");
+    }
+
+    /// The notices are what a person reads instead of "the board silently
+    /// forgot my tickets", so they must carry the reason and the consequence.
+    #[test]
+    fn store_notices_name_the_reason_and_the_consequence() {
+        let write = store_write_fault_notice("disk full");
+        assert!(write.contains("disk full"), "{write}");
+        assert!(write.contains("memory-only"), "{write}");
+
+        let read = store_load_notice("no such table: ticket");
+        assert!(read.contains("no such table"), "{read}");
+        assert!(
+            read.contains("untouched"),
+            "a failed read must promise the file is not overwritten: {read}"
+        );
+
+        let lease = store_lease_notice();
+        assert!(lease.contains("memory-only"), "{lease}");
+        assert!(lease.contains("another process"), "{lease}");
+
+        let busy = store_busy_notice();
+        assert!(busy.contains("another aish session"), "{busy}");
+        assert!(
+            busy.contains("memory"),
+            "a second session must be told the board is memory-only: {busy}"
+        );
+
+        let daemon = store_daemon_owns_notice(4242);
+        assert!(daemon.contains("4242"), "{daemon}");
+        assert!(daemon.contains("memory"), "{daemon}");
+    }
+
+    /// The lease lives in a sidecar: starting a shell must not create (or even
+    /// touch) a zero-byte `supervisor.db` just to take a lock.
+    #[test]
+    fn taking_the_lease_leaves_the_database_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("supervisor.db");
+        let lease = acquire_store_lease(&store).expect("lease").expect("taken");
+        assert!(
+            !store.exists(),
+            "the store file must not be created by a lock"
+        );
+        assert!(
+            lease_lock_path(&store).exists(),
+            "the lock itself is a sidecar next to the store"
+        );
+        assert_ne!(lease_lock_path(&store), spawn_lock_path(&store));
+        drop(lease);
+    }
+
+    /// The spawner's own gate: a held lease means "a local writer is around",
+    /// which is what stops a daemon from being started under it.
+    #[test]
+    fn a_held_lease_reads_as_another_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("supervisor.db");
+        assert!(
+            !another_shell_owns_store(&store),
+            "a free store has no writer"
+        );
+        let held = acquire_store_lease(&store).expect("lease").expect("taken");
+        assert!(another_shell_owns_store(&store));
+        drop(held);
+        assert!(!another_shell_owns_store(&store));
+    }
+
+    /// A takeover is what stops every later save. The latch is written directly
+    /// here (the probe itself is a filesystem question, not this test's).
+    #[test]
+    fn a_taken_over_store_stops_being_writable_and_reports_once() {
+        let guard = StoreGuard::default();
+        assert!(!guard.take_notice(), "nothing was taken over yet");
+
+        guard
+            .superseded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!guard.writable(), "a daemon owns the store now");
+        assert!(guard.take_notice(), "the takeover is reported once");
+        assert!(!guard.take_notice(), "and not again");
+        assert!(
+            guard.owner_pid().is_none(),
+            "no pid was read, so the notice falls back to the generic text"
+        );
+
+        guard
+            .owner_pid
+            .store(4242, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(guard.owner_pid(), Some(4242));
+    }
+
+    /// The probe must be free while a daemon is already known to own the store:
+    /// it sits on the prompt path.
+    #[test]
+    fn a_superseded_guard_does_not_probe_again() {
+        let guard = StoreGuard::default();
+        guard
+            .superseded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Any probe would rewrite this; the timestamp must survive untouched.
+        guard
+            .last_probe
+            .store(7, std::sync::atomic::Ordering::Relaxed);
+        assert!(!guard.writable());
+        assert_eq!(
+            guard.last_probe.load(std::sync::atomic::Ordering::Relaxed),
+            7
+        );
     }
 }
