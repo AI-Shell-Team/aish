@@ -233,4 +233,4 @@ bash reports/supervisor-evidence/harness/final_context_run.sh \
 1. `cargo build --release` 退出码 0 ✅（修复后再次构建通过）。
 2. 本报告存在，含环境命令/逐项结论+输出片段/上下文数据表/不一致清单/修复清单 ✅。
 3. supervisor/tui 四个测试套件全绿，命令与结果见 §8 ✅。
-4. 修复提交见 `git log`；`git status --short` 不含对用户原有改动的 revert（用户未提交改动全部保留，本任务仅追加 app.rs/board_review.rs/board_brain.rs 内的 3 处修改 + 1 个新探针 + 文档 4 处）。
+4. 修复提交 `db682dd fix(supervisor): close the review-round submit race and enforce acceptance count`；`git status --short` 不含对用户原有改动的 revert——用户未提交改动全部保留。注意：`board_brain.rs`/`board_review.rs`/`tui-board.md` 此前是**未跟踪**文件，提交后它们的全部内容（用户工作 + 本次修复）入库；`app.rs` 的提交增量包含用户工作树上已有的未暂存改动 + 本次 3 处修复（submit 闸、验收条数、注释），后续所有未提交文件保持原样。
