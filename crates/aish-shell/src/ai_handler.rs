@@ -469,6 +469,12 @@ impl AiHandler {
         self.llm_session.set_audit_session_uuid(session_uuid);
     }
 
+    /// Rebind the OpenCode Go routing id after a session switch so requests
+    /// follow the newly active shell session.
+    pub fn set_opencode_session_id(&mut self, session_id: String) {
+        self.llm_session.set_opencode_session_id(session_id);
+    }
+
     /// Borrow the wrapped LLM session.
     ///
     /// Test-only: lets audit-propagation tests drive real tool executions

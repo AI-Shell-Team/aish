@@ -125,6 +125,10 @@ pub trait CompletionProvider: Send + Sync {
     /// different account sends completions to the right host with the right
     /// key. Default no-op; only `LlmCompletionProvider` implements it.
     fn update_endpoint(&self, _model: &str, _api_base: &str, _api_key: &str) {}
+
+    /// Rebind the OpenCode Go routing id after a shell session switch.
+    /// Default no-op; only `LlmCompletionProvider` implements it.
+    fn set_opencode_session_id(&self, _session_id: &str) {}
 }
 
 /// Fake provider for tests and for the `AISH_INLINE_COMPLETION_FAUX` runtime hook.
@@ -293,6 +297,10 @@ impl CompletionProvider for LlmCompletionProvider {
         self.client.update_api_base(api_base);
         self.client.update_api_key(api_key);
         self.client.update_model(model);
+    }
+
+    fn set_opencode_session_id(&self, session_id: &str) {
+        self.client.set_opencode_session_id(session_id);
     }
 }
 
@@ -819,6 +827,12 @@ impl InlineCompleter {
     /// completions always go to the active session's host with its key.
     pub fn update_endpoint(&self, model: &str, api_base: &str, api_key: &str) {
         self.provider.update_endpoint(model, api_base, api_key);
+    }
+
+    /// Rebind the OpenCode Go routing id after a shell session switch so
+    /// completions reuse the active session's prompt cache.
+    pub fn update_opencode_session_id(&self, session_id: &str) {
+        self.provider.set_opencode_session_id(session_id);
     }
 
     /// Cancel any in-flight prefetch, clear the hint slot, and stop the

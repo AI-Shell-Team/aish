@@ -72,7 +72,7 @@ pub fn detect_provider_from_model(model: &str) -> ProviderInfo {
 pub fn refine_provider_from_api_base(provider: &mut ProviderInfo, api_base: &str) {
     let base_lower = api_base.to_lowercase();
 
-    if base_lower.contains("opencode.ai/inference/go") {
+    if crate::providers::opencode_go::is_opencode_go_api_base(api_base) {
         provider.id = "opencode-go".into();
         provider.display_name = "OpenCode Go".into();
     } else if base_lower.contains("anthropic.com") {

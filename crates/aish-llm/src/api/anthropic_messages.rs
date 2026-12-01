@@ -113,10 +113,18 @@ pub async fn stream(
 
         let text = resp.text().await.unwrap_or_default();
         if is_retryable_status(status) && attempt < MAX_HTTP_RETRIES {
-            last_err = Some(AishError::Llm(format_http_error(status, &text)));
+            last_err = Some(AishError::Llm(format_http_error(
+                &ctx.api_base,
+                status,
+                &text,
+            )));
             continue;
         }
-        return Err(AishError::Llm(format_http_error(status, &text)));
+        return Err(AishError::Llm(format_http_error(
+            &ctx.api_base,
+            status,
+            &text,
+        )));
     }
 
     Err(last_err.unwrap_or_else(|| AishError::Llm("Request failed after retries".into())))
