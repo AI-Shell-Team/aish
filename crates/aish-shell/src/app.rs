@@ -9016,6 +9016,12 @@ impl AishShell {
         self.session_uuid = session.session_uuid.clone();
         self.ai_handler
             .set_audit_session_uuid(session.session_uuid.clone());
+        let opencode_session_id = format!("ses_{}", session.session_uuid);
+        self.ai_handler
+            .set_opencode_session_id(opencode_session_id.clone());
+        if let Some(ai) = &self.inline_ai {
+            ai.update_opencode_session_id(&opencode_session_id);
+        }
         self.transcript_session.set(session.session_uuid.clone());
         if transcript_is_empty {
             if let Some(snapshot_messages) = self.resumed_snapshot_for_seed.take() {

@@ -48,10 +48,10 @@ pub fn resolve_model_for_api(model: &str, api_base: &str) -> String {
         return String::new();
     }
 
-    let base_lower = api_base.to_lowercase();
-    if base_lower.contains("opencode.ai/inference/go") {
+    if crate::providers::opencode_go::is_opencode_go_api_base(api_base) {
         return strip_first_provider_segment(trimmed);
     }
+    let base_lower = api_base.to_lowercase();
     if base_lower.contains("api.openai.com") {
         return strip_first_provider_segment(trimmed);
     }

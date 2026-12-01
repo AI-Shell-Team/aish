@@ -183,8 +183,8 @@ pub async fn test_connection(dialect: ApiDialect, ctx: &StreamContext) -> Result
     }
 }
 
-pub(crate) fn format_http_error(status: reqwest::StatusCode, body: &str) -> String {
-    if let Some(hint) = crate::providers::opencode_go::error_hint(status, body) {
+pub(crate) fn format_http_error(api_base: &str, status: reqwest::StatusCode, body: &str) -> String {
+    if let Some(hint) = crate::providers::opencode_go::error_hint(api_base, body) {
         return format!("API error {}: {}\n{}", status, body.trim(), hint);
     }
 

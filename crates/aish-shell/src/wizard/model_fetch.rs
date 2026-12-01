@@ -5,6 +5,7 @@
 
 use tracing::debug;
 
+use aish_llm::providers::opencode_go::is_opencode_go_api_base;
 use aish_llm::trim_model_name;
 
 use super::get_provider_models;
@@ -82,7 +83,15 @@ pub fn fetch_models_from_api(
     api_key: &str,
     timeout_s: u64,
 ) -> Result<Vec<String>, String> {
-    fetch_models_from_api_impl(api_base, api_key, timeout_s, None)
+    fetch_models_from_api_impl(api_base, api_key, timeout_s, discovery_model_type(api_base))
+}
+
+/// The `type` filter to apply during discovery for a given endpoint.
+///
+/// OpenCode Go also lists `decision` / `embedding` models; other providers'
+/// model lists are unfiltered.
+fn discovery_model_type(api_base: &str) -> Option<&'static str> {
+    is_opencode_go_api_base(api_base).then_some("chat")
 }
 
 /// Fetch only chat models from OpenCode Go's `/models` endpoint.
@@ -111,6 +120,9 @@ fn fetch_models_from_api_impl(
     let base_url = format!("{}/models", api_base.trim_end_matches('/'));
     let mut all_models: Vec<String> = Vec::new();
     let mut last_id: Option<String> = None;
+    // Count every raw entry, not just accepted ones, so a page consisting
+    // solely of filtered-out models still advances pagination.
+    let mut scanned_entries: usize = 0;
 
     loop {
         let url = match &last_id {
@@ -154,23 +166,28 @@ fn fetch_models_from_api_impl(
             .json()
             .map_err(|e| format!("Failed to parse JSON response: {}", e))?;
 
-        // Extract model IDs from data[].id
-        if let Some(data) = body.get("data").and_then(|d| d.as_array()) {
-            for entry in data {
-                if let Some(expected) = model_type {
-                    if let Some(actual) = entry.get("type").and_then(|v| v.as_str()) {
-                        if !actual.eq_ignore_ascii_case(expected) {
-                            continue;
-                        }
-                    }
-                }
-                if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
-                    all_models.push(trim_model_name(id));
-                }
-            }
-        } else {
+        // Extract model IDs from data[].id. The pagination cursor always
+        // comes from the raw response, independent of the type filter, so a
+        // page with no chat models still advances discovery.
+        let Some(data) = body.get("data").and_then(|d| d.as_array()) else {
             // No data array — nothing to iterate.
             break;
+        };
+        scanned_entries += data.len();
+        let mut page_last_id: Option<String> = None;
+        for entry in data {
+            let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            page_last_id = Some(trim_model_name(id));
+            if let Some(expected) = model_type {
+                if let Some(actual) = entry.get("type").and_then(|v| v.as_str()) {
+                    if !actual.eq_ignore_ascii_case(expected) {
+                        continue;
+                    }
+                }
+            }
+            all_models.push(trim_model_name(id));
         }
 
         // Check pagination: some providers use "has_more" + "last_id".
@@ -179,15 +196,15 @@ fn fetch_models_from_api_impl(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        if !has_more || all_models.len() >= MAX_MODELS {
+        if !has_more || scanned_entries >= MAX_MODELS {
             break;
         }
 
-        // Advance pagination cursor: use the last model id seen.
-        if let Some(last) = all_models.last() {
-            last_id = Some(last.clone());
-        } else {
-            break;
+        // Advance pagination cursor from the last raw entry, even when it
+        // was filtered out of `all_models`.
+        match page_last_id {
+            Some(id) => last_id = Some(id),
+            None => break,
         }
     }
 
@@ -367,6 +384,65 @@ mod tests {
         assert_eq!(catalog.kind, ModelCatalogKind::Discovered);
         assert!(catalog.error.is_some());
         assert!(catalog.models.is_empty());
+    }
+
+    #[test]
+    fn opencode_go_discovery_filters_chat_models_only() {
+        assert_eq!(
+            discovery_model_type("https://opencode.ai/inference/go/openai/v1"),
+            Some("chat")
+        );
+        assert_eq!(
+            discovery_model_type("https://opencode.ai/inference/openai/v1"),
+            None
+        );
+        assert_eq!(discovery_model_type("https://api.openai.com/v1"), None);
+    }
+
+    #[test]
+    fn pagination_advances_from_unfiltered_response() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let responses = [
+                r#"{"data":[{"id":"embed-1","type":"embedding"}],"has_more":true}"#,
+                r#"{"data":[{"id":"chat-1","type":"chat"}],"has_more":false}"#,
+            ];
+            let mut requests = Vec::new();
+            for body in responses {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).unwrap();
+                requests.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let response = format!(
+                    "HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).unwrap();
+            }
+            requests
+        });
+
+        let api_base = format!("http://{addr}/v1");
+        let models = fetch_models_from_api_impl(&api_base, "key", 5, Some("chat")).unwrap();
+        assert_eq!(models, vec!["chat-1".to_string()]);
+
+        let requests = server.join().unwrap();
+        assert!(requests[0].contains("limit=100"), "{}", requests[0]);
+        assert!(
+            requests[1].contains("after=embed-1"),
+            "cursor must come from the raw page: {}",
+            requests[1]
+        );
     }
 
     #[test]

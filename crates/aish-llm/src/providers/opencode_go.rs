@@ -40,10 +40,25 @@ pub const OPENCODE_GO_USER_AGENT: &str = concat!("aish/", env!("CARGO_PKG_VERSIO
 /// Only the Go plan requires `x-opencode-session`; the pay-as-you-go base
 /// (`https://opencode.ai/inference`) must not match.
 pub fn is_opencode_go_api_base(api_base: &str) -> bool {
-    api_base
-        .trim()
-        .to_ascii_lowercase()
-        .contains("opencode.ai/inference/go")
+    const GO_PATH: &str = "/inference/go";
+
+    let Ok(url) = reqwest::Url::parse(api_base.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    if !url
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("opencode.ai"))
+    {
+        return false;
+    }
+    if !matches!(url.port(), None | Some(443)) {
+        return false;
+    }
+    let path = url.path().trim_end_matches('/');
+    path == GO_PATH || path.starts_with("/inference/go/")
 }
 
 /// Process-wide fallback session id for contexts without a shell session
@@ -79,7 +94,10 @@ pub fn provider_headers(api_base: &str, session_id: Option<&str>) -> HeaderMap {
 }
 
 /// Map OpenCode Go's structured error bodies to actionable hints.
-pub fn error_hint(_status: reqwest::StatusCode, body: &str) -> Option<String> {
+pub fn error_hint(api_base: &str, body: &str) -> Option<String> {
+    if !is_opencode_go_api_base(api_base) {
+        return None;
+    }
     let lower = body.to_ascii_lowercase();
     if lower.contains("missingsessionid") {
         return Some(
@@ -163,6 +181,28 @@ mod tests {
     }
 
     #[test]
+    fn does_not_match_lookalike_hosts_or_paths() {
+        // The host is parsed, not substring-matched.
+        assert!(!is_opencode_go_api_base(
+            "https://gateway.example/opencode.ai/inference/go/openai/v1"
+        ));
+        assert!(!is_opencode_go_api_base(
+            "https://opencode.ai.example.com/inference/go"
+        ));
+        // Path boundary: `/inference/gopher` is not the Go gateway.
+        assert!(!is_opencode_go_api_base(
+            "https://opencode.ai/inference/gopher"
+        ));
+        // Only the documented HTTPS endpoint is accepted.
+        assert!(!is_opencode_go_api_base(
+            "http://opencode.ai/inference/go/openai/v1"
+        ));
+        assert!(!is_opencode_go_api_base(
+            "https://opencode.ai:8443/inference/go/openai/v1"
+        ));
+    }
+
+    #[test]
     fn headers_include_session_and_user_agent() {
         let headers = provider_headers(
             "https://opencode.ai/inference/go/openai/v1",
@@ -210,16 +250,30 @@ mod tests {
 
     #[test]
     fn error_hints_cover_missing_session_and_entitlement() {
+        const GO_BASE: &str = "https://opencode.ai/inference/go/openai/v1";
+
         let missing = error_hint(
-            reqwest::StatusCode::BAD_REQUEST,
+            GO_BASE,
             r#"{"type":"error","error":{"type":"MissingSessionID"}}"#,
         );
         assert!(missing.unwrap().contains("x-opencode-session"));
 
         let entitlement = error_hint(
-            reqwest::StatusCode::FORBIDDEN,
+            GO_BASE,
             r#"{"error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}"#,
         );
         assert!(entitlement.unwrap().to_lowercase().contains("subscription"));
+    }
+
+    #[test]
+    fn error_hints_are_scoped_to_the_go_endpoint() {
+        // A custom provider may return the same wording; it must keep the
+        // generic hint instead of being told to subscribe to OpenCode Go.
+        let body = r#"{"error":{"type":"EntitlementError","message":"Subscription required."}}"#;
+        assert!(error_hint("https://api.example.com/v1", body).is_none());
+        assert!(
+            error_hint("https://opencode.ai/inference", body).is_none(),
+            "pay-as-you-go Console must not get Go hints"
+        );
     }
 }

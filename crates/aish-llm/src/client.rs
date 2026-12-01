@@ -2,7 +2,8 @@ use aish_core::AishError;
 use reqwest::Client;
 
 use crate::api::{
-    is_retryable_network_err, is_retryable_status, retry_backoff_delay, MAX_HTTP_RETRIES,
+    format_http_error, is_retryable_network_err, is_retryable_status, retry_backoff_delay,
+    MAX_HTTP_RETRIES,
 };
 use crate::llm_stream::LlmStream;
 use crate::model_id::resolve_model_for_api;
@@ -44,6 +45,11 @@ impl LlmClient {
         self
     }
 
+    /// Rebind the stable conversation id (e.g. after a shell session switch).
+    pub fn set_opencode_session_id(&self, session_id: impl Into<String>) {
+        *self.opencode_session_id.lock() = Some(session_id.into());
+    }
+
     /// Make this client close each connection after one request/response
     /// cycle (server-side close via the `Connection: close` header).
     pub fn with_close_connection(mut self) -> Self {
@@ -81,14 +87,17 @@ impl LlmClient {
         *self.api_base.lock() = api_base.trim_end_matches('/').to_string();
     }
 
+    /// Provider-specific headers for an endpoint (OpenCode Go session id).
+    fn provider_headers_for(&self, api_base: &str) -> reqwest::header::HeaderMap {
+        let session_id = self.opencode_session_id.lock();
+        opencode_go::provider_headers(api_base, session_id.as_deref())
+    }
+
     /// Test connectivity by sending a lightweight request to the API.
     pub async fn test_connection(&self) -> Result<(), String> {
         let api_base = self.api_base();
         let url = format!("{}/models", api_base);
-        let provider_headers = {
-            let session_id = self.opencode_session_id.lock();
-            opencode_go::provider_headers(&api_base, session_id.as_deref())
-        };
+        let provider_headers = self.provider_headers_for(&api_base);
         let resp = self
             .http
             .get(&url)
@@ -218,10 +227,7 @@ impl LlmClient {
 
         let api_base = self.api_base();
         let url = format!("{}/chat/completions", api_base);
-        let provider_headers = {
-            let session_id = self.opencode_session_id.lock();
-            opencode_go::provider_headers(&api_base, session_id.as_deref())
-        };
+        let provider_headers = self.provider_headers_for(&api_base);
 
         // Retry transient failures (5xx, 429, connect/timeout errors) with
         // exponential backoff. Errors that signal a bug or auth issue are
@@ -274,10 +280,10 @@ impl LlmClient {
 
             let text = resp.text().await.unwrap_or_default();
             if is_retryable_status(status) && attempt < MAX_HTTP_RETRIES {
-                last_err = Some(AishError::Llm(format_http_error(status, &text)));
+                last_err = Some(AishError::Llm(format_http_error(&api_base, status, &text)));
                 continue;
             }
-            return Err(AishError::Llm(format_http_error(status, &text)));
+            return Err(AishError::Llm(format_http_error(&api_base, status, &text)));
         }
 
         Err(last_err.unwrap_or_else(|| AishError::Llm("Request failed after retries".into())))
@@ -314,23 +320,6 @@ fn apply_max_token_fields(body: &mut serde_json::Value, max_tokens: Option<u32>)
     }
 }
 
-/// Format an HTTP error response into a user-friendly error message.
-fn format_http_error(status: reqwest::StatusCode, body: &str) -> String {
-    let hint = match status.as_u16() {
-        401 | 403 => "Authentication failed. Please check your API key.".to_string(),
-        404 => "Model not found. The model name may be incorrect or the API endpoint may not support it.".to_string(),
-        429 => "Rate limited. Please wait a moment and try again.".to_string(),
-        500..=599 => "Server error. The API provider may be experiencing issues.".to_string(),
-        _ => String::new(),
-    };
-
-    if hint.is_empty() {
-        format!("API error {}: {}", status, body.trim())
-    } else {
-        format!("API error {}: {}\n{}", status, body.trim(), hint)
-    }
-}
-
 /// Response from the LLM API, either a complete JSON body or a streaming response.
 pub enum LlmResponse {
     Json(serde_json::Value),
@@ -340,6 +329,8 @@ pub enum LlmResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GENERIC_BASE: &str = "https://api.openai.com/v1";
 
     #[test]
     fn test_new_client_fields() {
@@ -434,14 +425,22 @@ mod tests {
 
     #[test]
     fn test_format_http_error_404() {
-        let msg = format_http_error(reqwest::StatusCode::NOT_FOUND, "Sorry, Page Not Found");
+        let msg = format_http_error(
+            GENERIC_BASE,
+            reqwest::StatusCode::NOT_FOUND,
+            "Sorry, Page Not Found",
+        );
         assert!(msg.contains("404"));
         assert!(msg.contains("Model not found"));
     }
 
     #[test]
     fn test_format_http_error_401() {
-        let msg = format_http_error(reqwest::StatusCode::UNAUTHORIZED, "Invalid API key");
+        let msg = format_http_error(
+            GENERIC_BASE,
+            reqwest::StatusCode::UNAUTHORIZED,
+            "Invalid API key",
+        );
         assert!(msg.contains("401"));
         assert!(msg.contains("Authentication failed"));
     }
@@ -449,6 +448,7 @@ mod tests {
     #[test]
     fn test_format_http_error_429() {
         let msg = format_http_error(
+            GENERIC_BASE,
             reqwest::StatusCode::TOO_MANY_REQUESTS,
             "Rate limit exceeded",
         );
@@ -458,7 +458,11 @@ mod tests {
 
     #[test]
     fn test_format_http_error_500() {
-        let msg = format_http_error(reqwest::StatusCode::INTERNAL_SERVER_ERROR, "Internal error");
+        let msg = format_http_error(
+            GENERIC_BASE,
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal error",
+        );
         assert!(msg.contains("500"));
         assert!(msg.contains("Server error"));
     }
@@ -505,14 +509,38 @@ mod tests {
 
     #[test]
     fn test_format_http_error_other() {
-        let msg = format_http_error(reqwest::StatusCode::BAD_REQUEST, "Bad request");
+        let msg = format_http_error(
+            GENERIC_BASE,
+            reqwest::StatusCode::BAD_REQUEST,
+            "Bad request",
+        );
         assert!(msg.contains("400"));
         assert!(msg.contains("Bad request"));
         assert!(!msg.contains("Authentication"));
     }
 
+    #[test]
+    fn test_opencode_go_headers_are_wired_from_client() {
+        let base = "https://opencode.ai/inference/go/openai/v1";
+        let client = LlmClient::new(base, "oc_sk_test", "opencode-go/kimi-k3")
+            .with_opencode_session_id(Some("ses_test".to_string()));
+
+        assert_eq!(client.model_name(), "kimi-k3");
+        let headers = client.provider_headers_for(base);
+        assert_eq!(
+            headers.get("x-opencode-session").unwrap().to_str().unwrap(),
+            "ses_test"
+        );
+        assert!(headers
+            .get(reqwest::header::USER_AGENT)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("aish/"));
+    }
+
     #[tokio::test]
-    async fn test_opencode_go_request_headers_and_model() {
+    async fn test_plain_endpoint_does_not_send_opencode_go_headers() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -532,10 +560,9 @@ mod tests {
             request
         });
 
-        // Embed the OpenCode Go path in a local base URL so header injection
-        // is exercised without network access.
+        // A lookalike path on another host must not trigger Go headers.
         let api_base = format!("http://{addr}/opencode.ai/inference/go/openai/v1");
-        let client = LlmClient::new(&api_base, "oc_sk_test", "opencode-go/kimi-k3")
+        let client = LlmClient::new(&api_base, "oc_sk_test", "kimi-k3")
             .with_opencode_session_id(Some("ses_test".to_string()));
 
         let messages = vec![ChatMessage::user("hi")];
@@ -545,8 +572,7 @@ mod tests {
             .unwrap();
 
         let request = server.await.unwrap().to_ascii_lowercase();
-        assert!(request.contains("x-opencode-session: ses_test"));
-        assert!(request.contains("user-agent: aish/"));
+        assert!(!request.contains("x-opencode-session"));
         assert!(request.contains(r#""model":"kimi-k3""#));
     }
 }
