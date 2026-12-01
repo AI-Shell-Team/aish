@@ -75,6 +75,10 @@ pub fn refine_provider_from_api_base(provider: &mut ProviderInfo, api_base: &str
     if crate::providers::opencode_go::is_opencode_go_api_base(api_base) {
         provider.id = "opencode-go".into();
         provider.display_name = "OpenCode Go".into();
+        // Model-name detection may have run first (e.g. `kimi-k3` ->
+        // Moonshot), so refresh the fields derived from the provider id.
+        provider.dashboard_url = dashboard_url_for("opencode-go");
+        provider.supports_tools = supports_tools_for("opencode-go");
     } else if base_lower.contains("anthropic.com") {
         provider.id = "anthropic".into();
         provider.display_name = "Anthropic".into();
@@ -306,6 +310,21 @@ mod tests {
 
         let p2 = detect_provider("kimi-k3", "https://opencode.ai/inference/go/openai/v1");
         assert_eq!(p2.id, "opencode-go");
+        assert_eq!(p2.dashboard_url.as_deref(), Some("https://opencode.ai/"));
+        assert!(p2.supports_tools);
+
+        // Bare model names that model detection cannot classify still get
+        // Go capabilities once the endpoint wins.
+        let p2_unknown = detect_provider(
+            "openai/kimi-k3",
+            "https://opencode.ai/inference/go/openai/v1",
+        );
+        assert_eq!(p2_unknown.id, "opencode-go");
+        assert_eq!(
+            p2_unknown.dashboard_url.as_deref(),
+            Some("https://opencode.ai/")
+        );
+        assert!(p2_unknown.supports_tools);
 
         let p3 = detect_provider("kimi-k3", "https://opencode.ai/inference/v1");
         assert_ne!(p3.id, "opencode-go");
