@@ -32,7 +32,10 @@ pub async fn stream(
 
     // Reasoning models reject sampling overrides while thinking is on. Keep
     // the configured temperature for non-thinking (`Off`) requests only; the
-    // `Auto` path already returned above with its original value.
+    // `Auto` path already returned above with its original value. The plain
+    // fallback below restores the original value after every reasoning field
+    // is removed.
+    let plain_temperature = temperature;
     let temperature = if matches!(reasoning, ReasoningEffort::Off) {
         temperature
     } else {
@@ -93,7 +96,7 @@ pub async fn stream(
                 );
             }
             client
-                .chat_completion(messages, tools, stream, temperature, max_tokens)
+                .chat_completion(messages, tools, stream, plain_temperature, max_tokens)
                 .await
         }
         Err(err) => Err(err),
@@ -272,5 +275,53 @@ mod tests {
         .await;
         assert_eq!(body["temperature"], 0.3);
         assert_eq!(body["enable_thinking"], false);
+    }
+
+    #[tokio::test]
+    async fn plain_fallback_restores_the_configured_temperature() {
+        use crate::api::test_support::{read_request, write_response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                bodies.push(read_request(&mut socket).await);
+                if attempt == 0 {
+                    write_response(
+                        &mut socket,
+                        "400 Bad Request",
+                        r#"{"error":{"message":"unsupported reasoning effort"}}"#,
+                    )
+                    .await;
+                } else {
+                    write_response(&mut socket, "200 OK", RESP).await;
+                }
+            }
+            bodies
+        });
+
+        let ctx = StreamContext::new(&format!("http://{addr}/v1"), "test-key", "gpt-5.1", None);
+        let response = stream(
+            &ctx,
+            &[ChatMessage::user("hi")],
+            None,
+            false,
+            Some(0.3),
+            None,
+            ReasoningEffort::High,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(response, LlmResponse::Json(_)));
+
+        let bodies = server.await.unwrap();
+        let first: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert_eq!(first["reasoning_effort"], "high");
+        assert!(first.get("temperature").is_none());
+        assert!(second.get("reasoning_effort").is_none());
+        assert_eq!(second["temperature"], 0.3);
     }
 }

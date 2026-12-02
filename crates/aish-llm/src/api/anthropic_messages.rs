@@ -10,8 +10,9 @@ use crate::types::{ChatMessage, ToolSpec};
 use crate::usage::TokenUsage;
 
 use super::{
-    effective_max_tokens, format_http_error, is_retryable_network_err, is_retryable_status,
-    looks_like_reasoning_rejection, retry_backoff_delay, StreamContext, MAX_HTTP_RETRIES,
+    body_mentions_reasoning_field, effective_max_tokens, format_http_error,
+    is_retryable_network_err, is_retryable_status, retry_backoff_delay, StreamContext,
+    MAX_HTTP_RETRIES,
 };
 
 pub fn resolve_anthropic_messages_url(base_url: &str) -> String {
@@ -57,6 +58,7 @@ pub async fn stream(
     // Extended / adaptive thinking rejects sampling overrides. Keep the
     // temperature for plain non-thinking requests (`Auto`/`Off`), drop it when
     // the model is asked to think so the request stays valid.
+    let configured_temperature = temperature;
     let thinking_enabled = !matches!(reasoning, ReasoningEffort::Auto | ReasoningEffort::Off);
     if let Some(temp) = temperature {
         if !thinking_enabled {
@@ -132,7 +134,7 @@ pub async fn stream(
             && !reasoning.is_auto()
             && reasoning_stage < 2
             && attempt < MAX_HTTP_RETRIES
-            && looks_like_reasoning_rejection(&text)
+            && body_mentions_reasoning_field(&text)
         {
             reasoning_stage += 1;
             tracing::warn!(
@@ -141,6 +143,11 @@ pub async fn stream(
                 "Anthropic rejected thinking settings; downgrading and retrying"
             );
             apply_anthropic_reasoning(&mut body, reasoning, reasoning_stage, has_tools);
+            if !anthropic_reasoning_fields_present(reasoning, reasoning_stage, has_tools) {
+                if let Some(temp) = configured_temperature {
+                    body["temperature"] = json!(temp);
+                }
+            }
             continue;
         }
         if is_retryable_status(status) && attempt < MAX_HTTP_RETRIES {
@@ -205,6 +212,23 @@ fn apply_anthropic_reasoning(
     // downgraded once drops it entirely.
     if !has_tools || stage == 0 {
         obj.insert("output_config".into(), json!({ "effort": effort }));
+    }
+}
+
+/// Whether a downgrade stage still sends any reasoning fields.
+fn anthropic_reasoning_fields_present(
+    reasoning: ReasoningEffort,
+    stage: u8,
+    has_tools: bool,
+) -> bool {
+    if reasoning.is_auto() || matches!(reasoning, ReasoningEffort::Off) {
+        return false;
+    }
+    match stage {
+        0 => true,
+        // Without tools stage 1 keeps effort-only; with tools it goes bare.
+        1 => !has_tools,
+        _ => false,
     }
 }
 
@@ -545,6 +569,40 @@ mod tests {
         apply_anthropic_reasoning(&mut body, ReasoningEffort::High, 1, true);
         assert!(body.get("thinking").is_none());
         assert!(body.get("output_config").is_none());
+    }
+
+    #[test]
+    fn test_reasoning_fields_presence_matches_the_ladder() {
+        assert!(anthropic_reasoning_fields_present(
+            ReasoningEffort::High,
+            0,
+            true
+        ));
+        assert!(anthropic_reasoning_fields_present(
+            ReasoningEffort::High,
+            0,
+            false
+        ));
+        assert!(anthropic_reasoning_fields_present(
+            ReasoningEffort::High,
+            1,
+            false
+        ));
+        assert!(!anthropic_reasoning_fields_present(
+            ReasoningEffort::High,
+            1,
+            true
+        ));
+        assert!(!anthropic_reasoning_fields_present(
+            ReasoningEffort::High,
+            2,
+            false
+        ));
+        assert!(!anthropic_reasoning_fields_present(
+            ReasoningEffort::Off,
+            0,
+            false
+        ));
     }
 
     #[test]
