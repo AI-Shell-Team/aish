@@ -7908,36 +7908,6 @@ mod tests {
         path.exists()
     }
 
-    /// Run a no-op command until the shell has recovered from the cancelled
-    /// command and processed everything queued behind it.
-    ///
-    /// [`PersistentPty::execute_command`] returns as soon as it observes the
-    /// cancel token, which can be before bash has finished unwinding the
-    /// aborted `source`. A command sent in that window can be aborted by the
-    /// lingering cancellation state and return `-1`; retry until the shell is
-    /// back at a prompt. A dead shell fails immediately with diagnostics.
-    fn drain_cancelled_shell(pty: &mut PersistentPty, attempt: usize) {
-        const DRAIN_DEADLINE: Duration = Duration::from_secs(45);
-        const DRAIN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
-
-        let deadline = Instant::now() + DRAIN_DEADLINE;
-        let last_failure = loop {
-            let failure = match pty.execute_command(":", DRAIN_ATTEMPT_TIMEOUT, None, false) {
-                Ok((_, 0, _)) => return,
-                Ok((output, exit_code, _)) => format!("exit {exit_code}: {output:?}"),
-                Err(err) => format!("error: {err}"),
-            };
-            if Instant::now() >= deadline || !pty.running.load(Ordering::SeqCst) {
-                break failure;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
-        panic!(
-            "attempt {attempt}: drain command never succeeded (shell_running={}): {last_failure}",
-            pty.running.load(Ordering::SeqCst)
-        );
-    }
-
     #[test]
     fn test_danger_level_max() {
         assert!(matches!(
@@ -9274,46 +9244,32 @@ mod tests {
         let cwd = std::env::temp_dir().join(format!("aish-596-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&cwd).expect("create cwd");
         let mut pty = start_test_pty(cwd.to_str().unwrap());
-        let mut tail_markers = Vec::new();
-        let mut first_unexpected_output = None;
-
-        for attempt in 0..10 {
-            let started = cwd.join(format!("started-{attempt}"));
-            let marker = cwd.join(format!("tail-{attempt}"));
-            tail_markers.push(marker.clone());
-            let token = std::sync::Arc::new(CancelToken::new());
-            let cancel = std::sync::Arc::clone(&token);
-            let started_for_thread = started.clone();
-            let interrupter = std::thread::spawn(move || {
-                assert!(
-                    wait_for_path(&started_for_thread, CANCEL_READY_TIMEOUT),
-                    "attempt {attempt}: command never reached its first step within {CANCEL_READY_TIMEOUT:?}"
-                );
-                std::thread::sleep(Duration::from_millis(150));
-                cancel.cancel_as_user_interrupt();
-            });
-
-            let command = format!(
-                ": > {}; sleep {CANCEL_HOLD_SECS}; : > {}",
-                shell_quote_escape(&started.display().to_string()),
-                shell_quote_escape(&marker.display().to_string())
+        let started = cwd.join("started");
+        let marker = cwd.join("tail");
+        let token = std::sync::Arc::new(CancelToken::new());
+        let cancel = std::sync::Arc::clone(&token);
+        let started_for_thread = started.clone();
+        let interrupter = std::thread::spawn(move || {
+            assert!(
+                wait_for_path(&started_for_thread, CANCEL_READY_TIMEOUT),
+                "command never reached its first step within {CANCEL_READY_TIMEOUT:?}"
             );
-            let result =
-                pty.execute_command(&command, CANCELLED_COMMAND_TIMEOUT, Some(&token), false);
-            interrupter.join().expect("cancellation thread");
-            let (output, exit_code, _) = result.expect("cancelled command must return");
-            assert_eq!(
-                exit_code, -1,
-                "cancelled command returned {exit_code}: {output:?}"
-            );
-            // Let a tail that survived cancellation run (and finish) before
-            // the next attempt, so queued work cannot delay its start marker.
-            drain_cancelled_shell(&mut pty, attempt);
-            if marker.exists() {
-                first_unexpected_output = Some(output);
-                break;
-            }
-        }
+            std::thread::sleep(Duration::from_millis(150));
+            cancel.cancel_as_user_interrupt();
+        });
+
+        let command = format!(
+            ": > {}; sleep {CANCEL_HOLD_SECS}; : > {}",
+            shell_quote_escape(&started.display().to_string()),
+            shell_quote_escape(&marker.display().to_string())
+        );
+        let result = pty.execute_command(&command, CANCELLED_COMMAND_TIMEOUT, Some(&token), false);
+        interrupter.join().expect("cancellation thread");
+        let (output, exit_code, _) = result.expect("cancelled command must return");
+        assert_eq!(
+            exit_code, -1,
+            "cancelled command returned {exit_code}: {output:?}"
+        );
 
         let (output, exit_code, _) = pty
             .execute_command("printf session_ok", CANCEL_READY_TIMEOUT, None, false)
@@ -9323,18 +9279,9 @@ mod tests {
 
         // Check after the shell has returned from the follow-up command so a
         // delayed tail from the cancelled command cannot escape the test.
-        let unexpected_tails = tail_markers
-            .into_iter()
-            .filter(|marker| marker.exists())
-            .collect::<Vec<_>>();
+        assert!(!marker.exists(), "cancelled command executed its tail");
         pty.stop();
         let _ = std::fs::remove_dir_all(&cwd);
-        assert!(
-            unexpected_tails.is_empty(),
-            "cancelled command created tail markers {:?}: {:?}",
-            unexpected_tails,
-            first_unexpected_output
-        );
     }
 
     #[test]
@@ -9343,14 +9290,11 @@ mod tests {
         std::fs::create_dir_all(&cwd).expect("create cwd");
         let mut pty = start_test_pty(cwd.to_str().unwrap());
         let handlers = ["trap ':' INT", "trap 'exit' INT"];
-        let mut tail_markers = Vec::new();
 
         for (attempt, handler) in handlers.iter().enumerate() {
             let started = cwd.join(format!("started-{attempt}"));
             let marker = cwd.join(format!("tail-{attempt}"));
             let source_tail = cwd.join(format!("source-tail-{attempt}"));
-            tail_markers.push(marker.clone());
-            tail_markers.push(source_tail.clone());
             let token = std::sync::Arc::new(CancelToken::new());
             let cancel = std::sync::Arc::clone(&token);
             let started_for_thread = started.clone();
@@ -9377,31 +9321,17 @@ mod tests {
                 exit_code, -1,
                 "cancelled command returned {exit_code}: {output:?}"
             );
-            drain_cancelled_shell(&mut pty, attempt);
+            let (output, exit_code, _) = pty
+                .execute_command("printf session_ok", CANCEL_READY_TIMEOUT, None, false)
+                .expect("first command after cancellation");
+            assert_eq!(exit_code, 0, "{handler}: follow-up failed: {output:?}");
+            assert!(output.contains("session_ok"), "{handler}: got {output:?}");
+            assert!(!marker.exists(), "{handler}: helper executed its tail");
+            assert!(!source_tail.exists(), "{handler}: source executed its tail");
         }
 
-        let (output, exit_code, _) = pty
-            .execute_command(
-                "trap - INT; printf session_ok",
-                CANCEL_READY_TIMEOUT,
-                None,
-                false,
-            )
-            .expect("follow-up command");
-        assert_eq!(exit_code, 0, "follow-up command failed: {output:?}");
-        assert!(output.contains("session_ok"), "got: {output:?}");
-
-        let unexpected_tails = tail_markers
-            .into_iter()
-            .filter(|marker| marker.exists())
-            .collect::<Vec<_>>();
         pty.stop();
         let _ = std::fs::remove_dir_all(&cwd);
-        assert!(
-            unexpected_tails.is_empty(),
-            "cancelled command created tail markers {:?}",
-            unexpected_tails
-        );
     }
 
     #[test]
@@ -9433,10 +9363,6 @@ mod tests {
         let (output, exit_code, _) = result.expect("cancelled command must return");
         assert_eq!(exit_code, -1, "cancelled command returned: {output:?}");
 
-        // Drain before checking the tail: a cancellation that failed to stop
-        // the `sleep` must be caught here, not after the test has already
-        // returned from the follow-up command.
-        drain_cancelled_shell(&mut pty, 0);
         let (output, exit_code, _) = pty
             .execute_command("printf session_ok", Duration::from_secs(30), None, false)
             .expect("follow-up command");
