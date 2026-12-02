@@ -30,6 +30,15 @@ pub async fn stream(
             .await;
     }
 
+    // Reasoning models reject sampling overrides while thinking is on. Keep
+    // the configured temperature for non-thinking (`Off`) requests only; the
+    // `Auto` path already returned above with its original value.
+    let temperature = if matches!(reasoning, ReasoningEffort::Off) {
+        temperature
+    } else {
+        None
+    };
+
     // The OpenAI-compatible family is not uniform: Qwen, GLM and Kimi use
     // vendor-specific toggles alongside (or instead of) `reasoning_effort`.
     let model_hint = format!("{} {}", ctx.config_model, ctx.model);
@@ -111,6 +120,7 @@ mod tests {
         model: &str,
         api_base_pattern: &str,
         reasoning: ReasoningEffort,
+        temperature: Option<f64>,
     ) -> serde_json::Value {
         let (addr, server) = one_shot_server(RESP).await;
         let api_base = api_base_pattern.replace("{addr}", &addr.to_string());
@@ -120,7 +130,7 @@ mod tests {
             &[ChatMessage::user("hi")],
             None,
             false,
-            None,
+            temperature,
             None,
             reasoning,
         )
@@ -132,7 +142,7 @@ mod tests {
 
     #[tokio::test]
     async fn auto_sends_no_reasoning_fields() {
-        let body = capture_body("gpt-5.1", "http://{addr}/v1", ReasoningEffort::Auto).await;
+        let body = capture_body("gpt-5.1", "http://{addr}/v1", ReasoningEffort::Auto, None).await;
         assert!(body.get("reasoning_effort").is_none());
         assert!(body.get("enable_thinking").is_none());
         assert!(body.get("thinking").is_none());
@@ -140,13 +150,19 @@ mod tests {
 
     #[tokio::test]
     async fn openai_style_endpoint_sends_reasoning_effort() {
-        let body = capture_body("gpt-5.1", "http://{addr}/v1", ReasoningEffort::Low).await;
+        let body = capture_body("gpt-5.1", "http://{addr}/v1", ReasoningEffort::Low, None).await;
         assert_eq!(body["reasoning_effort"], "low");
     }
 
     #[tokio::test]
     async fn qwen_endpoint_sends_template_toggle() {
-        let body = capture_body("qwen3.5-plus", "http://{addr}/v1", ReasoningEffort::Off).await;
+        let body = capture_body(
+            "qwen3.5-plus",
+            "http://{addr}/v1",
+            ReasoningEffort::Off,
+            None,
+        )
+        .await;
         assert_eq!(body["enable_thinking"], false);
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
         assert!(body.get("reasoning_effort").is_none());
@@ -158,6 +174,7 @@ mod tests {
             "opencode-go/glm-5.2",
             "http://{addr}/opencode.ai/v1",
             ReasoningEffort::Off,
+            None,
         )
         .await;
         assert_eq!(body["reasoning_effort"], "none");
@@ -216,5 +233,44 @@ mod tests {
         assert_eq!(second["reasoning_effort"], "none");
         assert!(second.get("enable_thinking").is_none());
         assert!(second.get("chat_template_kwargs").is_none());
+    }
+
+    #[tokio::test]
+    async fn auto_keeps_temperature() {
+        let body = capture_body(
+            "gpt-5.1",
+            "http://{addr}/v1",
+            ReasoningEffort::Auto,
+            Some(0.3),
+        )
+        .await;
+        assert_eq!(body["temperature"], 0.3);
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[tokio::test]
+    async fn reasoning_drops_temperature() {
+        let body = capture_body(
+            "gpt-5.1",
+            "http://{addr}/v1",
+            ReasoningEffort::High,
+            Some(0.3),
+        )
+        .await;
+        assert_eq!(body["reasoning_effort"], "high");
+        assert!(body.get("temperature").is_none());
+    }
+
+    #[tokio::test]
+    async fn off_keeps_temperature() {
+        let body = capture_body(
+            "qwen3.5-plus",
+            "http://{addr}/v1",
+            ReasoningEffort::Off,
+            Some(0.3),
+        )
+        .await;
+        assert_eq!(body["temperature"], 0.3);
+        assert_eq!(body["enable_thinking"], false);
     }
 }

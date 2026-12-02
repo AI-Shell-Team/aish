@@ -108,21 +108,6 @@ impl ReasoningEffort {
             Self::Max => Some("max"),
         }
     }
-
-    /// Fraction of the output-token budget to reserve for Anthropic thinking
-    /// when using the legacy `thinking.type = "enabled"` mode.
-    ///
-    /// Mirrors the ratios used by OpenRouter (low 20%, medium 50%, high 80%,
-    /// xhigh/max 95%).
-    pub fn budget_fraction(self) -> Option<f64> {
-        match self {
-            Self::Auto | Self::Off => None,
-            Self::Minimal | Self::Low => Some(0.20),
-            Self::Medium => Some(0.50),
-            Self::High => Some(0.80),
-            Self::XHigh | Self::Max => Some(0.95),
-        }
-    }
 }
 
 impl fmt::Display for ReasoningEffort {
@@ -223,13 +208,11 @@ mod tests {
     fn auto_sends_no_wire_field() {
         assert_eq!(ReasoningEffort::Auto.as_openai(), None);
         assert_eq!(ReasoningEffort::Auto.as_anthropic(), None);
-        assert_eq!(ReasoningEffort::Auto.budget_fraction(), None);
     }
 
     #[test]
     fn off_maps_to_openai_none_and_anthropic_disabled() {
         assert_eq!(ReasoningEffort::Off.as_openai(), Some("none"));
         assert_eq!(ReasoningEffort::Off.as_anthropic(), None);
-        assert_eq!(ReasoningEffort::Off.budget_fraction(), None);
     }
 }
