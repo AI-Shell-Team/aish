@@ -1,17 +1,17 @@
 //! OpenAI ChatGPT Responses API dialect (Codex OAuth `/responses`).
 
-use aish_core::AishError;
+use aish_core::{AishError, ReasoningEffort};
 
 use crate::client::LlmResponse;
 use crate::openai_sse_bridge::translate_codex_responses_sse_stream;
 use crate::providers::codex::{
     convert_codex_response, create_codex_chat_completion, create_codex_http_response,
-    load_codex_auth,
+    load_codex_auth, CodexError,
 };
 use crate::types::{ChatMessage, ToolSpec};
 
 use super::convert::{chat_messages_to_values, codex_error_to_aish, tools_to_values};
-use super::StreamContext;
+use super::{looks_like_reasoning_rejection, StreamContext};
 
 pub async fn stream(
     ctx: &StreamContext,
@@ -20,6 +20,7 @@ pub async fn stream(
     stream: bool,
     temperature: Option<f64>,
     max_tokens: Option<u32>,
+    reasoning: ReasoningEffort,
 ) -> Result<LlmResponse, AishError> {
     let message_values = chat_messages_to_values(messages)?;
     let tool_values = tools.map(tools_to_values).transpose()?;
@@ -37,40 +38,136 @@ pub async fn stream(
     };
 
     if stream {
-        let resp = create_codex_http_response(
-            &ctx.model,
+        let resp = match send_stream(
+            ctx,
             &message_values,
             tool_refs,
-            "auto",
             max_output,
             temperature,
             api_base,
             auth_path,
-            120,
+            reasoning,
         )
         .await
-        .map_err(codex_error_to_aish)?;
+        {
+            Ok(resp) => resp,
+            Err(err) if should_retry_without_reasoning(reasoning, &err) => {
+                tracing::warn!(
+                    error = %err,
+                    "endpoint rejected reasoning effort; retrying without it"
+                );
+                send_stream(
+                    ctx,
+                    &message_values,
+                    tool_refs,
+                    max_output,
+                    temperature,
+                    api_base,
+                    auth_path,
+                    ReasoningEffort::Auto,
+                )
+                .await
+                .map_err(codex_error_to_aish)?
+            }
+            Err(err) => return Err(codex_error_to_aish(err)),
+        };
         return Ok(LlmResponse::Stream(translate_codex_responses_sse_stream(
             resp,
         )));
     }
 
-    let payload = create_codex_chat_completion(
-        &ctx.model,
+    let payload = match send_json(
+        ctx,
         &message_values,
         tool_refs,
+        max_output,
+        temperature,
+        api_base,
+        auth_path,
+        reasoning,
+    )
+    .await
+    {
+        Ok(payload) => payload,
+        Err(err) if should_retry_without_reasoning(reasoning, &err) => {
+            tracing::warn!(
+                error = %err,
+                "endpoint rejected reasoning effort; retrying without it"
+            );
+            send_json(
+                ctx,
+                &message_values,
+                tool_refs,
+                max_output,
+                temperature,
+                api_base,
+                auth_path,
+                ReasoningEffort::Auto,
+            )
+            .await
+            .map_err(codex_error_to_aish)?
+        }
+        Err(err) => return Err(codex_error_to_aish(err)),
+    };
+
+    let openai_json = convert_codex_response(&payload);
+    Ok(LlmResponse::Json(openai_json))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_stream(
+    ctx: &StreamContext,
+    messages: &[serde_json::Value],
+    tools: Option<&[serde_json::Value]>,
+    max_output: Option<u32>,
+    temperature: Option<f64>,
+    api_base: Option<&str>,
+    auth_path: Option<&std::path::Path>,
+    reasoning: ReasoningEffort,
+) -> Result<reqwest::Response, CodexError> {
+    create_codex_http_response(
+        &ctx.model,
+        messages,
+        tools,
         "auto",
         max_output,
         temperature,
         api_base,
         auth_path,
         120,
+        reasoning,
     )
     .await
-    .map_err(codex_error_to_aish)?;
+}
 
-    let openai_json = convert_codex_response(&payload);
-    Ok(LlmResponse::Json(openai_json))
+#[allow(clippy::too_many_arguments)]
+async fn send_json(
+    ctx: &StreamContext,
+    messages: &[serde_json::Value],
+    tools: Option<&[serde_json::Value]>,
+    max_output: Option<u32>,
+    temperature: Option<f64>,
+    api_base: Option<&str>,
+    auth_path: Option<&std::path::Path>,
+    reasoning: ReasoningEffort,
+) -> Result<serde_json::Value, CodexError> {
+    create_codex_chat_completion(
+        &ctx.model,
+        messages,
+        tools,
+        "auto",
+        max_output,
+        temperature,
+        api_base,
+        auth_path,
+        120,
+        reasoning,
+    )
+    .await
+}
+
+fn should_retry_without_reasoning(reasoning: ReasoningEffort, err: &CodexError) -> bool {
+    !reasoning.is_auto() && looks_like_reasoning_rejection(&err.to_string())
 }
 
 pub async fn test_connection(ctx: &StreamContext) -> Result<(), String> {
@@ -94,6 +191,7 @@ pub async fn test_connection(ctx: &StreamContext) -> Result<(), String> {
         api_base,
         auth_path,
         30,
+        ReasoningEffort::Auto,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -111,7 +209,15 @@ mod tests {
     fn test_build_codex_request_from_chat_messages() {
         let messages = vec![ChatMessage::system("sys"), ChatMessage::user("hi")];
         let values = chat_messages_to_values(&messages).unwrap();
-        let body = build_codex_request("openai-codex/gpt-5.4", &values, None, "auto", None, None);
+        let body = build_codex_request(
+            "openai-codex/gpt-5.4",
+            &values,
+            None,
+            "auto",
+            None,
+            None,
+            ReasoningEffort::Auto,
+        );
         assert_eq!(body["model"], "gpt-5.4");
         assert!(body["instructions"].as_str().unwrap().contains("sys"));
     }

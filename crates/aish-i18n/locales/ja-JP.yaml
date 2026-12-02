@@ -181,6 +181,7 @@ shell:
   slash:
     help: "ヘルプ情報を表示"
     model: "AI モデルの表示・切替"
+    effort: "モデルの推論の強さを表示・設定（高速化 vs 深い思考）"
     setup: "セットアップウィザードを開く"
     setting: "対話型設定パネルを開く"
     plan: "プランモードの制御"
@@ -599,6 +600,13 @@ shell:
     cancelled: "セットアップをキャンセルしました。現在の設定を維持します"
     applied: "設定を更新しました。現在のモデル: {model}"
 
+  effort:
+    current: "現在の推論の強さ: {effort}"
+    usage: "使い方: /effort [auto|off|minimal|low|medium|high|xhigh|max]"
+    switched: "推論の強さを {effort} に設定しました。"
+    session_only: "推論の強さをこのセッションのみ {effort} に設定しました。"
+    invalid: "無効な推論の強さ: {error}"
+
   setting:
     title: "設定"
     search_entry: "設定を検索..."
@@ -674,6 +682,9 @@ shell:
       max_tokens:
         label: "最大トークン数"
         desc: "応答のトークン上限（空欄 = プロバイダーの既定値）。16384 未満の値は拒否されます"
+      reasoning_effort:
+        label: "推論の強さ"
+        desc: "回答前の思考量。低いほど速く安価です。auto はプロバイダーの既定値を使います。"
       prompt_style:
         label: "プロンプト記号"
         desc: "カスタムプロンプト記号（空欄 = 既定の矢印）"

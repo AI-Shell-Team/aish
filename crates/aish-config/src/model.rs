@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
+pub use aish_core::ReasoningEffort;
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -539,6 +541,15 @@ pub struct ConfigModel {
     /// reappears in the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    /// How much internal reasoning effort the model should spend before
+    /// answering. This is the "make responses faster" knob: translating to
+    /// `reasoning_effort` (OpenAI-compatible), `reasoning.effort`
+    /// (Responses/Codex) and `thinking` / `output_config.effort` (Anthropic).
+    ///
+    /// `Auto` (the default) sends no provider field at all, so an untouched
+    /// config keeps the model's own default behavior.
+    #[serde(default, skip_serializing_if = "ReasoningEffort::is_auto")]
+    pub reasoning_effort: ReasoningEffort,
     pub prompt_theme: String,
 
     // Per-tool argument preview settings
@@ -735,6 +746,7 @@ impl Default for ConfigModel {
             api_key: String::new(),
             temperature: 0.3,
             max_tokens: None,
+            reasoning_effort: ReasoningEffort::Auto,
             prompt_theme: "default".to_string(),
             tool_arg_preview: ToolArgPreviewConfig::default(),
             tool_arg_preview_max_length: 200,
@@ -898,6 +910,27 @@ tool_arg_preview:
 
         assert_eq!(config.temperature, 0.3_f64);
         assert_eq!(config.temperature.to_string(), "0.3");
+    }
+
+    #[test]
+    fn test_reasoning_effort_defaults_to_auto_and_round_trips() {
+        let config: ConfigModel =
+            serde_yaml::from_str("model: gpt-4").expect("failed to parse YAML");
+        assert_eq!(config.reasoning_effort, ReasoningEffort::Auto);
+
+        let config: ConfigModel =
+            serde_yaml::from_str("reasoning_effort: xhigh").expect("failed to parse xhigh");
+        assert_eq!(config.reasoning_effort, ReasoningEffort::XHigh);
+
+        // `auto` is the default: it must not be written back into the file,
+        // otherwise every save would add a noisy field to existing configs.
+        let yaml = serde_yaml::to_string(&ConfigModel::default()).unwrap();
+        assert!(!yaml.contains("reasoning_effort"), "yaml was: {yaml}");
+
+        let mut config = ConfigModel::default();
+        config.reasoning_effort = ReasoningEffort::Low;
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        assert!(yaml.contains("reasoning_effort: low"), "yaml was: {yaml}");
     }
 
     #[test]

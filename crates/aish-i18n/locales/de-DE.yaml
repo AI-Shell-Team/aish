@@ -181,6 +181,7 @@ shell:
   slash:
     help: "Hilfeinformationen anzeigen"
     model: "KI-Modell anzeigen oder wechseln"
+    effort: "Denkaufwand anzeigen oder setzen (schneller vs. tiefer)"
     setup: "Setup-Assistenten öffnen"
     setting: "Interaktiven Einstellungsbereich öffnen"
     plan: "Planmodus steuern"
@@ -599,6 +600,13 @@ shell:
     cancelled: "Einrichtung abgebrochen; aktuelle Einstellungen werden beibehalten"
     applied: "Konfiguration aktualisiert, aktuelles Modell: {model}"
 
+  effort:
+    current: "Aktueller Denkaufwand: {effort}"
+    usage: "Verwendung: /effort [auto|off|minimal|low|medium|high|xhigh|max]"
+    switched: "Denkaufwand auf {effort} gesetzt."
+    session_only: "Denkaufwand nur für diese Sitzung auf {effort} gesetzt."
+    invalid: "Ungültiger Denkaufwand: {error}"
+
   setting:
     title: "Einstellungen"
     search_entry: "Einstellungen suchen..."
@@ -674,6 +682,9 @@ shell:
       max_tokens:
         label: "Max Tokens"
         desc: "Token-Obergrenze für Antworten (leer = Anbieter-Standard); Werte unter 16384 werden abgelehnt"
+      reasoning_effort:
+        label: "Denkaufwand"
+        desc: "Wie viel das Modell vor der Antwort nachdenkt. Niedriger ist schneller und günstiger; auto behält den Anbieter-Standard."
       prompt_style:
         label: "Prompt-Symbol"
         desc: "Benutzerdefiniertes Prompt-Symbol (leer = Standardpfeil)"

@@ -181,6 +181,7 @@ shell:
   slash:
     help: "Mostrar información de ayuda"
     model: "Mostrar o cambiar modelo de IA"
+    effort: "Ver o ajustar el esfuerzo de razonamiento (más rápido vs. más profundo)"
     setup: "Abrir asistente de configuración"
     setting: "Abrir el panel de configuración interactivo"
     plan: "Control del modo plan"
@@ -599,6 +600,13 @@ shell:
     cancelled: "Configuración cancelada; se conservan los ajustes actuales"
     applied: "Configuración actualizada; modelo actual: {model}"
 
+  effort:
+    current: "Esfuerzo de razonamiento actual: {effort}"
+    usage: "Uso: /effort [auto|off|minimal|low|medium|high|xhigh|max]"
+    switched: "Esfuerzo de razonamiento establecido en {effort}."
+    session_only: "Esfuerzo de razonamiento establecido en {effort} solo para esta sesión."
+    invalid: "Esfuerzo de razonamiento no válido: {error}"
+
   setting:
     title: "Ajustes"
     search_entry: "Buscar ajustes..."
@@ -674,6 +682,9 @@ shell:
       max_tokens:
         label: "Tokens máximos"
         desc: "Límite de tokens de respuesta (vacío = predeterminado del proveedor); los valores por debajo de 16384 se rechazan"
+      reasoning_effort:
+        label: "Esfuerzo de razonamiento"
+        desc: "Cuánto piensa el modelo antes de responder. Más bajo = más rápido y barato; auto mantiene el valor del proveedor."
       prompt_style:
         label: "Símbolo del prompt"
         desc: "Símbolo de prompt personalizado (vacío = flecha predeterminada)"

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use aish_context::{ContextBudgetPolicy, ContextMessage};
 use aish_core::{
     AishError, AuditEvent, AuditSink, LlmEvent, LlmEventType, MemoryType, PlanApprovalStatus,
-    PlanModeState, PlanPhase,
+    PlanModeState, PlanPhase, ReasoningEffort,
 };
 
 use crate::api::{resolve_api_dialect, stream_simple, ApiDialect, StreamContext};
@@ -352,6 +352,9 @@ pub struct LlmSession {
     audit_host: Option<Arc<Mutex<Option<String>>>>,
     temperature: Option<f64>,
     max_tokens: Option<u32>,
+    /// How much reasoning effort to ask the model for. `Auto` sends no
+    /// provider-specific field (backward-compatible default).
+    reasoning_effort: ReasoningEffort,
     langfuse: Option<LangfuseClient>,
     /// Stable Langfuse trace ID for the entire session (created once, reused across turns).
     langfuse_session_id: std::sync::Mutex<Option<String>>,
@@ -436,6 +439,7 @@ impl LlmSession {
             audit_host: None,
             temperature,
             max_tokens,
+            reasoning_effort: ReasoningEffort::Auto,
             langfuse: None,
             langfuse_session_id: std::sync::Mutex::new(None),
             langfuse_turn_counter: std::sync::atomic::AtomicU32::new(0),
@@ -773,6 +777,15 @@ impl LlmSession {
         self.max_tokens = max_tokens;
     }
 
+    /// Update the reasoning-effort level of the running session.
+    ///
+    /// Applied to the next request; already running tool iterations keep the
+    /// level they started with. `Auto` sends nothing, preserving the model's
+    /// own default.
+    pub fn set_reasoning_effort(&mut self, effort: ReasoningEffort) {
+        self.reasoning_effort = effort;
+    }
+
     /// Install a multi-account rotation + fallback state. When set, every
     /// chat completion routes through the rotation loop, advancing to the next
     /// API account or fallback model on recoverable failures.
@@ -828,6 +841,7 @@ impl LlmSession {
         stream: bool,
         temperature: Option<f64>,
         max_tokens: Option<u32>,
+        reasoning: ReasoningEffort,
     ) -> Result<LlmResponse, AishError> {
         #[cfg(test)]
         if let Some(ref queue) = self.test_chat_responses {
@@ -847,6 +861,7 @@ impl LlmSession {
                 stream,
                 temperature,
                 max_tokens,
+                reasoning,
             )
             .await;
         };
@@ -871,6 +886,7 @@ impl LlmSession {
                 stream,
                 temperature,
                 max_tokens,
+                reasoning,
             )
             .await
             {
@@ -912,8 +928,15 @@ impl LlmSession {
         temperature: Option<f64>,
         max_tokens: Option<u32>,
     ) -> Result<LlmResponse, AishError> {
-        self.chat_completion(messages, tools, stream, temperature, max_tokens)
-            .await
+        self.chat_completion(
+            messages,
+            tools,
+            stream,
+            temperature,
+            max_tokens,
+            self.reasoning_effort,
+        )
+        .await
     }
 
     pub async fn summarize_context_messages(
@@ -1163,6 +1186,7 @@ impl LlmSession {
                     stream,
                     self.temperature,
                     self.max_tokens,
+                    self.reasoning_effort,
                 )
                 .await
             {
@@ -1702,7 +1726,14 @@ impl LlmSession {
         messages.push(ChatMessage::user(prompt));
 
         let response = self
-            .chat_completion(&messages, None, stream, self.temperature, self.max_tokens)
+            .chat_completion(
+                &messages,
+                None,
+                stream,
+                self.temperature,
+                self.max_tokens,
+                self.reasoning_effort,
+            )
             .await?;
 
         match response {
@@ -2156,6 +2187,7 @@ impl LlmSession {
             audit_host: self.audit_host.clone(),
             temperature: self.temperature,
             max_tokens: self.max_tokens,
+            reasoning_effort: self.reasoning_effort,
             langfuse: self.langfuse.clone(),
             langfuse_session_id: std::sync::Mutex::new(
                 self.langfuse_session_id.lock().unwrap().clone(),
@@ -2499,7 +2531,14 @@ impl LlmSession {
         ];
         let max_tokens = summary_max_tokens.min(u32::MAX as usize) as u32;
         let response = self
-            .chat_completion(&messages, None, false, Some(0.1), Some(max_tokens))
+            .chat_completion(
+                &messages,
+                None,
+                false,
+                Some(0.1),
+                Some(max_tokens),
+                ReasoningEffort::Auto,
+            )
             .await?;
         match response {
             LlmResponse::Json(json) => {
