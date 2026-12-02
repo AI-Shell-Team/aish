@@ -230,16 +230,24 @@ pub(crate) fn looks_like_reasoning_rejection(message: &str) -> bool {
     let lower = message.to_lowercase();
     let bad_request =
         lower.contains("400") || lower.contains("422") || lower.contains("bad request");
-    // Require the error to name an actual reasoning field. A generic
-    // "unknown tool" / "invalid content" 400 must not trigger a retry that
-    // just repeats the same invalid request.
-    let mentions_reasoning_field = lower.contains("reasoning")
+    bad_request && body_mentions_reasoning_field(message)
+}
+
+/// Does the error body name an actual reasoning field?
+///
+/// Callers that already know the HTTP status (e.g. the Anthropic adapter's
+/// 400 branch) should use this directly: the raw response body need not
+/// contain the numeric status.
+pub(crate) fn body_mentions_reasoning_field(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    // A generic "unknown tool" / "invalid content" error must not trigger a
+    // retry that just repeats the same invalid request.
+    lower.contains("reasoning")
         || lower.contains("thinking")
         || lower.contains("enable_thinking")
         || lower.contains("chat_template_kwargs")
         || lower.contains("output_config")
-        || lower.contains("effort");
-    bad_request && mentions_reasoning_field
+        || lower.contains("effort")
 }
 
 /// Should a request be retried with the reasoning field removed?
@@ -424,6 +432,13 @@ mod tests {
         ));
         assert!(!looks_like_reasoning_rejection(
             "API error 401: unauthorized"
+        ));
+        // Raw bodies checked by a caller that already knows the status.
+        assert!(body_mentions_reasoning_field(
+            r#"{"error":{"message":"unsupported thinking type"}}"#
+        ));
+        assert!(!body_mentions_reasoning_field(
+            r#"{"error":{"message":"Unknown tool 'foo'"}}"#
         ));
     }
 
