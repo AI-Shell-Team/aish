@@ -170,23 +170,21 @@ fn apply_anthropic_reasoning(
     max_tokens: u32,
     stage: u8,
 ) {
-    body.as_object_mut()
-        .expect("anthropic request body is an object")
-        .remove("output_config");
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    obj.remove("output_config");
+
     if stage >= 2 || reasoning.is_auto() {
-        body.as_object_mut()
-            .expect("anthropic request body is an object")
-            .remove("thinking");
+        obj.remove("thinking");
         return;
     }
 
     if matches!(reasoning, ReasoningEffort::Off) {
         if stage == 0 {
-            body["thinking"] = json!({ "type": "disabled" });
+            obj.insert("thinking".into(), json!({ "type": "disabled" }));
         } else {
-            body.as_object_mut()
-                .expect("anthropic request body is an object")
-                .remove("thinking");
+            obj.remove("thinking");
         }
         return;
     }
@@ -196,24 +194,22 @@ fn apply_anthropic_reasoning(
     if stage == 1 {
         match anthropic_budget(reasoning, max_tokens) {
             Some(budget) => {
-                body["thinking"] = json!({
-                    "type": "enabled",
-                    "budget_tokens": budget,
-                });
+                obj.insert(
+                    "thinking".into(),
+                    json!({ "type": "enabled", "budget_tokens": budget }),
+                );
             }
             None => {
-                body.as_object_mut()
-                    .expect("anthropic request body is an object")
-                    .remove("thinking");
+                obj.remove("thinking");
             }
         }
         return;
     }
 
     // Stage 0: adaptive thinking + effort.
-    body["thinking"] = json!({ "type": "adaptive" });
+    obj.insert("thinking".into(), json!({ "type": "adaptive" }));
     if let Some(effort) = reasoning.as_anthropic() {
-        body["output_config"] = json!({ "effort": effort });
+        obj.insert("output_config".into(), json!({ "effort": effort }));
     }
 }
 
@@ -573,5 +569,30 @@ mod tests {
         assert_eq!(budget, 12_800); // 20% of 64k
         let budget = anthropic_budget(ReasoningEffort::Max, 64_000).unwrap();
         assert_eq!(budget, 60_800); // 95% of 64k, clamped below max_tokens
+    }
+
+    #[tokio::test]
+    async fn http_body_carries_adaptive_thinking_and_effort() {
+        const RESP: &str = r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+        let (addr, server) = crate::api::test_support::one_shot_server(RESP).await;
+        let ctx = StreamContext::new(&format!("http://{addr}"), "test-key", "claude-sonnet", None);
+        let response = stream(
+            &ctx,
+            &[ChatMessage::user("hi")],
+            None,
+            false,
+            None,
+            None,
+            ReasoningEffort::High,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(response, LlmResponse::Json(_)));
+
+        let body: Value = serde_json::from_str(&server.await.unwrap()).unwrap();
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["output_config"]["effort"], "high");
+        // Extended thinking rejects sampling overrides.
+        assert!(body.get("temperature").is_none());
     }
 }

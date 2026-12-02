@@ -605,6 +605,7 @@ shell:
     usage: "Verwendung: /effort [auto|off|minimal|low|medium|high|xhigh|max]"
     switched: "Denkaufwand auf {effort} gesetzt."
     session_only: "Denkaufwand nur für diese Sitzung auf {effort} gesetzt."
+    off_always_thinking: "Dieses Modell denkt immer; `off` verwendet stattdessen die niedrigste Stufe."
     invalid: "Ungültiger Denkaufwand: {error}"
 
   setting:

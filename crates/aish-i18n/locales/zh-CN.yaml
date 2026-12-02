@@ -1146,6 +1146,7 @@ shell:
     usage: "用法: /effort [auto|off|minimal|low|medium|high|xhigh|max]"
     switched: "推理强度已设置为 {effort}。"
     session_only: "推理强度已在本会话内设置为 {effort}（不写入配置文件）。"
+    off_always_thinking: "该模型始终会思考；`off` 会退化为最低档位。"
     invalid: "无效的推理强度: {error}"
 
   setting:

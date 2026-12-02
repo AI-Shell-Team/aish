@@ -40,19 +40,49 @@ pub async fn stream(
             .await;
     }
 
+    let standard = super::reasoning::openai_standard_extras(reasoning);
+    let vendor_specific = extras != standard;
+
     match client
         .chat_completion_with_extras(messages, tools, stream, temperature, max_tokens, extras)
         .await
     {
         Ok(resp) => Ok(resp),
         Err(err) if super::looks_like_reasoning_rejection(&err.to_string()) => {
-            // Some older gateways reject unknown reasoning fields with 400.
-            // Retry bare so the user still gets an answer (the effort level is
-            // silently ignored for this endpoint).
-            tracing::warn!(
-                error = %err,
-                "endpoint rejected reasoning_effort; retrying without it"
-            );
+            // Some gateways reject a vendor toggle (`enable_thinking`,
+            // `chat_template_kwargs`, `thinking`) but still understand the
+            // standard OpenAI field. Try that before dropping reasoning.
+            if vendor_specific && !standard.is_empty() {
+                tracing::warn!(
+                    error = %err,
+                    "endpoint rejected vendor reasoning fields; retrying with reasoning_effort"
+                );
+                match client
+                    .chat_completion_with_extras(
+                        messages,
+                        tools,
+                        stream,
+                        temperature,
+                        max_tokens,
+                        standard,
+                    )
+                    .await
+                {
+                    Ok(resp) => return Ok(resp),
+                    Err(err) if super::looks_like_reasoning_rejection(&err.to_string()) => {
+                        tracing::warn!(
+                            error = %err,
+                            "endpoint rejected reasoning_effort; retrying without it"
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                tracing::warn!(
+                    error = %err,
+                    "endpoint rejected reasoning_effort; retrying without it"
+                );
+            }
             client
                 .chat_completion(messages, tools, stream, temperature, max_tokens)
                 .await
@@ -70,67 +100,20 @@ pub async fn test_openai_completions_connection(ctx: &StreamContext) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use crate::api::test_support::one_shot_server;
 
-    /// Spin up a one-shot HTTP server, run the OpenAI-compatible adapter, and
-    /// return the JSON body the adapter put on the wire.
+    const RESP: &str =
+        r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+
+    /// Run the OpenAI-compatible adapter against a one-shot server and return
+    /// the JSON body it put on the wire.
     async fn capture_body(
         model: &str,
         api_base_pattern: &str,
         reasoning: ReasoningEffort,
     ) -> serde_json::Value {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (addr, server) = one_shot_server(RESP).await;
         let api_base = api_base_pattern.replace("{addr}", &addr.to_string());
-
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let mut body_start = None;
-            let mut content_len = 0usize;
-            loop {
-                let n = socket.read(&mut tmp).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if body_start.is_none() {
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        body_start = Some(pos + 4);
-                        let head = String::from_utf8_lossy(&buf[..pos]);
-                        content_len = head
-                            .lines()
-                            .find_map(|line| {
-                                let (key, value) = line.split_once(':')?;
-                                if key.eq_ignore_ascii_case("content-length") {
-                                    value.trim().parse::<usize>().ok()
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(0);
-                    }
-                }
-                if let Some(start) = body_start {
-                    if buf.len() >= start + content_len {
-                        break;
-                    }
-                }
-            }
-
-            let start = body_start.expect("request must contain a body");
-            let body = String::from_utf8_lossy(&buf[start..start + content_len]).to_string();
-            let resp_body = r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                resp_body.len(),
-                resp_body
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            body
-        });
-
         let ctx = StreamContext::new(&api_base, "test-key", model, None);
         let response = stream(
             &ctx,
@@ -144,7 +127,6 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(response, LlmResponse::Json(_)));
-
         serde_json::from_str(&server.await.unwrap()).expect("request body must be JSON")
     }
 
@@ -180,5 +162,59 @@ mod tests {
         .await;
         assert_eq!(body["reasoning_effort"], "none");
         assert!(body.get("thinking").is_none());
+    }
+
+    #[tokio::test]
+    async fn vendor_field_rejection_retries_with_standard_effort() {
+        use crate::api::test_support::{read_request, write_response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                bodies.push(read_request(&mut socket).await);
+                if attempt == 0 {
+                    write_response(
+                        &mut socket,
+                        "400 Bad Request",
+                        r#"{"error":{"message":"unknown field enable_thinking"}}"#,
+                    )
+                    .await;
+                } else {
+                    write_response(&mut socket, "200 OK", RESP).await;
+                }
+            }
+            bodies
+        });
+
+        let ctx = StreamContext::new(
+            &format!("http://{addr}/v1"),
+            "test-key",
+            "qwen3.5-plus",
+            None,
+        );
+        let response = stream(
+            &ctx,
+            &[ChatMessage::user("hi")],
+            None,
+            false,
+            None,
+            None,
+            ReasoningEffort::Off,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(response, LlmResponse::Json(_)));
+
+        let bodies = server.await.unwrap();
+        assert_eq!(bodies.len(), 2, "expected vendor attempt + standard retry");
+        let first: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert_eq!(first["enable_thinking"], false);
+        assert_eq!(second["reasoning_effort"], "none");
+        assert!(second.get("enable_thinking").is_none());
+        assert!(second.get("chat_template_kwargs").is_none());
     }
 }

@@ -1146,6 +1146,7 @@ shell:
     usage: "Usage: /effort [auto|off|minimal|low|medium|high|xhigh|max]"
     switched: "Reasoning effort set to {effort}."
     session_only: "Reasoning effort set to {effort} for this session only."
+    off_always_thinking: "This model always thinks; `off` uses its lowest effort level instead."
     invalid: "Invalid reasoning effort: {error}"
 
   setting:

@@ -293,9 +293,7 @@ pub const SETTINGS: &[SettingDef] = &[
     SettingDef {
         key: SettingKey::ReasoningEffort,
         category: SettingCategory::Model,
-        kind: SettingKind::Choice(&[
-            "auto", "off", "minimal", "low", "medium", "high", "xhigh", "max",
-        ]),
+        kind: SettingKind::Choice(aish_config::ReasoningEffort::ALL_STR),
     },
     // --- Appearance ---
     SettingDef {

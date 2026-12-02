@@ -27,11 +27,6 @@ const MCP_SUBCOMMANDS: &[&str] = &[
     "trust",
 ];
 
-/// Reasoning-effort levels accepted by `/effort`.
-const EFFORT_LEVELS: &[&str] = &[
-    "auto", "off", "minimal", "low", "medium", "high", "xhigh", "max",
-];
-
 /// `/mcp` subcommands whose first argument names a configured server.
 const MCP_SERVER_ARG_SUBCOMMANDS: &[&str] = &[
     "disable",
@@ -211,7 +206,7 @@ fn effort_arg_candidates(before: &str) -> Option<(usize, Vec<Pair>)> {
 
     let word_start = word_start_at(before, before.len());
     let prefix = before.get(word_start..).unwrap_or("").to_ascii_lowercase();
-    let pairs: Vec<Pair> = EFFORT_LEVELS
+    let pairs: Vec<Pair> = aish_config::ReasoningEffort::ALL_STR
         .iter()
         .filter(|level| level.starts_with(&prefix))
         .map(|level| Pair {

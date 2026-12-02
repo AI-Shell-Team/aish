@@ -49,7 +49,7 @@ aish run --config ~/work/ai-shell-config.yaml
 | `codex_auth_path` | string/null | `null` | OpenAI Codex 认证文件路径 | 可选 |
 | `temperature` | float | `0.7` | 生成温度 | 0.0 ≤ 值 ≤ 2.0 |
 | `max_tokens` | integer/null | `null` | 单次回复的输出 token 上限；不设置时请求不带该字段，由 provider 按模型自身上限决定（Anthropic 端点必填，未设置时发 64k）。**0 到 16383 的值会在加载时被删除并打印一次告警**（`null`/`0` 静默删除；负数不合法，解析直接失败）：这么小的上限会把长推理截断成 `incomplete response`，而 16384 是当前在用模型中最低的输出上限（GPT-4o）。`/setting max_tokens` 会直接拒绝低于 16384 的输入。16384 及以上的值原样保留 | `null`、`0` 或 ≥ 16384 |
-| `reasoning_effort` | string | `"auto"` | 模型回答前的思考量，用于在速度和推理深度之间取舍。`auto` 不发送任何推理字段，保持服务商默认（默认值，向后兼容）；`off` 尽量关闭思考；越高越慢、推理越深入。按端点自动映射：OpenAI 兼容端点发 `reasoning_effort`，Responses/Codex 发 `reasoning.effort`，Anthropic 发 `thinking` + `output_config.effort`；Qwen/GLM/Kimi 会自动使用各自的 `enable_thinking` / `thinking` 字段。不支持的端点收到 400 时会自动去掉该字段重试 | `auto`、`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` |
+| `reasoning_effort` | string | `"auto"` | 模型回答前的思考量，用于在速度和推理深度之间取舍。`auto` 不发送任何推理字段，保持服务商默认（默认值，向后兼容）；`off`（也接受 `none`/`disabled` 别名）尽量关闭思考；越高越慢、推理越深入。按端点自动映射：OpenAI 兼容端点发 `reasoning_effort`，Responses/Codex 发 `reasoning.effort`，Anthropic 发 `thinking` + `output_config.effort`；Qwen/GLM/Kimi 会自动使用各自的 `enable_thinking` / `thinking` 字段。不支持的端点收到 400 时会自动去掉该字段重试 | `auto`、`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` |
 
 #### 推理强度（`/effort`）
 
@@ -64,7 +64,7 @@ aish run --config ~/work/ai-shell-config.yaml
 /effort --session low   # 只改当前会话，不写回 config.yaml（也可用 -s）
 ```
 
-改动立即作用于当前会话，并写回 config.yaml；带 `--session` 时只影响当前会话。`auto` 不会写回文件，因此旧配置不会被自动加上新字段。非 `auto` 档位会在提示符里显示一个简短的 `e:<level>` 标记（例如 `e:high`）。
+改动立即作用于当前会话，并写回 config.yaml；带 `--session` 时只影响当前会话（提示符和 `/effort` 会显示实时值，但不会写盘）。`auto` 不会写回文件，因此旧配置不会被自动加上新字段。非 `auto` 档位会在提示符里显示一个简短的 `e:<level>` 标记（例如 `e:high`）。始终思考的模型（例如 Kimi K3 / K2.7-code）无法真正关闭推理，`off` 会退化为它们的最低档位，并给出提示。
 
 ### 界面配置
 

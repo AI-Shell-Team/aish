@@ -471,6 +471,18 @@ impl AiHandler {
         self.llm_session.set_reasoning_effort(effort);
     }
 
+    /// Reasoning-effort level the live session will use for its next request.
+    /// This can differ from `config.reasoning_effort` after
+    /// `/effort --session`.
+    pub fn reasoning_effort(&self) -> aish_config::ReasoningEffort {
+        self.llm_session.reasoning_effort()
+    }
+
+    /// Model name currently used by the live session.
+    pub fn model_name(&self) -> &str {
+        self.llm_session.model_name()
+    }
+
     /// Update the session UUID recorded in audit events after a session
     /// switch (/resume, /sessions, /fork).
     pub fn set_audit_session_uuid(&mut self, session_uuid: String) {

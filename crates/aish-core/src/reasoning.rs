@@ -23,13 +23,17 @@ pub enum ReasoningEffort {
     #[default]
     Auto,
     /// Disable thinking/reasoning where the provider supports it.
+    ///
+    /// `none` / `disabled` are accepted as config aliases because they are the
+    /// wire names used by OpenAI and Anthropic respectively.
+    #[serde(rename = "off", alias = "none", alias = "disabled")]
     Off,
     Minimal,
     Low,
     Medium,
     High,
     /// Renamed explicitly so serde accepts `xhigh` rather than `x_high`.
-    #[serde(rename = "xhigh")]
+    #[serde(rename = "xhigh", alias = "x-high")]
     XHigh,
     Max,
 }
@@ -45,6 +49,12 @@ impl ReasoningEffort {
         Self::High,
         Self::XHigh,
         Self::Max,
+    ];
+
+    /// Stable string forms of [`Self::ALL`], for static UI option lists that
+    /// cannot call `as_str()` at compile time.
+    pub const ALL_STR: &'static [&'static str] = &[
+        "auto", "off", "minimal", "low", "medium", "high", "xhigh", "max",
     ];
 
     /// Stable lowercase identifier used in YAML config and the settings UI.
@@ -157,6 +167,24 @@ mod tests {
             let json = serde_json::to_string(value).unwrap();
             let parsed: ReasoningEffort = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed, *value, "round trip failed for {value}");
+        }
+    }
+
+    #[test]
+    fn all_str_matches_the_enum_order() {
+        let derived: Vec<&str> = ReasoningEffort::ALL.iter().map(|e| e.as_str()).collect();
+        assert_eq!(derived, ReasoningEffort::ALL_STR);
+    }
+
+    #[test]
+    fn serde_accepts_wire_aliases() {
+        for (raw, expected) in [
+            ("\"none\"", ReasoningEffort::Off),
+            ("\"disabled\"", ReasoningEffort::Off),
+            ("\"x-high\"", ReasoningEffort::XHigh),
+        ] {
+            let parsed: ReasoningEffort = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, expected, "alias {raw} must parse");
         }
     }
 

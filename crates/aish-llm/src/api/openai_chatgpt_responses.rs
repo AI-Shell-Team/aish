@@ -11,7 +11,7 @@ use crate::providers::codex::{
 use crate::types::{ChatMessage, ToolSpec};
 
 use super::convert::{chat_messages_to_values, codex_error_to_aish, tools_to_values};
-use super::{looks_like_reasoning_rejection, StreamContext};
+use super::{should_retry_without_reasoning, StreamContext};
 
 pub async fn stream(
     ctx: &StreamContext,
@@ -51,7 +51,7 @@ pub async fn stream(
         .await
         {
             Ok(resp) => resp,
-            Err(err) if should_retry_without_reasoning(reasoning, &err) => {
+            Err(err) if should_retry_without_reasoning(reasoning, &err.to_string()) => {
                 tracing::warn!(
                     error = %err,
                     "endpoint rejected reasoning effort; retrying without it"
@@ -89,7 +89,7 @@ pub async fn stream(
     .await
     {
         Ok(payload) => payload,
-        Err(err) if should_retry_without_reasoning(reasoning, &err) => {
+        Err(err) if should_retry_without_reasoning(reasoning, &err.to_string()) => {
             tracing::warn!(
                 error = %err,
                 "endpoint rejected reasoning effort; retrying without it"
@@ -164,10 +164,6 @@ async fn send_json(
         reasoning,
     )
     .await
-}
-
-fn should_retry_without_reasoning(reasoning: ReasoningEffort, err: &CodexError) -> bool {
-    !reasoning.is_auto() && looks_like_reasoning_rejection(&err.to_string())
 }
 
 pub async fn test_connection(ctx: &StreamContext) -> Result<(), String> {
