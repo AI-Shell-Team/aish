@@ -230,16 +230,16 @@ pub(crate) fn looks_like_reasoning_rejection(message: &str) -> bool {
     let lower = message.to_lowercase();
     let bad_request =
         lower.contains("400") || lower.contains("422") || lower.contains("bad request");
-    let mentions_reasoning = lower.contains("reasoning")
+    // Require the error to name an actual reasoning field. A generic
+    // "unknown tool" / "invalid content" 400 must not trigger a retry that
+    // just repeats the same invalid request.
+    let mentions_reasoning_field = lower.contains("reasoning")
         || lower.contains("thinking")
-        || lower.contains("effort")
-        || lower.contains("enable_thinking");
-    let mentions_unknown = lower.contains("unknown")
-        || lower.contains("unrecognized")
-        || lower.contains("unexpected")
-        || lower.contains("unsupported")
-        || lower.contains("not supported");
-    bad_request && (mentions_reasoning || mentions_unknown)
+        || lower.contains("enable_thinking")
+        || lower.contains("chat_template_kwargs")
+        || lower.contains("output_config")
+        || lower.contains("effort");
+    bad_request && mentions_reasoning_field
 }
 
 /// Should a request be retried with the reasoning field removed?
@@ -404,6 +404,28 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use crate::providers::codex::CODEX_DEFAULT_BASE_URL;
+
+    #[test]
+    fn reasoning_rejection_requires_a_reasoning_field_name() {
+        assert!(looks_like_reasoning_rejection(
+            "API error 400: Unknown field reasoning_effort"
+        ));
+        assert!(looks_like_reasoning_rejection(
+            "API error 400: unsupported thinking type"
+        ));
+        assert!(looks_like_reasoning_rejection(
+            "HTTP error: 400 unexpected keyword argument 'enable_thinking'"
+        ));
+        assert!(!looks_like_reasoning_rejection(
+            "API error 400: Unknown tool 'foo'"
+        ));
+        assert!(!looks_like_reasoning_rejection(
+            "API error 400: invalid message content"
+        ));
+        assert!(!looks_like_reasoning_rejection(
+            "API error 401: unauthorized"
+        ));
+    }
 
     #[test]
     fn test_resolve_api_dialect_openrouter_claude() {

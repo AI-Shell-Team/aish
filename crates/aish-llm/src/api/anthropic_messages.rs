@@ -11,7 +11,7 @@ use crate::usage::TokenUsage;
 
 use super::{
     effective_max_tokens, format_http_error, is_retryable_network_err, is_retryable_status,
-    retry_backoff_delay, StreamContext, MAX_HTTP_RETRIES,
+    looks_like_reasoning_rejection, retry_backoff_delay, StreamContext, MAX_HTTP_RETRIES,
 };
 
 pub fn resolve_anthropic_messages_url(base_url: &str) -> String {
@@ -64,12 +64,14 @@ pub async fn stream(
         }
     }
 
-    // 0 = adaptive + effort, 1 = legacy explicit budget, 2 = no reasoning
+    let has_tools = tools.is_some_and(|specs| !specs.is_empty());
+
+    // 0 = preferred reasoning fields, 1 = effort-only / bare, 2 = no reasoning
     // fields. A 400 downgrades one stage at a time (see the retry loop).
     let mut reasoning_stage = 0u8;
-    apply_anthropic_reasoning(&mut body, reasoning, max_output, reasoning_stage);
+    apply_anthropic_reasoning(&mut body, reasoning, reasoning_stage, has_tools);
     if let Some(tool_specs) = tools {
-        if !tool_specs.is_empty() {
+        if has_tools {
             body["tools"] = json!(convert_tools(tool_specs));
             body["tool_choice"] = json!({"type": "auto"});
         }
@@ -130,6 +132,7 @@ pub async fn stream(
             && !reasoning.is_auto()
             && reasoning_stage < 2
             && attempt < MAX_HTTP_RETRIES
+            && looks_like_reasoning_rejection(&text)
         {
             reasoning_stage += 1;
             tracing::warn!(
@@ -137,7 +140,7 @@ pub async fn stream(
                 error = %text.trim(),
                 "Anthropic rejected thinking settings; downgrading and retrying"
             );
-            apply_anthropic_reasoning(&mut body, reasoning, max_output, reasoning_stage);
+            apply_anthropic_reasoning(&mut body, reasoning, reasoning_stage, has_tools);
             continue;
         }
         if is_retryable_status(status) && attempt < MAX_HTTP_RETRIES {
@@ -158,73 +161,51 @@ pub async fn stream(
     Err(last_err.unwrap_or_else(|| AishError::Llm("Request failed after retries".into())))
 }
 
-/// Apply the Anthropic thinking fields for a given downgrade stage.
+/// Apply the Anthropic reasoning fields for a given downgrade stage.
 ///
-/// Stage 0 prefers the modern `thinking: adaptive` + `output_config.effort`
-/// pair. Stage 1 falls back to the legacy explicit `budget_tokens` mode for
-/// models that predate adaptive thinking. Stage 2 removes every reasoning
-/// field so the turn still succeeds on endpoints that reject them outright.
+/// Stage 0 uses `thinking: adaptive` + `output_config.effort` for requests
+/// without tools. Requests with tools intentionally omit explicit thinking
+/// blocks: Anthropic requires their signatures to be replayed on the next
+/// tool turn, and this adapter does not yet retain them. Tool requests still
+/// carry `output_config.effort`, which keeps the speed/depth knob meaningful
+/// without violating that contract. Stage 1 drops thinking and keeps effort
+/// (or goes bare for tool requests); stage 2 removes every reasoning field.
 fn apply_anthropic_reasoning(
     body: &mut Value,
     reasoning: ReasoningEffort,
-    max_tokens: u32,
     stage: u8,
+    has_tools: bool,
 ) {
     let Some(obj) = body.as_object_mut() else {
         return;
     };
+    obj.remove("thinking");
     obj.remove("output_config");
 
     if stage >= 2 || reasoning.is_auto() {
-        obj.remove("thinking");
         return;
     }
 
     if matches!(reasoning, ReasoningEffort::Off) {
         if stage == 0 {
             obj.insert("thinking".into(), json!({ "type": "disabled" }));
-        } else {
-            obj.remove("thinking");
         }
         return;
     }
 
-    // Stage 1: legacy explicit budget. If no valid budget fits, drop the
-    // fields entirely instead of sending an invalid request.
-    if stage == 1 {
-        match anthropic_budget(reasoning, max_tokens) {
-            Some(budget) => {
-                obj.insert(
-                    "thinking".into(),
-                    json!({ "type": "enabled", "budget_tokens": budget }),
-                );
-            }
-            None => {
-                obj.remove("thinking");
-            }
-        }
+    let Some(effort) = reasoning.as_anthropic() else {
         return;
+    };
+
+    if stage == 0 && !has_tools {
+        obj.insert("thinking".into(), json!({ "type": "adaptive" }));
     }
 
-    // Stage 0: adaptive thinking + effort.
-    obj.insert("thinking".into(), json!({ "type": "adaptive" }));
-    if let Some(effort) = reasoning.as_anthropic() {
+    // Effort is safe to send on its own; a tool request that already
+    // downgraded once drops it entirely.
+    if !has_tools || stage == 0 {
         obj.insert("output_config".into(), json!({ "effort": effort }));
     }
-}
-
-/// Derive a valid Anthropic `budget_tokens` value.
-///
-/// The API requires `1024 <= budget_tokens < max_tokens`. Returns `None` when
-/// the request has no room for both thinking and visible output.
-fn anthropic_budget(reasoning: ReasoningEffort, max_tokens: u32) -> Option<u32> {
-    let fraction = reasoning.budget_fraction()?;
-    let upper = max_tokens.saturating_sub(1024);
-    if upper < 1024 {
-        return None;
-    }
-    let desired = (max_tokens as f64 * fraction).round() as u32;
-    Some(desired.clamp(1024, upper))
 }
 
 pub async fn test_connection(ctx: &StreamContext) -> Result<(), String> {
@@ -536,20 +517,32 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_reasoning_adaptive_then_legacy_budget_then_none() {
+    fn test_apply_reasoning_without_tools_then_effort_only_then_none() {
         let mut body = json!({});
 
-        apply_anthropic_reasoning(&mut body, ReasoningEffort::High, 64_000, 0);
+        apply_anthropic_reasoning(&mut body, ReasoningEffort::High, 0, false);
         assert_eq!(body["thinking"]["type"], "adaptive");
         assert_eq!(body["output_config"]["effort"], "high");
 
-        apply_anthropic_reasoning(&mut body, ReasoningEffort::High, 64_000, 1);
-        assert_eq!(body["thinking"]["type"], "enabled");
-        let budget = body["thinking"]["budget_tokens"].as_u64().unwrap();
-        assert!((1024..64_000).contains(&budget));
-        assert!(body.get("output_config").is_none());
+        apply_anthropic_reasoning(&mut body, ReasoningEffort::High, 1, false);
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["output_config"]["effort"], "high");
 
-        apply_anthropic_reasoning(&mut body, ReasoningEffort::High, 64_000, 2);
+        apply_anthropic_reasoning(&mut body, ReasoningEffort::High, 2, false);
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("output_config").is_none());
+    }
+
+    #[test]
+    fn test_apply_reasoning_with_tools_omits_thinking_blocks() {
+        // Tool round trips must not emit thinking blocks until signatures are
+        // preserved; effort alone is still safe.
+        let mut body = json!({});
+        apply_anthropic_reasoning(&mut body, ReasoningEffort::High, 0, true);
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["output_config"]["effort"], "high");
+
+        apply_anthropic_reasoning(&mut body, ReasoningEffort::High, 1, true);
         assert!(body.get("thinking").is_none());
         assert!(body.get("output_config").is_none());
     }
@@ -557,18 +550,9 @@ mod tests {
     #[test]
     fn test_anthropic_off_sends_disabled() {
         let mut body = json!({});
-        apply_anthropic_reasoning(&mut body, ReasoningEffort::Off, 64_000, 0);
+        apply_anthropic_reasoning(&mut body, ReasoningEffort::Off, 0, false);
         assert_eq!(body["thinking"]["type"], "disabled");
         assert!(body.get("output_config").is_none());
-    }
-
-    #[test]
-    fn test_anthropic_budget_clamps_and_rejects_tiny_output_budgets() {
-        assert_eq!(anthropic_budget(ReasoningEffort::High, 1_000), None);
-        let budget = anthropic_budget(ReasoningEffort::Low, 64_000).unwrap();
-        assert_eq!(budget, 12_800); // 20% of 64k
-        let budget = anthropic_budget(ReasoningEffort::Max, 64_000).unwrap();
-        assert_eq!(budget, 60_800); // 95% of 64k, clamped below max_tokens
     }
 
     #[tokio::test]
