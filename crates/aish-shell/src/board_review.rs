@@ -111,6 +111,9 @@ const REVIEW_SYSTEM: &str = concat!(
     "Set accept=true only when the report supports the ticket goal and every listed acceptance criterion. ",
     "Check each criterion individually against concrete details in the report; if any criterion is missing, ambiguous or unsupported, accept=false and explain the missing evidence. Never infer a test passed or a file changed without report evidence. ",
     "When a summary must quote an upstream result, compare the original value and unit. A fresh sample is not evidence of an exact quote; reject mismatches or missing source evidence. ",
+    "Cross-check the report's numbers against each other and against the ticket's own context: a value that contradicts the whole it belongs to (a memory usage larger than total memory, a percentage over 100) is not evidence, and accepting it fails the review. State the contradiction when rejecting. ",
+    "The card is a bounded view of the report, so a cut tail is not missing work. When a criterion asks for full command output inline, a saved file path plus the decisive lines also satisfies it; do not refuse only because the card is truncated. ",
+    "A criterion that asks for full text is met when the report names the saved file AND quotes the decisive lines beside it (report.md or report.txt inside the ticket's work directory). Refuse only when one of the two is absent, and say which — never because the card itself was cut. ",
     "`acceptance` must carry exactly one entry per criterion the ticket listed, in the ticket's order, quoting each criterion verbatim in `criterion`. An entry with met=false must name the absent evidence. A ticket with no listed criteria needs no acceptance array. ",
     "If no acceptance criteria are listed, judge only the stated goal conservatively. ",
     "When work is blocked or failed, accept=false and put the smallest unblocking step in steps. ",
@@ -122,6 +125,17 @@ const REVIEW_SYSTEM: &str = concat!(
     "Keep `message` to the verdict in one or two sentences; a reply that accepts the work may leave it empty, and never narrate an operation you did not include. ",
     "Do not include tool output or hidden reasoning.",
 );
+
+/// The instruction a review appends when the card is a turn-budget notice.
+///
+/// A worker that exhausted `supervisor.max_turns` produced no result to judge:
+/// every criterion is necessarily unevidenced, so a review that demanded the
+/// usual "name the absent evidence" would refuse the whole contract and hand
+/// the identical task back. The observed loop was exactly that — the same
+/// instruction re-sent until the ticket's review rounds were spent. The
+/// directive narrows the judgement to what the partial report does support and
+/// requires the handback to name only the criteria that remain.
+const BUDGET_DEFERRAL: &str = "The worker ran out of its turn budget. Judge only whether the produced evidence (even partial) satisfies the criteria; do not demand a rerun. If partial evidence exists, accept=false must list exactly the missing criteria and the handback must narrow the task: quote which criteria remain and instruct the worker to produce only those.";
 
 /// Why a round was started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -172,6 +186,14 @@ pub struct ReviewEvent {
     pub thread: String,
     /// The result card: the report's own summary, bounded.
     pub card: String,
+    /// Whether `card` is only part of the worker's report.
+    ///
+    /// A card is cut to fit the prompt, so a report that quoted a command's
+    /// full output may arrive with the tail missing. That is a property of the
+    /// *channel*, not a defect in the work: a criterion that asks for the full
+    /// text is satisfied by the saved report file the card names, and a refusal
+    /// must point at evidence that is actually absent rather than at the cut.
+    pub card_truncated: bool,
     /// Acceptance criteria that must each be evidenced by the report.
     pub acceptance: Vec<String>,
     /// How many review hops away from a person's request this ticket is.
@@ -201,15 +223,21 @@ impl ReviewEvent {
         if row.dependency_held {
             return None;
         }
-        let card = bounded(
-            if row.review_body.is_empty() {
-                &row.detail
-            } else {
-                &row.review_body
-            },
-            MAX_CARD,
-        )
-        .to_string();
+        let source = if row.review_body.is_empty() {
+            &row.detail
+        } else {
+            &row.review_body
+        };
+        let card = bounded(source, MAX_CARD).to_string();
+        // A card is a bounded view of the report, so "the tail is missing" is
+        // normal and must not be read as "the worker produced nothing". Two cuts
+        // can have happened: this one (`bounded`, which shortens the text) and
+        // the producer's (`card::limit_bytes`, which appends an ellipsis while
+        // staying at its byte cap). A report that merely ends with an ellipsis
+        // is not a cut, so the ellipsis only counts when the body sits exactly
+        // at the producer's cap.
+        let card_truncated =
+            card.len() < source.len() || (card.ends_with('…') && source.len() >= MAX_CARD);
         let acceptance = row
             .acceptance
             .iter()
@@ -225,11 +253,60 @@ impl ReviewEvent {
             goal,
             thread: row.thread.clone(),
             card,
+            card_truncated,
             acceptance,
             generation,
             at,
         })
     }
+
+    /// Whether the card is only a turn-budget notice rather than a result.
+    ///
+    /// A worker that ran out of model turns reports `Blocked` with
+    /// [`aish_llm::INCOMPLETE_SUMMARY_TAG`] in front of the sentence, and the
+    /// board keeps that sentence as the ticket's `detail`. Such a card carries
+    /// no evidence at all — every criterion is necessarily unevidenced — so a
+    /// review that judged it like a finished report would refuse every item and
+    /// hand the identical task back, which is the loop this branch exists to
+    /// break. Recognising the shape lets the round say "narrow it" instead.
+    ///
+    /// The check is on the text because the report summary is all a review
+    /// receives; `is_incomplete_summary` is the same predicate the HUD uses to
+    /// word its reminder, so the two front ends agree on what "ran out of
+    /// budget" looks like.
+    pub fn card_is_budget_notice(&self) -> bool {
+        is_budget_notice(&self.card)
+    }
+}
+
+/// Whether `text` is (or contains) a turn-budget notice.
+///
+/// Two spellings reach the board: the shared summary line
+/// ([`aish_llm::INCOMPLETE_SUMMARY_TAG`], "out of turn budget …") and a
+/// worker's own sentence that says the work is "incomplete". Both mean the
+/// same thing to a review — there is no result to judge — so both are
+/// recognised, and the match is case-insensitive because a report may quote
+/// the phrase mid-sentence.
+fn is_budget_notice(text: &str) -> bool {
+    if aish_llm::is_incomplete_summary(text) {
+        return true;
+    }
+    // A report may quote the phrase mid-sentence, so the tag alone is not
+    // enough. Only the card's *first line* is the summary the board keeps, and
+    // a budget notice always names the budget there ("out of turn budget (the
+    // N-turn budget): the work is incomplete"). Requiring both words keeps a
+    // report about an incomplete *feature* — a real result — from being read as
+    // a spent budget.
+    let first = text.lines().map(str::trim).find(|line| !line.is_empty());
+    let Some(first) = first else {
+        return false;
+    };
+    let lowered = first.to_lowercase();
+    lowered.contains("out of turn budget")
+        || (lowered.contains("incomplete")
+            && ["budget", "turn", "轮次", "预算"]
+                .iter()
+                .any(|word| lowered.contains(word)))
 }
 
 /// The content-addressed key of one event.
@@ -431,10 +508,37 @@ impl ReviewLedger {
     /// exhaustion is worth reporting at all. A board whose remaining rows are
     /// questions or running work is not waiting on a review.
     pub fn has_pending(&self, view: &View) -> bool {
-        view.rows().iter().any(|row| {
-            ReviewEvent::for_row(row, 0, self.generation_of(&row.id))
-                .is_some_and(|event| !self.has_seen(&event.key))
-        })
+        self.pending_events(view).next().is_some()
+    }
+
+    /// The cards `view` still holds that a review would act on with budget.
+    ///
+    /// Answers without reserving anything. The exhaustion path uses this to
+    /// tell a *budget-notice* card (nothing to judge, no person value) from a
+    /// real result: the first is board litter the supervisor can close itself,
+    /// the second is the person's call.
+    pub fn pending_events<'v>(&'v self, view: &'v View) -> impl Iterator<Item = ReviewEvent> + 'v {
+        view.rows()
+            .iter()
+            .filter_map(move |row| ReviewEvent::for_row(row, 0, self.generation_of(&row.id)))
+            .filter(move |event| !self.has_seen(&event.key))
+    }
+
+    /// The cards the supervisor should close on its own once the review
+    /// allowance is spent: unfinished cards that carry no result.
+    ///
+    /// A `out of turn budget …` card has nothing a person could judge — the
+    /// review round already narrowed and re-ran the work as far as its budgets
+    /// allow, and a retry from the person would reproduce the same exhausted
+    /// run. Ending those tickets is the board finishing its own account; a
+    /// card with real evidence stays for the person, whatever the budget says.
+    pub fn self_closable_on_exhaustion(&self, view: &View) -> Vec<ReviewEvent> {
+        if !self.exhausted() {
+            return Vec::new();
+        }
+        self.pending_events(view)
+            .filter(|event| event.card_is_budget_notice())
+            .collect()
     }
 
     /// Whether `event` fits every cap, recording it when it does.
@@ -619,15 +723,43 @@ pub fn apply(
                 .lines
                 .push(format!("▲ {} 补证据未交代：{error}", event.title)),
         }
-    } else if !reply.reply.message.trim().is_empty() {
-        match sink.send_back(&event.ticket, reply.reply.message.trim()) {
+    } else if check.budget_exhausted || !reply.reply.message.trim().is_empty() {
+        // A budget-exhausted card is handed back with the narrowed brief, not
+        // the model's words alone: the worker stopped for lack of turns, so
+        // re-sending "do it again" would reproduce the same exhausted run. The
+        // brief quotes the criteria that remain and forbids replaying finished
+        // work; the reviewer's line stays in front so its reasoning survives.
+        //
+        // The handback happens even when the model wrote no message: a card
+        // that only says "ran out of budget" still needs the narrowed
+        // instruction, or the ticket sits on the board with nothing to run.
+        let instruction = if check.budget_exhausted {
+            let message = reply.reply.message.trim();
+            if message.is_empty() {
+                check.brief()
+            } else {
+                format!("{message}\n\n{}", check.brief())
+            }
+        } else {
+            reply.reply.message.trim().to_string()
+        };
+        match sink.send_back(&event.ticket, &instruction) {
             Ok(()) => {
                 outcome.returned = true;
-                outcome.lines.push(format!(
-                    "↶ {} 已交代继续：{}",
-                    event.title,
-                    first_line(reply.reply.message.trim())
-                ));
+                let line = if check.budget_exhausted {
+                    format!(
+                        "↶ {} 轮次预算用尽，已缩小任务：{}",
+                        event.title,
+                        check.gaps.len()
+                    )
+                } else {
+                    format!(
+                        "↶ {} 已交代继续：{}",
+                        event.title,
+                        first_line(reply.reply.message.trim())
+                    )
+                };
+                outcome.lines.push(line);
             }
             Err(error) => outcome
                 .lines
@@ -919,10 +1051,42 @@ fn read_criteria(values: &[serde_json::Value]) -> Result<Vec<CriterionVerdict>, 
 /// silently repaired: the person reading CHAT should see that the check itself
 /// was unsound.
 pub fn enforce_acceptance(event: &ReviewEvent, reply: &ReviewReply) -> AcceptanceCheck {
+    let budget_exhausted = event.card_is_budget_notice();
+    // A turn-budget notice carries no result: the worker stopped mid-task, so
+    // every criterion is unevidenced by construction. Judging it item by item
+    // would refuse all of them and hand the identical task back, which is the
+    // loop this branch breaks — the verdict is "not accepted" whatever the
+    // model said, and the handback is the narrowed list of what remains (see
+    // [`AcceptanceCheck::brief`]). Criteria are quoted verbatim so the worker
+    // is asked for exactly the ticket's own words; a ticket that listed none
+    // is narrowed to its goal.
+    //
+    // This runs before the `acceptance.is_empty()` short-circuit on purpose:
+    // accepting a report that only says "ran out of budget" would end work
+    // nobody did, and a ticket without criteria is exactly where that mistake
+    // would otherwise pass unchecked.
+    if budget_exhausted {
+        let gaps = if event.acceptance.is_empty() {
+            vec![format!("完成工单目标：{}", event.goal.trim())]
+        } else {
+            event
+                .acceptance
+                .iter()
+                .enumerate()
+                .map(|(index, item)| format!("第 {} 项：{}", index + 1, item.trim()))
+                .collect()
+        };
+        return AcceptanceCheck {
+            accept: false,
+            gaps,
+            budget_exhausted,
+        };
+    }
     if event.acceptance.is_empty() {
         return AcceptanceCheck {
             accept: reply.accept,
             gaps: Vec::new(),
+            budget_exhausted,
         };
     }
     if reply.criteria.is_empty() {
@@ -932,6 +1096,7 @@ pub fn enforce_acceptance(event: &ReviewEvent, reply: &ReviewReply) -> Acceptanc
                 "复盘没有逐条核对 {} 项验收标准",
                 event.acceptance.len()
             )],
+            budget_exhausted,
         };
     }
     let mut gaps = Vec::new();
@@ -967,8 +1132,37 @@ pub fn enforce_acceptance(event: &ReviewEvent, reply: &ReviewReply) -> Acceptanc
             continue;
         }
         if !judged.met {
-            all_met = false;
             let evidence = judged.evidence.trim();
+            // A criterion that asks for the report's full text cannot be met by
+            // a card: the card is bounded on purpose, so its tail is always
+            // missing. The evidence therefore lives where the worker put it —
+            // a saved report file inside the ticket's work directory — and a
+            // path plus the decisive lines in the card is the whole of what the
+            // criterion asked for. The cut itself is never the refusal reason.
+            if event.card_truncated && wants_full_text(expected) {
+                match saved_report_evidence(&event.card) {
+                    SavedReport::PathAndLines => continue,
+                    SavedReport::PathOnly => {
+                        all_met = false;
+                        gaps.push(format!(
+                            "第 {} 项要求完整原文：报告给了落盘路径但没给关键行（在路径旁写出决定性的那几行即可）：{}",
+                            index + 1,
+                            expected.trim()
+                        ));
+                        continue;
+                    }
+                    SavedReport::None => {
+                        all_met = false;
+                        gaps.push(format!(
+                            "第 {} 项要求完整原文：报告被截断，且未给出落盘路径（work 目录内 report.md 或 report.txt）与关键行：{}",
+                            index + 1,
+                            expected.trim()
+                        ));
+                        continue;
+                    }
+                }
+            }
+            all_met = false;
             gaps.push(if evidence.is_empty() {
                 format!("第 {} 项未通过：{}", index + 1, expected.trim())
             } else {
@@ -983,6 +1177,85 @@ pub fn enforce_acceptance(event: &ReviewEvent, reply: &ReviewReply) -> Acceptanc
     AcceptanceCheck {
         accept: reply.accept && all_met,
         gaps,
+        budget_exhausted,
+    }
+}
+
+/// Whether a criterion asks for a report's full text rather than a result.
+///
+/// Three shapes occur in practice: an English criterion ("full command output
+/// inline"), a Chinese one ("完整原文"), and a paraphrase of either. Matching
+/// on the words the request is made of keeps the rule declarative — a report
+/// that names a saved file is only excused when the criterion really did ask
+/// for text nobody could fit in a bounded card.
+fn wants_full_text(criterion: &str) -> bool {
+    let lowered = criterion.to_lowercase();
+    // Deliberately not a bare "inline": a criterion about an inline comment or
+    // an inline constant is a code property, not a request for a whole report,
+    // and excusing it would accept work nobody evidenced.
+    const MARKERS: [&str; 12] = [
+        "full output",
+        "full text",
+        "full command output",
+        "entire output",
+        "complete output",
+        "output inline",
+        "text inline",
+        "verbatim",
+        "完整原文",
+        "完整输出",
+        "完整日志",
+        "全文",
+    ];
+    MARKERS.iter().any(|marker| lowered.contains(marker))
+}
+
+/// What a report says about the file it saved its full output to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SavedReport {
+    /// The report names the file and quotes the decisive lines beside it.
+    PathAndLines,
+    /// The report names the file but quotes nothing from it.
+    PathOnly,
+    /// The report names no saved file at all.
+    None,
+}
+
+/// Read the saved-report evidence out of a card.
+///
+/// The convention is `report.md` / `report.txt` under the ticket's own work
+/// directory (`Supervisor::ticket_dir`), and the rework brief tells the worker
+/// to write it there (`card::rework_input`). A review cannot stat the file — a
+/// round has no tools — so the *declaration* is what is checked here, and the
+/// card's own text is searched: a report that names the path in prose but files
+/// it under a different criterion has still produced it.
+///
+/// "Decisive lines" are the report's own words next to the path: any non-empty
+/// content after the name on the same line or on the following lines. A bare
+/// path with nothing after it is [`SavedReport::PathOnly`] — the file exists,
+/// but the card still does not say what it proves.
+fn saved_report_evidence(card: &str) -> SavedReport {
+    const NAMES: [&str; 2] = ["report.md", "report.txt"];
+    let lowered = card.to_lowercase();
+    let Some((start, name)) = NAMES
+        .iter()
+        .filter_map(|name| lowered.find(name).map(|at| (at, *name)))
+        .min_by_key(|(at, _)| *at)
+    else {
+        return SavedReport::None;
+    };
+    let after = &card[start + name.len()..];
+    let decisive = after.lines().any(|line| {
+        !line
+            .trim_matches(|ch: char| {
+                ch.is_whitespace() || ch.is_ascii_punctuation() || "：:，,。".contains(ch)
+            })
+            .is_empty()
+    });
+    if decisive {
+        SavedReport::PathAndLines
+    } else {
+        SavedReport::PathOnly
     }
 }
 
@@ -1010,6 +1283,13 @@ pub struct AcceptanceCheck {
     pub accept: bool,
     /// Why it may not, one sentence per criterion, in the ticket's order.
     pub gaps: Vec<String>,
+    /// Whether the card being judged was a turn-budget notice rather than a
+    /// result.
+    ///
+    /// A budget-exhausted card has no evidence for any criterion, so the
+    /// handback must narrow the task instead of re-sending it: see
+    /// [`Self::brief`].
+    pub budget_exhausted: bool,
 }
 
 impl AcceptanceCheck {
@@ -1021,7 +1301,22 @@ impl AcceptanceCheck {
     /// — quoting the evidence that already exists — is available without
     /// re-running anything. It names the criteria by their own words, so the
     /// worker is asked for exactly what the ticket asked for.
+    ///
+    /// A **budget-exhausted** card is the one case where "re-run it" is the
+    /// wrong instruction: the worker stopped because it had no turns left, not
+    /// because the work was wrong, so the brief narrows the task to the
+    /// criteria that remain and forbids replaying the whole ticket.
     pub fn brief(&self) -> String {
+        if self.budget_exhausted {
+            return format!(
+                "上一轮用尽了轮次预算，任务未完成。不要从头重做，也不要重跑已完成的部分：只补下面这些尚未满足的验收标准，产出最小证据即可（引用已有结果，必要时只跑一次缺失的检查）：\n{}",
+                self.gaps
+                    .iter()
+                    .map(|gap| format!("- {gap}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
         format!(
             "复核未通过，报告缺以下证据。证据已在报告或已触及文件里时，只补报告；只有结果缺失、可能过期或被要求重验时才重新执行：\n{}",
             self.gaps
@@ -1088,7 +1383,7 @@ fn review_prompt(
          Agenda and result summaries:\n{agenda}\n\
          Sessions (id, lifecycle, result card):\n{sessions}\n\
          Active monitors:\n{watch}\n\
-         Decide whether the goal and every criterion are evidenced. If any criterion lacks concrete report evidence, reject and state which evidence is absent.",
+         Decide whether the goal and every criterion are evidenced. If any criterion lacks concrete report evidence, reject and state which evidence is absent.{budget}",
         kind = event.kind.as_str(),
         kind_label = event.kind.label(),
         ticket = bounded(&event.ticket, 64),
@@ -1100,6 +1395,16 @@ fn review_prompt(
         agenda = agenda(view),
         sessions = session_list(sessions),
         watch = monitor_list(watches),
+        // A budget-exhausted card is not a failed result: the worker stopped
+        // because it had no turns left, so the round is told to judge the
+        // partial evidence and narrow the handback instead of demanding a
+        // rerun. Appended only for that shape, so an ordinary review is
+        // byte-identical to a build without this clause.
+        budget = if event.card_is_budget_notice() {
+            format!("\n{BUDGET_DEFERRAL}")
+        } else {
+            String::new()
+        },
     );
     if prompt.len() > MAX_PROMPT {
         return Err("supervisor review prompt exceeds its safety limit".into());
@@ -1209,6 +1514,8 @@ mod tests {
             acceptance: Vec::new(),
             review_body: detail.to_string(),
             priority: 0,
+            started_at: 0,
+
             blocked_by: String::new(),
             dependency_held: false,
             waiting_on: Vec::new(),
@@ -1217,6 +1524,99 @@ mod tests {
 
     fn view(rows: Vec<TicketRow>) -> View {
         View::from_parts(rows, 0)
+    }
+
+    /// A review allowance spent to exactly the cap, the way a session that
+    /// ran its rounds arrives at the exhaustion branch.
+    fn spent_ledger(rounds: u32) -> ReviewLedger {
+        let mut ledger = ReviewLedger::new();
+        for n in 0..rounds {
+            // Each filler card is a new result (fresh detail, so a fresh
+            // content-addressed key), so each round spends until the
+            // allowance is gone.
+            let board = view(vec![completed(
+                "tk-fill",
+                &format!("filler result {n} that nobody needs judged twice"),
+            )]);
+            ledger.set_budget(crate::board_review::Budget {
+                enabled: true,
+                max_rounds: rounds,
+                max_per_ticket: u8::MAX,
+                max_generation: u8::MAX,
+            });
+            assert!(
+                ledger.next(&board, 1).is_some(),
+                "round {n} must be spendable"
+            );
+        }
+        ledger
+    }
+
+    #[test]
+    fn exhaustion_closes_budget_notices_but_keeps_real_results() {
+        let ledger = spent_ledger(2);
+        assert!(ledger.exhausted());
+
+        let board = view(vec![
+            // A card that says the worker ran out of turns: nothing to judge.
+            completed(
+                "tk-dead",
+                "out of turn budget (the 60-turn budget): the work is incomplete",
+            ),
+            // A card with a real report: the person's call, whatever the budget.
+            completed("tk-done", "rotated the token; 38/38 checks pass"),
+        ]);
+        let closable: Vec<String> = ledger
+            .self_closable_on_exhaustion(&board)
+            .iter()
+            .map(|event| event.ticket.clone())
+            .collect();
+        assert_eq!(closable, vec!["tk-dead".to_string()], "{closable:?}");
+    }
+
+    #[test]
+    fn a_live_allowance_closes_nothing() {
+        // The sweep only runs once the session's rounds are spent: with
+        // budget left, closing anything would be the reviewer overriding the
+        // policy it exists to serve.
+        let ledger = ReviewLedger::new();
+        let board = view(vec![completed(
+            "tk-dead",
+            "out of turn budget (the 60-turn budget): the work is incomplete",
+        )]);
+        assert!(ledger.self_closable_on_exhaustion(&board).is_empty());
+    }
+
+    #[test]
+    fn an_exhausted_ledger_closes_a_live_budget_notice_ticket() {
+        // The real-supervisor shape: a worker burned its turns, the review
+        // narrowed and re-ran it, and the card is another budget notice. The
+        // sweep must name exactly that ticket so the caller can end it.
+        let supervisor = Supervisor::new();
+        supervisor.receive(&trigger("h1", "do the impossible", "th"));
+        let live = supervisor.view().rows()[0].id.clone();
+        supervisor
+            .report(
+                &live,
+                Report {
+                    state: ReportState::Blocked,
+                    summary: "out of turn budget (the 60-turn budget): the work is incomplete"
+                        .to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            )
+            .expect("blocked report accepted");
+
+        let ledger = spent_ledger(2);
+        let closable = ledger.self_closable_on_exhaustion(&supervisor.view());
+        assert_eq!(
+            closable
+                .iter()
+                .map(|e| e.ticket.as_str())
+                .collect::<Vec<_>>(),
+            vec![live.as_str()]
+        );
     }
 
     fn completed(id: &str, detail: &str) -> TicketRow {
@@ -1639,6 +2039,173 @@ mod tests {
         );
     }
 
+    /// A card is a bounded view of the report, so a criterion that asks for the
+    /// full text is met by the saved report file plus the decisive lines. The
+    /// cut itself must never be the refusal reason.
+    #[test]
+    fn a_truncated_card_is_satisfied_by_a_saved_report_path_and_its_decisive_lines() {
+        let mut ticket = completed("tk-1", "ran the suite");
+        ticket.review_body = format!(
+            "report.md: 38 passed; 0 failed\n{}",
+            "detail line\n".repeat(MAX_CARD)
+        );
+        ticket.acceptance = vec!["the full command output is quoted inline".to_string()];
+        let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
+        assert!(event.card_truncated, "the card must be cut for this case");
+        assert!(event.card.contains("report.md"), "{}", event.card);
+
+        let reply = ReviewReply {
+            accept: true,
+            reply: Reply {
+                message: "done".to_string(),
+                steps: Vec::new(),
+                watch: None,
+                sessions: Default::default(),
+                schedule: None,
+                refused: Vec::new(),
+            },
+            criteria: vec![CriterionVerdict {
+                criterion: "the full command output is quoted inline".to_string(),
+                // The reviewer marks it unmet *because the card is cut*; the
+                // saved path and the decisive lines are what the criterion
+                // actually asked for.
+                met: false,
+                evidence: "saved report: report.md — 38 passed; 0 failed".to_string(),
+            }],
+        };
+        let check = enforce_acceptance(&event, &reply);
+        assert!(
+            check.accept,
+            "a saved report path plus decisive lines satisfies a full-text criterion: {:?}",
+            check.gaps
+        );
+        assert!(check.gaps.is_empty(), "{:?}", check.gaps);
+    }
+
+    /// The same criterion with no saved file is still refused, and the gap names
+    /// what is missing rather than the card's length.
+    #[test]
+    fn a_truncated_card_without_a_saved_report_names_the_missing_evidence() {
+        let mut ticket = completed("tk-1", "ran the suite");
+        ticket.review_body = "detail line\n".repeat(MAX_CARD);
+        ticket.acceptance = vec!["the full command output is quoted inline".to_string()];
+        let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
+        assert!(event.card_truncated);
+
+        let reply = ReviewReply {
+            accept: true,
+            reply: Reply {
+                message: "done".to_string(),
+                steps: Vec::new(),
+                watch: None,
+                sessions: Default::default(),
+                schedule: None,
+                refused: Vec::new(),
+            },
+            criteria: vec![CriterionVerdict {
+                criterion: "the full command output is quoted inline".to_string(),
+                met: false,
+                evidence: "the output is not in the report".to_string(),
+            }],
+        };
+        let check = enforce_acceptance(&event, &reply);
+        assert!(!check.accept, "no saved file, no acceptance");
+        let gap = check.gaps.join("\n");
+        assert!(gap.contains("关键行"), "{gap}");
+        assert!(gap.contains("report.md"), "{gap}");
+        assert!(
+            gap.contains("the full command output is quoted inline"),
+            "the gap names the criterion: {gap}"
+        );
+    }
+
+    /// A path with nothing after it is still short of evidence: the file exists,
+    /// but the card does not say what it proves.
+    #[test]
+    fn a_saved_report_path_without_decisive_lines_is_refused() {
+        let mut ticket = completed("tk-1", "ran the suite");
+        // The visible prefix ends exactly on the file name, with the rest of the
+        // report cut away: the path is named but no line of evidence follows it.
+        let pad = MAX_CARD - "report.md".len() - 1;
+        ticket.review_body = format!(
+            "{}\nreport.md{}",
+            "x".repeat(pad),
+            "tail\n".repeat(MAX_CARD)
+        );
+        ticket.acceptance = vec!["the full command output is quoted inline".to_string()];
+        let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
+        assert!(event.card_truncated);
+        assert!(event.card.ends_with("report.md"), "{}", event.card);
+
+        let reply = ReviewReply {
+            accept: true,
+            reply: Reply {
+                message: "done".to_string(),
+                steps: Vec::new(),
+                watch: None,
+                sessions: Default::default(),
+                schedule: None,
+                refused: Vec::new(),
+            },
+            criteria: vec![CriterionVerdict {
+                criterion: "the full command output is quoted inline".to_string(),
+                met: false,
+                evidence: String::new(),
+            }],
+        };
+        let check = enforce_acceptance(&event, &reply);
+        assert!(!check.accept, "a bare path proves nothing yet");
+        assert!(
+            check.gaps[0].contains("关键行"),
+            "the gap asks for the decisive lines: {:?}",
+            check.gaps
+        );
+    }
+
+    /// An untruncated card keeps the old rule: a full-text criterion marked
+    /// unmet is refused even when a report file is named, because the report
+    /// could have carried the text and did not.
+    #[test]
+    fn an_untruncated_card_is_judged_by_the_old_rule() {
+        let mut ticket = completed("tk-1", "ran the suite");
+        ticket.review_body = "report.md: 38 passed".to_string();
+        ticket.acceptance = vec!["the full command output is quoted inline".to_string()];
+        let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
+        assert!(!event.card_truncated);
+
+        let reply = ReviewReply {
+            accept: true,
+            reply: Reply {
+                message: "done".to_string(),
+                steps: Vec::new(),
+                watch: None,
+                sessions: Default::default(),
+                schedule: None,
+                refused: Vec::new(),
+            },
+            criteria: vec![CriterionVerdict {
+                criterion: "the full command output is quoted inline".to_string(),
+                met: false,
+                evidence: "report.md".to_string(),
+            }],
+        };
+        let check = enforce_acceptance(&event, &reply);
+        assert!(!check.accept, "the saved-file rule needs a truncated card");
+        assert!(check.gaps[0].contains("未通过"), "{:?}", check.gaps);
+    }
+
+    /// The system prompt states the convention the check enforces, so a model
+    /// reading only the prompt does not refuse a cut card for being cut.
+    #[test]
+    fn the_review_prompt_states_the_saved_report_convention() {
+        assert!(
+            REVIEW_SYSTEM.contains("do not refuse only because the card is truncated"),
+            "{REVIEW_SYSTEM}"
+        );
+        assert!(REVIEW_SYSTEM.contains("report.md"), "{REVIEW_SYSTEM}");
+        assert!(REVIEW_SYSTEM.contains("report.txt"), "{REVIEW_SYSTEM}");
+    }
+
     #[test]
     fn the_budget_switch_stops_every_round() {
         let board = view(vec![completed("tk-1", "done")]);
@@ -1828,6 +2395,186 @@ mod tests {
         assert!(!reply.accept, "absent accept must not finish work");
     }
 
+    /// A card that only reports a spent turn budget is not a result. The round
+    /// must not accept it, and the handback must narrow the task instead of
+    /// re-sending it: quote the criteria that remain, and never ask for the
+    /// whole ticket again.
+    #[test]
+    fn a_budget_exhausted_card_hands_back_a_narrowed_task() {
+        let mut ticket = completed(
+            "tk-budget",
+            "out of turn budget (the 60-turn budget): the work is incomplete; last: analyzing crate 3",
+        );
+        ticket.acceptance = vec![
+            "the parser test passes".to_string(),
+            "the docs mention the new flag".to_string(),
+        ];
+        let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
+        assert!(event.card_is_budget_notice());
+
+        // The model, seeing only a budget notice, says "not accepted" with no
+        // per-criterion verdicts. That is a verdict about a report that does
+        // not exist, so the check must still produce the narrowed list.
+        let reply = ReviewReply {
+            accept: false,
+            reply: Reply {
+                message: "the worker ran out of turns".to_string(),
+                steps: Vec::new(),
+                watch: None,
+                sessions: Default::default(),
+                schedule: None,
+                refused: Vec::new(),
+            },
+            criteria: Vec::new(),
+        };
+        let check = enforce_acceptance(&event, &reply);
+        assert!(!check.accept, "a budget notice never ends a ticket");
+        assert!(check.budget_exhausted);
+        assert_eq!(check.gaps.len(), 2, "{:?}", check.gaps);
+        assert!(
+            check.gaps[0].contains("the parser test passes"),
+            "{:?}",
+            check.gaps
+        );
+        assert!(
+            check.gaps[1].contains("the docs mention the new flag"),
+            "{:?}",
+            check.gaps
+        );
+
+        let brief = check.brief();
+        // The brief quotes each criterion verbatim...
+        assert!(brief.contains("the parser test passes"), "{brief}");
+        assert!(brief.contains("the docs mention the new flag"), "{brief}");
+        // ...and forbids replaying the whole ticket.
+        assert!(brief.contains("不要从头重做"), "{brief}");
+        assert!(brief.contains("只补"), "{brief}");
+        assert!(
+            !brief.contains("重新执行全部") && !brief.contains("重跑整个工单"),
+            "the handback must not ask for a full rerun: {brief}"
+        );
+
+        // Against the real supervisor: the ticket stays open and the queued
+        // input is the narrowed brief, not the model's sentence alone.
+        let supervisor = Supervisor::new();
+        supervisor.receive(&trigger("h1", "write the parser test", "th"));
+        let live = supervisor.view().rows()[0].id.clone();
+        supervisor
+            .report(
+                &live,
+                Report {
+                    state: ReportState::Blocked,
+                    summary: "out of turn budget (the 60-turn budget): the work is incomplete; last: analyzing crate 3".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            )
+            .expect("blocked report accepted");
+        let live_event = ReviewEvent::for_row(
+            supervisor
+                .view()
+                .rows()
+                .iter()
+                .find(|row| row.id == live)
+                .expect("row"),
+            1,
+            0,
+        )
+        .expect("event");
+        assert!(live_event.card_is_budget_notice());
+        let mut ledger = ReviewLedger::new();
+        let outcome = apply(&live_event, &reply, &supervisor, &mut ledger);
+        assert!(!outcome.accepted, "a spent budget is never accepted");
+        assert!(outcome.returned, "lines: {:?}", outcome.lines);
+        assert!(
+            outcome
+                .lines
+                .iter()
+                .any(|line| line.contains("轮次预算用尽")),
+            "{:?}",
+            outcome.lines
+        );
+        let queued = supervisor.take_inputs(&live).join("\n");
+        assert!(queued.contains("the worker ran out of turns"), "{queued}");
+        assert!(queued.contains("不要从头重做"), "{queued}");
+        assert_ne!(
+            supervisor
+                .view()
+                .rows()
+                .iter()
+                .find(|row| row.id == live)
+                .expect("row")
+                .stage,
+            Stage::Ended,
+            "the ticket stays open for the narrowed work"
+        );
+    }
+
+    /// A ticket that listed no criteria is narrowed to its goal: the budget
+    /// notice is still not an acceptance, and the handback still says what to
+    /// produce.
+    #[test]
+    fn a_budget_exhausted_card_without_criteria_narrows_to_the_goal() {
+        let ticket = completed(
+            "tk-budget",
+            "out of turn budget (the 60-turn budget): the work is incomplete",
+        );
+        let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
+        let reply = ReviewReply {
+            accept: true,
+            reply: Reply {
+                message: String::new(),
+                steps: Vec::new(),
+                watch: None,
+                sessions: Default::default(),
+                schedule: None,
+                refused: Vec::new(),
+            },
+            criteria: Vec::new(),
+        };
+        let check = enforce_acceptance(&event, &reply);
+        assert!(!check.accept, "a budget notice is never accepted");
+        assert!(check.budget_exhausted);
+        assert_eq!(check.gaps.len(), 1);
+        assert!(
+            check.gaps[0].contains("goal of tk-budget"),
+            "{:?}",
+            check.gaps
+        );
+        assert!(check.brief().contains("goal of tk-budget"));
+    }
+
+    /// An ordinary report that mentions an incomplete *feature* is a result,
+    /// not a budget notice: the degradation must not fire on the word alone.
+    #[test]
+    fn a_report_about_an_incomplete_feature_is_not_a_budget_notice() {
+        let ticket = completed(
+            "tk-feature",
+            "implemented the retry path; the streaming feature is incomplete by design",
+        );
+        let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
+        assert!(!event.card_is_budget_notice());
+    }
+
+    /// The review prompt carries the deferral clause only for a budget notice,
+    /// so an ordinary review is byte-identical to a build without it.
+    #[test]
+    fn the_budget_deferral_clause_is_added_only_for_a_budget_notice() {
+        let ordinary = view(vec![completed("tk-1", "rotated the token")]);
+        let event = ReviewEvent::for_row(&ordinary.rows()[0], 1, 0).expect("event");
+        let prompt = review_prompt(&event, "", &ordinary, &[], &[], "").expect("prompt");
+        assert!(!prompt.contains(BUDGET_DEFERRAL), "{prompt}");
+
+        let spent = view(vec![completed(
+            "tk-2",
+            "out of turn budget (the 60-turn budget): the work is incomplete",
+        )]);
+        let event = ReviewEvent::for_row(&spent.rows()[0], 1, 0).expect("event");
+        let prompt = review_prompt(&event, "", &spent, &[], &[], "").expect("prompt");
+        assert!(prompt.contains(BUDGET_DEFERRAL), "{prompt}");
+        assert!(prompt.contains("do not demand a rerun"), "{prompt}");
+    }
+
     #[test]
     fn the_shared_validator_still_applies_to_a_review() {
         // Unknown dependency: a plan the chat path would refuse must not be
@@ -1959,6 +2706,26 @@ mod tests {
         assert!(REVIEW_SYSTEM.contains(delete_clause), "{REVIEW_SYSTEM}");
         assert!(
             REVIEW_SYSTEM.contains("may leave it empty"),
+            "{REVIEW_SYSTEM}"
+        );
+    }
+
+    #[test]
+    fn the_review_prompt_requires_cross_evidence_consistency() {
+        // A report can be internally contradictory (a memory usage larger than
+        // total memory, a percentage over 100) and still read as evidence for a
+        // single criterion. The prompt has to say that such a value is not
+        // evidence, otherwise a review accepts work the person would reject.
+        assert!(
+            REVIEW_SYSTEM.contains("Cross-check the report's numbers against each other"),
+            "{REVIEW_SYSTEM}"
+        );
+        assert!(
+            REVIEW_SYSTEM.contains("is not evidence, and accepting it fails the review"),
+            "{REVIEW_SYSTEM}"
+        );
+        assert!(
+            REVIEW_SYSTEM.contains("State the contradiction when rejecting"),
             "{REVIEW_SYSTEM}"
         );
     }

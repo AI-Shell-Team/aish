@@ -560,13 +560,20 @@ fn schedule_id(
 }
 
 /// `30s` / `5m` / `2h` → seconds.
+///
+/// The unit is peeled off by char boundary, not by byte offset: a caller can
+/// hand over a CJK period like `30分`, and slicing at `len - 1` would panic on
+/// a multi-byte character.
 fn parse_period(text: &str) -> Option<u64> {
-    let (digits, unit) = text.split_at(text.len().saturating_sub(1));
-    let count: u64 = digits.parse().ok()?;
+    let (digits, unit) = match text.char_indices().last() {
+        Some((index, ch)) if ch.is_ascii_alphabetic() => (&text[..index], &text[index..]),
+        _ => (text, ""),
+    };
+    let count: u64 = digits.trim().parse().ok()?;
     match unit {
-        "s" => Some(count),
-        "m" => Some(count.checked_mul(60)?),
-        "h" => Some(count.checked_mul(3600)?),
+        "" | "s" => Some(count),
+        "m" => count.checked_mul(60),
+        "h" => count.checked_mul(3600),
         _ => None,
     }
 }
@@ -595,6 +602,34 @@ fn clock_at(at: u64) -> String {
     }) {
         Some(local) => local.format("%H:%M").to_string(),
         None => String::new(),
+    }
+}
+
+/// How long ago `started_at` was, as the detail overlay's 耗时 line shows it.
+///
+/// `4m` under an hour, `1h23m` under a day, `2d5h` beyond. Empty for a ticket
+/// that never recorded a start (`0`), because an invented duration is worse
+/// than none.
+fn elapsed_since(started_at: u64) -> String {
+    let Ok(started) = i64::try_from(started_at) else {
+        return String::new();
+    };
+    let Some(started) = chrono::DateTime::from_timestamp(started, 0) else {
+        return String::new();
+    };
+    let elapsed = chrono::Utc::now().signed_duration_since(started);
+    if elapsed.num_seconds() < 0 {
+        return String::new();
+    }
+    let days = elapsed.num_days();
+    let hours = elapsed.num_hours() % 24;
+    let minutes = elapsed.num_minutes() % 60;
+    if days > 0 {
+        format!("{days}d{hours}h")
+    } else if elapsed.num_hours() > 0 {
+        format!("{}h{minutes}m", elapsed.num_hours())
+    } else {
+        format!("{minutes}m")
     }
 }
 
@@ -710,7 +745,7 @@ const NOTICE_KEEP: usize = 200;
 /// would point `s1` at different work from one frame to the next, which is
 /// exactly what a person reading the board cannot afford.
 #[derive(Debug, Default)]
-struct SessionLabels {
+pub(crate) struct SessionLabels {
     by_ticket: HashMap<String, String>,
     /// The next number to hand out; monotonic within one panel.
     next: usize,
@@ -718,7 +753,7 @@ struct SessionLabels {
 
 impl SessionLabels {
     /// The label for `ticket`, minting one on first sight.
-    fn assign(&mut self, ticket: &str) -> String {
+    pub(crate) fn assign(&mut self, ticket: &str) -> String {
         if let Some(label) = self.by_ticket.get(ticket) {
             return label.clone();
         }
@@ -1932,6 +1967,15 @@ pub struct AishShell {
     pty: Arc<Mutex<aish_pty::PersistentPty>>,
     /// UUID for the current session, used to associate history entries.
     session_uuid: String,
+    /// Short ticket labels (`s1`, `s2`, …) shared by the fullscreen panel and
+    /// the prompt HUD.
+    ///
+    /// One table, not two: a HUD line that named `tk-plan-1191f99c20d1` while
+    /// the panel showed the same card as `s2` made the reminder impossible to
+    /// act on — the person had no way to tell which card the prompt meant.
+    /// Labels are minted on first sight and never move (see
+    /// [`SessionLabels`]), so both fronts name a card identically.
+    supervisor_labels: parking_lot::Mutex<SessionLabels>,
     /// Live ticket state shared with the fullscreen front end.
     ///
     /// Commands on it come from the interactive path (a person's ask) and from
@@ -2198,12 +2242,7 @@ impl AishShell {
     /// silently accepted.
     fn handle_schedule_command(&mut self, parts: &[&str]) {
         let Some(client) = self.supervisor_client.clone() else {
-            println!(
-                "{}",
-                theme::warning(
-                    "schedule needs the resident supervisor daemon (supervisor.mode != local)"
-                )
-            );
+            println!("{}", theme::warning(&t("shell.schedule.needs_daemon")));
             return;
         };
         // Parse: /schedule every 30s check CI  |  /schedule unschedule <id>
@@ -2516,6 +2555,22 @@ impl AishShell {
             /// it returns, so the same finished card can never buy two rounds and
             /// the session allowance bounds the whole board.
             reviewer: crate::board_review::ReviewLedger,
+            /// Whether *this* panel runs the autonomous review round.
+            ///
+            /// False in daemon mode: the resident daemon owns the tickets and
+            /// runs the round itself (`supervisor_daemon::DaemonReview`), so a
+            /// panel that also reviewed would spend two rounds on one card and
+            /// bill the provider twice. There is one deliberate exception — a
+            /// daemon configured with `supervisor.auto_review: false` leaves the
+            /// round to the person, and this stays false there too: the setting
+            /// says "finished work waits for me", not "the panel does it
+            /// instead". Local mode (no daemon) is where this panel reviews.
+            ///
+            /// Even if both did review, the round stays harmless: the event key
+            /// is content-addressed, each ledger books its own attempt, and the
+            /// second `accept` is refused by the supervisor because the ticket
+            /// has already ended.
+            reviews_here: bool,
             /// Whether the session's review allowance has been reported as
             /// spent, so the 2 Hz tick says it once instead of every frame.
             budget_reported: bool,
@@ -2550,7 +2605,10 @@ impl AishShell {
             /// handlers, never from inside a reactor future.
             memory: Option<aish_supervisor::memory::SharedSupervisorMemory>,
             /// Short session labels (`s1`, `s2`, …), assigned on first sight.
-            labels: parking_lot::Mutex<SessionLabels>,
+            ///
+            /// Shared with the prompt HUD (`AishShell::supervisor_labels`), so
+            /// both fronts name the same card the same way.
+            labels: &'a parking_lot::Mutex<SessionLabels>,
             /// Set when a key did something the panel should show at once.
             acted: bool,
             /// Durable state; panel actions must reach disk too, not just the
@@ -2882,6 +2940,47 @@ impl AishShell {
                             self.note(line);
                         }
                         Err(error) => self.note(format!("▲ {} 失败：{error}", action.verb())),
+                    }
+                }
+            }
+
+            /// Register the periodic task a planner turn asked for.
+            ///
+            /// The spec is already validated (`board_brain::parse_schedule_request`
+            /// The planner round failed: send the goal as one ticket.
+            ///
+            /// F5.4: "拆解失败回退单工单，绝不阻塞". The parse error is the
+            /// planner's, but the request is the person's — dropping it left
+            /// the board empty and the person unanswered. The trigger id is
+            /// prefixed `fallback-delegate-` (not `/delegate`'s content hash)
+            /// so this automatic fallback and a later explicit delegation of
+            /// the same words are two requests, each its own ticket.
+            fn fallback_single_ticket(&mut self, error: &str) {
+                if self.goal.trim().is_empty() {
+                    return;
+                }
+                let task = self.goal.trim().to_string();
+                let trigger = aish_supervisor::domain::Trigger {
+                    id: format!("fallback-delegate-{}", delegate_content_hash(&task)),
+                    kind: aish_supervisor::domain::TriggerKind::UserAsk,
+                    actor: aish_supervisor::domain::Actor::User,
+                    text: task,
+                    thread: aish_supervisor::domain::ThreadKey(format!("delegate-{}", self.thread)),
+                    at: 0,
+                };
+                match self.client_command_ok(|client| client.receive(&trigger)) {
+                    Ok(_) => {
+                        self.note(aish_i18n::t_with_args(
+                            "shell.schedule.planner_fallback",
+                            &std::collections::HashMap::from([(
+                                "error".to_string(),
+                                error.to_string(),
+                            )]),
+                        ));
+                        self.persist();
+                    }
+                    Err(client_error) => {
+                        self.note(format!("▲ 回退单工单失败：{client_error}"));
                     }
                 }
             }
@@ -3328,6 +3427,14 @@ impl AishShell {
             /// `view` is the projection the caller already read for this tick,
             /// so picking a card costs no second round trip.
             fn maybe_review(&mut self, view: &aish_supervisor::View) {
+                // In daemon mode the resident daemon runs this round
+                // (`supervisor_daemon::DaemonReview`): it owns the tickets and
+                // sees every card whether or not a board is open — which is the
+                // whole reason the round moved there. Reviewing here too would
+                // bill two model calls for one card.
+                if !self.reviews_here {
+                    return;
+                }
                 if self.planning.is_some()
                     || self.compressing.is_some()
                     || self.reviewing.is_some()
@@ -3336,10 +3443,43 @@ impl AishShell {
                     return;
                 }
                 let Some(event) = self.reviewer.next(view, unix_now()) else {
-                    // Nothing to spend now. If the allowance is what ran out and
-                    // cards are still waiting, say so once: otherwise a finished
-                    // ticket sitting on the board reads as "nobody noticed" and
-                    // the person never learns the reviewer stopped.
+                    // Nothing to spend now. Two kinds of card can still sit on
+                    // the board, and they do not get the same treatment:
+                    //
+                    // - A *budget-notice* card (`out of turn budget …`) carries
+                    //   no result at all — `card_is_budget_notice` exists
+                    //   precisely because there is nothing to judge. Once the
+                    //   review allowance is gone the supervisor has already
+                    //   narrowed and re-run it as far as its own budgets
+                    //   allow; parking it on a person would ask them to press
+                    //   retry on a deadlock the board has proven it cannot
+                    //   exit. Ending it here is the supervisor finishing the
+                    //   account, not overriding anyone: the CHAT line says
+                    //   what was tried and that the work is restartable.
+                    // - A real result card keeps waiting. Its verdict needs
+                    //   evidence-reading a person owns, and "no rounds left"
+                    //   is said once, below, so the card is not "unnoticed" —
+                    //   it is explicitly theirs.
+                    if self.reviewer.exhausted() {
+                        let mut closed = Vec::new();
+                        for pending in self.reviewer.self_closable_on_exhaustion(view) {
+                            let outcome =
+                                self.client_command_ok(|client| client.stop(&pending.ticket));
+                            match outcome {
+                                Ok(()) => closed.push(format!(
+                                    "✗ {} 在轮次预算内两次未达成验收标准，已自动结束（卡片仍在，可复核后重开）",
+                                    pending.title
+                                )),
+                                Err(error) => closed.push(format!(
+                                    "▲ {} 自动结束失败：{}",
+                                    pending.title, error
+                                )),
+                            }
+                        }
+                        for line in closed {
+                            self.note(line);
+                        }
+                    }
                     if !self.budget_reported
                         && self.reviewer.exhausted()
                         && self.reviewer.has_pending(view)
@@ -3545,7 +3685,18 @@ impl AishShell {
                 }) {
                     self.planning = None;
                     match result {
-                        Err(error) => self.note(format!("规划失败：{error}")),
+                        Err(error) => {
+                            self.note(format!("规划失败：{error}"));
+                            // F5.4's other half: a plan that cannot be parsed
+                            // must not eat the person's request. The goal
+                            // becomes a single ticket — the same one-ticket
+                            // path `/delegate` takes — so the work starts
+                            // instead of stopping at a parse error. The id is
+                            // separate from `/delegate`'s content hash so a
+                            // later explicit re-delegation of the same words
+                            // is still the person's own, distinct request.
+                            self.fallback_single_ticket(&error);
+                        }
                         Ok(reply) => {
                             self.conversation.record("sup", &reply.message);
                             self.note(reply.message);
@@ -3771,6 +3922,50 @@ impl AishShell {
                     }
                     Err(refusal) => self.note(aish_i18n::t_with_args(
                         "shell.board.revive_failed",
+                        &session_args_err(id, &refusal),
+                    )),
+                }
+                String::new()
+            }
+
+            /// `a` on a `◆ 等回答` row: the answer the person typed reaches the
+            /// worker through `Supervisor::answer` — the same `Answer` request
+            /// the wire carries — and the next turn runs with it as its input.
+            fn answer_session(&mut self, id: &str, text: &str) -> String {
+                let session = self.ticket_of_label(id);
+                match self.client_command(|client| client.answer(&session, text)) {
+                    Ok(()) => {
+                        self.note(aish_i18n::t_with_args(
+                            "shell.board.action_answered",
+                            &session_args(&short_id(&session)),
+                        ));
+                        self.persist();
+                        self.run_pass();
+                    }
+                    Err(refusal) => self.note(aish_i18n::t_with_args(
+                        "shell.board.answer_failed",
+                        &session_args_err(id, &refusal),
+                    )),
+                }
+                String::new()
+            }
+
+            /// `a` on a `◆ 待验收` row: accept the finished work. Ends the
+            /// ticket and releases its dependents — the same `Accept` the
+            /// autonomous review runs, but from the person's hand.
+            fn accept_session(&mut self, id: &str) -> String {
+                let session = self.ticket_of_label(id);
+                match self.client_command(|client| client.accept(&session)) {
+                    Ok(()) => {
+                        self.note(aish_i18n::t_with_args(
+                            "shell.board.action_accepted",
+                            &session_args(&short_id(&session)),
+                        ));
+                        self.persist();
+                        self.run_pass();
+                    }
+                    Err(refusal) => self.note(aish_i18n::t_with_args(
+                        "shell.board.accept_failed",
                         &session_args_err(id, &refusal),
                     )),
                 }
@@ -4321,6 +4516,7 @@ impl AishShell {
                         // nobody recorded, so the arrow stays a wait.
                         dep_met: false,
                         progress: None,
+                        priority: row.priority,
                     })
                     .collect()
             }
@@ -4617,6 +4813,10 @@ impl AishShell {
                 ("线程".to_string(), row.thread.clone(), true),
                 ("优先级".to_string(), row.priority.to_string(), false),
             ];
+            let elapsed = elapsed_since(row.started_at);
+            if !elapsed.is_empty() {
+                lines.push(("耗时".to_string(), elapsed, false));
+            }
             if !row.worker.is_empty() {
                 lines.push(("后端".to_string(), row.worker.clone(), false));
             }
@@ -4799,6 +4999,10 @@ impl AishShell {
                 self.config.supervisor.autonomy,
                 aish_config::SupervisorAutonomy::Off
             )),
+            // The daemon owns the tickets and runs the round itself, so this
+            // panel must not also spend a review per card. Local mode has no
+            // daemon and is the one place the panel reviews.
+            reviews_here: !daemon_mode,
             budget_reported: false,
             reviewing: None,
             goal: String::new(),
@@ -4815,7 +5019,7 @@ impl AishShell {
             notices: Vec::new(),
             thread: self.session_uuid.as_str(),
             memory: self.supervisor_memory.clone(),
-            labels: parking_lot::Mutex::new(SessionLabels::default()),
+            labels: &self.supervisor_labels,
             acted: false,
             store: self.supervisor_store.clone(),
             write_fault: self.supervisor_write_fault.as_ref(),
@@ -5598,6 +5802,13 @@ impl AishShell {
             config.supervisor.max_attempts,
             config.supervisor.retry_backoff_secs,
         ));
+        // The result card's token budget is process-wide, so the in-process
+        // supervisor installs the same value the daemon does: a config or env
+        // override must not apply to only one of the two hosts. The first
+        // install wins, which is why both call sites use the same reader.
+        aish_supervisor::card::set_token_budget(
+            aish_supervisor::card::token_budget_from_env() as usize
+        );
         // Capture the cancellation token so the event callback can check
         // is_cancelled() before starting animations — late LLM events
         // arriving after Ctrl+C would otherwise restart the animation
@@ -6549,6 +6760,7 @@ impl AishShell {
             pty,
             session_uuid,
             supervisor,
+            supervisor_labels: parking_lot::Mutex::new(SessionLabels::default()),
             supervisor_client: None,
             supervisor_runtime: None,
             tokio_runtime_for_ui: None,
@@ -6995,7 +7207,9 @@ impl AishShell {
                     std::sync::Arc::clone(&self.worker_output),
                 ))
             });
-            if let Some(line) = crate::supervisor_hud::refresh(hud_client.as_ref()) {
+            if let Some(line) =
+                crate::supervisor_hud::refresh(hud_client.as_ref(), &self.supervisor_labels)
+            {
                 println!("{}", theme::warning(&line));
             }
 
@@ -20043,6 +20257,9 @@ mod schedule_tests {
         assert_eq!(parse_period("1x"), None);
         assert_eq!(parse_period("xm"), None);
         assert_eq!(parse_period(""), None);
+        // A CJK period must be refused on its unit, not panic on the slice.
+        assert_eq!(parse_period("30分"), None);
+        assert_eq!(parse_period("5秒"), None);
     }
 
     #[test]

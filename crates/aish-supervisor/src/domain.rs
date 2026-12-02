@@ -84,7 +84,9 @@ impl fmt::Display for ThreadKey {
 }
 
 /// How strong the basis for an authorization is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum Strength {
     /// Derived from context; the work must stay small and in scope.
     Inferred,
@@ -93,7 +95,7 @@ pub enum Strength {
 }
 
 /// Why a mandate exists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Basis {
     /// The person asked directly.
     Direct,
@@ -102,7 +104,7 @@ pub enum Basis {
 }
 
 /// What an accept grants. Immutable.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Mandate {
     /// How strong the basis is.
     pub strength: Strength,
@@ -131,7 +133,7 @@ pub enum Decision {
 }
 
 /// A structured status report from a worker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Report {
     /// What the worker is saying.
     pub state: ReportState,
@@ -142,10 +144,19 @@ pub struct Report {
     /// Only a question here can move a ticket to `person/answer`; free text is
     /// never parsed for "is this a question".
     pub question: Option<String>,
+    /// Whether this verdict came from the supervisor's own review of the
+    /// worker's result, as opposed to the worker reporting its own trouble.
+    ///
+    /// The difference decides who acts next. Work that *ran and fell short* is
+    /// worth retrying automatically, because the same instruction with the
+    /// reviewer's reason attached may well succeed. Work that could not run at
+    /// all has told the person something they may need to act on, and replaying
+    /// it silently would hide that.
+    pub reviewed: bool,
 }
 
 /// The state a report carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ReportState {
     /// Still working.
     Progress,
@@ -162,19 +173,25 @@ pub enum ReportState {
 }
 
 /// Assignment lifecycle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum AssignmentState {
     /// Created, not yet launched.
     #[default]
     Pending,
     /// A worker is running it.
     Running,
+    /// The process died while this assignment was running.
+    ///
+    /// A restored `Running` assignment is a lie: nothing is running it any
+    /// more. Naming the state lets the supervisor re-dispatch it instead of
+    /// showing a ticket that works forever with no worker behind it.
+    Interrupted,
     /// Over.
     Ended,
 }
 
 /// The binding of a ticket to one worker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Assignment {
     /// Stable id.
     pub id: String,
@@ -191,7 +208,7 @@ pub struct Assignment {
 }
 
 /// Context delivered to a ticket.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TicketInput {
     /// The trigger that carries it.
     pub trigger_id: String,
@@ -202,7 +219,7 @@ pub struct TicketInput {
 }
 
 /// A unit of authorized work.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Ticket {
     /// Stable id, derived from the accepting trigger.
     pub id: String,
@@ -218,12 +235,61 @@ pub struct Ticket {
     /// queued without consuming a worker slot (same semantics as a `Later`,
     /// never counted as a failure). Empty for an independent ticket.
     pub prereqs: Vec<String>,
+    /// Dispatch order among ready tickets: higher runs first.
+    ///
+    /// A person's own request and a planner's steps populate it; `0` is the
+    /// default so tickets that never set one keep plain arrival order.
+    pub priority: u8,
+    /// Criteria the result must meet, as stated by whoever asked.
+    ///
+    /// Empty means the ask stated none, which is not the same as "anything
+    /// passes": a checker with no criteria can only judge the ticket's goal.
+    pub acceptance: Vec<String>,
+    /// Unix seconds of the last sign of life: a dispatch, a report, or a new
+    /// line of worker output.
+    ///
+    /// The watchdog reaps a ticket that is *working* (a live turn) while this
+    /// timestamp is older than the configured stall timeout. `0` means nothing
+    /// has been observed yet, which is never treated as a stall.
+    pub last_progress_at: u64,
+    /// Unix seconds of the moment the ticket was created.
+    ///
+    /// Unlike [`Self::last_progress_at`] this never moves: it is what "this
+    /// ticket has been running for four minutes" is computed from, on the
+    /// detail overlay's 耗时 line. Restored tickets keep it, so a restart does
+    /// not restart the clock.
+    #[serde(default)]
+    pub started_at: u64,
+    /// How many attempts this ticket has spent past its first one.
+    ///
+    /// Two things spend it: the watchdog's stall re-dispatch (see
+    /// [`crate::watchdog`]) and the automatic retry of a reviewed failure. It
+    /// is one budget on purpose — a ticket that keeps failing and a ticket that
+    /// keeps wedging both mean "this is not working", and after `max_attempts`
+    /// the ticket is failed and handed to a person instead of running forever.
+    pub attempts: u8,
+    /// Unix seconds before which no new turn may be dispatched.
+    ///
+    /// A re-dispatch is scheduled with a delay that grows with `attempts`, so a
+    /// worker that failed on a transient cause is not restarted in the same
+    /// millisecond it died: the effect stays queued and the dispatch gate
+    /// refuses it until this moment. `0` means "no backoff".
+    #[serde(default)]
+    pub retry_at: u64,
     /// A question waiting for a person.
     pub attention: Option<String>,
     /// Its assignments, oldest first.
     pub assignments: Vec<Assignment>,
     /// Context handed to it.
     pub inputs: Vec<TicketInput>,
+    /// The bounded result card of the last finished turn.
+    ///
+    /// The raw report summary is prose of arbitrary length; a session people
+    /// revisit weeks later must not grow the store with it. The card is the
+    /// durable record, and a restored ticket hands it to its worker instead of
+    /// replaying a transcript (`docs/tui-board.md` §1.2).
+    #[serde(default)]
+    pub card: Option<crate::card::ResultCard>,
 }
 
 impl Ticket {

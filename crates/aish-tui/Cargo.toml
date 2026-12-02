@@ -7,25 +7,11 @@ rust-version.workspace = true
 description = "Fullscreen (alternate-screen) cell-grid UI for aish"
 
 [dependencies]
+aish-i18n.workspace = true
+chrono.workspace = true
 crossterm.workspace = true
 unicode-width.workspace = true
 tracing.workspace = true
 
-[[bin]]
-name = "workspace-demo"
-path = "src/bin/workspace-demo.rs"
-
 [dev-dependencies]
 tempfile.workspace = true
-
-[[bin]]
-name = "demo-cards"
-path = "src/bin/demo-cards.rs"
-
-[[bin]]
-name = "demo-dashboard"
-path = "src/bin/demo-dashboard.rs"
-
-[[bin]]
-name = "demo-stream"
-path = "src/bin/demo-stream.rs"

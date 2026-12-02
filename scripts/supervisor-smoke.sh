@@ -59,7 +59,14 @@ PY
 }
 
 start_daemon() {
-    env XDG_CONFIG_HOME="$ROOT/config" XDG_DATA_HOME="$ROOT/data" \
+    # A narrow PATH keeps the smoke honest about the default tier: no external
+    # agent (omp/codex/claude) may be discovered, so the worker must fall
+    # through the ladder to `aish --exec`, which is the shipped default. The
+    # daemon's own fallback_dirs also honor AISH_AGENT_PATH, so pinning that
+    # to an empty dir closes the last discovery hole.
+    mkdir -p "$ROOT/empty-agents"
+    env PATH=/usr/bin:/bin AISH_AGENT_PATH="$ROOT/empty-agents" \
+        XDG_CONFIG_HOME="$ROOT/config" XDG_DATA_HOME="$ROOT/data" \
         XDG_STATE_HOME="$ROOT/state" XDG_CACHE_HOME="$ROOT/cache" \
         XDG_RUNTIME_DIR="$RUN" AISH_SUPERVISOR_WORK_ROOT="$ROOT/work" \
         RUST_LOG=off \
@@ -98,14 +105,31 @@ TRIGGER='{"id":"smoke-1","kind":"UserAsk","actor":"User","text":"smoke task","th
 call Delegate "{\"trigger\":$TRIGGER}" | grep -q Yes
 wait_row "tk-smoke-1" && echo "ok: ticket visible"
 
-echo "== 2. stop ends it"
+echo "== 2. duplicate trigger refused while the ticket is open"
+# F2.5/D4: the dedup key is the content-addressed trigger id on a ticket that
+# has not ended, so this must be refused while tk-smoke-1 is open — and the
+# same request must be rebuildable once the first ticket has ended (check 3).
+RESULT=$(call Delegate "{\"trigger\":$TRIGGER}")
+if [[ "$RESULT" == "Yes" ]]; then
+    echo "FAIL: duplicate trigger accepted while the ticket is open" >&2
+    exit 1
+fi
+if call View null | grep -q '"tk-smoke-1-2"'; then
+    echo "FAIL: duplicate delegate created a second ticket for one trigger" >&2
+    exit 1
+fi
+echo "ok: refused while open"
+
+echo "== 3. stop ends it; the same request can rerun afterwards"
 call Stop '{"ticket":"tk-smoke-1"}' | grep -q Yes
 wait_row "tk-smoke-1" && echo "ok: still addressable"
 call View null | grep -q '"Ended"' && echo "ok: stage Ended"
-
-echo "== 3. duplicate trigger refused"
-RESULT=$(call Delegate "{\"trigger\":$TRIGGER}")
-[[ "$RESULT" == "No" ]] && echo "ok: refused"
+REBUILD=$(call Delegate "{\"trigger\":$TRIGGER}")
+if [[ "$REBUILD" != "Yes" ]]; then
+    echo "FAIL: same request cannot rerun after the first ticket ended" >&2
+    exit 1
+fi
+call View null | grep -q '"tk-smoke-1-2"' && echo "ok: rebuilt as tk-smoke-1-2"
 
 echo "== 4. scheduled task fires"
 TIMER='{"id":"smoke-t","task":"smoke tick","every_seconds":1,"thread":"smoke-t","next_due":0}'
