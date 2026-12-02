@@ -11,7 +11,7 @@ use crate::providers::codex::{
 use crate::types::{ChatMessage, ToolSpec};
 
 use super::convert::{chat_messages_to_values, codex_error_to_aish, tools_to_values};
-use super::{looks_like_reasoning_rejection, StreamContext};
+use super::{should_retry_without_reasoning, StreamContext};
 
 pub async fn stream(
     ctx: &StreamContext,
@@ -42,7 +42,7 @@ pub async fn stream(
         .await
         {
             Ok(resp) => resp,
-            Err(err) if should_retry_without_reasoning(reasoning, &err) => {
+            Err(err) if should_retry_without_reasoning(reasoning, &err.to_string()) => {
                 tracing::warn!(
                     error = %err,
                     "endpoint rejected reasoning effort; retrying without it"
@@ -76,7 +76,7 @@ pub async fn stream(
     .await
     {
         Ok(payload) => payload,
-        Err(err) if should_retry_without_reasoning(reasoning, &err) => {
+        Err(err) if should_retry_without_reasoning(reasoning, &err.to_string()) => {
             tracing::warn!(
                 error = %err,
                 "endpoint rejected reasoning effort; retrying without it"
@@ -145,10 +145,6 @@ async fn send_json(
     .await
 }
 
-fn should_retry_without_reasoning(reasoning: ReasoningEffort, err: &CodexError) -> bool {
-    !reasoning.is_auto() && looks_like_reasoning_rejection(&err.to_string())
-}
-
 pub async fn test_connection(ctx: &StreamContext) -> Result<(), String> {
     if ctx.api_key.trim().is_empty() {
         return Err("API key is required".to_string());
@@ -168,4 +164,42 @@ pub async fn test_connection(ctx: &StreamContext) -> Result<(), String> {
     .await
     .map_err(|e: CodexError| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ChatMessage;
+
+    const RESP: &str = r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1}}"#;
+
+    async fn capture(reasoning: ReasoningEffort) -> serde_json::Value {
+        let (addr, server) = crate::api::test_support::one_shot_server(RESP).await;
+        let ctx = StreamContext::new(&format!("http://{addr}/v1"), "test-key", "gpt-5.1", None);
+        let response = stream(
+            &ctx,
+            &[ChatMessage::user("hi")],
+            None,
+            false,
+            None,
+            None,
+            reasoning,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(response, LlmResponse::Json(_)));
+        serde_json::from_str(&server.await.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_body_carries_responses_reasoning_effort() {
+        let body = capture(ReasoningEffort::High).await;
+        assert_eq!(body["reasoning"]["effort"], "high");
+    }
+
+    #[tokio::test]
+    async fn auto_omits_responses_reasoning() {
+        let body = capture(ReasoningEffort::Auto).await;
+        assert!(body.get("reasoning").is_none());
+    }
 }

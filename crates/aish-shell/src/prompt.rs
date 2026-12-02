@@ -5,6 +5,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::theme;
+use aish_config::ReasoningEffort;
 use aish_i18n::{t, t_with_args};
 
 /// Whether the current locale is a CJK (Chinese/Japanese/Korean) locale.
@@ -399,7 +400,7 @@ pub fn render_prompt(
     mode: &str,
     recording: bool,
     prompt_style: Option<&str>,
-    reasoning_effort: &str,
+    reasoning_effort: ReasoningEffort,
 ) -> String {
     let home = dirs::home_dir()
         .map(|h| h.to_string_lossy().to_string())
@@ -425,7 +426,7 @@ pub fn render_prompt(
 
     // Reasoning-effort badge — only when the user changed it away from the
     // provider default, so the common prompt stays uncluttered.
-    if !reasoning_effort.is_empty() && reasoning_effort != "auto" {
+    if !reasoning_effort.is_auto() {
         prompt.push_str(&format!(
             " {}",
             theme::muted(&format!("e:{reasoning_effort}"))
@@ -910,7 +911,15 @@ mod tests {
     fn test_render_prompt_with_home_substitution() {
         let home = dirs::home_dir().expect("home dir should exist");
         let cwd = home.join("projects").to_string_lossy().to_string();
-        let result = render_prompt(&cwd, "test-model", 0, "aish", false, None, "auto");
+        let result = render_prompt(
+            &cwd,
+            "test-model",
+            0,
+            "aish",
+            false,
+            None,
+            ReasoningEffort::Auto,
+        );
         assert!(
             result.contains("~"),
             "should substitute home with ~: {}",
@@ -923,7 +932,15 @@ mod tests {
     #[test]
     fn test_render_prompt_without_git() {
         // /tmp is very unlikely to be inside a git repo
-        let result = render_prompt("/tmp", "test-model", 0, "aish", false, None, "auto");
+        let result = render_prompt(
+            "/tmp",
+            "test-model",
+            0,
+            "aish",
+            false,
+            None,
+            ReasoningEffort::Auto,
+        );
         // Should NOT contain git branch separator '|'
         assert!(
             !result.contains("|"),
@@ -934,7 +951,15 @@ mod tests {
 
     #[test]
     fn test_render_prompt_success_symbol() {
-        let result = render_prompt("/tmp", "test-model", 0, "aish", false, None, "auto");
+        let result = render_prompt(
+            "/tmp",
+            "test-model",
+            0,
+            "aish",
+            false,
+            None,
+            ReasoningEffort::Auto,
+        );
         assert!(
             result.contains("➜"),
             "should have single arrow prompt on success: {}",
@@ -948,7 +973,15 @@ mod tests {
 
     #[test]
     fn test_render_prompt_error_symbol() {
-        let result = render_prompt("/tmp", "test-model", 1, "aish", false, None, "auto");
+        let result = render_prompt(
+            "/tmp",
+            "test-model",
+            1,
+            "aish",
+            false,
+            None,
+            ReasoningEffort::Auto,
+        );
         assert!(
             result.contains("➜➜"),
             "should have double arrow prompt on error: {}",
@@ -958,22 +991,54 @@ mod tests {
 
     #[test]
     fn test_render_prompt_aish_mode_badge() {
-        let result = render_prompt("/tmp", "test-model", 0, "aish", false, None, "auto");
+        let result = render_prompt(
+            "/tmp",
+            "test-model",
+            0,
+            "aish",
+            false,
+            None,
+            ReasoningEffort::Auto,
+        );
         assert!(result.contains("◆ aish"), "should show aish mode badge");
     }
 
     #[test]
     fn test_render_prompt_reasoning_effort_badge() {
-        let auto = render_prompt("/tmp", "test-model", 0, "aish", false, None, "auto");
+        let auto = render_prompt(
+            "/tmp",
+            "test-model",
+            0,
+            "aish",
+            false,
+            None,
+            ReasoningEffort::Auto,
+        );
         assert!(!auto.contains("e:"), "auto must not add a badge: {auto:?}");
 
-        let high = render_prompt("/tmp", "test-model", 0, "aish", false, None, "high");
+        let high = render_prompt(
+            "/tmp",
+            "test-model",
+            0,
+            "aish",
+            false,
+            None,
+            ReasoningEffort::High,
+        );
         assert!(high.contains("e:high"), "expected e:high badge: {high:?}");
     }
 
     #[test]
     fn test_render_prompt_plan_mode_badge() {
-        let result = render_prompt("/tmp", "test-model", 0, "plan", false, None, "auto");
+        let result = render_prompt(
+            "/tmp",
+            "test-model",
+            0,
+            "plan",
+            false,
+            None,
+            ReasoningEffort::Auto,
+        );
         assert!(result.contains("◆ plan"), "should show plan mode badge");
     }
 
@@ -1087,7 +1152,15 @@ mod tests {
 
     #[test]
     fn test_render_prompt_recording_indicator() {
-        let result = render_prompt("/tmp", "test-model", 0, "aish", true, None, "auto");
+        let result = render_prompt(
+            "/tmp",
+            "test-model",
+            0,
+            "aish",
+            true,
+            None,
+            ReasoningEffort::Auto,
+        );
         assert!(
             result.contains("⏺"),
             "should contain recording indicator: {}",
@@ -1097,7 +1170,15 @@ mod tests {
 
     #[test]
     fn test_render_prompt_no_recording_indicator() {
-        let result = render_prompt("/tmp", "test-model", 0, "aish", false, None, "auto");
+        let result = render_prompt(
+            "/tmp",
+            "test-model",
+            0,
+            "aish",
+            false,
+            None,
+            ReasoningEffort::Auto,
+        );
         assert!(
             !result.contains("⏺"),
             "should not contain recording indicator when not recording: {}",

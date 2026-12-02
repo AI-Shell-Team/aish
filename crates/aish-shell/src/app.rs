@@ -3195,7 +3195,7 @@ impl AishShell {
                 mode,
                 recording,
                 self.config.prompt_style.as_deref(),
-                self.config.reasoning_effort.as_str(),
+                self.ai_handler.reasoning_effort(),
             );
             // Record prompt output if recording is active.
             // \r\x1b[2K clears the current line so re-rendered prompts
@@ -10123,7 +10123,7 @@ impl AishShell {
             let mut args = std::collections::HashMap::new();
             args.insert(
                 "effort".to_string(),
-                self.config.reasoning_effort.to_string(),
+                self.ai_handler.reasoning_effort().to_string(),
             );
             println!(
                 "{}",
@@ -10161,6 +10161,18 @@ impl AishShell {
         };
 
         self.ai_handler.set_reasoning_effort(level);
+        if level == aish_config::ReasoningEffort::Off {
+            // A few models (notably Kimi K3 / K2.7-code) always think and
+            // degrade "off" to their lowest effort. Say so instead of
+            // pretending thinking is actually disabled.
+            let model = self.ai_handler.model_name().to_ascii_lowercase();
+            if model.contains("kimi-k3")
+                || model.contains("kimi-k2.7")
+                || model.contains("kimi-k2-7")
+            {
+                eprintln!("{}", theme::warning(&t("shell.effort.off_always_thinking")));
+            }
+        }
         if session_only {
             let mut args = std::collections::HashMap::new();
             args.insert("effort".to_string(), level.to_string());

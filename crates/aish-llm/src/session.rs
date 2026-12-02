@@ -786,6 +786,11 @@ impl LlmSession {
         self.reasoning_effort = effort;
     }
 
+    /// Current reasoning-effort level used for the next request.
+    pub fn reasoning_effort(&self) -> ReasoningEffort {
+        self.reasoning_effort
+    }
+
     /// Install a multi-account rotation + fallback state. When set, every
     /// chat completion routes through the rotation loop, advancing to the next
     /// API account or fallback model on recoverable failures.

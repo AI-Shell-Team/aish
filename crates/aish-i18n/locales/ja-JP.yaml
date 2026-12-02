@@ -605,6 +605,7 @@ shell:
     usage: "使い方: /effort [auto|off|minimal|low|medium|high|xhigh|max]"
     switched: "推論の強さを {effort} に設定しました。"
     session_only: "推論の強さをこのセッションのみ {effort} に設定しました。"
+    off_always_thinking: "このモデルは常に思考します。`off` は最低の強さになります。"
     invalid: "無効な推論の強さ: {error}"
 
   setting:

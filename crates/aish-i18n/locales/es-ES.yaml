@@ -605,6 +605,7 @@ shell:
     usage: "Uso: /effort [auto|off|minimal|low|medium|high|xhigh|max]"
     switched: "Esfuerzo de razonamiento establecido en {effort}."
     session_only: "Esfuerzo de razonamiento establecido en {effort} solo para esta sesión."
+    off_always_thinking: "Este modelo siempre piensa; `off` usa el nivel más bajo."
     invalid: "Esfuerzo de razonamiento no válido: {error}"
 
   setting:

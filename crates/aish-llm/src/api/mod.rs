@@ -242,6 +242,14 @@ pub(crate) fn looks_like_reasoning_rejection(message: &str) -> bool {
     bad_request && (mentions_reasoning || mentions_unknown)
 }
 
+/// Should a request be retried with the reasoning field removed?
+///
+/// Only when the caller actually asked for a non-`Auto` level and the error
+/// looks like a field rejection.
+pub(crate) fn should_retry_without_reasoning(reasoning: ReasoningEffort, error: &str) -> bool {
+    !reasoning.is_auto() && looks_like_reasoning_rejection(error)
+}
+
 pub(crate) fn format_http_error(api_base: &str, status: reqwest::StatusCode, body: &str) -> String {
     if let Some(hint) = crate::providers::opencode_go::error_hint(api_base, body) {
         return format!("API error {}: {}\n{}", status, body.trim(), hint);
@@ -310,6 +318,85 @@ pub(crate) fn effective_max_tokens(max_tokens: Option<u32>) -> u32 {
     match max_tokens {
         None | Some(0) => ANTHROPIC_FALLBACK_MAX_TOKENS,
         Some(n) => n,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Read one HTTP request and return its body.
+    pub(crate) async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut body_start = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = socket.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if body_start.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    body_start = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&buf[..pos]);
+                    content_len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            if key.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                }
+            }
+            if let Some(start) = body_start {
+                if buf.len() >= start + content_len {
+                    break;
+                }
+            }
+        }
+
+        let start = body_start.expect("request must contain a body");
+        String::from_utf8_lossy(&buf[start..start + content_len]).to_string()
+    }
+
+    /// Write one HTTP response and close the connection.
+    pub(crate) async fn write_response(
+        socket: &mut tokio::net::TcpStream,
+        status: &str,
+        body: &str,
+    ) {
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    /// Start a one-shot HTTP server that returns `response_body` with 200 and
+    /// captures the JSON request body.
+    ///
+    /// Returns the bound address and a task yielding the request body. The
+    /// caller formats the API base from `addr` so the adapter appends its own
+    /// path (`/v1/messages`, `/responses`, `/chat/completions`, ...).
+    pub(crate) async fn one_shot_server(
+        response_body: &'static str,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = read_request(&mut socket).await;
+            write_response(&mut socket, "200 OK", response_body).await;
+            body
+        });
+        (addr, handle)
     }
 }
 

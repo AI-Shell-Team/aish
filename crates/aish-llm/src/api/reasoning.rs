@@ -98,6 +98,19 @@ fn kimi_effort(reasoning: ReasoningEffort) -> Option<&'static str> {
     }
 }
 
+/// The minimal, provider-neutral reasoning extras: only `reasoning_effort`.
+///
+/// Used as the middle rung of the fallback ladder when a vendor-specific
+/// toggle (`enable_thinking`, `thinking`, ...) is rejected: retry with the
+/// standard field before dropping reasoning entirely.
+pub(crate) fn openai_standard_extras(reasoning: ReasoningEffort) -> Map<String, Value> {
+    let mut extras = Map::new();
+    if let Some(level) = reasoning.as_openai() {
+        extras.insert("reasoning_effort".into(), json!(level));
+    }
+    extras
+}
+
 /// Build the extra request fields for the OpenAI-compatible dialect.
 ///
 /// An empty map means "send the plain request body" (`Auto`).
