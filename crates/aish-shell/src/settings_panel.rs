@@ -30,6 +30,8 @@ pub enum LiveEffect {
     /// Apply a new `max_tokens` budget to the running LLM session and rebuild
     /// the model-dependent tools.
     MaxTokens,
+    /// Push a new reasoning-effort level into the running LLM session.
+    ReasoningEffort,
     /// Re-initialize the whole LLM session + tools + inline completer — needed
     /// when `model` / `api_base` / `api_key` change.
     ModelSession,
@@ -127,6 +129,7 @@ pub enum SettingKey {
     ApiKey,
     Temperature,
     MaxTokens,
+    ReasoningEffort,
     // Appearance
     PromptStyle,
     OutputLanguage,
@@ -191,6 +194,7 @@ impl SettingKey {
             SettingKey::ApiKey => "api_key",
             SettingKey::Temperature => "temperature",
             SettingKey::MaxTokens => "max_tokens",
+            SettingKey::ReasoningEffort => "reasoning_effort",
             SettingKey::PromptStyle => "prompt_style",
             SettingKey::OutputLanguage => "output_language",
             SettingKey::AutoSuggest => "auto_suggest",
@@ -285,6 +289,13 @@ pub const SETTINGS: &[SettingDef] = &[
         key: SettingKey::MaxTokens,
         category: SettingCategory::Model,
         kind: SettingKind::Int,
+    },
+    SettingDef {
+        key: SettingKey::ReasoningEffort,
+        category: SettingCategory::Model,
+        kind: SettingKind::Choice(&[
+            "auto", "off", "minimal", "low", "medium", "high", "xhigh", "max",
+        ]),
     },
     // --- Appearance ---
     SettingDef {
@@ -689,6 +700,7 @@ pub fn current_raw(cfg: &ConfigModel, key: SettingKey) -> String {
         SettingKey::ApiKey => cfg.api_key.clone(),
         SettingKey::Temperature => format!("{}", cfg.temperature),
         SettingKey::MaxTokens => cfg.max_tokens.map(|n| n.to_string()).unwrap_or_default(),
+        SettingKey::ReasoningEffort => cfg.reasoning_effort.to_string(),
         SettingKey::PromptStyle => cfg.prompt_style.clone().unwrap_or_default(),
         SettingKey::OutputLanguage => cfg.output_language.clone().unwrap_or_default(),
         SettingKey::AutoSuggest => bool_str(cfg.auto_suggest),
@@ -825,6 +837,9 @@ pub fn apply(cfg: &mut ConfigModel, key: SettingKey, value: &str) -> Result<(), 
         SettingKey::Temperature => {
             cfg.temperature = parse_f64(value, 0.0..=2.0)?;
         }
+        SettingKey::ReasoningEffort => {
+            cfg.reasoning_effort = value.parse::<aish_config::ReasoningEffort>()?;
+        }
         SettingKey::MaxTokens => {
             cfg.max_tokens = if value.is_empty() {
                 None
@@ -958,6 +973,7 @@ pub fn live_effect(key: SettingKey) -> LiveEffect {
     match key {
         SettingKey::Model | SettingKey::ApiBase | SettingKey::ApiKey => LiveEffect::ModelSession,
         SettingKey::MaxTokens => LiveEffect::MaxTokens,
+        SettingKey::ReasoningEffort => LiveEffect::ReasoningEffort,
         SettingKey::Temperature => LiveEffect::ToolsRefresh,
         // Security keys are applied via `is_security_setting` in app.rs.
         _ => LiveEffect::None,
@@ -980,6 +996,7 @@ pub fn requires_restart(key: SettingKey) -> bool {
         | SettingKey::ApiKey
         | SettingKey::Temperature
         | SettingKey::MaxTokens
+        | SettingKey::ReasoningEffort
         | SettingKey::PromptStyle => false,
         // SkillAutoSearch is read once at AiHandler construction, so a change
         // only takes effect after restart (live toggling silently failed
@@ -1113,6 +1130,7 @@ mod tests {
             SettingKey::ApiKey,
             SettingKey::Temperature,
             SettingKey::MaxTokens,
+            SettingKey::ReasoningEffort,
             SettingKey::PromptStyle,
             SettingKey::OutputLanguage,
             SettingKey::AutoSuggest,
@@ -1215,6 +1233,21 @@ mod tests {
             security_current_raw(&policy, SettingKey::InputGuardEnabled),
             "false"
         );
+    }
+
+    #[test]
+    fn reasoning_effort_parses_and_applies_live() {
+        let mut cfg = ConfigModel::default();
+        apply(&mut cfg, SettingKey::ReasoningEffort, "high").unwrap();
+        assert_eq!(cfg.reasoning_effort, aish_config::ReasoningEffort::High);
+        assert_eq!(current_raw(&cfg, SettingKey::ReasoningEffort), "high");
+
+        assert!(apply(&mut cfg, SettingKey::ReasoningEffort, "turbo").is_err());
+        assert_eq!(
+            live_effect(SettingKey::ReasoningEffort),
+            LiveEffect::ReasoningEffort
+        );
+        assert!(!requires_restart(SettingKey::ReasoningEffort));
     }
 
     #[test]

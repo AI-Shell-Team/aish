@@ -463,6 +463,14 @@ impl AiHandler {
         self.llm_session.set_max_tokens(max_tokens);
     }
 
+    /// Update the reasoning-effort level of the underlying LLM session.
+    ///
+    /// `Auto` sends no provider-specific field, preserving the model's own
+    /// default. Applied to the next request.
+    pub fn set_reasoning_effort(&mut self, effort: aish_config::ReasoningEffort) {
+        self.llm_session.set_reasoning_effort(effort);
+    }
+
     /// Update the session UUID recorded in audit events after a session
     /// switch (/resume, /sessions, /fork).
     pub fn set_audit_session_uuid(&mut self, session_uuid: String) {

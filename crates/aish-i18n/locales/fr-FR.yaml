@@ -181,6 +181,7 @@ shell:
   slash:
     help: "Afficher les informations d'aide"
     model: "Afficher ou changer le modèle IA"
+    effort: "Afficher ou définir l'effort de raisonnement (plus rapide vs plus profond)"
     setup: "Ouvrir l'assistant de configuration"
     setting: "Ouvrir le panneau de configuration interactif"
     plan: "Contrôle du mode plan"
@@ -599,6 +600,13 @@ shell:
     cancelled: "Configuration annulee, les parametres actuels sont conserves"
     applied: "Configuration mise a jour, modele actuel : {model}"
 
+  effort:
+    current: "Effort de raisonnement actuel : {effort}"
+    usage: "Utilisation : /effort [auto|off|minimal|low|medium|high|xhigh|max]"
+    switched: "Effort de raisonnement défini sur {effort}."
+    session_only: "Effort de raisonnement défini sur {effort} pour cette session uniquement."
+    invalid: "Effort de raisonnement invalide : {error}"
+
   setting:
     title: "Paramètres"
     search_entry: "Rechercher un paramètre..."
@@ -674,6 +682,9 @@ shell:
       max_tokens:
         label: "Tokens max"
         desc: "Plafond de tokens de réponse (vide = valeur par défaut du fournisseur) ; les valeurs inférieures à 16384 sont refusées"
+      reasoning_effort:
+        label: "Effort de raisonnement"
+        desc: "Quantité de réflexion avant la réponse. Plus bas = plus rapide et moins coûteux ; auto conserve la valeur du fournisseur."
       prompt_style:
         label: "Symbole d'invite"
         desc: "Symbole d'invite personnalisé (vide = flèche par défaut)"

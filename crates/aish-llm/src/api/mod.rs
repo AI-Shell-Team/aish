@@ -9,10 +9,11 @@ mod convert;
 mod openai_chatgpt_responses;
 mod openai_completions;
 mod openai_responses;
+mod reasoning;
 
 use std::path::PathBuf;
 
-use aish_core::AishError;
+use aish_core::{AishError, ReasoningEffort};
 
 use crate::client::LlmResponse;
 use crate::providers::codex::is_codex_model;
@@ -155,20 +156,56 @@ pub async fn stream_simple(
     stream: bool,
     temperature: Option<f64>,
     max_tokens: Option<u32>,
+    reasoning: ReasoningEffort,
 ) -> Result<LlmResponse, AishError> {
     match dialect {
         ApiDialect::OpenAiCompletions => {
-            openai_completions::stream(ctx, messages, tools, stream, temperature, max_tokens).await
+            openai_completions::stream(
+                ctx,
+                messages,
+                tools,
+                stream,
+                temperature,
+                max_tokens,
+                reasoning,
+            )
+            .await
         }
         ApiDialect::OpenAiResponses => {
-            openai_responses::stream(ctx, messages, tools, stream, temperature, max_tokens).await
+            openai_responses::stream(
+                ctx,
+                messages,
+                tools,
+                stream,
+                temperature,
+                max_tokens,
+                reasoning,
+            )
+            .await
         }
         ApiDialect::AnthropicMessages => {
-            anthropic_messages::stream(ctx, messages, tools, stream, temperature, max_tokens).await
+            anthropic_messages::stream(
+                ctx,
+                messages,
+                tools,
+                stream,
+                temperature,
+                max_tokens,
+                reasoning,
+            )
+            .await
         }
         ApiDialect::OpenAiChatgptResponses => {
-            openai_chatgpt_responses::stream(ctx, messages, tools, stream, temperature, max_tokens)
-                .await
+            openai_chatgpt_responses::stream(
+                ctx,
+                messages,
+                tools,
+                stream,
+                temperature,
+                max_tokens,
+                reasoning,
+            )
+            .await
         }
     }
 }
@@ -181,6 +218,28 @@ pub async fn test_connection(dialect: ApiDialect, ctx: &StreamContext) -> Result
         ApiDialect::AnthropicMessages => anthropic_messages::test_connection(ctx).await,
         ApiDialect::OpenAiChatgptResponses => openai_chatgpt_responses::test_connection(ctx).await,
     }
+}
+
+/// Heuristic: does this error look like the endpoint rejected a reasoning /
+/// thinking request field (typically HTTP 400 "unknown/unrecognized field"
+/// or "unsupported reasoning effort")?
+///
+/// Used to retry once without the field so a provider that predates
+/// reasoning controls does not break the whole turn.
+pub(crate) fn looks_like_reasoning_rejection(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    let bad_request =
+        lower.contains("400") || lower.contains("422") || lower.contains("bad request");
+    let mentions_reasoning = lower.contains("reasoning")
+        || lower.contains("thinking")
+        || lower.contains("effort")
+        || lower.contains("enable_thinking");
+    let mentions_unknown = lower.contains("unknown")
+        || lower.contains("unrecognized")
+        || lower.contains("unexpected")
+        || lower.contains("unsupported")
+        || lower.contains("not supported");
+    bad_request && (mentions_reasoning || mentions_unknown)
 }
 
 pub(crate) fn format_http_error(api_base: &str, status: reqwest::StatusCode, body: &str) -> String {

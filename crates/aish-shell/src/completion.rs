@@ -27,6 +27,11 @@ const MCP_SUBCOMMANDS: &[&str] = &[
     "trust",
 ];
 
+/// Reasoning-effort levels accepted by `/effort`.
+const EFFORT_LEVELS: &[&str] = &[
+    "auto", "off", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+
 /// `/mcp` subcommands whose first argument names a configured server.
 const MCP_SERVER_ARG_SUBCOMMANDS: &[&str] = &[
     "disable",
@@ -82,6 +87,11 @@ impl CompletionEngine {
             if !pairs.is_empty() {
                 return Some((0, pairs));
             }
+        }
+
+        // `/effort [--session] <level>` argument completion.
+        if let Some(found) = effort_arg_candidates(before) {
+            return Some(found);
         }
 
         // `/mcp <subcommand> [server ...]` argument completion. The slash
@@ -167,6 +177,55 @@ fn filter_extending_pairs(
 
 /// Complete built-in slash commands for a `/`-prefixed first word.
 ///
+/// Candidates for a `/effort` argument position.
+///
+/// Supports the optional `--session` / `-s` flag before the level. Once a
+/// complete level has been typed and a trailing space follows, no further
+/// candidates are offered (the command takes exactly one level).
+fn effort_arg_candidates(before: &str) -> Option<(usize, Vec<Pair>)> {
+    let trimmed = before.trim_start();
+    let is_effort = trimmed
+        .get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case("/effort"));
+    if !is_effort
+        || !trimmed
+            .as_bytes()
+            .get(7)
+            .is_some_and(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+
+    let raw_args: Vec<&str> = before.split_whitespace().skip(1).collect();
+    let real_args: Vec<&str> = raw_args
+        .iter()
+        .copied()
+        .filter(|arg| *arg != "--session" && *arg != "-s")
+        .collect();
+    if !real_args.is_empty() && before.ends_with(char::is_whitespace) {
+        return None;
+    }
+    if real_args.len() > 1 {
+        return None;
+    }
+
+    let word_start = word_start_at(before, before.len());
+    let prefix = before.get(word_start..).unwrap_or("").to_ascii_lowercase();
+    let pairs: Vec<Pair> = EFFORT_LEVELS
+        .iter()
+        .filter(|level| level.starts_with(&prefix))
+        .map(|level| Pair {
+            display: level.to_string(),
+            replacement: level.to_string(),
+        })
+        .collect();
+    if pairs.is_empty() {
+        None
+    } else {
+        Some((word_start, pairs))
+    }
+}
+
 /// `before_cursor` is the line text up to the cursor. Returns matching
 /// command names as `Pair`s (display = name, replacement = name), or an
 /// empty `Vec` when nothing matches. Callers should apply
@@ -302,6 +361,36 @@ mod tests {
             "LCP should extend /usr prefix, got {lcp:?}"
         );
         assert_ne!(lcp, "r/");
+    }
+
+    fn effort_opts(before: &str) -> Option<(usize, Vec<String>)> {
+        effort_arg_candidates(before)
+            .map(|(start, pairs)| (start, pairs.into_iter().map(|p| p.replacement).collect()))
+    }
+
+    #[test]
+    fn effort_completes_all_levels_after_space() {
+        let (_, levels) = effort_opts("/effort ").expect("expected levels");
+        assert_eq!(levels.len(), 8);
+        assert!(levels.contains(&"high".to_string()));
+    }
+
+    #[test]
+    fn effort_filters_by_prefix_and_supports_session_flag() {
+        let (_, levels) = effort_opts("/effort h").unwrap();
+        assert_eq!(levels, vec!["high"]);
+
+        let (_, levels) = effort_opts("/effort --session ").unwrap();
+        assert_eq!(levels.len(), 8);
+
+        let (_, levels) = effort_opts("/effort -s m").unwrap();
+        assert!(levels.iter().any(|l| l == "medium"));
+    }
+
+    #[test]
+    fn effort_stops_after_one_level() {
+        assert!(effort_opts("/effort low ").is_none());
+        assert!(effort_opts("/effortx ").is_none());
     }
 
     #[test]

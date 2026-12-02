@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use aish_core::AishError;
+use aish_core::{AishError, ReasoningEffort};
 
 use crate::api::{resolve_api_dialect, stream_simple, StreamContext};
 use crate::client::LlmResponse;
@@ -65,6 +65,7 @@ pub async fn probe_live_tool_support(
         true,
         Some(0.0),
         None,
+        ReasoningEffort::Auto,
     )
     .await?;
 
@@ -131,6 +132,7 @@ pub async fn probe_live_tool_support(
         true,
         Some(0.0),
         None,
+        ReasoningEffort::Auto,
     )
     .await?;
 

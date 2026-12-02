@@ -7,6 +7,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Model reasoning-effort control (`reasoning_effort`, `/effort`, and a `/setting` row) for trading response speed against thinking depth. `/effort --session <level>` changes the current session only; non-`auto` levels also show a compact `e:<level>` prompt badge. `auto` (the default) sends no new field and preserves existing behavior; `off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max` map to `reasoning_effort` (OpenAI-compatible), `reasoning.effort` (Responses/Codex), and `thinking` + `output_config.effort` / explicit `budget_tokens` (Anthropic). Qwen, GLM and Kimi automatically use their vendor toggles (`enable_thinking`, `thinking`) instead. Sub-agents inherit the parent level, and endpoints that reject the field fall back to a request without it.
+
 ## [1.1.1] - 2026-11-26
 
 ### Added

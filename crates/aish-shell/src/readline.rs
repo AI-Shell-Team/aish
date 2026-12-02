@@ -158,6 +158,13 @@ pub const SLASH_COMMANDS: &[SlashCommandMeta] = &[
         enter: EnterPolicy::Fill,
     },
     SlashCommandMeta {
+        name: "/effort",
+        desc: "Show or set model reasoning effort (faster vs deeper thinking)",
+        group: SlashGroup::ModelSettings,
+        keywords: &["effort", "reasoning", "thinking", "fast", "speed"],
+        enter: EnterPolicy::Fill,
+    },
+    SlashCommandMeta {
         name: "/setting",
         desc: "Open interactive settings panel",
         group: SlashGroup::ModelSettings,
@@ -1074,7 +1081,7 @@ mod tests {
                 cmd.name
             );
         }
-        assert_eq!(SLASH_COMMANDS.len(), 28);
+        assert_eq!(SLASH_COMMANDS.len(), 29);
     }
 
     #[test]

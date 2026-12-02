@@ -399,6 +399,7 @@ pub fn render_prompt(
     mode: &str,
     recording: bool,
     prompt_style: Option<&str>,
+    reasoning_effort: &str,
 ) -> String {
     let home = dirs::home_dir()
         .map(|h| h.to_string_lossy().to_string())
@@ -421,6 +422,15 @@ pub fn render_prompt(
     // Abbreviated path (muted)
     let abbreviated = abbreviate_path(cwd, &home);
     prompt.push_str(&theme::muted(&abbreviated));
+
+    // Reasoning-effort badge — only when the user changed it away from the
+    // provider default, so the common prompt stays uncluttered.
+    if !reasoning_effort.is_empty() && reasoning_effort != "auto" {
+        prompt.push_str(&format!(
+            " {}",
+            theme::muted(&format!("e:{reasoning_effort}"))
+        ));
+    }
 
     // Git branch and status: "⎇ branch ●" — a space before the git icon and
     // between the branch name and the dirty/clean dot for readability.
@@ -900,7 +910,7 @@ mod tests {
     fn test_render_prompt_with_home_substitution() {
         let home = dirs::home_dir().expect("home dir should exist");
         let cwd = home.join("projects").to_string_lossy().to_string();
-        let result = render_prompt(&cwd, "test-model", 0, "aish", false, None);
+        let result = render_prompt(&cwd, "test-model", 0, "aish", false, None, "auto");
         assert!(
             result.contains("~"),
             "should substitute home with ~: {}",
@@ -913,7 +923,7 @@ mod tests {
     #[test]
     fn test_render_prompt_without_git() {
         // /tmp is very unlikely to be inside a git repo
-        let result = render_prompt("/tmp", "test-model", 0, "aish", false, None);
+        let result = render_prompt("/tmp", "test-model", 0, "aish", false, None, "auto");
         // Should NOT contain git branch separator '|'
         assert!(
             !result.contains("|"),
@@ -924,7 +934,7 @@ mod tests {
 
     #[test]
     fn test_render_prompt_success_symbol() {
-        let result = render_prompt("/tmp", "test-model", 0, "aish", false, None);
+        let result = render_prompt("/tmp", "test-model", 0, "aish", false, None, "auto");
         assert!(
             result.contains("➜"),
             "should have single arrow prompt on success: {}",
@@ -938,7 +948,7 @@ mod tests {
 
     #[test]
     fn test_render_prompt_error_symbol() {
-        let result = render_prompt("/tmp", "test-model", 1, "aish", false, None);
+        let result = render_prompt("/tmp", "test-model", 1, "aish", false, None, "auto");
         assert!(
             result.contains("➜➜"),
             "should have double arrow prompt on error: {}",
@@ -948,13 +958,22 @@ mod tests {
 
     #[test]
     fn test_render_prompt_aish_mode_badge() {
-        let result = render_prompt("/tmp", "test-model", 0, "aish", false, None);
+        let result = render_prompt("/tmp", "test-model", 0, "aish", false, None, "auto");
         assert!(result.contains("◆ aish"), "should show aish mode badge");
     }
 
     #[test]
+    fn test_render_prompt_reasoning_effort_badge() {
+        let auto = render_prompt("/tmp", "test-model", 0, "aish", false, None, "auto");
+        assert!(!auto.contains("e:"), "auto must not add a badge: {auto:?}");
+
+        let high = render_prompt("/tmp", "test-model", 0, "aish", false, None, "high");
+        assert!(high.contains("e:high"), "expected e:high badge: {high:?}");
+    }
+
+    #[test]
     fn test_render_prompt_plan_mode_badge() {
-        let result = render_prompt("/tmp", "test-model", 0, "plan", false, None);
+        let result = render_prompt("/tmp", "test-model", 0, "plan", false, None, "auto");
         assert!(result.contains("◆ plan"), "should show plan mode badge");
     }
 
@@ -1068,7 +1087,7 @@ mod tests {
 
     #[test]
     fn test_render_prompt_recording_indicator() {
-        let result = render_prompt("/tmp", "test-model", 0, "aish", true, None);
+        let result = render_prompt("/tmp", "test-model", 0, "aish", true, None, "auto");
         assert!(
             result.contains("⏺"),
             "should contain recording indicator: {}",
@@ -1078,7 +1097,7 @@ mod tests {
 
     #[test]
     fn test_render_prompt_no_recording_indicator() {
-        let result = render_prompt("/tmp", "test-model", 0, "aish", false, None);
+        let result = render_prompt("/tmp", "test-model", 0, "aish", false, None, "auto");
         assert!(
             !result.contains("⏺"),
             "should not contain recording indicator when not recording: {}",

@@ -4,6 +4,7 @@
 //! login, token refresh, SSE stream parsing, and request/response conversion
 //! between the OpenAI Chat Completions format and Codex's native format.
 
+use aish_core::ReasoningEffort;
 use base64::Engine;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -540,6 +541,7 @@ pub fn build_codex_request(
     tool_choice: &str,
     max_output_tokens: Option<u32>,
     temperature: Option<f64>,
+    reasoning: ReasoningEffort,
 ) -> Value {
     let mut instructions: Vec<String> = Vec::new();
     let mut input_items: Vec<Value> = Vec::new();
@@ -638,6 +640,9 @@ pub fn build_codex_request(
     }
     if let Some(temp) = temperature {
         body["temperature"] = Value::from(temp);
+    }
+    if let Some(effort) = reasoning.as_openai() {
+        body["reasoning"] = serde_json::json!({ "effort": effort });
     }
     body
 }
@@ -1005,6 +1010,7 @@ pub async fn create_openai_responses_with_api_key(
     max_output_tokens: Option<u32>,
     temperature: Option<f64>,
     timeout_secs: u64,
+    reasoning: ReasoningEffort,
 ) -> Result<Value, CodexError> {
     let resp = create_openai_responses_http_response(
         api_base,
@@ -1016,6 +1022,7 @@ pub async fn create_openai_responses_with_api_key(
         max_output_tokens,
         temperature,
         timeout_secs,
+        reasoning,
     )
     .await?;
     read_responses_http_payload(resp).await
@@ -1032,6 +1039,7 @@ pub async fn create_openai_responses_http_response(
     max_output_tokens: Option<u32>,
     temperature: Option<f64>,
     timeout_secs: u64,
+    reasoning: ReasoningEffort,
 ) -> Result<reqwest::Response, CodexError> {
     let base = api_base.trim().trim_end_matches('/');
     let url = format!("{base}/responses");
@@ -1042,6 +1050,7 @@ pub async fn create_openai_responses_http_response(
         tool_choice,
         max_output_tokens,
         temperature,
+        reasoning,
     );
 
     let client = reqwest::Client::builder()
@@ -1112,6 +1121,7 @@ pub async fn create_codex_chat_completion(
     api_base: Option<&str>,
     auth_path: Option<&Path>,
     timeout_secs: u64,
+    reasoning: ReasoningEffort,
 ) -> Result<Value, CodexError> {
     let resp = create_codex_http_response(
         model,
@@ -1123,6 +1133,7 @@ pub async fn create_codex_chat_completion(
         api_base,
         auth_path,
         timeout_secs,
+        reasoning,
     )
     .await?;
     read_responses_http_payload(resp).await
@@ -1139,6 +1150,7 @@ pub async fn create_codex_http_response(
     api_base: Option<&str>,
     auth_path: Option<&Path>,
     timeout_secs: u64,
+    reasoning: ReasoningEffort,
 ) -> Result<reqwest::Response, CodexError> {
     let base_url = resolve_codex_base_url(api_base);
     let url = format!("{}/responses", base_url);
@@ -1150,6 +1162,7 @@ pub async fn create_codex_http_response(
         tool_choice,
         max_output_tokens,
         temperature,
+        reasoning,
     );
 
     let client = reqwest::Client::builder()
@@ -1383,6 +1396,7 @@ pub fn probe_codex_oauth_connectivity(
         if with_tools { "auto" } else { "none" },
         Some(16),
         None,
+        ReasoningEffort::Auto,
     );
     request_body["stream"] = Value::Bool(false);
     if !with_tools {
@@ -1592,13 +1606,54 @@ mod tests {
 
     #[test]
     fn test_build_codex_request_max_output_tokens() {
-        let req = build_codex_request("gpt-5.4", &[], None, "auto", Some(128), None);
+        let req = build_codex_request(
+            "gpt-5.4",
+            &[],
+            None,
+            "auto",
+            Some(128),
+            None,
+            ReasoningEffort::Auto,
+        );
         assert_eq!(req["max_output_tokens"], 128);
     }
 
     #[test]
+    fn test_build_codex_request_reasoning_effort() {
+        let req = build_codex_request(
+            "gpt-5.4",
+            &[],
+            None,
+            "auto",
+            None,
+            None,
+            ReasoningEffort::High,
+        );
+        assert_eq!(req["reasoning"]["effort"], "high");
+
+        let req = build_codex_request(
+            "gpt-5.4",
+            &[],
+            None,
+            "auto",
+            None,
+            None,
+            ReasoningEffort::Auto,
+        );
+        assert!(req.get("reasoning").is_none());
+    }
+
+    #[test]
     fn test_build_codex_request_temperature() {
-        let req = build_codex_request("gpt-5.4", &[], None, "auto", None, Some(0.7));
+        let req = build_codex_request(
+            "gpt-5.4",
+            &[],
+            None,
+            "auto",
+            None,
+            Some(0.7),
+            ReasoningEffort::Auto,
+        );
         let temp = req["temperature"].as_f64().unwrap();
         assert!((temp - 0.7).abs() < 1e-6);
     }
@@ -1609,7 +1664,15 @@ mod tests {
             "role": "system",
             "content": "You are helpful."
         })];
-        let req = build_codex_request("gpt-5.4", &messages, None, "auto", None, None);
+        let req = build_codex_request(
+            "gpt-5.4",
+            &messages,
+            None,
+            "auto",
+            None,
+            None,
+            ReasoningEffort::Auto,
+        );
         assert_eq!(req["instructions"], "You are helpful.");
         assert_eq!(req["model"], "gpt-5.4");
     }
@@ -1620,7 +1683,15 @@ mod tests {
             serde_json::json!({"role": "user", "content": "Hello"}),
             serde_json::json!({"role": "assistant", "content": "Hi there"}),
         ];
-        let req = build_codex_request("gpt-5.4", &messages, None, "auto", None, None);
+        let req = build_codex_request(
+            "gpt-5.4",
+            &messages,
+            None,
+            "auto",
+            None,
+            None,
+            ReasoningEffort::Auto,
+        );
         let input = req["input"].as_array().unwrap();
         assert_eq!(input.len(), 2);
         assert_eq!(input[0]["type"], "message");
@@ -1650,7 +1721,15 @@ mod tests {
                 "content": "file1.txt\nfile2.txt"
             }),
         ];
-        let req = build_codex_request("gpt-5.4", &messages, None, "auto", None, None);
+        let req = build_codex_request(
+            "gpt-5.4",
+            &messages,
+            None,
+            "auto",
+            None,
+            None,
+            ReasoningEffort::Auto,
+        );
         let input = req["input"].as_array().unwrap();
         // user message + function_call + function_call_output
         assert_eq!(input.len(), 3);
@@ -1668,7 +1747,15 @@ mod tests {
                 "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
             }
         })];
-        let req = build_codex_request("gpt-5.4", &[], Some(&tools), "auto", None, None);
+        let req = build_codex_request(
+            "gpt-5.4",
+            &[],
+            Some(&tools),
+            "auto",
+            None,
+            None,
+            ReasoningEffort::Auto,
+        );
         let converted = req["tools"].as_array().unwrap();
         assert_eq!(converted.len(), 1);
         assert_eq!(converted[0]["name"], "bash");

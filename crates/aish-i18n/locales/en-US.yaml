@@ -356,6 +356,7 @@ shell:
   slash:
     help: "Show help information"
     model: "Show or switch AI model"
+    effort: "Show or set model reasoning effort (faster vs deeper thinking)"
     setup: "Open setup wizard"
     setting: "Open interactive settings panel"
     plan: "Plan mode control"
@@ -1140,6 +1141,13 @@ shell:
     cancelled: "Setup cancelled, keeping current settings"
     applied: "Configuration updated, current model: {model}"
 
+  effort:
+    current: "Current reasoning effort: {effort}"
+    usage: "Usage: /effort [auto|off|minimal|low|medium|high|xhigh|max]"
+    switched: "Reasoning effort set to {effort}."
+    session_only: "Reasoning effort set to {effort} for this session only."
+    invalid: "Invalid reasoning effort: {error}"
+
   setting:
     title: "Settings"
     search_entry: "Search settings..."
@@ -1217,6 +1225,9 @@ shell:
       max_tokens:
         label: "Max Output Tokens"
         desc: "Cap on response length. Blank = use the model default. Values below 16384 are rejected: they truncate long reasoning"
+      reasoning_effort:
+        label: "Reasoning effort"
+        desc: "How much the model thinks before answering. Lower is faster and cheaper; auto keeps the provider default."
       prompt_style:
         label: "Prompt Symbol"
         desc: "Character shown before the input cursor, e.g. ->, $, or an emoji (blank = default arrow)"

@@ -1,6 +1,6 @@
 //! Anthropic Messages API dialect (`/v1/messages`).
 
-use aish_core::AishError;
+use aish_core::{AishError, ReasoningEffort};
 use reqwest::Client;
 use serde_json::{json, Value};
 
@@ -37,13 +37,15 @@ pub async fn stream(
     stream: bool,
     temperature: Option<f64>,
     max_tokens: Option<u32>,
+    reasoning: ReasoningEffort,
 ) -> Result<LlmResponse, AishError> {
     let (system, anthropic_messages) = convert_messages(messages);
     let model = ctx.resolved_model();
+    let max_output = effective_max_tokens(max_tokens);
 
     let mut body = json!({
         "model": model,
-        "max_tokens": effective_max_tokens(max_tokens),
+        "max_tokens": max_output,
         "messages": anthropic_messages,
         "stream": stream,
     });
@@ -51,9 +53,21 @@ pub async fn stream(
     if !system.is_empty() {
         body["system"] = json!(system);
     }
+
+    // Extended / adaptive thinking rejects sampling overrides. Keep the
+    // temperature for plain non-thinking requests (`Auto`/`Off`), drop it when
+    // the model is asked to think so the request stays valid.
+    let thinking_enabled = !matches!(reasoning, ReasoningEffort::Auto | ReasoningEffort::Off);
     if let Some(temp) = temperature {
-        body["temperature"] = json!(temp);
+        if !thinking_enabled {
+            body["temperature"] = json!(temp);
+        }
     }
+
+    // 0 = adaptive + effort, 1 = legacy explicit budget, 2 = no reasoning
+    // fields. A 400 downgrades one stage at a time (see the retry loop).
+    let mut reasoning_stage = 0u8;
+    apply_anthropic_reasoning(&mut body, reasoning, max_output, reasoning_stage);
     if let Some(tool_specs) = tools {
         if !tool_specs.is_empty() {
             body["tools"] = json!(convert_tools(tool_specs));
@@ -112,6 +126,20 @@ pub async fn stream(
         }
 
         let text = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 400
+            && !reasoning.is_auto()
+            && reasoning_stage < 2
+            && attempt < MAX_HTTP_RETRIES
+        {
+            reasoning_stage += 1;
+            tracing::warn!(
+                stage = reasoning_stage,
+                error = %text.trim(),
+                "Anthropic rejected thinking settings; downgrading and retrying"
+            );
+            apply_anthropic_reasoning(&mut body, reasoning, max_output, reasoning_stage);
+            continue;
+        }
         if is_retryable_status(status) && attempt < MAX_HTTP_RETRIES {
             last_err = Some(AishError::Llm(format_http_error(
                 &ctx.api_base,
@@ -128,6 +156,79 @@ pub async fn stream(
     }
 
     Err(last_err.unwrap_or_else(|| AishError::Llm("Request failed after retries".into())))
+}
+
+/// Apply the Anthropic thinking fields for a given downgrade stage.
+///
+/// Stage 0 prefers the modern `thinking: adaptive` + `output_config.effort`
+/// pair. Stage 1 falls back to the legacy explicit `budget_tokens` mode for
+/// models that predate adaptive thinking. Stage 2 removes every reasoning
+/// field so the turn still succeeds on endpoints that reject them outright.
+fn apply_anthropic_reasoning(
+    body: &mut Value,
+    reasoning: ReasoningEffort,
+    max_tokens: u32,
+    stage: u8,
+) {
+    body.as_object_mut()
+        .expect("anthropic request body is an object")
+        .remove("output_config");
+    if stage >= 2 || reasoning.is_auto() {
+        body.as_object_mut()
+            .expect("anthropic request body is an object")
+            .remove("thinking");
+        return;
+    }
+
+    if matches!(reasoning, ReasoningEffort::Off) {
+        if stage == 0 {
+            body["thinking"] = json!({ "type": "disabled" });
+        } else {
+            body.as_object_mut()
+                .expect("anthropic request body is an object")
+                .remove("thinking");
+        }
+        return;
+    }
+
+    // Stage 1: legacy explicit budget. If no valid budget fits, drop the
+    // fields entirely instead of sending an invalid request.
+    if stage == 1 {
+        match anthropic_budget(reasoning, max_tokens) {
+            Some(budget) => {
+                body["thinking"] = json!({
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                });
+            }
+            None => {
+                body.as_object_mut()
+                    .expect("anthropic request body is an object")
+                    .remove("thinking");
+            }
+        }
+        return;
+    }
+
+    // Stage 0: adaptive thinking + effort.
+    body["thinking"] = json!({ "type": "adaptive" });
+    if let Some(effort) = reasoning.as_anthropic() {
+        body["output_config"] = json!({ "effort": effort });
+    }
+}
+
+/// Derive a valid Anthropic `budget_tokens` value.
+///
+/// The API requires `1024 <= budget_tokens < max_tokens`. Returns `None` when
+/// the request has no room for both thinking and visible output.
+fn anthropic_budget(reasoning: ReasoningEffort, max_tokens: u32) -> Option<u32> {
+    let fraction = reasoning.budget_fraction()?;
+    let upper = max_tokens.saturating_sub(1024);
+    if upper < 1024 {
+        return None;
+    }
+    let desired = (max_tokens as f64 * fraction).round() as u32;
+    Some(desired.clamp(1024, upper))
 }
 
 pub async fn test_connection(ctx: &StreamContext) -> Result<(), String> {
@@ -436,5 +537,41 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn test_apply_reasoning_adaptive_then_legacy_budget_then_none() {
+        let mut body = json!({});
+
+        apply_anthropic_reasoning(&mut body, ReasoningEffort::High, 64_000, 0);
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["output_config"]["effort"], "high");
+
+        apply_anthropic_reasoning(&mut body, ReasoningEffort::High, 64_000, 1);
+        assert_eq!(body["thinking"]["type"], "enabled");
+        let budget = body["thinking"]["budget_tokens"].as_u64().unwrap();
+        assert!((1024..64_000).contains(&budget));
+        assert!(body.get("output_config").is_none());
+
+        apply_anthropic_reasoning(&mut body, ReasoningEffort::High, 64_000, 2);
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("output_config").is_none());
+    }
+
+    #[test]
+    fn test_anthropic_off_sends_disabled() {
+        let mut body = json!({});
+        apply_anthropic_reasoning(&mut body, ReasoningEffort::Off, 64_000, 0);
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert!(body.get("output_config").is_none());
+    }
+
+    #[test]
+    fn test_anthropic_budget_clamps_and_rejects_tiny_output_budgets() {
+        assert_eq!(anthropic_budget(ReasoningEffort::High, 1_000), None);
+        let budget = anthropic_budget(ReasoningEffort::Low, 64_000).unwrap();
+        assert_eq!(budget, 12_800); // 20% of 64k
+        let budget = anthropic_budget(ReasoningEffort::Max, 64_000).unwrap();
+        assert_eq!(budget, 60_800); // 95% of 64k, clamped below max_tokens
     }
 }

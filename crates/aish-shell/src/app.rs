@@ -693,6 +693,7 @@ fn llm_session_from_config(config: &ConfigModel) -> LlmSession {
         Some(config.temperature),
         config.max_tokens,
     );
+    session.set_reasoning_effort(config.reasoning_effort);
 
     // Multi-account quota rotation + model fallback. The top-level api_key is
     // account #0 (the primary); configured api_accounts extend the pool.
@@ -3194,6 +3195,7 @@ impl AishShell {
                 mode,
                 recording,
                 self.config.prompt_style.as_deref(),
+                self.config.reasoning_effort.as_str(),
             );
             // Record prompt output if recording is active.
             // \r\x1b[2K clears the current line so re-rendered prompts
@@ -4361,6 +4363,7 @@ impl AishShell {
                 return false;
             }
             Some("/model") => self.handle_model_command(&parts),
+            Some("/effort") => self.handle_effort_command(&parts),
             Some("/setting") => self.handle_setting_command(),
             Some("/setup") => self.run_setup_wizard(),
             Some("/plan") => self.handle_plan_command(&parts),
@@ -10110,6 +10113,75 @@ impl AishShell {
         self.rebuild_rotation();
     }
 
+    /// Handle `/effort [level]` — show or change the model reasoning effort.
+    ///
+    /// This is the quick-switch counterpart to the `/setting` row: it updates
+    /// the live session and persists the new default immediately. `auto` (the
+    /// default) sends no provider field at all.
+    fn handle_effort_command(&mut self, parts: &[&str]) {
+        if parts.len() == 1 {
+            let mut args = std::collections::HashMap::new();
+            args.insert(
+                "effort".to_string(),
+                self.config.reasoning_effort.to_string(),
+            );
+            println!(
+                "{}",
+                theme::accent(&t_with_args("shell.effort.current", &args))
+            );
+            println!("{}", t("shell.effort.usage"));
+            return;
+        }
+        if parts[1] == "--help" || parts[1] == "-h" {
+            println!("{}", theme::accent(&t("shell.effort.usage")));
+            return;
+        }
+
+        let mut args: Vec<&str> = parts[1..].to_vec();
+        let session_only = args.iter().any(|arg| *arg == "--session" || *arg == "-s");
+        args.retain(|arg| *arg != "--session" && *arg != "-s");
+        if args.is_empty() {
+            println!("{}", t("shell.effort.usage"));
+            return;
+        }
+
+        let raw = args.join(" ");
+        let level = match raw.parse::<aish_config::ReasoningEffort>() {
+            Ok(level) => level,
+            Err(error) => {
+                let mut args = std::collections::HashMap::new();
+                args.insert("error".to_string(), error);
+                eprintln!(
+                    "{}",
+                    theme::warning(&t_with_args("shell.effort.invalid", &args))
+                );
+                println!("{}", t("shell.effort.usage"));
+                return;
+            }
+        };
+
+        self.ai_handler.set_reasoning_effort(level);
+        if session_only {
+            let mut args = std::collections::HashMap::new();
+            args.insert("effort".to_string(), level.to_string());
+            println!(
+                "{}",
+                theme::success(&t_with_args("shell.effort.session_only", &args))
+            );
+            return;
+        }
+
+        self.config.reasoning_effort = level;
+        let _ = self.persist_config_and_rebuild_rotation();
+
+        let mut args = std::collections::HashMap::new();
+        args.insert("effort".to_string(), level.to_string());
+        println!(
+            "{}",
+            theme::success(&t_with_args("shell.effort.switched", &args))
+        );
+    }
+
     /// Handle `/setting` — single-screen settings panel.
     ///
     /// Flat layout: category chips on top, type-to-filter list, inline edit
@@ -10785,6 +10857,10 @@ impl AishShell {
                     // pushed into the session.
                     self.ai_handler.set_max_tokens(self.config.max_tokens);
                     self.refresh_config_dependent_tools();
+                }
+                LiveEffect::ReasoningEffort => {
+                    self.ai_handler
+                        .set_reasoning_effort(self.config.reasoning_effort);
                 }
                 LiveEffect::None => {}
             }
