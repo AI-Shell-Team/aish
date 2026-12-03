@@ -154,9 +154,14 @@ fn google_image_part(url: &str) -> Option<Value> {
         }));
     }
     if url.starts_with("https://") || url.starts_with("http://") {
+        let Some(mime) = image_mime_from_url(url) else {
+            return Some(json!({
+                "text": "[image omitted: could not determine image type]",
+            }));
+        };
         return Some(json!({
             "fileData": {
-                "mimeType": image_mime_from_url(url),
+                "mimeType": mime,
                 "fileUri": url,
             },
         }));
@@ -164,18 +169,31 @@ fn google_image_part(url: &str) -> Option<Value> {
     None
 }
 
-fn image_mime_from_url(url: &str) -> &'static str {
+/// Canonical extension-to-MIME resolver for remote image URLs. Returns `None`
+/// when the URL does not establish a supported media type; callers must not
+/// silently assume JPEG.
+fn image_mime_from_url(url: &str) -> Option<&'static str> {
     let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
     if path.ends_with(".png") {
-        "image/png"
+        Some("image/png")
+    } else if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+        Some("image/jpeg")
     } else if path.ends_with(".webp") {
-        "image/webp"
+        Some("image/webp")
     } else if path.ends_with(".gif") {
-        "image/gif"
+        Some("image/gif")
     } else if path.ends_with(".heic") {
-        "image/heic"
+        Some("image/heic")
+    } else if path.ends_with(".heif") {
+        Some("image/heif")
+    } else if path.ends_with(".avif") {
+        Some("image/avif")
+    } else if path.ends_with(".bmp") {
+        Some("image/bmp")
+    } else if path.ends_with(".tif") || path.ends_with(".tiff") {
+        Some("image/tiff")
     } else {
-        "image/jpeg"
+        None
     }
 }
 
@@ -949,5 +967,14 @@ mod tests {
             body["contents"][0]["parts"][0]["functionCall"]["thoughtSignature"],
             "opaque-signature"
         );
+    }
+    #[test]
+    fn image_mime_resolves_heif_and_rejects_unknown() {
+        let heif = google_image_part("https://example.com/a.heif").unwrap();
+        assert_eq!(heif["fileData"]["mimeType"], "image/heif");
+
+        let unknown = google_image_part("https://example.com/a.unknown").unwrap();
+        assert!(unknown.get("fileData").is_none());
+        assert!(unknown.get("text").is_some());
     }
 }
