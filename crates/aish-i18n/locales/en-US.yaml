@@ -172,6 +172,8 @@ cli:
     provider_filter_hint: "↑/↓ to select · Enter: confirm · Type: to search"
     select_hint: "↑/↓ to select · Enter: confirm · Esc to cancel"
     provider_endpoint_header: "Choose {provider} API endpoint"
+    api_protocol_header: "Choose API protocol"
+    api_protocol_question: "Select the protocol this endpoint uses"
     search_matches: " ({count} matches)"
     search_matches_one: " ({count} match)"
     provider_hints:

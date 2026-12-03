@@ -3,9 +3,11 @@
 //! Layer 1: Basic connectivity check (sends a minimal chat completion request).
 //! Layer 2: Tool support check (sends a chat completion request with tool definitions).
 
+use aish_core::ApiProtocol;
 use aish_i18n::t_with_args;
 use aish_llm::api::resolve_anthropic_messages_url;
 use aish_llm::providers::codex::{load_codex_auth, probe_codex_oauth_connectivity};
+use aish_llm::resolve_google_generative_url;
 use serde_json::json;
 use std::collections::HashMap;
 use tracing::debug;
@@ -58,6 +60,7 @@ pub const DEFAULT_TOOL_SUPPORT_TIMEOUT_S: u64 = 30;
 /// Route connectivity checks to the correct API dialect.
 pub fn check_connectivity_for_provider(
     provider_key: &str,
+    api: ApiProtocol,
     api_base: &str,
     api_key: &str,
     model: &str,
@@ -70,13 +73,25 @@ pub fn check_connectivity_for_provider(
             check_codex_connectivity(codex_auth_path, api_base, model, timeout_s)
         }
         "openai-codex" => check_openai_responses_connectivity(api_base, api_key, model, timeout_s),
-        _ => check_connectivity(api_base, api_key, model, timeout_s),
+        _ => match api {
+            ApiProtocol::AnthropicMessages => {
+                check_anthropic_connectivity(api_base, api_key, model, timeout_s)
+            }
+            ApiProtocol::OpenAiResponses => {
+                check_openai_responses_connectivity(api_base, api_key, model, timeout_s)
+            }
+            ApiProtocol::GoogleGenerativeAi => {
+                check_google_connectivity(api_base, api_key, model, timeout_s)
+            }
+            _ => check_connectivity(api_base, api_key, model, timeout_s),
+        },
     }
 }
 
 /// Route tool-support checks to the correct API dialect.
 pub fn check_tool_support_for_provider(
     provider_key: &str,
+    api: ApiProtocol,
     api_base: &str,
     api_key: &str,
     model: &str,
@@ -89,7 +104,18 @@ pub fn check_tool_support_for_provider(
             check_codex_tool_support(codex_auth_path, api_base, model, timeout_s)
         }
         "openai-codex" => check_openai_responses_tool_support(api_base, api_key, model, timeout_s),
-        _ => check_tool_support(api_base, api_key, model, timeout_s),
+        _ => match api {
+            ApiProtocol::AnthropicMessages => {
+                check_anthropic_tool_support(api_base, api_key, model, timeout_s)
+            }
+            ApiProtocol::OpenAiResponses => {
+                check_openai_responses_tool_support(api_base, api_key, model, timeout_s)
+            }
+            ApiProtocol::GoogleGenerativeAi => {
+                check_google_tool_support(api_base, api_key, model, timeout_s)
+            }
+            _ => check_tool_support(api_base, api_key, model, timeout_s),
+        },
     }
 }
 
@@ -210,6 +236,148 @@ pub fn check_anthropic_tool_support(
         .post(&url)
         .header("x-api-key", api_key)
         .header("anthropic-version", "2023-06-01")
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+    {
+        Ok(resp) => ToolSupportResult {
+            supports: resp.status().is_success(),
+            error: if resp.status().is_success() {
+                None
+            } else {
+                Some(verify_msg(
+                    "cli.setup.verify_tool_http_error",
+                    &[
+                        ("status", &resp.status().as_u16().to_string()),
+                        ("detail", &resp.text().unwrap_or_default()),
+                    ],
+                ))
+            },
+        },
+        Err(e) => ToolSupportResult {
+            supports: false,
+            error: Some(verify_msg(
+                "cli.setup.verify_tool_request_failed",
+                &[("detail", &e.to_string())],
+            )),
+        },
+    }
+}
+
+pub fn check_google_connectivity(
+    api_base: &str,
+    api_key: &str,
+    model: &str,
+    timeout_s: u64,
+) -> ConnectivityResult {
+    let url = resolve_google_generative_url(api_base, model, false);
+    debug!("Google Gemini connectivity check: POST {}", url);
+
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_s))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return ConnectivityResult {
+                ok: false,
+                error: Some(verify_msg(
+                    "cli.setup.verify_http_client_build_failed",
+                    &[("detail", &e.to_string())],
+                )),
+                latency_ms: None,
+            };
+        }
+    };
+
+    let body = json!({
+        "contents": [{"role": "user", "parts": [{"text": "Hi"}]}],
+        "generationConfig": {"maxOutputTokens": 16},
+    });
+
+    let start = std::time::Instant::now();
+    let response = client
+        .post(&url)
+        .header("x-goog-api-key", api_key)
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send();
+    let elapsed = start.elapsed().as_millis() as u64;
+
+    match response {
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_success() {
+                ConnectivityResult {
+                    ok: true,
+                    error: None,
+                    latency_ms: Some(elapsed),
+                }
+            } else {
+                let body_text = resp.text().unwrap_or_default();
+                ConnectivityResult {
+                    ok: false,
+                    error: Some(verify_msg(
+                        "cli.setup.verify_http_error",
+                        &[
+                            ("status", &status.as_u16().to_string()),
+                            ("url", &url),
+                            ("detail", &body_text),
+                        ],
+                    )),
+                    latency_ms: Some(elapsed),
+                }
+            }
+        }
+        Err(e) => ConnectivityResult {
+            ok: false,
+            error: Some(verify_msg(
+                "cli.setup.verify_request_failed",
+                &[("detail", &e.to_string())],
+            )),
+            latency_ms: Some(elapsed),
+        },
+    }
+}
+
+pub fn check_google_tool_support(
+    api_base: &str,
+    api_key: &str,
+    model: &str,
+    timeout_s: u64,
+) -> ToolSupportResult {
+    let url = resolve_google_generative_url(api_base, model, false);
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_s))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return ToolSupportResult {
+                supports: false,
+                error: Some(verify_msg(
+                    "cli.setup.verify_http_client_build_failed",
+                    &[("detail", &e.to_string())],
+                )),
+            };
+        }
+    };
+
+    let body = json!({
+        "contents": [{"role": "user", "parts": [{"text": "Call the ping tool once."}]}],
+        "tools": [{
+            "functionDeclarations": [{
+                "name": "ping",
+                "description": "ping",
+                "parameters": {"type": "object", "properties": {}},
+            }],
+        }],
+        "generationConfig": {"maxOutputTokens": 32},
+    });
+
+    match client
+        .post(&url)
+        .header("x-goog-api-key", api_key)
         .header("Content-Type", "application/json")
         .json(&body)
         .send()

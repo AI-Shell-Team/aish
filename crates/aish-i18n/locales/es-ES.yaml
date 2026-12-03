@@ -25,6 +25,8 @@ cli:
     provider_filter_hint: "↑/↓ seleccionar · Enter confirmar · escribir para buscar"
     select_hint: "↑/↓ seleccionar · Enter confirmar · Esc cancelar"
     provider_endpoint_header: "Elegir endpoint de API para {provider}"
+    api_protocol_header: "Elegir protocolo de API"
+    api_protocol_question: "Selecciona el protocolo que usa este endpoint"
     search_matches: " ({count} coincidencias)"
     search_matches_one: " ({count} coincidencia)"
     provider_hints:

@@ -23,6 +23,12 @@ use crate::types::{ChatMessage, ToolSpec};
 pub use anthropic_messages::resolve_anthropic_messages_url;
 pub use openai_completions::test_openai_completions_connection;
 
+/// Resolve the native Gemini URL for a request. Public for setup verification,
+/// which runs blocking HTTP outside the async adapter.
+pub fn resolve_google_generative_url(api_base: &str, model: &str, stream: bool) -> String {
+    google_generative::resolve_google_url(api_base, model, stream)
+}
+
 /// Protocol dialect for LLM HTTP APIs (maps to OpenClaw `model.api`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ApiDialect {
