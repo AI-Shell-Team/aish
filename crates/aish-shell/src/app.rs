@@ -208,6 +208,9 @@ fn inline_completion_supported_for(
     api_base: &str,
     api_key: &str,
 ) -> bool {
+    if api_key.trim().is_empty() {
+        return false;
+    }
     let mut ctx = aish_llm::StreamContext::new(api_base, api_key, model, None);
     ctx.set_api(config.api);
     ctx.resolve_dialect() == aish_llm::ApiDialect::OpenAiCompletions
@@ -3096,15 +3099,6 @@ impl AishShell {
             let cfg = &self.config.inline_completion;
             if !cfg.enabled {
                 None
-            } else if !inline_completion_supported(&self.config) {
-                tracing::info!(
-                    "inline_completion only supports OpenAI Chat Completions; disabling for protocol {}",
-                    self.config.api
-                );
-                None
-            } else if self.config.api_key.is_empty() {
-                tracing::info!("inline_completion enabled but no api_key configured; skipping");
-                None
             } else {
                 let llm_client = Arc::new(
                     aish_llm::LlmClient::new(
@@ -3119,12 +3113,20 @@ impl AishShell {
                     cfg.disable_thinking,
                     cfg.enforce_json,
                 );
-                Some(crate::inline_completion::InlineCompleter::new(
+                let completer = crate::inline_completion::InlineCompleter::new(
                     provider,
                     autosuggest.clone(),
                     cfg.clone(),
                     runtime_handle,
-                ))
+                );
+                let supported = inline_completion_supported(&self.config);
+                completer.set_supported(supported);
+                if !supported {
+                    tracing::info!(
+                        "inline_completion disabled for the current protocol/key; it re-enables after /setup selects a supported endpoint"
+                    );
+                }
+                Some(completer)
             }
         };
 

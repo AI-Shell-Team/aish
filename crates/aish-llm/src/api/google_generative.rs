@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 
 use crate::client::LlmResponse;
 use crate::openai_sse_bridge::translate_google_sse_stream;
-use crate::types::{ChatMessage, ToolSpec};
+use crate::types::{ChatMessage, ContentBlock, MessageContent, ToolSpec};
 
 use super::{
     body_mentions_reasoning_field, format_http_error, is_retryable_network_err,
@@ -132,6 +132,53 @@ fn convert_tools(tools: &[ToolSpec]) -> Value {
     json!([{ "functionDeclarations": declarations }])
 }
 
+/// Convert an AISH image attachment into a native Gemini part.
+///
+/// The shell's screenshot path produces data URLs, which map directly to
+/// `inlineData`. Remote HTTP(S) URLs are passed through as `fileData`; the
+/// native API fetches those only when the URL is a File API / GCS resource.
+fn google_image_part(url: &str) -> Option<Value> {
+    let url = url.trim();
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (meta, data) = rest.split_once(',')?;
+        if data.is_empty() || !meta.contains(";base64") {
+            return None;
+        }
+        let mime = meta
+            .split(';')
+            .next()
+            .filter(|mime| mime.starts_with("image/"))
+            .unwrap_or("image/png");
+        return Some(json!({
+            "inlineData": { "mimeType": mime, "data": data },
+        }));
+    }
+    if url.starts_with("https://") || url.starts_with("http://") {
+        return Some(json!({
+            "fileData": {
+                "mimeType": image_mime_from_url(url),
+                "fileUri": url,
+            },
+        }));
+    }
+    None
+}
+
+fn image_mime_from_url(url: &str) -> &'static str {
+    let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    if path.ends_with(".png") {
+        "image/png"
+    } else if path.ends_with(".webp") {
+        "image/webp"
+    } else if path.ends_with(".gif") {
+        "image/gif"
+    } else if path.ends_with(".heic") {
+        "image/heic"
+    } else {
+        "image/jpeg"
+    }
+}
+
 fn convert_messages(messages: &[ChatMessage], include_ids: bool) -> (Option<String>, Vec<Value>) {
     let mut tool_names: HashMap<String, String> = HashMap::new();
     for msg in messages {
@@ -158,15 +205,35 @@ fn convert_messages(messages: &[ChatMessage], include_ids: bool) -> (Option<Stri
                 i += 1;
             }
             "user" => {
-                let text = msg
-                    .content
-                    .as_ref()
-                    .and_then(|c| c.to_text())
-                    .filter(|text| !text.trim().is_empty())
-                    .unwrap_or_else(|| " ".to_string());
+                let mut parts: Vec<Value> = Vec::new();
+                match msg.content.as_ref() {
+                    Some(MessageContent::Text(text)) if !text.trim().is_empty() => {
+                        parts.push(json!({ "text": text }));
+                    }
+                    Some(MessageContent::Blocks(blocks)) => {
+                        for block in blocks {
+                            match block {
+                                ContentBlock::Text { text } => {
+                                    if !text.trim().is_empty() {
+                                        parts.push(json!({ "text": text }));
+                                    }
+                                }
+                                ContentBlock::ImageUrl { image_url } => {
+                                    if let Some(part) = google_image_part(&image_url.url) {
+                                        parts.push(part);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if parts.is_empty() {
+                    parts.push(json!({ "text": " " }));
+                }
                 contents.push(json!({
                     "role": "user",
-                    "parts": [{ "text": text }],
+                    "parts": parts,
                 }));
                 i += 1;
             }
@@ -796,5 +863,25 @@ mod tests {
             "request was: {raw}"
         );
         assert!(raw.contains("x-goog-api-key: key"));
+    }
+    #[test]
+    fn user_images_map_to_inline_data_parts() {
+        let message = ChatMessage::user_with_images(
+            "describe this".into(),
+            vec!["data:image/png;base64,abc".into()],
+        );
+        let body = build_request_body(
+            "gemini-2.5-pro",
+            &[message],
+            None,
+            None,
+            None,
+            ReasoningEffort::Auto,
+        )
+        .unwrap();
+        let parts = body["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts[0]["text"], "describe this");
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[1]["inlineData"]["data"], "abc");
     }
 }
