@@ -7,7 +7,7 @@ use aish_core::{
     PlanModeState, PlanPhase, ReasoningEffort,
 };
 
-use crate::api::{resolve_api_dialect, stream_simple, ApiDialect, StreamContext};
+use crate::api::{stream_simple, ApiDialect, StreamContext};
 use crate::approval_memory::{ApprovalChoice, ApprovalMemory};
 use crate::client::LlmResponse;
 use crate::langfuse::LangfuseClient;
@@ -417,11 +417,7 @@ impl LlmSession {
         temperature: Option<f64>,
         max_tokens: Option<u32>,
     ) -> Self {
-        let api_dialect = resolve_api_dialect(
-            &stream_ctx.config_model,
-            &stream_ctx.api_base,
-            &stream_ctx.api_key,
-        );
+        let api_dialect = stream_ctx.resolve_dialect();
         Self {
             stream_ctx,
             api_dialect,
@@ -760,11 +756,7 @@ impl LlmSession {
     /// Update the model, optionally also updating API base and key.
     pub fn update_model(&mut self, model: &str, api_base: Option<&str>, api_key: Option<&str>) {
         self.stream_ctx.refresh_dialect(model, api_base, api_key);
-        self.api_dialect = resolve_api_dialect(
-            &self.stream_ctx.config_model,
-            &self.stream_ctx.api_base,
-            &self.stream_ctx.api_key,
-        );
+        self.api_dialect = self.stream_ctx.resolve_dialect();
     }
 
     /// Update the output-token budget of the running session.
@@ -879,9 +871,9 @@ impl LlmSession {
                 let guard = rotation.lock().unwrap();
                 guard.current(&self.stream_ctx.api_base)
             };
-            let dialect = resolve_api_dialect(&cred.model, &cred.api_base, &cred.api_key);
             let mut ctx = self.stream_ctx.clone();
             ctx.refresh_dialect(&cred.model, Some(&cred.api_base), Some(&cred.api_key));
+            let dialect = ctx.resolve_dialect();
 
             match stream_simple(
                 dialect,

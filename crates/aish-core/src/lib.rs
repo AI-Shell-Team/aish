@@ -13,12 +13,14 @@
     clippy::too_many_arguments
 )]
 
+pub mod api_protocol;
 pub mod audit;
 pub mod error;
 pub mod plan;
 pub mod reasoning;
 pub mod types;
 
+pub use api_protocol::ApiProtocol;
 pub use audit::{AuditEvent, AuditEventType, AuditSink, NullAuditSink};
 pub use error::{AishError, Result};
 pub use plan::*;

@@ -296,6 +296,13 @@ impl ConfigLoader {
             debug!("override api_base from env");
             config.api_base = v;
         }
+        if let Ok(v) = std::env::var("AISH_API") {
+            debug!("override api from env");
+            match v.parse() {
+                Ok(api) => config.api = api,
+                Err(err) => tracing::warn!(error = %err, "ignoring invalid AISH_API"),
+            }
+        }
         if let Ok(v) = std::env::var("AISH_CODEX_AUTH_PATH") {
             debug!("override codex_auth_path from env");
             config.codex_auth_path = Some(v);
@@ -974,6 +981,29 @@ mod tests {
         // The Null should have been replaced with the default mapping.
         assert!(on_disk.contains("max_lines:"));
         assert!(on_disk.contains("max_chars:"));
+    }
+
+    #[test]
+    fn test_apply_env_overrides_api_protocol() {
+        use aish_core::ApiProtocol;
+        let _guard = ENV_TEST_LOCK.lock();
+        let prev = std::env::var("AISH_API").ok();
+
+        std::env::set_var("AISH_API", "google-generative-ai");
+        let mut config = ConfigModel::default();
+        ConfigLoader::apply_env_overrides(&mut config);
+        assert_eq!(config.api, ApiProtocol::GoogleGenerativeAi);
+
+        std::env::set_var("AISH_API", "not-a-protocol");
+        let mut config2 = ConfigModel::default();
+        ConfigLoader::apply_env_overrides(&mut config2);
+        assert_eq!(config2.api, ApiProtocol::Auto);
+
+        std::env::remove_var("AISH_API");
+        match &prev {
+            Some(v) => std::env::set_var("AISH_API", v),
+            None => std::env::remove_var("AISH_API"),
+        }
     }
 
     #[test]

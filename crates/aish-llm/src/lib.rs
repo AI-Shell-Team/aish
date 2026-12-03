@@ -41,6 +41,7 @@ pub use agents::{
     spawn_request, AgentDefinition, AgentRegistry, LoopOutcome, LoopStatus, SpawnConfig,
     SpawnLabels, SpawnRequest, SpawnResult, ToolLoopConfig, ToolStrategy, GLOBAL_MAX_TURNS,
 };
+pub use aish_core::ApiProtocol;
 pub use api::{
     resolve_anthropic_messages_url, resolve_api_dialect, stream_simple,
     test_connection as test_api_connection, ApiDialect, StreamContext,

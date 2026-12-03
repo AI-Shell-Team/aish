@@ -203,12 +203,14 @@ fn context_compaction_notice(event: &LlmEvent) -> Option<String> {
 }
 
 fn stream_context_from_config(config: &ConfigModel) -> StreamContext {
-    StreamContext::new(
+    let mut ctx = StreamContext::new(
         &config.api_base,
         &config.api_key,
         &config.model,
         config.codex_auth_path.as_ref().map(PathBuf::from),
-    )
+    );
+    ctx.set_api(config.api);
+    ctx
 }
 
 // --- /setting panel helpers (see settings_panel module) --------------------
@@ -868,8 +870,11 @@ fn stream_context_from_parts(
     api_key: &str,
     model: &str,
     codex_auth_path: Option<&str>,
+    api: aish_core::ApiProtocol,
 ) -> StreamContext {
-    StreamContext::new(api_base, api_key, model, codex_auth_path.map(PathBuf::from))
+    let mut ctx = StreamContext::new(api_base, api_key, model, codex_auth_path.map(PathBuf::from));
+    ctx.set_api(api);
+    ctx
 }
 
 fn context_budget_policy_from_config(config: &ConfigModel) -> ContextBudgetPolicy {
@@ -12011,6 +12016,7 @@ impl AishShell {
         api_key: &str,
         model: &str,
         codex_auth_path: Option<&str>,
+        api: aish_core::ApiProtocol,
         temperature: Option<f64>,
         max_tokens: Option<u32>,
         system_msg: &str,
@@ -12025,6 +12031,7 @@ impl AishShell {
         let api_key_f = api_key.to_string();
         let model_f = model.to_string();
         let codex_auth_path_f = codex_auth_path.map(str::to_string);
+        let api_f = api;
         let system_msg_f = system_msg.to_string();
         let question_f = original_question.to_string();
         let anim_f = animation.clone();
@@ -12073,6 +12080,7 @@ impl AishShell {
 
                 let usage_merge_th = usage_merge.clone();
                 let api_base_th = api_base_f.clone();
+                let api_th = api_f;
                 let codex_auth_path_th = codex_auth_path_f.clone();
                 let api_key_th = api_key_f.clone();
                 let model_th = model_f.clone();
@@ -12109,6 +12117,7 @@ impl AishShell {
                             &api_key_th,
                             &model_th,
                             codex_auth_path_th.as_deref(),
+                            api_th,
                         ),
                         temperature,
                         max_tokens,
@@ -12388,6 +12397,7 @@ impl AishShell {
                             &api_key_th,
                             &model_th,
                             codex_auth_path_th.as_deref(),
+                            api_th,
                             temperature,
                             max_tokens,
                             &system_msg_th,
@@ -12793,6 +12803,7 @@ impl AishShell {
         let api_base = config.api_base.clone();
         let api_key = config.api_key.clone();
         let model = config.model.clone();
+        let api = config.api;
         let codex_auth_path = config.codex_auth_path.clone();
         let temperature = config.temperature;
         let max_tokens = config.max_tokens;
@@ -13017,6 +13028,7 @@ impl AishShell {
             let reasoning_lines_cb = reasoning_lines_main.clone();
 
             let api_base_t = api_base.clone();
+            let api_t = api;
             let codex_auth_path_t = codex_auth_path.clone();
             let api_key_f = api_key.clone();
             let model_f = model.clone();
@@ -13029,6 +13041,7 @@ impl AishShell {
             let query_question_t = query.question.clone();
             let codex_auth_path_th = codex_auth_path.clone();
             let api_base_th = api_base.clone();
+            let api_th = api;
             let api_key_th = api_key.clone();
             let model_th = model.clone();
             let animation_th = animation.clone();
@@ -13054,6 +13067,7 @@ impl AishShell {
                             &api_key_f,
                             &model_f,
                             codex_auth_path_t.as_deref(),
+                            api_t,
                         ),
                         Some(temperature),
                         max_tokens,
@@ -13449,6 +13463,7 @@ impl AishShell {
                                 &api_key_th,
                                 &model_th,
                                 codex_auth_path_th.as_deref(),
+                                api_th,
                                 Some(temperature),
                                 max_tokens,
                                 &system_msg_th,

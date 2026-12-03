@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -7,6 +7,7 @@ use bytes::Bytes;
 use reqwest::Response;
 use serde_json::{json, Value};
 
+use crate::api::google_generative::map_google_finish_reason;
 use crate::llm_stream::LlmStream;
 use crate::providers::codex::{extract_stream_failure, parse_sse_text};
 
@@ -69,12 +70,30 @@ fn openai_finish_chunk(finish_reason: &str, usage: Option<(u64, u64)>) -> String
 }
 
 fn openai_usage_chunk(usage: (u64, u64)) -> String {
-    let payload = json!({
+    openai_usage_chunk_detailed(usage.0, usage.1, 0)
+}
+
+fn openai_usage_chunk_detailed(prompt: u64, completion: u64, cached: u64) -> String {
+    let mut payload = json!({
         "choices": [],
         "usage": {
-            "prompt_tokens": usage.0,
-            "completion_tokens": usage.1,
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
         }
+    });
+    if cached > 0 {
+        payload["usage"]["prompt_tokens_details"] = json!({ "cached_tokens": cached });
+    }
+    format!("data: {payload}\n\n")
+}
+
+fn openai_reasoning_delta(text: &str) -> String {
+    let payload = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"reasoning_content": text},
+            "finish_reason": null,
+        }]
     });
     format!("data: {payload}\n\n")
 }
@@ -448,6 +467,173 @@ where
     Box::pin(rx)
 }
 
+struct GoogleSseTranslator {
+    response_id: String,
+    seen_call_ids: HashSet<String>,
+    next_call_index: usize,
+    finish_reason: Option<String>,
+    finished: bool,
+}
+
+impl GoogleSseTranslator {
+    fn new() -> Self {
+        Self {
+            response_id: uuid::Uuid::new_v4().to_string(),
+            seen_call_ids: HashSet::new(),
+            next_call_index: 0,
+            finish_reason: None,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self) -> Result<Vec<String>, AishError> {
+        if self.finished {
+            return Ok(Vec::new());
+        }
+        self.finished = true;
+        let reason = if let Some(reason) = &self.finish_reason {
+            if reason == "stop" && self.next_call_index > 0 {
+                "tool_calls"
+            } else {
+                reason.as_str()
+            }
+        } else if self.next_call_index > 0 {
+            "tool_calls"
+        } else {
+            "stop"
+        };
+        Ok(vec![
+            openai_finish_chunk(reason, None),
+            OPENAI_SSE_DONE.to_string(),
+        ])
+    }
+
+    fn process_data_line(&mut self, data: &str) -> Result<Vec<String>, AishError> {
+        if data == "[DONE]" {
+            return self.finish();
+        }
+        let Ok(json) = serde_json::from_str::<Value>(data) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+
+        if let Some(usage) = json.get("usageMetadata") {
+            let prompt = usage
+                .get("promptTokenCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let completion = usage
+                .get("candidatesTokenCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let cached = usage
+                .get("cachedContentTokenCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if prompt > 0 || completion > 0 {
+                out.push(openai_usage_chunk_detailed(prompt, completion, cached));
+            }
+        }
+
+        let parts = json
+            .get("candidates")
+            .and_then(|c| c.as_array())
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("content"))
+            .and_then(|c| c.get("parts"))
+            .and_then(|p| p.as_array());
+        if let Some(parts) = parts {
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                    if !text.is_empty() {
+                        if part
+                            .get("thought")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            out.push(openai_reasoning_delta(text));
+                        } else {
+                            out.push(openai_content_delta(text));
+                        }
+                    }
+                }
+                if let Some(call) = part.get("functionCall") {
+                    if let Some(name) = call.get("name").and_then(|n| n.as_str()) {
+                        let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                        let arguments =
+                            serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
+                        let provided = call.get("id").and_then(|id| id.as_str()).unwrap_or("");
+                        let id = if provided.is_empty() || self.seen_call_ids.contains(provided) {
+                            format!("google-{}-{}", self.response_id, self.next_call_index)
+                        } else {
+                            provided.to_string()
+                        };
+                        self.seen_call_ids.insert(id.clone());
+                        out.push(openai_tool_call_delta(
+                            self.next_call_index,
+                            Some(&id),
+                            Some(name),
+                            Some(&arguments),
+                        ));
+                        self.next_call_index += 1;
+                    }
+                }
+            }
+        }
+
+        if let Some(reason) = json
+            .get("candidates")
+            .and_then(|c| c.as_array())
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("finishReason"))
+            .and_then(|r| r.as_str())
+        {
+            self.finish_reason = Some(map_google_finish_reason(reason).to_string());
+        }
+        if let Some(block) = json
+            .get("promptFeedback")
+            .and_then(|p| p.get("blockReason"))
+            .and_then(|b| b.as_str())
+        {
+            if !block.is_empty() {
+                self.finish_reason = Some("content_filter".to_string());
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+pub fn translate_google_sse_stream(resp: Response) -> LlmStream {
+    let translator = Arc::new(Mutex::new(GoogleSseTranslator::new()));
+    let translator_block = Arc::clone(&translator);
+    let translator_end = Arc::clone(&translator);
+    let stream = spawn_sse_translation(
+        resp,
+        move |block| {
+            let mut translator = translator_block
+                .lock()
+                .map_err(|e| AishError::Llm(format!("SSE translator lock poisoned: {e}")))?;
+            let mut out = Vec::new();
+            for line in block.lines() {
+                let line = line.trim();
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                out.extend(translator.process_data_line(data.trim_start())?);
+            }
+            Ok(out)
+        },
+        move || {
+            let mut translator = translator_end
+                .lock()
+                .map_err(|e| AishError::Llm(format!("SSE translator lock poisoned: {e}")))?;
+            translator.finish()
+        },
+    );
+    LlmStream::from_translated(stream)
+}
+
 pub fn translate_anthropic_sse_stream(resp: Response) -> LlmStream {
     let translator = Arc::new(Mutex::new(AnthropicSseTranslator::new()));
     let translator_block = Arc::clone(&translator);
@@ -460,10 +646,10 @@ pub fn translate_anthropic_sse_stream(resp: Response) -> LlmStream {
             let mut out = Vec::new();
             for line in block.lines() {
                 let line = line.trim();
-                if !line.starts_with("data: ") {
+                let Some(data) = line.strip_prefix("data:") else {
                     continue;
-                }
-                out.extend(translator.process_data_line(&line[6..])?);
+                };
+                out.extend(translator.process_data_line(data.trim_start())?);
             }
             Ok(out)
         },
@@ -630,5 +816,91 @@ mod tests {
     #[test]
     fn decode_sse_block_rejects_invalid_utf8() {
         assert!(decode_sse_block(&[0xff, 0xfe]).is_err());
+    }
+    #[test]
+    fn google_text_and_tool_call_translate_to_openai_sse() {
+        let mut translator = GoogleSseTranslator::new();
+        let out = translator
+            .process_data_line(r#"{"candidates":[{"content":{"parts":[{"text":"Hi"}]}}]}"#)
+            .unwrap();
+        let (events, _) = StreamParser::parse_sse_chunk(out[0].trim());
+        assert!(matches!(events.first(), Some(SseEvent::ContentDelta(text)) if text == "Hi"));
+
+        let out = translator
+            .process_data_line(
+                r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"bash","args":{"command":"ls"}}}]}}]}"#,
+            )
+            .unwrap();
+        let mut saw_call = false;
+        for chunk in out {
+            for line in chunk.lines() {
+                for event in StreamParser::parse_sse_chunk(line).0 {
+                    if let SseEvent::ToolCallDelta {
+                        id,
+                        name,
+                        arguments,
+                        ..
+                    } = event
+                    {
+                        assert!(id.unwrap().starts_with("google-"));
+                        assert_eq!(name.as_deref(), Some("bash"));
+                        assert_eq!(arguments.as_deref(), Some(r#"{"command":"ls"}"#));
+                        saw_call = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_call);
+    }
+
+    #[test]
+    fn google_max_tokens_maps_to_length_and_finishes() {
+        let mut translator = GoogleSseTranslator::new();
+        translator
+            .process_data_line(r#"{"candidates":[{"finishReason":"MAX_TOKENS"}]}"#)
+            .unwrap();
+        let chunks = translator.finish().unwrap();
+        let mut finish_reason = None;
+        let mut saw_done = false;
+        for chunk in chunks {
+            for line in chunk.lines() {
+                for event in StreamParser::parse_sse_chunk(line).0 {
+                    match event {
+                        SseEvent::Finish(reason) => finish_reason = Some(reason),
+                        SseEvent::Done => saw_done = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(finish_reason.as_deref(), Some("length"));
+        assert!(saw_done);
+    }
+
+    #[test]
+    fn google_duplicate_call_ids_get_unique_generated_ids() {
+        let mut translator = GoogleSseTranslator::new();
+        let first = translator
+            .process_data_line(
+                r#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"same","name":"a","args":{}}}]}}]}"#,
+            )
+            .unwrap();
+        let second = translator
+            .process_data_line(
+                r#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"same","name":"b","args":{}}}]}}]}"#,
+            )
+            .unwrap();
+        let mut ids = Vec::new();
+        for chunk in first.into_iter().chain(second) {
+            for line in chunk.lines() {
+                for event in StreamParser::parse_sse_chunk(line).0 {
+                    if let SseEvent::ToolCallDelta { id, .. } = event {
+                        ids.push(id.unwrap());
+                    }
+                }
+            }
+        }
+        assert_eq!(ids[0], "same");
+        assert_ne!(ids[1], "same");
     }
 }

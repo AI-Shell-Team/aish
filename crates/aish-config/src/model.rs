@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-pub use aish_core::ReasoningEffort;
+pub use aish_core::{ApiProtocol, ReasoningEffort};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -533,6 +533,10 @@ pub struct ConfigModel {
     pub model: String,
     pub api_base: String,
     pub api_key: String,
+    /// Wire protocol for the configured endpoint. `auto` keeps the historical
+    /// inference from the model name and endpoint host.
+    #[serde(default, skip_serializing_if = "ApiProtocol::is_auto")]
+    pub api: ApiProtocol,
     pub temperature: f64,
     /// Output-token cap. `None` means "no cap", with one provider exception:
     /// OpenAI-compatible endpoints omit the field so the model's own output
@@ -744,6 +748,7 @@ impl Default for ConfigModel {
             model: String::new(),
             api_base: "https://api.openai.com/v1".to_string(),
             api_key: String::new(),
+            api: ApiProtocol::Auto,
             temperature: 0.3,
             max_tokens: None,
             reasoning_effort: ReasoningEffort::Auto,
@@ -910,6 +915,22 @@ tool_arg_preview:
 
         assert_eq!(config.temperature, 0.3_f64);
         assert_eq!(config.temperature.to_string(), "0.3");
+    }
+
+    #[test]
+    fn test_api_protocol_defaults_to_auto_and_round_trips() {
+        let config: ConfigModel = serde_yaml::from_str("model: gpt-4\n").unwrap();
+        assert_eq!(config.api, ApiProtocol::Auto);
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        assert!(!yaml.contains("api:"), "yaml was: {yaml}");
+
+        let config: ConfigModel = serde_yaml::from_str("api: google-generative-ai\n").unwrap();
+        assert_eq!(config.api, ApiProtocol::GoogleGenerativeAi);
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        assert!(
+            yaml.contains("api: google-generative-ai"),
+            "yaml was: {yaml}"
+        );
     }
 
     #[test]

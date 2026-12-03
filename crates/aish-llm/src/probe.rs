@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use aish_core::{AishError, ReasoningEffort};
 
-use crate::api::{resolve_api_dialect, stream_simple, StreamContext};
+use crate::api::{stream_simple, StreamContext};
 use crate::client::LlmResponse;
 use crate::streaming::{SseEvent, StreamParser};
 use crate::types::{ChatMessage, ToolCall, ToolSpec};
@@ -47,7 +47,7 @@ pub async fn probe_live_tool_support(
     // One-shot probe: let the server close the stream first so upstream
     // accounting does not see a client abort after the last SSE byte.
     ctx.close_connection = true;
-    let dialect = resolve_api_dialect(&ctx.config_model, &ctx.api_base, &ctx.api_key);
+    let dialect = ctx.resolve_dialect();
     let tool = probe_tool_spec();
 
     // Step 1: ask the model to call the probe tool.
