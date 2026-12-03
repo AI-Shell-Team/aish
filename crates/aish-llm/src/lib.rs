@@ -58,7 +58,7 @@ pub use oauth::{
     exchange_code_for_tokens, generate_pkce, generate_state, load_tokens, login_with_browser,
     login_with_device_code, open_url, save_tokens, OAuthProviderSpec, OAuthTokens, PkcePair,
 };
-pub use probe::probe_live_tool_support;
+pub use probe::{probe_live_tool_support, probe_live_tool_support_for};
 pub use prompt::{PromptAssembly, PromptBundle, PromptContext, ToolVisibilityPolicy};
 pub use provider::{
     detect_provider, detect_provider_from_model, refine_provider_from_api_base, ProviderInfo,

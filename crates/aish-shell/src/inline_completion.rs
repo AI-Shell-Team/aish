@@ -104,7 +104,7 @@ fn cap_suffix_width(suffix: &str, max_width: usize) -> String {
 }
 
 use std::io::Write;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -713,6 +713,8 @@ struct State {
 
 pub struct InlineCompleter {
     state: Arc<Mutex<State>>,
+    /// False when the configured protocol has no inline-completion transport.
+    supported: Arc<AtomicBool>,
     provider: Arc<dyn CompletionProvider>,
     history: Arc<Mutex<AutoSuggest>>,
     config: InlineCompletionConfig,
@@ -745,6 +747,7 @@ impl InlineCompleter {
                 pending: None,
                 hint: None,
             })),
+            supported: Arc::new(AtomicBool::new(true)),
             provider,
             history,
             config,
@@ -759,6 +762,9 @@ impl InlineCompleter {
     /// the LLM returns, without requiring another keystroke). Acceptance is
     /// handled by the `AcceptInlineHintHandler` key binding.
     pub fn hint(self: &Arc<Self>, line: &str) {
+        if !self.supported.load(Ordering::Relaxed) {
+            return;
+        }
         if !crate::input::is_ai_prompt_line(line) {
             return;
         }
@@ -827,6 +833,15 @@ impl InlineCompleter {
     /// completions always go to the active session's host with its key.
     pub fn update_endpoint(&self, model: &str, api_base: &str, api_key: &str) {
         self.provider.update_endpoint(model, api_base, api_key);
+    }
+
+    /// Enable or disable inline completion for the active protocol. Disabling
+    /// also cancels any in-flight prefetch so a stale suggestion cannot land.
+    pub fn set_supported(&self, supported: bool) {
+        self.supported.store(supported, Ordering::Relaxed);
+        if !supported {
+            self.cancel();
+        }
     }
 
     /// Rebind the OpenCode Go routing id after a shell session switch so

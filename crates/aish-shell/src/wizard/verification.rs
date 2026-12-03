@@ -99,23 +99,12 @@ pub fn check_tool_support_for_provider(
     codex_auth_path: Option<&std::path::Path>,
 ) -> ToolSupportResult {
     match provider_key {
-        "anthropic" => check_anthropic_tool_support(api_base, api_key, model, timeout_s),
         "openai-codex" if api_key.trim().is_empty() => {
             check_codex_tool_support(codex_auth_path, api_base, model, timeout_s)
         }
-        "openai-codex" => check_openai_responses_tool_support(api_base, api_key, model, timeout_s),
-        _ => match api {
-            ApiProtocol::AnthropicMessages => {
-                check_anthropic_tool_support(api_base, api_key, model, timeout_s)
-            }
-            ApiProtocol::OpenAiResponses => {
-                check_openai_responses_tool_support(api_base, api_key, model, timeout_s)
-            }
-            ApiProtocol::GoogleGenerativeAi => {
-                check_google_tool_support(api_base, api_key, model, timeout_s)
-            }
-            _ => check_tool_support(api_base, api_key, model, timeout_s),
-        },
+        // Every API-key path uses the same live round-trip probe, with the
+        // explicitly selected protocol (or Auto inference) driving the dialect.
+        _ => check_tool_support_for_api(api, api_base, api_key, model, timeout_s),
     }
 }
 
@@ -197,73 +186,6 @@ pub fn check_anthropic_connectivity(
     }
 }
 
-pub fn check_anthropic_tool_support(
-    api_base: &str,
-    api_key: &str,
-    model: &str,
-    timeout_s: u64,
-) -> ToolSupportResult {
-    let url = resolve_anthropic_messages_url(api_base);
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout_s))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return ToolSupportResult {
-                supports: false,
-                error: Some(verify_msg(
-                    "cli.setup.verify_http_client_build_failed",
-                    &[("detail", &e.to_string())],
-                )),
-            };
-        }
-    };
-
-    let body = json!({
-        "model": model,
-        "max_tokens": 16,
-        "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
-        "tools": [{
-            "name": "ping",
-            "description": "ping",
-            "input_schema": {"type": "object", "properties": {}},
-        }],
-        "tool_choice": {"type": "auto"},
-    });
-
-    match client
-        .post(&url)
-        .header("x-api-key", api_key)
-        .header("anthropic-version", "2023-06-01")
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-    {
-        Ok(resp) => ToolSupportResult {
-            supports: resp.status().is_success(),
-            error: if resp.status().is_success() {
-                None
-            } else {
-                Some(verify_msg(
-                    "cli.setup.verify_tool_http_error",
-                    &[
-                        ("status", &resp.status().as_u16().to_string()),
-                        ("detail", &resp.text().unwrap_or_default()),
-                    ],
-                ))
-            },
-        },
-        Err(e) => ToolSupportResult {
-            supports: false,
-            error: Some(verify_msg(
-                "cli.setup.verify_tool_request_failed",
-                &[("detail", &e.to_string())],
-            )),
-        },
-    }
-}
-
 pub fn check_google_connectivity(
     api_base: &str,
     api_key: &str,
@@ -336,72 +258,6 @@ pub fn check_google_connectivity(
                 &[("detail", &e.to_string())],
             )),
             latency_ms: Some(elapsed),
-        },
-    }
-}
-
-pub fn check_google_tool_support(
-    api_base: &str,
-    api_key: &str,
-    model: &str,
-    timeout_s: u64,
-) -> ToolSupportResult {
-    let url = resolve_google_generative_url(api_base, model, false);
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout_s))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return ToolSupportResult {
-                supports: false,
-                error: Some(verify_msg(
-                    "cli.setup.verify_http_client_build_failed",
-                    &[("detail", &e.to_string())],
-                )),
-            };
-        }
-    };
-
-    let body = json!({
-        "contents": [{"role": "user", "parts": [{"text": "Call the ping tool once."}]}],
-        "tools": [{
-            "functionDeclarations": [{
-                "name": "ping",
-                "description": "ping",
-                "parameters": {"type": "object", "properties": {}},
-            }],
-        }],
-        "generationConfig": {"maxOutputTokens": 32},
-    });
-
-    match client
-        .post(&url)
-        .header("x-goog-api-key", api_key)
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-    {
-        Ok(resp) => ToolSupportResult {
-            supports: resp.status().is_success(),
-            error: if resp.status().is_success() {
-                None
-            } else {
-                Some(verify_msg(
-                    "cli.setup.verify_tool_http_error",
-                    &[
-                        ("status", &resp.status().as_u16().to_string()),
-                        ("detail", &resp.text().unwrap_or_default()),
-                    ],
-                ))
-            },
-        },
-        Err(e) => ToolSupportResult {
-            supports: false,
-            error: Some(verify_msg(
-                "cli.setup.verify_tool_request_failed",
-                &[("detail", &e.to_string())],
-            )),
         },
     }
 }
@@ -533,80 +389,6 @@ pub fn check_openai_responses_connectivity(
                 &[("detail", &e.to_string())],
             )),
             latency_ms: Some(elapsed),
-        },
-    }
-}
-
-pub fn check_openai_responses_tool_support(
-    api_base: &str,
-    api_key: &str,
-    model: &str,
-    timeout_s: u64,
-) -> ToolSupportResult {
-    let url = format!("{}/responses", api_base.trim_end_matches('/'));
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout_s))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return ToolSupportResult {
-                supports: false,
-                error: Some(verify_msg(
-                    "cli.setup.verify_http_client_build_failed",
-                    &[("detail", &e.to_string())],
-                )),
-            };
-        }
-    };
-
-    let body = json!({
-        "model": model,
-        "instructions": "",
-        "input": [{
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "input_text", "text": "Hi"}],
-        }],
-        "tools": [{
-            "type": "function",
-            "name": "ping",
-            "description": "ping",
-            "parameters": {"type": "object", "properties": {}},
-        }],
-        "tool_choice": "auto",
-        "max_output_tokens": 16,
-        "store": false,
-        "stream": false,
-    });
-
-    match client
-        .post(&url)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-    {
-        Ok(resp) => ToolSupportResult {
-            supports: resp.status().is_success(),
-            error: if resp.status().is_success() {
-                None
-            } else {
-                Some(verify_msg(
-                    "cli.setup.verify_tool_http_error",
-                    &[
-                        ("status", &resp.status().as_u16().to_string()),
-                        ("detail", &resp.text().unwrap_or_default()),
-                    ],
-                ))
-            },
-        },
-        Err(e) => ToolSupportResult {
-            supports: false,
-            error: Some(verify_msg(
-                "cli.setup.verify_tool_request_failed",
-                &[("detail", &e.to_string())],
-            )),
         },
     }
 }
@@ -764,7 +546,8 @@ pub fn check_connectivity(
 /// Check whether the model supports tool/function calling.
 ///
 /// Uses the same dialect-aware streaming probe as `aish check-tool-support`.
-pub fn check_tool_support(
+pub fn check_tool_support_for_api(
+    api: ApiProtocol,
     api_base: &str,
     api_key: &str,
     model: &str,
@@ -786,7 +569,7 @@ pub fn check_tool_support(
     let result = rt.block_on(async {
         tokio::time::timeout(
             std::time::Duration::from_secs(timeout_s),
-            aish_llm::probe_live_tool_support(api_base, api_key, model),
+            aish_llm::probe_live_tool_support_for(api, api_base, api_key, model),
         )
         .await
     });
@@ -861,7 +644,13 @@ mod tests {
 
     #[test]
     fn test_check_tool_support_bad_url() {
-        let result = check_tool_support("http://127.0.0.1:1", "test-key", "test-model", 2);
+        let result = check_tool_support_for_api(
+            ApiProtocol::Auto,
+            "http://127.0.0.1:1",
+            "test-key",
+            "test-model",
+            2,
+        );
         assert!(!result.supports);
         assert!(result.error.is_some());
     }

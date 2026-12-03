@@ -5,7 +5,7 @@
 //! consuming the same `LlmResponse` / OpenAI-shaped SSE that the other dialects
 //! produce.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use aish_core::{AishError, ReasoningEffort};
@@ -125,7 +125,7 @@ fn convert_tools(tools: &[ToolSpec]) -> Value {
             json!({
                 "name": tool.function.name,
                 "description": tool.function.description,
-                "parameters": tool.function.parameters,
+                "parametersJsonSchema": tool.function.parameters,
             })
         })
         .collect();
@@ -302,7 +302,11 @@ fn google_usage(response: &Value) -> Option<Value> {
     let completion_tokens = usage
         .get("candidatesTokenCount")
         .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        + usage
+            .get("thoughtsTokenCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
     let cached_tokens = usage
         .get("cachedContentTokenCount")
         .and_then(|v| v.as_u64())
@@ -322,7 +326,6 @@ fn google_usage(response: &Value) -> Option<Value> {
 
 fn parse_google_parts(response: &Value) -> (String, Option<String>, Vec<Value>) {
     let response_id = uuid::Uuid::new_v4().to_string();
-    let mut seen_ids: HashSet<String> = HashSet::new();
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut tool_calls: Vec<Value> = Vec::new();
@@ -353,12 +356,11 @@ fn parse_google_parts(response: &Value) -> (String, Option<String>, Vec<Value>) 
                     let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
                     let arguments = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
                     let provided = call.get("id").and_then(|id| id.as_str()).unwrap_or("");
-                    let id = if provided.is_empty() || seen_ids.contains(provided) {
+                    let id = if provided.is_empty() {
                         google_tool_call_id(&response_id, tool_calls.len())
                     } else {
                         provided.to_string()
                     };
-                    seen_ids.insert(id.clone());
                     tool_calls.push(json!({
                         "id": id,
                         "type": "function",
@@ -701,6 +703,7 @@ mod tests {
             "usageMetadata": {
                 "promptTokenCount": 10,
                 "candidatesTokenCount": 5,
+                "thoughtsTokenCount": 100,
                 "cachedContentTokenCount": 3
             }
         });
@@ -712,12 +715,12 @@ mod tests {
         assert_eq!(call["function"]["arguments"], r#"{"command":"ls"}"#);
         assert!(call["id"].as_str().unwrap().starts_with("google-"));
         assert_eq!(openai["usage"]["prompt_tokens"], 10);
-        assert_eq!(openai["usage"]["completion_tokens"], 5);
+        assert_eq!(openai["usage"]["completion_tokens"], 105);
         assert_eq!(openai["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
     }
 
     #[test]
-    fn duplicate_supplied_call_ids_get_generated_ones() {
+    fn duplicate_supplied_call_ids_are_preserved() {
         let response = json!({
             "candidates": [{
                 "content": {
@@ -734,7 +737,7 @@ mod tests {
             .as_array()
             .unwrap();
         assert_eq!(calls[0]["id"], "same");
-        assert_ne!(calls[1]["id"], "same");
+        assert_eq!(calls[1]["id"], "same");
         assert_eq!(openai["choices"][0]["finish_reason"], "tool_calls");
     }
 

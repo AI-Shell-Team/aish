@@ -45,6 +45,16 @@ impl ModelCatalog {
         }
     }
 
+    /// A deliberately empty result used when the selected protocol has no
+    /// OpenAI-compatible `/models` discovery endpoint.
+    pub fn skipped() -> Self {
+        Self {
+            models: Vec::new(),
+            kind: ModelCatalogKind::Discovered,
+            error: None,
+        }
+    }
+
     fn discover_failed(error: String) -> Self {
         Self {
             models: Vec::new(),
