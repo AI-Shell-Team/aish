@@ -202,6 +202,21 @@ fn context_compaction_notice(event: &LlmEvent) -> Option<String> {
     Some(t("shell.compaction.completed"))
 }
 
+fn inline_completion_supported_for(
+    config: &ConfigModel,
+    model: &str,
+    api_base: &str,
+    api_key: &str,
+) -> bool {
+    let mut ctx = aish_llm::StreamContext::new(api_base, api_key, model, None);
+    ctx.set_api(config.api);
+    ctx.resolve_dialect() == aish_llm::ApiDialect::OpenAiCompletions
+}
+
+fn inline_completion_supported(config: &ConfigModel) -> bool {
+    inline_completion_supported_for(config, &config.model, &config.api_base, &config.api_key)
+}
+
 fn stream_context_from_config(config: &ConfigModel) -> StreamContext {
     let mut ctx = StreamContext::new(
         &config.api_base,
@@ -3080,6 +3095,12 @@ impl AishShell {
         let inline_ai: Option<Arc<crate::inline_completion::InlineCompleter>> = {
             let cfg = &self.config.inline_completion;
             if !cfg.enabled {
+                None
+            } else if !inline_completion_supported(&self.config) {
+                tracing::info!(
+                    "inline_completion only supports OpenAI Chat Completions; disabling for protocol {}",
+                    self.config.api
+                );
                 None
             } else if self.config.api_key.is_empty() {
                 tracing::info!("inline_completion enabled but no api_key configured; skipping");
@@ -9163,7 +9184,7 @@ impl AishShell {
 
     fn accounts_add_interactive(&mut self) {
         use crate::wizard::model_fetch::fetch_models_from_api;
-        use crate::wizard::verification::{check_connectivity, check_tool_support};
+        use crate::wizard::verification::{check_connectivity, check_tool_support_for_api};
 
         let name = match prompt_edit_value(
             &t("shell.accounts.name_label"),
@@ -9296,7 +9317,7 @@ impl AishShell {
                     args
                 })
             );
-            let tools = check_tool_support(&base, &key, &model, 30);
+            let tools = check_tool_support_for_api(self.config.api, &base, &key, &model, 30);
             let state = t(if tools.supports {
                 "shell.accounts.tool_yes"
             } else {
@@ -9854,6 +9875,7 @@ impl AishShell {
         self.ai_handler.update_model(model, Some(base), Some(key));
         if let Some(ai) = &self.inline_ai {
             ai.update_endpoint(model, base, key);
+            ai.set_supported(inline_completion_supported(&self.config));
         }
         self.refresh_config_dependent_tools();
         let rec = format!("{}\u{0}{}", model, base);
@@ -9909,6 +9931,7 @@ impl AishShell {
         self.ai_handler.update_model(model, Some(base), Some(key));
         if let Some(ai) = &self.inline_ai {
             ai.update_endpoint(model, base, key);
+            ai.set_supported(inline_completion_supported(&self.config));
         }
         self.refresh_config_dependent_tools();
         let rec = format!("{}\u{0}{}", model, base);
@@ -10072,6 +10095,12 @@ impl AishShell {
         // endpoint + credential must follow too, not just the model name.
         if let Some(ai) = &self.inline_ai {
             ai.update_endpoint(&new_model, &self.config.api_base, &self.config.api_key);
+            ai.set_supported(inline_completion_supported_for(
+                &self.config,
+                &new_model,
+                &self.config.api_base,
+                &self.config.api_key,
+            ));
         }
         // Update config. A direct `/model <name>` asks for a new default, so
         // any pending session-only override ends here (issue #592).
@@ -10864,6 +10893,7 @@ impl AishShell {
                             &self.config.api_base,
                             &self.config.api_key,
                         );
+                        ai.set_supported(inline_completion_supported(&self.config));
                     }
                     self.refresh_config_dependent_tools();
                 }
@@ -11361,6 +11391,7 @@ impl AishShell {
                     Some(&self.config.api_base),
                     Some(&self.config.api_key),
                 );
+                self.ai_handler.update_api(self.config.api);
                 // The wizard may have changed the endpoint or credential too;
                 // keep inline completion on the same host + key.
                 if let Some(ai) = &self.inline_ai {
@@ -11369,6 +11400,7 @@ impl AishShell {
                         &self.config.api_base,
                         &self.config.api_key,
                     );
+                    ai.set_supported(inline_completion_supported(&self.config));
                 }
                 self.refresh_config_dependent_tools();
                 let mut args = std::collections::HashMap::new();

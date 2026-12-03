@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use aish_core::{AishError, ReasoningEffort};
+use aish_core::{AishError, ApiProtocol, ReasoningEffort};
 
 use crate::api::{stream_simple, StreamContext};
 use crate::client::LlmResponse;
@@ -43,7 +43,18 @@ pub async fn probe_live_tool_support(
     api_key: &str,
     model: &str,
 ) -> Result<(), AishError> {
+    probe_live_tool_support_for(ApiProtocol::Auto, api_base, api_key, model).await
+}
+
+/// Protocol-aware live tool-call probe.
+pub async fn probe_live_tool_support_for(
+    api: ApiProtocol,
+    api_base: &str,
+    api_key: &str,
+    model: &str,
+) -> Result<(), AishError> {
     let mut ctx = StreamContext::new(api_base, api_key, model, None);
+    ctx.set_api(api);
     // One-shot probe: let the server close the stream first so upstream
     // accounting does not see a client abort after the last SSE byte.
     ctx.close_connection = true;

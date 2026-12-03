@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -469,7 +469,6 @@ where
 
 struct GoogleSseTranslator {
     response_id: String,
-    seen_call_ids: HashSet<String>,
     next_call_index: usize,
     finish_reason: Option<String>,
     finished: bool,
@@ -479,7 +478,6 @@ impl GoogleSseTranslator {
     fn new() -> Self {
         Self {
             response_id: uuid::Uuid::new_v4().to_string(),
-            seen_call_ids: HashSet::new(),
             next_call_index: 0,
             finish_reason: None,
             finished: false,
@@ -491,16 +489,16 @@ impl GoogleSseTranslator {
             return Ok(Vec::new());
         }
         self.finished = true;
-        let reason = if let Some(reason) = &self.finish_reason {
-            if reason == "stop" && self.next_call_index > 0 {
-                "tool_calls"
-            } else {
-                reason.as_str()
-            }
-        } else if self.next_call_index > 0 {
+        // A clean EOF without a terminal finishReason is a truncated stream.
+        // Emit nothing so the session reports an incomplete response instead of
+        // accepting a partial answer or dispatching accumulated tool calls.
+        let Some(reason) = self.finish_reason.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let reason = if reason == "stop" && self.next_call_index > 0 {
             "tool_calls"
         } else {
-            "stop"
+            reason
         };
         Ok(vec![
             openai_finish_chunk(reason, None),
@@ -525,7 +523,11 @@ impl GoogleSseTranslator {
             let completion = usage
                 .get("candidatesTokenCount")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+                .unwrap_or(0)
+                + usage
+                    .get("thoughtsTokenCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
             let cached = usage
                 .get("cachedContentTokenCount")
                 .and_then(|v| v.as_u64())
@@ -563,12 +565,11 @@ impl GoogleSseTranslator {
                         let arguments =
                             serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
                         let provided = call.get("id").and_then(|id| id.as_str()).unwrap_or("");
-                        let id = if provided.is_empty() || self.seen_call_ids.contains(provided) {
+                        let id = if provided.is_empty() {
                             format!("google-{}-{}", self.response_id, self.next_call_index)
                         } else {
                             provided.to_string()
                         };
-                        self.seen_call_ids.insert(id.clone());
                         out.push(openai_tool_call_delta(
                             self.next_call_index,
                             Some(&id),
@@ -878,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn google_duplicate_call_ids_get_unique_generated_ids() {
+    fn google_duplicate_call_ids_are_preserved() {
         let mut translator = GoogleSseTranslator::new();
         let first = translator
             .process_data_line(
@@ -901,6 +902,17 @@ mod tests {
             }
         }
         assert_eq!(ids[0], "same");
-        assert_ne!(ids[1], "same");
+        assert_eq!(ids[1], "same");
+    }
+    #[test]
+    fn google_eof_without_finish_reason_is_incomplete() {
+        let mut translator = GoogleSseTranslator::new();
+        translator
+            .process_data_line(r#"{"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}"#)
+            .unwrap();
+        assert!(
+            translator.finish().unwrap().is_empty(),
+            "EOF without finishReason must not emit Done"
+        );
     }
 }

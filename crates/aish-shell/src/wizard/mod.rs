@@ -949,6 +949,10 @@ impl SetupWizard {
         let catalog = if use_live_discovery {
             clack_log::step(&t("cli.setup.model_discover_in_progress"));
             clack_log::with_spinner("...", fetch)
+        } else if model_fetch::uses_live_discovery(&provider_key) {
+            // Custom endpoint pinned to a non-OpenAI protocol: there is no
+            // compatible /models endpoint, so ask for the model name directly.
+            model_fetch::ModelCatalog::skipped()
         } else {
             fetch()
         };

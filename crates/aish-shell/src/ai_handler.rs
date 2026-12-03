@@ -454,6 +454,11 @@ impl AiHandler {
         self.llm_session.update_model(model, api_base, api_key);
     }
 
+    /// Update the explicit protocol selection on the live session.
+    pub fn update_api(&mut self, api: aish_core::ApiProtocol) {
+        self.llm_session.update_api(api);
+    }
+
     /// Update the output-token budget of the underlying LLM session.
     ///
     /// `None` means "no cap": the request omits the field and the provider

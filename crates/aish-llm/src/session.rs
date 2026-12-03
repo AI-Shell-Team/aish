@@ -759,6 +759,12 @@ impl LlmSession {
         self.api_dialect = self.stream_ctx.resolve_dialect();
     }
 
+    /// Update the explicit protocol selection and recompute the dialect.
+    pub fn update_api(&mut self, api: aish_core::ApiProtocol) {
+        self.stream_ctx.set_api(api);
+        self.api_dialect = self.stream_ctx.resolve_dialect();
+    }
+
     /// Update the output-token budget of the running session.
     ///
     /// `None` (and `Some(0)`) mean "no cap": the request omits the field
@@ -3550,6 +3556,15 @@ mod tests {
             None,
         );
         assert_eq!(session.api_dialect(), ApiDialect::OpenAiChatgptResponses);
+    }
+
+    #[test]
+    fn test_session_update_api_recomputes_dialect() {
+        let mut session = LlmSession::new("https://api.example.com/v1", "key", "model", None, None);
+        assert_eq!(session.api_dialect(), ApiDialect::OpenAiCompletions);
+
+        session.update_api(aish_core::ApiProtocol::GoogleGenerativeAi);
+        assert_eq!(session.api_dialect(), ApiDialect::GoogleGenerative);
     }
 
     #[test]
