@@ -97,6 +97,8 @@ api: google-generative-ai
 
 `api_base` 可以写 host 根、带 `/v1beta`，或 OpenAI 兼容的 `/v1beta/openai`（会归一化到原生端点）；鉴权使用 `x-goog-api-key` 请求头。
 
+setup wizard 选择 **Custom** 时会额外询问协议，默认是 **OpenAI Chat Completions**。选非 OpenAI 兼容协议时，wizard 会跳过 `/models` 自动发现，直接让你输入模型名。
+
 ### 界面配置
 
 | 字段 | 类型 | 默认值 | 描述 | 验证规则 |

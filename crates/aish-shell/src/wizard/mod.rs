@@ -342,6 +342,8 @@ pub struct SetupWizard {
     state: WizardState,
     selected_provider: Option<ProviderInfo>,
     api_base: Option<String>,
+    /// Protocol selected for a custom endpoint; known providers use `Auto`.
+    api: aish_core::ApiProtocol,
     api_key: Option<String>,
     codex_auth_path: Option<PathBuf>,
     /// Codex OAuth method chosen in setup: `oauth` (browser) or `device-code`.
@@ -374,6 +376,7 @@ impl SetupWizard {
             state: WizardState::ProviderSelection,
             selected_provider: None,
             api_base: None,
+            api: aish_core::ApiProtocol::Auto,
             api_key: None,
             codex_auth_path: None,
             codex_auth_method: None,
@@ -695,6 +698,11 @@ impl SetupWizard {
                         .clone()
                         .or_else(|| default_api_base_for_provider(&key));
                 }
+                self.api = if provider.key == "custom" {
+                    self.prompt_api_protocol()?
+                } else {
+                    aish_core::ApiProtocol::Auto
+                };
             }
             DialogResult::Cancelled => {
                 return Err(AishError::Cancelled);
@@ -710,6 +718,32 @@ impl SetupWizard {
     /// Prompt for custom API base URL.
     fn prompt_api_base(&self, _provider_key: &str) -> Result<String, AishError> {
         prompts::prompt_api_base_url()
+    }
+
+    /// Prompt for the wire protocol of a custom endpoint. OpenAI-compatible
+    /// Chat Completions is listed first and is the default choice.
+    fn prompt_api_protocol(&self) -> Result<aish_core::ApiProtocol, AishError> {
+        let options = vec![
+            DialogOption::new("openai-completions", "OpenAI Chat Completions")
+                .with_description("POST /chat/completions"),
+            DialogOption::new("openai-responses", "OpenAI Responses")
+                .with_description("POST /responses"),
+            DialogOption::new("anthropic-messages", "Anthropic Messages")
+                .with_description("POST /v1/messages"),
+            DialogOption::new("google-generative-ai", "Google Gemini (GenerateContent)")
+                .with_description("POST /v1beta/models/{model}:generateContent"),
+        ];
+        match show_selection(
+            &t("cli.setup.api_protocol_header"),
+            &t("cli.setup.api_protocol_question"),
+            &options,
+        )? {
+            DialogResult::Selected(value) => {
+                value.parse().map_err(|err: String| AishError::Config(err))
+            }
+            DialogResult::Cancelled => Err(AishError::Cancelled),
+            _ => Err(AishError::Cancelled),
+        }
     }
 
     /// Let the user select an endpoint from a list of alternatives.
@@ -909,9 +943,10 @@ impl SetupWizard {
         let api_base = self.api_base.clone().unwrap_or_default();
         let api_key = self.api_key.clone();
 
+        let use_live_discovery = model_fetch::uses_live_discovery_for(&provider_key, self.api);
         let fetch =
             || model_fetch::get_models_for_provider(&provider_key, &api_base, api_key.as_deref());
-        let catalog = if model_fetch::uses_live_discovery(&provider_key) {
+        let catalog = if use_live_discovery {
             clack_log::step(&t("cli.setup.model_discover_in_progress"));
             clack_log::with_spinner("...", fetch)
         } else {
@@ -1000,6 +1035,7 @@ impl SetupWizard {
         let conn = clack_log::with_spinner("...", || {
             verification::check_connectivity_for_provider(
                 &provider_key,
+                self.api,
                 &api_base,
                 &api_key,
                 &api_model,
@@ -1025,6 +1061,7 @@ impl SetupWizard {
         let tool_result = clack_log::with_spinner("...", || {
             verification::check_tool_support_for_provider(
                 &provider_key,
+                self.api,
                 &api_base,
                 &api_key,
                 &api_model,
@@ -1091,11 +1128,17 @@ impl SetupWizard {
                     let provider_key = self
                         .selected_provider
                         .as_ref()
-                        .map(|p| p.key.as_str())
-                        .unwrap_or("custom");
-                    match self.prompt_api_base(provider_key) {
+                        .map(|p| p.key.clone())
+                        .unwrap_or_else(|| "custom".to_string());
+                    match self.prompt_api_base(&provider_key) {
                         Ok(new_base) => {
                             self.api_base = Some(new_base);
+                            if provider_key == "custom" {
+                                match self.prompt_api_protocol() {
+                                    Ok(api) => self.api = api,
+                                    Err(e) => return Err(e),
+                                }
+                            }
                             self.verify_and_save()
                         }
                         Err(e) => Err(e),
@@ -1216,6 +1259,7 @@ impl SetupWizard {
         let mut config = self.load_existing_config();
         config.model = model.clone();
         config.api_base = api_base.clone();
+        config.api = self.api;
         config.api_key = api_key;
         config.is_free_key = self.is_free_key;
         config.codex_auth_path = self
@@ -1254,6 +1298,7 @@ impl SetupWizard {
             .as_ref()
             .ok_or_else(|| AishError::Config("No API base configured".to_string()))?
             .clone();
+        config.api = self.api;
         config.api_key = self.api_key.clone().unwrap_or_default();
         config.is_free_key = self.is_free_key;
         config.codex_auth_path = self
@@ -1359,6 +1404,12 @@ mod tests {
             Some("/home/user/.codex/auth.json")
         );
         assert!(merged.api_key.is_empty());
+    }
+
+    #[test]
+    fn test_wizard_defaults_to_auto_api_protocol() {
+        let wizard = SetupWizard::new(PathBuf::from("/tmp/test/config.yaml"));
+        assert_eq!(wizard.api, aish_core::ApiProtocol::Auto);
     }
 
     #[test]

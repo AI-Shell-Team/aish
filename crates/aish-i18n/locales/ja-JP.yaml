@@ -25,6 +25,8 @@ cli:
     provider_filter_hint: "↑/↓ 選択 · Enter 確定 · 入力して検索"
     select_hint: "↑/↓ 選択 · Enter 確定 · Esc キャンセル"
     provider_endpoint_header: "{provider} の API エンドポイントを選択"
+    api_protocol_header: "API プロトコルを選択"
+    api_protocol_question: "このエンドポイントが使用するプロトコルを選択"
     search_matches: "（{count} 件一致）"
     search_matches_one: "（{count} 件一致）"
     provider_hints:

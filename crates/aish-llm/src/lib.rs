@@ -43,8 +43,8 @@ pub use agents::{
 };
 pub use aish_core::ApiProtocol;
 pub use api::{
-    resolve_anthropic_messages_url, resolve_api_dialect, stream_simple,
-    test_connection as test_api_connection, ApiDialect, StreamContext,
+    resolve_anthropic_messages_url, resolve_api_dialect, resolve_google_generative_url,
+    stream_simple, test_connection as test_api_connection, ApiDialect, StreamContext,
 };
 pub use approval_memory::{ApprovalChoice, ApprovalMemory};
 pub use client::{LlmClient, LlmResponse};

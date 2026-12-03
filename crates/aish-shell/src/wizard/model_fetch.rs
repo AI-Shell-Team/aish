@@ -3,6 +3,7 @@
 //! Known providers with a local catalog skip the network during setup.
 //! Ollama, vLLM, and providers without a local catalog discover models live.
 
+use aish_core::ApiProtocol;
 use tracing::debug;
 
 use aish_llm::providers::opencode_go::is_opencode_go_api_base;
@@ -57,6 +58,17 @@ impl ModelCatalog {
 /// hosted providers that ship an empty built-in list) must be discovered online.
 pub fn uses_live_discovery(provider_key: &str) -> bool {
     matches!(provider_key, "ollama" | "vllm") || get_provider_models(provider_key).is_empty()
+}
+
+/// Whether setup should query `{api_base}/models` for this provider/protocol.
+///
+/// The `/models` discovery endpoint is OpenAI-compatible. A custom endpoint
+/// pinned to Responses, Anthropic Messages, or Gemini must skip it and ask
+/// the user to type the model name instead.
+pub fn uses_live_discovery_for(provider_key: &str, api: ApiProtocol) -> bool {
+    uses_live_discovery(provider_key)
+        && (provider_key != "custom"
+            || matches!(api, ApiProtocol::Auto | ApiProtocol::OpenAiCompletions))
 }
 
 // ---------------------------------------------------------------------------
@@ -477,5 +489,25 @@ Connection: close
     #[test]
     fn test_max_models_value() {
         assert_eq!(MAX_MODELS, 200);
+    }
+    #[test]
+    fn custom_non_openai_protocols_skip_live_discovery() {
+        assert!(uses_live_discovery_for(
+            "custom",
+            ApiProtocol::OpenAiCompletions
+        ));
+        assert!(uses_live_discovery_for("custom", ApiProtocol::Auto));
+        assert!(!uses_live_discovery_for(
+            "custom",
+            ApiProtocol::OpenAiResponses
+        ));
+        assert!(!uses_live_discovery_for(
+            "custom",
+            ApiProtocol::AnthropicMessages
+        ));
+        assert!(!uses_live_discovery_for(
+            "custom",
+            ApiProtocol::GoogleGenerativeAi
+        ));
     }
 }

@@ -172,6 +172,8 @@ cli:
     provider_filter_hint: "↑/↓ 选择 · Enter 确认 · 输入以搜索"
     select_hint: "↑/↓ 选择 · Enter 确认 · Esc 取消"
     provider_endpoint_header: "选择 {provider} API 端点"
+    api_protocol_header: "选择 API 协议"
+    api_protocol_question: "选择这个端点使用的协议"
     search_matches: "（{count} 个匹配）"
     search_matches_one: "（{count} 个匹配）"
     provider_hints:
