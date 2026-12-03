@@ -46,6 +46,7 @@ aish run --config ~/work/ai-shell-config.yaml
 | `model` | string | `""` | LLM 模型名称 | 必填 |
 | `api_base` | string/null | `null` | 自定义 API 基础 URL | 可选 |
 | `api_key` | string/null | `null` | API 密钥 | 可选，推荐用环境变量 |
+| `api` | string | `"auto"` | 请求协议。`auto` 保持现有推断（官方 Anthropic/Codex 端点自动识别，其余走 OpenAI Chat Completions）；显式设置后覆盖推断。取值见下方「API 协议」 | `auto`、`openai-completions`、`openai-responses`、`anthropic-messages`、`google-generative-ai` |
 | `codex_auth_path` | string/null | `null` | OpenAI Codex 认证文件路径 | 可选 |
 | `temperature` | float | `0.7` | 生成温度 | 0.0 ≤ 值 ≤ 2.0 |
 | `max_tokens` | integer/null | `null` | 单次回复的输出 token 上限；不设置时请求不带该字段，由 provider 按模型自身上限决定（Anthropic 端点必填，未设置时发 64k）。**0 到 16383 的值会在加载时被删除并打印一次告警**（`null`/`0` 静默删除；负数不合法，解析直接失败）：这么小的上限会把长推理截断成 `incomplete response`，而 16384 是当前在用模型中最低的输出上限（GPT-4o）。`/setting max_tokens` 会直接拒绝低于 16384 的输入。16384 及以上的值原样保留 | `null`、`0` 或 ≥ 16384 |
@@ -65,6 +66,36 @@ aish run --config ~/work/ai-shell-config.yaml
 ```
 
 改动立即作用于当前会话，并写回 config.yaml；带 `--session` 时只影响当前会话（提示符和 `/effort` 会显示实时值，但不会写盘）。`auto` 不会写回文件，因此旧配置不会被自动加上新字段。非 `auto` 档位会在提示符里显示一个简短的 `e:<level>` 标记（例如 `e:high`）。始终思考的模型（例如 Kimi K3 / K2.7-code）无法真正关闭推理，`off` 会退化为它们的最低档位，并给出提示。
+
+#### API 协议（`api`）
+
+当第三方网关只暴露 `/v1/responses`、`/v1/messages` 或 Gemini 原生端点时，用 `api` 显式指定协议：
+
+```yaml
+model: gpt-5
+api_base: https://gateway.example.com/v1
+api_key: sk-...
+api: openai-responses
+```
+
+| 值 | 请求 |
+|---|---|
+| `auto`（默认） | 按模型名和 host 推断；未知 host 走 `openai-completions` |
+| `openai-completions` | `POST {api_base}/chat/completions` |
+| `openai-responses` | `POST {api_base}/responses` |
+| `anthropic-messages` | `POST {api_base}/v1/messages` |
+| `google-generative-ai` | `POST {api_base}/v1beta/models/{model}:generateContent`；流式为 `:streamGenerateContent?alt=sse` |
+
+Google 原生示例：
+
+```yaml
+model: gemini-2.5-pro
+api_base: https://generativelanguage.googleapis.com
+api_key: your-google-api-key
+api: google-generative-ai
+```
+
+`api_base` 可以写 host 根、带 `/v1beta`，或 OpenAI 兼容的 `/v1beta/openai`（会归一化到原生端点）；鉴权使用 `x-goog-api-key` 请求头。
 
 ### 界面配置
 
@@ -352,6 +383,7 @@ gateway 工具用法（每个 server 一个工具，通过 `action` 区分）：
 model: ""
 api_base: null
 api_key: null
+# api: auto   # auto|openai-completions|openai-responses|anthropic-messages|google-generative-ai
 codex_auth_path: null
 
 # 生成参数
@@ -431,6 +463,7 @@ tool_arg_preview:
 | `AISH_MODEL` | 覆盖默认模型 | `model` |
 | `AISH_API_BASE` | 覆盖 API 基础 URL | `api_base` |
 | `AISH_API_KEY` | 覆盖 API 密钥 | `api_key` |
+| `AISH_API` | 覆盖请求协议 | `api` |
 | `AISH_CODEX_AUTH_PATH` | 覆盖 OpenAI Codex 认证文件路径 | `codex_auth_path` |
 
 ## 模型认证与状态查看
@@ -528,6 +561,36 @@ api_key: oc_sk_your-key-here
   路由并复用 prompt cache。
 - 如果手工配置 `custom` provider，请使用上面的 `api_base`，请求头会按
   endpoint 自动注入。
+
+### 第三方 Responses / Anthropic / Google 网关
+
+如果网关只支持某一种协议，用 `api` 显式指定：
+
+```yaml
+# 只暴露 /v1/responses 的网关
+model: gpt-5
+api_base: https://gateway.example.com/v1
+api_key: sk-...
+api: openai-responses
+```
+
+```yaml
+# 只暴露 /v1/messages 的网关
+model: claude-sonnet-4
+api_base: https://gateway.example.com/anthropic
+api_key: sk-...
+api: anthropic-messages
+```
+
+```yaml
+# Gemini 原生端点
+model: gemini-2.5-pro
+api_base: https://generativelanguage.googleapis.com
+api_key: your-google-api-key
+api: google-generative-ai
+```
+
+不写 `api` 时保持原来的自动推断，老配置无需修改。
 
 ### 其他兼容 OpenAI API 的服务
 

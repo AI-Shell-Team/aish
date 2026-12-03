@@ -6,6 +6,7 @@
 
 mod anthropic_messages;
 mod convert;
+pub(crate) mod google_generative;
 mod openai_chatgpt_responses;
 mod openai_completions;
 mod openai_responses;
@@ -13,7 +14,7 @@ mod reasoning;
 
 use std::path::PathBuf;
 
-use aish_core::{AishError, ReasoningEffort};
+use aish_core::{AishError, ApiProtocol, ReasoningEffort};
 
 use crate::client::LlmResponse;
 use crate::providers::codex::is_codex_model;
@@ -29,6 +30,7 @@ pub enum ApiDialect {
     OpenAiResponses,
     AnthropicMessages,
     OpenAiChatgptResponses,
+    GoogleGenerative,
 }
 
 /// Runtime context shared by all dialect adapters.
@@ -36,6 +38,8 @@ pub enum ApiDialect {
 pub struct StreamContext {
     pub api_base: String,
     pub api_key: String,
+    /// Explicit protocol selection; `Auto` preserves host/model inference.
+    pub api: ApiProtocol,
     /// Model name as stored in config (used for dialect routing).
     pub config_model: String,
     /// Model name sent to the HTTP API (prefixes may be stripped).
@@ -63,6 +67,7 @@ impl StreamContext {
         Self {
             api_base,
             api_key: api_key.to_string(),
+            api: ApiProtocol::Auto,
             config_model,
             model,
             codex_auth_path,
@@ -74,6 +79,16 @@ impl StreamContext {
     /// Bind a stable conversation id for OpenCode Go routing / prompt cache.
     pub fn set_opencode_session_id(&mut self, session_id: impl Into<String>) {
         self.opencode_session_id = Some(session_id.into());
+    }
+
+    /// Set the explicit protocol selection for this context.
+    pub fn set_api(&mut self, api: ApiProtocol) {
+        self.api = api;
+    }
+
+    /// Resolve the dialect from this context's explicit selection and endpoint.
+    pub fn resolve_dialect(&self) -> ApiDialect {
+        resolve_api_dialect(self.api, &self.config_model, &self.api_base, &self.api_key)
     }
 
     pub fn resolved_model(&self) -> String {
@@ -97,7 +112,22 @@ impl StreamContext {
 /// Codex models follow OpenClaw-style routing:
 /// - OAuth / subscription → `OpenAiChatgptResponses` (`chatgpt.com/backend-api/codex`)
 /// - API key on OpenAI Platform → `OpenAiResponses` (`api.openai.com/v1/responses`)
-pub fn resolve_api_dialect(model: &str, api_base: &str, api_key: &str) -> ApiDialect {
+pub fn resolve_api_dialect(
+    api: ApiProtocol,
+    model: &str,
+    api_base: &str,
+    api_key: &str,
+) -> ApiDialect {
+    match api {
+        ApiProtocol::Auto => resolve_auto_api_dialect(model, api_base, api_key),
+        ApiProtocol::OpenAiCompletions => ApiDialect::OpenAiCompletions,
+        ApiProtocol::OpenAiResponses => ApiDialect::OpenAiResponses,
+        ApiProtocol::AnthropicMessages => ApiDialect::AnthropicMessages,
+        ApiProtocol::GoogleGenerativeAi => ApiDialect::GoogleGenerative,
+    }
+}
+
+fn resolve_auto_api_dialect(model: &str, api_base: &str, api_key: &str) -> ApiDialect {
     if is_codex_endpoint(api_base) {
         return ApiDialect::OpenAiChatgptResponses;
     }
@@ -207,6 +237,18 @@ pub async fn stream_simple(
             )
             .await
         }
+        ApiDialect::GoogleGenerative => {
+            google_generative::stream(
+                ctx,
+                messages,
+                tools,
+                stream,
+                temperature,
+                max_tokens,
+                reasoning,
+            )
+            .await
+        }
     }
 }
 
@@ -217,6 +259,7 @@ pub async fn test_connection(dialect: ApiDialect, ctx: &StreamContext) -> Result
         ApiDialect::OpenAiResponses => openai_responses::test_connection(ctx).await,
         ApiDialect::AnthropicMessages => anthropic_messages::test_connection(ctx).await,
         ApiDialect::OpenAiChatgptResponses => openai_chatgpt_responses::test_connection(ctx).await,
+        ApiDialect::GoogleGenerative => google_generative::test_connection(ctx).await,
     }
 }
 
@@ -335,6 +378,24 @@ pub(crate) mod test_support {
 
     /// Read one HTTP request and return its body.
     pub(crate) async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+        let raw = read_request_raw(socket).await;
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let content_len = head
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                if key.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        body[..content_len.min(body.len())].to_string()
+    }
+
+    /// Read one HTTP request and return the raw request line, headers, and body.
+    pub(crate) async fn read_request_raw(socket: &mut tokio::net::TcpStream) -> String {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
         let mut body_start = None;
@@ -368,9 +429,7 @@ pub(crate) mod test_support {
                 }
             }
         }
-
-        let start = body_start.expect("request must contain a body");
-        String::from_utf8_lossy(&buf[start..start + content_len]).to_string()
+        String::from_utf8_lossy(&buf).to_string()
     }
 
     /// Write one HTTP response and close the connection.
@@ -403,6 +462,21 @@ pub(crate) mod test_support {
             let body = read_request(&mut socket).await;
             write_response(&mut socket, "200 OK", response_body).await;
             body
+        });
+        (addr, handle)
+    }
+
+    /// Like [`one_shot_server`], but yields the raw request line, headers, and body.
+    pub(crate) async fn one_shot_server_raw(
+        response_body: &'static str,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let raw = read_request_raw(&mut socket).await;
+            write_response(&mut socket, "200 OK", response_body).await;
+            raw
         });
         (addr, handle)
     }
@@ -446,6 +520,7 @@ mod tests {
     fn test_resolve_api_dialect_openrouter_claude() {
         assert_eq!(
             resolve_api_dialect(
+                ApiProtocol::Auto,
                 "anthropic/claude-3-opus",
                 "https://openrouter.ai/api/v1",
                 "sk-test"
@@ -457,11 +532,21 @@ mod tests {
     #[test]
     fn test_resolve_api_dialect_anthropic_native() {
         assert_eq!(
-            resolve_api_dialect("claude-3-opus", "https://api.anthropic.com", "sk-ant"),
+            resolve_api_dialect(
+                ApiProtocol::Auto,
+                "claude-3-opus",
+                "https://api.anthropic.com",
+                "sk-ant"
+            ),
             ApiDialect::AnthropicMessages
         );
         assert_eq!(
-            resolve_api_dialect("claude-3-opus", "https://api.anthropic.com/v1", "sk-ant"),
+            resolve_api_dialect(
+                ApiProtocol::Auto,
+                "claude-3-opus",
+                "https://api.anthropic.com/v1",
+                "sk-ant"
+            ),
             ApiDialect::AnthropicMessages
         );
     }
@@ -470,6 +555,7 @@ mod tests {
     fn test_resolve_api_dialect_codex_model_api_key() {
         assert_eq!(
             resolve_api_dialect(
+                ApiProtocol::Auto,
                 "openai-codex/gpt-5.4",
                 "https://api.openai.com/v1",
                 "sk-test"
@@ -481,7 +567,12 @@ mod tests {
     #[test]
     fn test_resolve_api_dialect_codex_model_oauth() {
         assert_eq!(
-            resolve_api_dialect("openai-codex/gpt-5.4", "https://api.openai.com/v1", ""),
+            resolve_api_dialect(
+                ApiProtocol::Auto,
+                "openai-codex/gpt-5.4",
+                "https://api.openai.com/v1",
+                ""
+            ),
             ApiDialect::OpenAiChatgptResponses
         );
     }
@@ -489,11 +580,16 @@ mod tests {
     #[test]
     fn test_resolve_api_dialect_codex_endpoint() {
         assert_eq!(
-            resolve_api_dialect("gpt-5.4", CODEX_DEFAULT_BASE_URL, ""),
+            resolve_api_dialect(ApiProtocol::Auto, "gpt-5.4", CODEX_DEFAULT_BASE_URL, ""),
             ApiDialect::OpenAiChatgptResponses
         );
         assert_eq!(
-            resolve_api_dialect("gpt-5.4", CODEX_DEFAULT_BASE_URL, "sk-test"),
+            resolve_api_dialect(
+                ApiProtocol::Auto,
+                "gpt-5.4",
+                CODEX_DEFAULT_BASE_URL,
+                "sk-test"
+            ),
             ApiDialect::OpenAiChatgptResponses
         );
     }
@@ -502,6 +598,7 @@ mod tests {
     fn test_resolve_api_dialect_codex_model_on_openrouter() {
         assert_eq!(
             resolve_api_dialect(
+                ApiProtocol::Auto,
                 "openai-codex/gpt-5.4",
                 "https://openrouter.ai/api/v1",
                 "sk-or-test"
@@ -524,5 +621,114 @@ mod tests {
         assert!(!is_anthropic_native_endpoint(
             "https://openrouter.ai/api/v1"
         ));
+    }
+    #[test]
+    fn explicit_protocol_overrides_auto_inference() {
+        assert_eq!(
+            resolve_api_dialect(
+                ApiProtocol::OpenAiResponses,
+                "claude-3-opus",
+                "https://api.anthropic.com",
+                "sk-ant"
+            ),
+            ApiDialect::OpenAiResponses
+        );
+        assert_eq!(
+            resolve_api_dialect(
+                ApiProtocol::AnthropicMessages,
+                "gpt-4o",
+                "https://api.openai.com/v1",
+                "sk-test"
+            ),
+            ApiDialect::AnthropicMessages
+        );
+        assert_eq!(
+            resolve_api_dialect(
+                ApiProtocol::OpenAiCompletions,
+                "openai-codex/gpt-5.4",
+                "https://api.openai.com/v1",
+                "sk-test"
+            ),
+            ApiDialect::OpenAiCompletions
+        );
+        assert_eq!(
+            resolve_api_dialect(
+                ApiProtocol::GoogleGenerativeAi,
+                "gemini-2.5-pro",
+                "https://generativelanguage.googleapis.com",
+                "key"
+            ),
+            ApiDialect::GoogleGenerative
+        );
+    }
+
+    #[test]
+    fn stream_context_defaults_to_auto_and_preserves_explicit_protocol() {
+        let mut ctx = StreamContext::new("https://api.anthropic.com", "k", "claude-3", None);
+        assert_eq!(ctx.api, ApiProtocol::Auto);
+        assert_eq!(ctx.resolve_dialect(), ApiDialect::AnthropicMessages);
+
+        ctx.set_api(ApiProtocol::OpenAiResponses);
+        ctx.refresh_dialect("gpt-4o", Some("https://api.openai.com/v1"), Some("sk"));
+        assert_eq!(ctx.api, ApiProtocol::OpenAiResponses);
+        assert_eq!(ctx.resolve_dialect(), ApiDialect::OpenAiResponses);
+    }
+
+    #[tokio::test]
+    async fn explicit_dialects_send_their_own_paths() {
+        use super::test_support;
+
+        let (addr, server) = test_support::one_shot_server_raw(
+            r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+        )
+        .await;
+        let ctx = StreamContext::new(&format!("http://{addr}/v1"), "sk", "gpt-4o", None);
+        stream_simple(
+            ApiDialect::OpenAiCompletions,
+            &ctx,
+            &[ChatMessage::user("hi")],
+            None,
+            false,
+            None,
+            None,
+            ReasoningEffort::Auto,
+        )
+        .await
+        .unwrap();
+        let raw = server.await.unwrap().to_lowercase();
+        assert!(
+            raw.starts_with("post /v1/chat/completions "),
+            "request was: {raw}"
+        );
+        assert!(raw.contains("authorization: bearer sk"));
+
+        let (addr, server) = test_support::one_shot_server_raw("{}").await;
+        let ctx = StreamContext::new(&format!("http://{addr}/v1"), "sk", "gpt-5", None);
+        test_connection(ApiDialect::OpenAiResponses, &ctx)
+            .await
+            .unwrap();
+        let raw = server.await.unwrap().to_lowercase();
+        assert!(raw.starts_with("post /v1/responses "), "request was: {raw}");
+
+        let (addr, server) = test_support::one_shot_server_raw("{}").await;
+        let ctx = StreamContext::new(&format!("http://{addr}"), "sk-ant", "claude-3", None);
+        test_connection(ApiDialect::AnthropicMessages, &ctx)
+            .await
+            .unwrap();
+        let raw = server.await.unwrap().to_lowercase();
+        assert!(raw.starts_with("post /v1/messages "), "request was: {raw}");
+        assert!(raw.contains("x-api-key: sk-ant"));
+
+        let (addr, server) = test_support::one_shot_server_raw("{}").await;
+        let ctx = StreamContext::new(&format!("http://{addr}"), "g-key", "gemini-2.5-pro", None);
+        test_connection(ApiDialect::GoogleGenerative, &ctx)
+            .await
+            .unwrap();
+        let raw = server.await.unwrap().to_lowercase();
+        assert!(
+            raw.starts_with("post /v1beta/models/gemini-2.5-pro:generatecontent "),
+            "request was: {raw}"
+        );
+        assert!(raw.contains("x-goog-api-key: g-key"));
     }
 }

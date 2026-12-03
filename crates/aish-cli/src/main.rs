@@ -65,6 +65,11 @@ struct Cli {
     #[arg(long)]
     api_base: Option<String>,
 
+    /// Wire protocol: auto, openai-completions, openai-responses,
+    /// anthropic-messages, or google-generative-ai
+    #[arg(long)]
+    api: Option<String>,
+
     /// Path to configuration file
     #[arg(long)]
     config: Option<String>,
@@ -612,6 +617,7 @@ fn main() {
     let model_override = cli.model.clone();
     let api_base_override = cli.api_base.clone();
     let api_key_override = cli.api_key.clone();
+    let api_override = cli.api.clone();
 
     // Initialize logging. RUST_LOG wins; otherwise honor the selected
     // config's `log_level` (best-effort early load). Passing the --config
@@ -660,6 +666,7 @@ fn main() {
             ("AISH_DAEMON_MODEL", "AISH_MODEL"),
             ("AISH_DAEMON_API_BASE", "AISH_API_BASE"),
             ("AISH_DAEMON_API_KEY", "AISH_API_KEY"),
+            ("AISH_DAEMON_API", "AISH_API"),
         ] {
             if let Ok(value) = std::env::var(daemon_var) {
                 std::env::set_var(shell_var, value);
@@ -760,11 +767,21 @@ fn main() {
     if let Some(api_base) = cli.api_base {
         config.api_base = api_base;
     }
+    if let Some(api) = cli.api.as_deref() {
+        config.api = match api.parse() {
+            Ok(api) => api,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                std::process::exit(2);
+            }
+        };
+    }
     let daemon_launch_config = PtyDaemonLaunchConfig::from_cli_overrides(
         config_path.as_deref(),
         model_override.as_deref(),
         api_base_override.as_deref(),
         api_key_override.as_deref(),
+        api_override.as_deref(),
     );
 
     // Hidden entry: raw terminal passthrough attach to an existing daemon.
@@ -1533,6 +1550,7 @@ struct PtyDaemonLaunchConfig {
     model_override: Option<String>,
     api_base_override: Option<String>,
     api_key_override: Option<String>,
+    api_override: Option<String>,
 }
 
 impl PtyDaemonLaunchConfig {
@@ -1542,12 +1560,14 @@ impl PtyDaemonLaunchConfig {
         model_override: Option<&str>,
         api_base_override: Option<&str>,
         api_key_override: Option<&str>,
+        api_override: Option<&str>,
     ) -> Self {
         Self {
             config_path: config_path.map(str::to_owned),
             model_override: model_override.map(str::to_owned),
             api_base_override: api_base_override.map(str::to_owned),
             api_key_override: api_key_override.map(str::to_owned),
+            api_override: api_override.map(str::to_owned),
         }
     }
 }
@@ -1596,6 +1616,7 @@ fn spawn_pty_daemon(
         launch_config.model_override.as_deref(),
         launch_config.api_base_override.as_deref(),
         launch_config.api_key_override.as_deref(),
+        launch_config.api_override.as_deref(),
         daemon_child,
     );
 
@@ -1656,6 +1677,7 @@ fn forward_pty_daemon_config(
     model: Option<&str>,
     api_base: Option<&str>,
     api_key: Option<&str>,
+    api: Option<&str>,
     inherit_daemon_config: bool,
 ) {
     if !inherit_daemon_config {
@@ -1664,6 +1686,7 @@ fn forward_pty_daemon_config(
             "AISH_DAEMON_MODEL",
             "AISH_DAEMON_API_BASE",
             "AISH_DAEMON_API_KEY",
+            "AISH_DAEMON_API",
         ] {
             cmd.env_remove(name);
         }
@@ -1681,6 +1704,9 @@ fn forward_pty_daemon_config(
     }
     if let Some(api_key) = api_key {
         cmd.env("AISH_DAEMON_API_KEY", api_key);
+    }
+    if let Some(api) = api {
+        cmd.env("AISH_DAEMON_API", api);
     }
 }
 
@@ -3157,6 +3183,7 @@ mod tests {
             Some("model-b"),
             Some("http://127.0.0.1:9000/v1"),
             Some("test-credential-b"),
+            Some("google-generative-ai"),
             false,
         );
 
@@ -3197,6 +3224,10 @@ mod tests {
         assert_eq!(
             env.get("AISH_DAEMON_API_KEY").map(String::as_str),
             Some("test-credential-b")
+        );
+        assert_eq!(
+            env.get("AISH_DAEMON_API").map(String::as_str),
+            Some("google-generative-ai")
         );
     }
 
