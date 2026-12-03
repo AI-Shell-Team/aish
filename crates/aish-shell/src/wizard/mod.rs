@@ -225,12 +225,11 @@ pub fn get_provider_models(provider_key: &str) -> Vec<String> {
             "claude-haiku-4-5".into(),
         ],
         "gemini" | "google" => vec![
+            "gemini-4-argon".into(),
+            "gemini-4-hydrogen".into(),
+            "gemini-3.8-flash".into(),
+            "gemini-3.5-flash-lite".into(),
             "gemini-3.1-pro-preview".into(),
-            "gemini-3.5-flash".into(),
-            "gemini-3-flash-preview".into(),
-            "gemini-3.1-flash-lite".into(),
-            "gemini-2.5-flash".into(),
-            "gemini-2.5-flash-lite".into(),
         ],
         "deepseek" => vec!["deepseek-v4-pro".into(), "deepseek-v4-flash".into()],
         "xai" => vec!["grok-4.6".into(), "grok-4.5".into(), "grok-4.3".into()],
@@ -1371,6 +1370,11 @@ mod tests {
 
         let xai_models = get_provider_models("xai");
         assert!(xai_models.contains(&"grok-4.6".to_string()));
+
+        let gemini_models = get_provider_models("gemini");
+        assert!(gemini_models.contains(&"gemini-4-argon".to_string()));
+        assert!(gemini_models.contains(&"gemini-3.8-flash".to_string()));
+        assert!(!gemini_models.iter().any(|m| m.starts_with("gemini-2.5")));
 
         // Verify new providers have models
         let qianfan_models = get_provider_models("qianfan");

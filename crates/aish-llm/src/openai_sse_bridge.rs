@@ -28,7 +28,20 @@ fn openai_tool_call_delta(
     name: Option<&str>,
     arguments: Option<&str>,
 ) -> String {
+    openai_tool_call_delta_with_metadata(index, id, name, arguments, None)
+}
+
+fn openai_tool_call_delta_with_metadata(
+    index: usize,
+    id: Option<&str>,
+    name: Option<&str>,
+    arguments: Option<&str>,
+    provider_metadata: Option<&Value>,
+) -> String {
     let mut tool_call = json!({"index": index, "type": "function"});
+    if let Some(metadata) = provider_metadata {
+        tool_call["provider_metadata"] = metadata.clone();
+    }
     if let Some(id) = id.filter(|s| !s.is_empty()) {
         tool_call["id"] = json!(id);
     }
@@ -570,11 +583,18 @@ impl GoogleSseTranslator {
                         } else {
                             provided.to_string()
                         };
-                        out.push(openai_tool_call_delta(
+                        let provider_metadata = part
+                            .get("thoughtSignature")
+                            .and_then(|signature| signature.as_str())
+                            .map(
+                                |signature| json!({ "google": { "thoughtSignature": signature } }),
+                            );
+                        out.push(openai_tool_call_delta_with_metadata(
                             self.next_call_index,
                             Some(&id),
                             Some(name),
                             Some(&arguments),
+                            provider_metadata.as_ref(),
                         ));
                         self.next_call_index += 1;
                     }
@@ -914,5 +934,32 @@ mod tests {
             translator.finish().unwrap().is_empty(),
             "EOF without finishReason must not emit Done"
         );
+    }
+    #[test]
+    fn google_sse_preserves_thought_signature() {
+        let mut translator = GoogleSseTranslator::new();
+        let out = translator
+            .process_data_line(
+                r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"bash","args":{"command":"ls"}},"thoughtSignature":"opaque-signature"}]}}]}"#,
+            )
+            .unwrap();
+        let mut found = false;
+        for chunk in out {
+            for line in chunk.lines() {
+                for event in StreamParser::parse_sse_chunk(line).0 {
+                    if let SseEvent::ToolCallDelta {
+                        provider_metadata, ..
+                    } = event
+                    {
+                        assert_eq!(
+                            provider_metadata.unwrap()["google"]["thoughtSignature"],
+                            "opaque-signature"
+                        );
+                        found = true;
+                    }
+                }
+            }
+        }
+        assert!(found);
     }
 }

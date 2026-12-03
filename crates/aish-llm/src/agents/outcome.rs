@@ -172,6 +172,7 @@ mod tests {
             id: "c1".to_string(),
             name: "grep".to_string(),
             arguments: "{}".to_string(),
+            provider_metadata: None,
         }]);
         let messages = vec![ChatMessage::user("task"), assistant];
 

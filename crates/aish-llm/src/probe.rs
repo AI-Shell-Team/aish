@@ -212,8 +212,10 @@ async fn collect_response(
         }
         LlmResponse::Stream(mut stream) => {
             let mut accumulated = String::new();
-            let mut tool_calls_accum: HashMap<usize, (String, String, String)> =
-                HashMap::with_capacity(2);
+            let mut tool_calls_accum: HashMap<
+                usize,
+                (String, String, String, Option<serde_json::Value>),
+            > = HashMap::with_capacity(2);
             let mut finish_reason: Option<String> = None;
             let mut text_buffer = String::with_capacity(1024);
 
@@ -221,7 +223,10 @@ async fn collect_response(
             fn apply_event(
                 event: SseEvent,
                 accumulated: &mut String,
-                tool_calls_accum: &mut HashMap<usize, (String, String, String)>,
+                tool_calls_accum: &mut HashMap<
+                    usize,
+                    (String, String, String, Option<serde_json::Value>),
+                >,
                 finish_reason: &mut Option<String>,
             ) {
                 match event {
@@ -231,10 +236,11 @@ async fn collect_response(
                         id,
                         name,
                         arguments,
+                        provider_metadata,
                     } => {
                         let entry = tool_calls_accum
                             .entry(index)
-                            .or_insert_with(|| (String::new(), String::new(), String::new()));
+                            .or_insert_with(|| (String::new(), String::new(), String::new(), None));
                         if let Some(i) = id.filter(|s| !s.is_empty()) {
                             entry.0 = i;
                         }
@@ -243,6 +249,9 @@ async fn collect_response(
                         }
                         if let Some(a) = arguments {
                             entry.2.push_str(&a);
+                        }
+                        if let Some(metadata) = provider_metadata {
+                            entry.3 = Some(metadata);
                         }
                     }
                     SseEvent::Finish(reason) => *finish_reason = Some(reason),
@@ -254,7 +263,10 @@ async fn collect_response(
             fn apply_block(
                 block: &str,
                 accumulated: &mut String,
-                tool_calls_accum: &mut HashMap<usize, (String, String, String)>,
+                tool_calls_accum: &mut HashMap<
+                    usize,
+                    (String, String, String, Option<serde_json::Value>),
+                >,
                 finish_reason: &mut Option<String>,
             ) {
                 for line in block.lines() {
@@ -301,15 +313,16 @@ async fn collect_response(
             if tool_calls_accum.is_empty() {
                 return Ok((accumulated, None, finish_reason));
             }
-            let mut sorted: Vec<(usize, (String, String, String))> =
+            let mut sorted: Vec<(usize, (String, String, String, Option<serde_json::Value>))> =
                 tool_calls_accum.into_iter().collect();
             sorted.sort_by_key(|(i, _)| *i);
             let calls: Vec<ToolCall> = sorted
                 .into_iter()
-                .map(|(_, (id, name, args))| ToolCall {
+                .map(|(_, (id, name, args, provider_metadata))| ToolCall {
                     id,
                     name,
                     arguments: args,
+                    provider_metadata,
                 })
                 .collect();
             Ok((accumulated, Some(calls), finish_reason))
