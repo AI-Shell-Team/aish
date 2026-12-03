@@ -1730,6 +1730,7 @@ When a registry search IS warranted:\n\
                                 id: tc.id,
                                 name: tc.name,
                                 arguments: tc.arguments,
+                                provider_metadata: None,
                             })
                             .collect()
                     }),
@@ -3335,6 +3336,7 @@ mod tests {
             id: "call_1".to_string(),
             name: "bash".to_string(),
             arguments: r#"{"command":"printf '__AISH_TOOL_CONTEXT__\\n'}"#.to_string(),
+            provider_metadata: None,
         }]);
         vec![
             assistant,
@@ -3568,6 +3570,7 @@ mod tests {
                 id: "call_never".to_string(),
                 name: "read".to_string(),
                 arguments: "{}".to_string(),
+                provider_metadata: None,
             });
         // Orphan result without any assistant call.
         messages.push(ChatMessage::tool_result("call_orphan", "stray"));
@@ -3680,6 +3683,7 @@ mod tests {
                     id: "call_p1".to_string(),
                     name: "bash".to_string(),
                     arguments: r#"{"command":"echo SECRET_TOKEN"}"#.to_string(),
+                    provider_metadata: None,
                 }]);
                 a
             },
@@ -3726,6 +3730,7 @@ mod tests {
                     id: "call_l1".to_string(),
                     name: "bash".to_string(),
                     arguments: r#"{"command":"make build"}"#.to_string(),
+                    provider_metadata: None,
                 }]);
                 a
             },
@@ -3769,6 +3774,7 @@ mod tests {
                         id: "c".to_string(),
                         name: "bash".to_string(),
                         arguments: "{}".to_string(),
+                        provider_metadata: None,
                     }]);
                     a
                 },
@@ -3808,6 +3814,7 @@ mod tests {
                     id: "call_f1".to_string(),
                     name: "grep".to_string(),
                     arguments: "{}".to_string(),
+                    provider_metadata: None,
                 }]);
                 a
             },
@@ -3837,6 +3844,7 @@ mod tests {
                     id: "call_empty".to_string(),
                     name: "bash".to_string(),
                     arguments: r#"{"command":"touch marker"}"#.to_string(),
+                    provider_metadata: None,
                 }]);
                 assistant
             },

@@ -11,6 +11,7 @@ pub enum SseEvent {
         id: Option<String>,
         name: Option<String>,
         arguments: Option<String>,
+        provider_metadata: Option<serde_json::Value>,
     },
     Finish(String),
     Done,
@@ -71,6 +72,7 @@ impl StreamParser {
                             id: id.into(),
                             name: name.into(),
                             arguments: args.into(),
+                            provider_metadata: tc.get("provider_metadata").cloned(),
                         });
                     }
                 }
@@ -166,6 +168,7 @@ impl StreamParser {
                     id,
                     name,
                     arguments: args,
+                    provider_metadata: tc.get("provider_metadata").cloned(),
                 });
             }
         }
@@ -426,5 +429,19 @@ mod tests {
             .iter()
             .any(|e| matches!(e, SseEvent::ContentDelta(t) if t == "并行检查")));
         assert_eq!(names, vec![Some("bash"), Some("read_file")]);
+    }
+    #[test]
+    fn parse_sse_chunk_carries_provider_metadata() {
+        let line = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"n","arguments":"{}"},"provider_metadata":{"google":{"thoughtSignature":"s"}}}]}}]}"#;
+        let (events, _) = StreamParser::parse_sse_chunk(line);
+        match events.first() {
+            Some(SseEvent::ToolCallDelta {
+                provider_metadata, ..
+            }) => assert_eq!(
+                provider_metadata.as_ref().unwrap()["google"]["thoughtSignature"],
+                "s"
+            ),
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

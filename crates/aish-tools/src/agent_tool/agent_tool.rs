@@ -438,6 +438,7 @@ mod tests {
                 id: format!("call-{index}"),
                 name: "read_file".to_string(),
                 arguments: "{}".to_string(),
+                provider_metadata: None,
             })
             .collect();
         let mut partial_messages = vec![ChatMessage {
@@ -497,6 +498,7 @@ mod tests {
                     id: "evidence-call".to_string(),
                     name: "grep".to_string(),
                     arguments: "{}".to_string(),
+                    provider_metadata: None,
                 }]),
                 tool_call_id: None,
                 name: None,
@@ -530,6 +532,7 @@ mod tests {
                     id: "reused-id".to_string(),
                     name: "first_tool".to_string(),
                     arguments: "{}".to_string(),
+                    provider_metadata: None,
                 }]),
                 tool_call_id: None,
                 name: None,
@@ -544,6 +547,7 @@ mod tests {
                     id: "reused-id".to_string(),
                     name: "second_tool".to_string(),
                     arguments: "{}".to_string(),
+                    provider_metadata: None,
                 }]),
                 tool_call_id: None,
                 name: None,
@@ -583,6 +587,7 @@ mod tests {
                 id: format!("call-{index}-{}", "x".repeat(80)),
                 name: "long_tool_name".repeat(5),
                 arguments: "{}".to_string(),
+                provider_metadata: None,
             })
             .collect();
         let partial_messages = vec![ChatMessage {

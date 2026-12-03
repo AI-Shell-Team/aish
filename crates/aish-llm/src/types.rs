@@ -58,6 +58,10 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: String, // JSON string
+    /// Provider-specific opaque metadata that must be replayed with the call
+    /// (for example, a Gemini thought signature). Never serialized to the
+    /// OpenAI-shaped wire format.
+    pub provider_metadata: Option<serde_json::Value>,
 }
 
 impl Serialize for ToolCall {
@@ -108,6 +112,7 @@ impl<'de> Deserialize<'de> for ToolCall {
             id,
             name,
             arguments,
+            provider_metadata: value.get("provider_metadata").cloned(),
         })
     }
 }
@@ -974,5 +979,30 @@ mod tests {
         let json = serde_json::to_string(&block).unwrap();
         let back: ContentBlock = serde_json::from_str(&json).unwrap();
         assert!(matches!(back, ContentBlock::ImageUrl { .. }));
+    }
+    #[test]
+    fn tool_call_provider_metadata_is_not_serialized_to_openai_json() {
+        use serde_json::json;
+        let call = ToolCall {
+            id: "c".into(),
+            name: "n".into(),
+            arguments: "{}".into(),
+            provider_metadata: Some(json!({"google": {"thoughtSignature": "s"}})),
+        };
+        let value = serde_json::to_value(&call).unwrap();
+        assert!(value.get("provider_metadata").is_none());
+        assert_eq!(value["function"]["name"], "n");
+
+        let parsed: ToolCall = serde_json::from_value(json!({
+            "id": "c",
+            "type": "function",
+            "function": {"name": "n", "arguments": "{}"},
+            "provider_metadata": {"google": {"thoughtSignature": "s"}}
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed.provider_metadata.unwrap()["google"]["thoughtSignature"],
+            "s"
+        );
     }
 }

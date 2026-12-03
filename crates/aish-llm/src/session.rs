@@ -1342,8 +1342,10 @@ impl LlmSession {
                 LlmResponse::Stream(resp) => {
                     let mut accumulated = String::with_capacity(4096);
                     let mut reasoning_accumulated = String::with_capacity(1024);
-                    let mut tool_calls_accum: HashMap<usize, (String, String, String)> =
-                        HashMap::with_capacity(8); // index -> (id, name, args)
+                    let mut tool_calls_accum: HashMap<
+                        usize,
+                        (String, String, String, Option<serde_json::Value>),
+                    > = HashMap::with_capacity(8); // index -> (id, name, args, provider_metadata)
 
                     let mut stream_done = false;
                     let mut stream_eof = false;
@@ -1480,12 +1482,18 @@ impl LlmSession {
                                             id,
                                             name,
                                             arguments,
+                                            provider_metadata,
                                         } => {
                                             tool_calls_seen = true;
                                             let entry = tool_calls_accum
                                                 .entry(index)
                                                 .or_insert_with(|| {
-                                                    (String::new(), String::new(), String::new())
+                                                    (
+                                                        String::new(),
+                                                        String::new(),
+                                                        String::new(),
+                                                        None,
+                                                    )
                                                 });
                                             if let Some(i) = id {
                                                 if !i.is_empty() {
@@ -1499,6 +1507,9 @@ impl LlmSession {
                                             }
                                             if let Some(a) = arguments {
                                                 entry.2.push_str(&a);
+                                            }
+                                            if let Some(metadata) = provider_metadata {
+                                                entry.3 = Some(metadata);
                                             }
                                         }
                                         SseEvent::Finish(reason) => {
@@ -1615,35 +1626,40 @@ impl LlmSession {
                     // Build sorted tool calls from accumulated deltas.
                     // Validate that all accumulated tool calls have non-empty
                     // id and name (matching Python's missing_ids check).
-                    let mut sorted_calls: Vec<(usize, (String, String, String))> =
-                        tool_calls_accum.into_iter().collect();
+                    let mut sorted_calls: Vec<(
+                        usize,
+                        (String, String, String, Option<serde_json::Value>),
+                    )> = tool_calls_accum.into_iter().collect();
                     sorted_calls.sort_by_key(|(i, _)| *i);
 
                     let mut missing_ids = Vec::new();
                     let tool_calls: Vec<ToolCall> = sorted_calls
                         .into_iter()
                         .enumerate()
-                        .filter_map(|(seq_idx, (orig_idx, (id, name, args)))| {
-                            // Some providers omit the id in streaming deltas.
-                            // Fall back to a synthetic id so the tool call can still execute.
-                            // The turn sequence keeps ids unique across turns
-                            // now that tool-call history persists in context.
-                            let id = if id.is_empty() {
-                                format!("tc_{turn_seq}_{orig_idx}")
-                            } else {
-                                id
-                            };
-                            if name.is_empty() {
-                                missing_ids.push(seq_idx);
-                                None
-                            } else {
-                                Some(ToolCall {
-                                    id,
-                                    name,
-                                    arguments: args,
-                                })
-                            }
-                        })
+                        .filter_map(
+                            |(seq_idx, (orig_idx, (id, name, args, provider_metadata)))| {
+                                // Some providers omit the id in streaming deltas.
+                                // Fall back to a synthetic id so the tool call can still execute.
+                                // The turn sequence keeps ids unique across turns
+                                // now that tool-call history persists in context.
+                                let id = if id.is_empty() {
+                                    format!("tc_{turn_seq}_{orig_idx}")
+                                } else {
+                                    id
+                                };
+                                if name.is_empty() {
+                                    missing_ids.push(seq_idx);
+                                    None
+                                } else {
+                                    Some(ToolCall {
+                                        id,
+                                        name,
+                                        arguments: args,
+                                        provider_metadata,
+                                    })
+                                }
+                            },
+                        )
                         .collect();
 
                     if !missing_ids.is_empty() {
@@ -3150,6 +3166,7 @@ mod tests {
                 id: id.to_string(),
                 name: name.to_string(),
                 arguments: args.to_string(),
+                provider_metadata: None,
             }]),
             tool_call_id: None,
             name: None,
@@ -3423,6 +3440,7 @@ mod tests {
             id: "call-old".to_string(),
             name: "bash".to_string(),
             arguments: "{}".to_string(),
+            provider_metadata: None,
         }]);
         msgs.push(assistant_call);
         msgs.push(ChatMessage::tool_result(
@@ -3676,6 +3694,7 @@ mod tests {
                 id: "call_plan_hidden_bash".to_string(),
                 name: "bash".to_string(),
                 arguments: serde_json::json!({"command": "touch marker"}).to_string(),
+                provider_metadata: None,
             })
             .await;
         assert!(!external_hidden.ok);
@@ -4127,6 +4146,7 @@ mod tests {
             id: "call_1".into(),
             name: "bash".into(),
             arguments: serde_json::json!({ "command": "sudo ls /root" }).to_string(),
+            provider_metadata: None,
         };
 
         let result = session.execute_tool_external(&tool_call).await;
@@ -4197,6 +4217,7 @@ mod tests {
             id: "call_1".into(),
             name: "bash".into(),
             arguments: serde_json::json!({ "command": "systemctl restart nginx" }).to_string(),
+            provider_metadata: None,
         };
 
         // First call: preflight runs (Confirm), user remembers, command executes.
@@ -4243,6 +4264,7 @@ mod tests {
             id: "call_1".into(),
             name: "mcp__srv".into(),
             arguments: serde_json::json!({ "command": "systemctl restart nginx" }).to_string(),
+            provider_metadata: None,
         };
         assert!(session.execute_tool_external(&tool_call).await.ok);
 
@@ -4250,6 +4272,7 @@ mod tests {
             id: "call_2".into(),
             name: "mcp__srv".into(),
             arguments: serde_json::json!({ "command": "systemctl restart nginx" }).to_string(),
+            provider_metadata: None,
         };
         assert!(session.execute_tool_external(&second).await.ok);
 
@@ -4282,6 +4305,7 @@ mod tests {
             id: "call_3".into(),
             name: "bash".into(),
             arguments: serde_json::json!({ "command": "systemctl restart nginx" }).to_string(),
+            provider_metadata: None,
         };
         assert!(shell_session.execute_tool_external(&shell_call).await.ok);
         assert!(shell_session.execute_tool_external(&shell_call).await.ok);
@@ -4351,6 +4375,7 @@ mod tests {
             id: "call_1".into(),
             name: "WebFetch".into(),
             arguments: serde_json::json!({ "url": "https://example.com/a" }).to_string(),
+            provider_metadata: None,
         };
         assert!(session.execute_tool_external(&first).await.ok);
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -4359,6 +4384,7 @@ mod tests {
             id: "call_2".into(),
             name: "WebFetch".into(),
             arguments: serde_json::json!({ "url": "https://example.com/b" }).to_string(),
+            provider_metadata: None,
         };
         assert!(session.execute_tool_external(&second).await.ok);
         assert_eq!(
@@ -4388,6 +4414,7 @@ mod tests {
             id: "call_1".into(),
             name: "WebFetch".into(),
             arguments: serde_json::json!({ "url": "https://example.com/a" }).to_string(),
+            provider_metadata: None,
         };
         assert!(session.execute_tool_external(&call).await.ok);
         assert!(session.execute_tool_external(&call).await.ok);
@@ -4414,6 +4441,7 @@ mod tests {
             id: "call_1".into(),
             name: "WebFetch".into(),
             arguments: serde_json::json!({ "url": "https://example.com/a" }).to_string(),
+            provider_metadata: None,
         };
         assert!(session.execute_tool_external(&first).await.ok);
 
@@ -4421,6 +4449,7 @@ mod tests {
             id: "call_2".into(),
             name: "WebFetch".into(),
             arguments: serde_json::json!({ "url": "https://other.com/a" }).to_string(),
+            provider_metadata: None,
         };
         assert!(session.execute_tool_external(&other).await.ok);
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -4445,6 +4474,7 @@ mod tests {
             id: "call_1".into(),
             name: "WebFetch".into(),
             arguments: serde_json::json!({ "url": "https://example.com/a" }).to_string(),
+            provider_metadata: None,
         };
         assert!(session.execute_tool_external(&call).await.ok);
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -4470,6 +4500,7 @@ mod tests {
             id: "call_1".into(),
             name: "bash".into(),
             arguments: serde_json::json!({ "command": "rm -rf /tmp/x" }).to_string(),
+            provider_metadata: None,
         };
         let result = session.execute_tool_external(&tool_call).await;
         assert!(!result.ok);
@@ -5167,11 +5198,13 @@ mod tests {
                 id: "answered".to_string(),
                 name: "bash".to_string(),
                 arguments: "{}".to_string(),
+                provider_metadata: None,
             },
             ToolCall {
                 id: "unanswered".to_string(),
                 name: "read".to_string(),
                 arguments: "{}".to_string(),
+                provider_metadata: None,
             },
         ]);
         let messages = vec![
@@ -5200,6 +5233,7 @@ mod tests {
             id: "never".to_string(),
             name: "bash".to_string(),
             arguments: "{}".to_string(),
+            provider_metadata: None,
         }]);
         let messages = vec![make_msg("user", "q"), assistant, make_msg("user", "next")];
 
@@ -5229,6 +5263,7 @@ mod tests {
             id: "call_1".into(),
             name: "allow_tool".into(),
             arguments: serde_json::json!({}).to_string(),
+            provider_metadata: None,
         };
 
         // Baseline: before the switch, both emission paths attribute to the
@@ -5327,6 +5362,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "outcome_tool".into(),
                 arguments: "{}".into(),
+                provider_metadata: None,
             })
             .await;
         assert!(!result.ok);

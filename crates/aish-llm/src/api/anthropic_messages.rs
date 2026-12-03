@@ -483,6 +483,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "bash".into(),
                     arguments: r#"{"command":"ls"}"#.into(),
+                    provider_metadata: None,
                 }]),
                 tool_call_id: None,
                 name: None,

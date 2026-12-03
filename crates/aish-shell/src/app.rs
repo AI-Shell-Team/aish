@@ -16558,6 +16558,7 @@ mod resume_audit_uuid_tests {
             id: "call-1".into(),
             name: "audit_probe".into(),
             arguments: "{}".into(),
+            provider_metadata: None,
         };
 
         let before = shell

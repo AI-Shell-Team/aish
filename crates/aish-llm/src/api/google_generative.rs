@@ -258,6 +258,15 @@ fn convert_messages(messages: &[ChatMessage], include_ids: bool) -> (Option<Stri
                         if include_ids {
                             function_call["id"] = json!(sanitize_google_tool_call_id(&call.id));
                         }
+                        if let Some(signature) = call
+                            .provider_metadata
+                            .as_ref()
+                            .and_then(|metadata| metadata.get("google"))
+                            .and_then(|google| google.get("thoughtSignature"))
+                            .and_then(|signature| signature.as_str())
+                        {
+                            function_call["thoughtSignature"] = json!(signature);
+                        }
                         parts.push(json!({ "functionCall": function_call }));
                     }
                 }
@@ -428,14 +437,19 @@ fn parse_google_parts(response: &Value) -> (String, Option<String>, Vec<Value>) 
                     } else {
                         provided.to_string()
                     };
-                    tool_calls.push(json!({
+                    let mut tool_call = json!({
                         "id": id,
                         "type": "function",
                         "function": {
                             "name": name,
                             "arguments": arguments,
                         },
-                    }));
+                    });
+                    if let Some(signature) = part.get("thoughtSignature").and_then(|s| s.as_str()) {
+                        tool_call["provider_metadata"] =
+                            json!({ "google": { "thoughtSignature": signature } });
+                    }
+                    tool_calls.push(tool_call);
                 }
             }
         }
@@ -679,6 +693,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "bash".into(),
                     arguments: r#"{"command":"ls"}"#.into(),
+                    provider_metadata: None,
                 }]),
                 tool_call_id: None,
                 name: None,
@@ -733,6 +748,7 @@ mod tests {
                 id: "call/1!".into(),
                 name: "bash".into(),
                 arguments: "{}".into(),
+                provider_metadata: None,
             }]),
             tool_call_id: None,
             name: None,
@@ -883,5 +899,55 @@ mod tests {
         assert_eq!(parts[0]["text"], "describe this");
         assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
         assert_eq!(parts[1]["inlineData"]["data"], "abc");
+    }
+    #[test]
+    fn response_preserves_thought_signature_and_request_replays_it() {
+        let response = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "functionCall": {"name": "bash", "args": {"command": "ls"}},
+                        "thoughtSignature": "opaque-signature"
+                    }]
+                },
+                "finishReason": "STOP"
+            }]
+        });
+        let openai = google_response_to_openai_json(&response);
+        let call = &openai["choices"][0]["message"]["tool_calls"][0];
+        assert_eq!(
+            call["provider_metadata"]["google"]["thoughtSignature"],
+            "opaque-signature"
+        );
+
+        let assistant = ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "call-1".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"ls"}"#.into(),
+                provider_metadata: Some(
+                    json!({"google": {"thoughtSignature": "opaque-signature"}}),
+                ),
+            }]),
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            cache_control: None,
+        };
+        let body = build_request_body(
+            "gemini-3.8-flash",
+            &[assistant],
+            None,
+            None,
+            None,
+            ReasoningEffort::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            body["contents"][0]["parts"][0]["functionCall"]["thoughtSignature"],
+            "opaque-signature"
+        );
     }
 }
