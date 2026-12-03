@@ -142,7 +142,18 @@ fn resolve_auto_api_dialect(model: &str, api_base: &str, api_key: &str) -> ApiDi
     if is_anthropic_native_endpoint(api_base) {
         return ApiDialect::AnthropicMessages;
     }
+    if is_google_generative_endpoint(api_base) {
+        return ApiDialect::GoogleGenerative;
+    }
     ApiDialect::OpenAiCompletions
+}
+
+/// Official Gemini native host, excluding the OpenAI-compatible `/openai`
+/// suffix (which must keep using Chat Completions).
+fn is_google_generative_endpoint(api_base: &str) -> bool {
+    let base = api_base.trim().to_lowercase();
+    normalize_host(&base).as_deref() == Some("generativelanguage.googleapis.com")
+        && !base.contains("/openai")
 }
 
 fn has_usable_api_key(api_key: &str) -> bool {
@@ -622,6 +633,37 @@ mod tests {
             "https://openrouter.ai/api/v1"
         ));
     }
+    #[test]
+    fn auto_detects_native_google_but_not_openai_compat_endpoint() {
+        assert_eq!(
+            resolve_api_dialect(
+                ApiProtocol::Auto,
+                "gemini-2.5-pro",
+                "https://generativelanguage.googleapis.com",
+                "key"
+            ),
+            ApiDialect::GoogleGenerative
+        );
+        assert_eq!(
+            resolve_api_dialect(
+                ApiProtocol::Auto,
+                "gemini-2.5-pro",
+                "https://generativelanguage.googleapis.com/v1beta",
+                "key"
+            ),
+            ApiDialect::GoogleGenerative
+        );
+        assert_eq!(
+            resolve_api_dialect(
+                ApiProtocol::Auto,
+                "gemini-2.5-pro",
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "key"
+            ),
+            ApiDialect::OpenAiCompletions
+        );
+    }
+
     #[test]
     fn explicit_protocol_overrides_auto_inference() {
         assert_eq!(

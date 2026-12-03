@@ -47,6 +47,7 @@ pub fn apply_setup_result(existing: &ConfigModel, setup: ConfigModel) -> ConfigM
     let mut merged = existing.clone();
     merged.model = setup.model;
     merged.api_base = setup.api_base;
+    merged.api = setup.api;
     merged.api_key = setup.api_key;
     merged.is_free_key = setup.is_free_key;
     merged.codex_auth_path = setup.codex_auth_path;
@@ -1331,6 +1332,16 @@ mod tests {
 
         let empty_models = get_provider_models("nonexistent");
         assert!(empty_models.is_empty());
+    }
+
+    #[test]
+    fn test_apply_setup_result_replaces_api_protocol() {
+        let mut existing = ConfigModel::default();
+        existing.api = aish_core::ApiProtocol::OpenAiResponses;
+        let setup = ConfigModel::default();
+
+        let merged = apply_setup_result(&existing, setup);
+        assert_eq!(merged.api, aish_core::ApiProtocol::Auto);
     }
 
     #[test]
