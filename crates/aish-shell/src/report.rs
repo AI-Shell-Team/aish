@@ -870,6 +870,7 @@ mod tests {
             id: id.to_string(),
             name: name.to_string(),
             arguments: arguments.to_string(),
+            provider_metadata: None,
         }
     }
 

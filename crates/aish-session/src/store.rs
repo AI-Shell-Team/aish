@@ -1447,6 +1447,7 @@ mod tests {
             id: "call-1".to_string(),
             name: "memory_store".to_string(),
             arguments: "{}".to_string(),
+            provider_metadata: None,
         }]);
         store.append_ai_message(uuid, &assistant).unwrap();
         let mut tool = ai_msg("tool", "<stdout>ok</stdout>");

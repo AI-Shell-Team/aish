@@ -186,12 +186,6 @@ fn image_mime_from_url(url: &str) -> Option<&'static str> {
         Some("image/heic")
     } else if path.ends_with(".heif") {
         Some("image/heif")
-    } else if path.ends_with(".avif") {
-        Some("image/avif")
-    } else if path.ends_with(".bmp") {
-        Some("image/bmp")
-    } else if path.ends_with(".tif") || path.ends_with(".tiff") {
-        Some("image/tiff")
     } else {
         None
     }
@@ -276,16 +270,17 @@ fn convert_messages(messages: &[ChatMessage], include_ids: bool) -> (Option<Stri
                         if include_ids {
                             function_call["id"] = json!(sanitize_google_tool_call_id(&call.id));
                         }
-                        if let Some(signature) = call
+                        let signature = call
                             .provider_metadata
                             .as_ref()
                             .and_then(|metadata| metadata.get("google"))
                             .and_then(|google| google.get("thoughtSignature"))
-                            .and_then(|signature| signature.as_str())
-                        {
-                            function_call["thoughtSignature"] = json!(signature);
+                            .and_then(|signature| signature.as_str());
+                        let mut part = json!({ "functionCall": function_call });
+                        if let Some(signature) = signature {
+                            part["thoughtSignature"] = json!(signature);
                         }
-                        parts.push(json!({ "functionCall": function_call }));
+                        parts.push(part);
                     }
                 }
                 if !parts.is_empty() {
@@ -964,7 +959,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            body["contents"][0]["parts"][0]["functionCall"]["thoughtSignature"],
+            body["contents"][0]["parts"][0]["thoughtSignature"],
             "opaque-signature"
         );
     }
@@ -973,8 +968,21 @@ mod tests {
         let heif = google_image_part("https://example.com/a.heif").unwrap();
         assert_eq!(heif["fileData"]["mimeType"], "image/heif");
 
-        let unknown = google_image_part("https://example.com/a.unknown").unwrap();
-        assert!(unknown.get("fileData").is_none());
-        assert!(unknown.get("text").is_some());
+        for url in [
+            "https://example.com/a.unknown",
+            "https://example.com/a.avif",
+            "https://example.com/a.bmp",
+            "https://example.com/a.tiff",
+        ] {
+            let omitted = google_image_part(url).unwrap();
+            assert!(
+                omitted.get("fileData").is_none(),
+                "unexpected fileData for {url}"
+            );
+            assert!(
+                omitted.get("text").is_some(),
+                "missing omission notice for {url}"
+            );
+        }
     }
 }

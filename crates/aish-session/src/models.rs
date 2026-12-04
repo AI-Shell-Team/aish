@@ -19,7 +19,7 @@ pub struct SessionRecord {
     pub branch_point_message_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionContextMessage {
     pub role: String,
     pub content: String,
