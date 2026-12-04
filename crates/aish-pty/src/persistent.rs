@@ -6239,10 +6239,12 @@ fn child_main(slave_fd: RawFd, control_write_fd: RawFd, rcfile_path: &str, cwd: 
     // SAFETY: no threads exist in this child; `cwd_c` is NUL-terminated.
     unsafe { libc::chdir(cwd_c.as_ptr()) };
 
-    // SAFETY: same single-threaded-child reasoning; string is NUL-terminated.
+    // SAFETY: same single-threaded-child reasoning; both strings are
+    // NUL-terminated literals. The key is `TERM`, the value the terminal type:
+    // writing the value into the key slot would leave TERM unset and add a
+    // junk variable named `xterm-256color`.
     unsafe {
-        let term = std::ffi::CString::new("xterm-256color").unwrap_or_default();
-        libc::setenv(term.as_ptr(), c"xterm-256color".as_ptr(), 1);
+        libc::setenv(c"TERM".as_ptr(), c"xterm-256color".as_ptr(), 1);
     }
 
     // dup2 control_write_fd to fd 3 if it's not already.
