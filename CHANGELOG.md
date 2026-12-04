@@ -7,11 +7,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.2] - 2026-12-04
 
 ### Added
 
 - Model reasoning-effort control (`reasoning_effort`, `/effort`, and a `/setting` row) for trading response speed against thinking depth. `/effort --session <level>` changes the current session only (the prompt and bare `/effort` show the live value); non-`auto` levels also show a compact `e:<level>` prompt badge. Config values `none`/`disabled` are accepted as aliases for `off`. `auto` (the default) sends no new field and preserves existing behavior; `off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max` map to `reasoning_effort` (OpenAI-compatible), `reasoning.effort` (Responses/Codex), and `output_config.effort` (plus adaptive `thinking` for non-tool requests; tool requests omit thinking blocks to avoid the signature-replay contract). Qwen, GLM and Kimi automatically use their vendor toggles (`enable_thinking`, `thinking`) instead. Sub-agents inherit the parent level, and endpoints that reject the field fall back to a request without it.
+
+- OpenCode Go provider support (#737). `opencode-go` is an OpenAI-compatible gateway whose chat requests require a stable `x-opencode-session` header and a self-identifying `User-Agent`; aish detects the Go endpoint (including when it is configured as a `custom` provider), injects both headers, strips the `opencode-go/` model prefix from the request, and reuses the current shell session UUID so routing and prompt cache stay stable. The setup wizard ships a preset with chat-only model discovery, `/resume` and `/fork` rebind the session header, and missing-session / entitlement errors get dedicated hints. All Go-family plans (Go, Go Plus, Go Teams) share the same base URL; pay-as-you-go Console uses a normal OpenAI-compatible endpoint without the session header.
+
+- Explicit API protocol selection and native Google Gemini support (#735). The new `api` config field, `--api` CLI flag, and `AISH_API` environment variable accept `auto` (default), `openai-completions`, `openai-responses`, `anthropic-messages`, and `google-generative-ai`, overriding host/model inference so a third-party gateway that exposes only one dialect can be used. The native Gemini dialect covers request/response conversion, SSE streaming, tool calls, usage, and reasoning display; native Google hosts are auto-detected and `api_base` may be a host root, a `/v1beta` path, or an OpenAI-compatible `/v1beta/openai` path. The setup wizard asks Custom providers for a protocol (default OpenAI Chat Completions) and applies it to the live session.
+
+### Changed
+
+- Setup checks follow the selected protocol: for non-OpenAI-compatible custom protocols the wizard skips OpenAI-only `/models` discovery, and connectivity and tool-support checks use the chosen dialect. Inline completion is enabled only for OpenAI Chat Completions endpoints and re-enables after `/setup` without a restart.
+
+- OpenCode Go endpoint detection now matches parsed scheme/host/path boundaries instead of a substring, applies Go-specific error hints only to confirmed Go endpoints, carries the chat-model filter and pagination through generic discovery, and refreshes the dashboard URL and tool capability when the endpoint wins over a model-name guess.
+
+### Fixed
+
+- Gemini robustness and tool turns (#735): tool schemas are sent via `parametersJsonSchema`, repeated supplied tool-call IDs are preserved, thinking tokens are included in output usage, and a truncated stream is rejected at EOF instead of returning a partial response. `thoughtSignature` is preserved through streaming and context export/restore and replayed beside the `functionCall` part, so a tool round-trip keeps native reasoning state. Image attachments map to native `inlineData` parts, remote image MIME types are resolved from their actual format (HEIF/AVIF/BMP/TIFF map explicitly), and an unsupported remote image is omitted with a text notice rather than mislabelled as JPEG.
+
+- Reasoning-effort fallbacks were hardened. OpenAI-compatible reasoning requests drop `temperature` (while `auto`/`off` keep it), and a 400 only retries without a reasoning field when the error body names one; the configured temperature is restored on the plain fallback. Anthropic non-tool requests use adaptive `thinking` plus `output_config.effort`, while tool requests send effort only, avoiding the unimplemented thinking-block signature-replay contract. Always-thinking models degrade `off` to their lowest supported level with a warning.
 
 ## [1.1.1] - 2026-11-26
 
