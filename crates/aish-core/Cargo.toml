@@ -11,3 +11,4 @@ chrono.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 dirs.workspace = true
+parking_lot.workspace = true

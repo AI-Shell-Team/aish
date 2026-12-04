@@ -18,6 +18,9 @@ pub mod ai_handler;
 pub mod animation;
 pub mod app;
 pub mod autosuggest;
+pub mod board_archive;
+pub mod board_brain;
+pub mod board_review;
 pub mod commands;
 pub mod completion;
 pub mod completion_list;
@@ -46,6 +49,8 @@ pub mod session_transcript;
 pub mod settings_panel;
 pub mod shell_session;
 pub mod status;
+pub mod supervisor_client;
+pub mod supervisor_hud;
 pub mod theme;
 pub mod token_store;
 pub mod tui;
@@ -53,7 +58,7 @@ pub mod types;
 pub mod update_check;
 pub mod wizard;
 
-pub use app::AishShell;
+pub use app::{looks_like_unescaped_tool_call, AishShell};
 pub use types::{InputIntent, ShellState};
 
 /// Check whether the configuration requires an interactive setup wizard.

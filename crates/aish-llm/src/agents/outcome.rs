@@ -5,6 +5,64 @@ use super::tool_loop::LoopStatus;
 /// Prefix prepended when max turns is reached (PRD §4.6).
 pub const INCOMPLETE_PREFIX: &str = "[incomplete: max turns reached]\n";
 
+/// The first words of every [`incomplete_summary`] line.
+///
+/// A caller that only receives a report summary (a board row, a ticket's
+/// `detail`, a HUD line) has no status field to look at, so the sentence itself
+/// has to be recognisable. The tag is plain prose — a person reads it as part of
+/// the sentence — and [`is_incomplete_summary`] is how a front end decides to
+/// word the reminder as "ran out of budget" instead of "failed" or "finished".
+pub const INCOMPLETE_SUMMARY_TAG: &str = "out of turn budget";
+
+/// A one-line, bounded explanation of a loop that stopped at its turn budget.
+///
+/// An incomplete outcome is **not** a result: the model was still calling tools
+/// when the budget ran out, so whatever it said last is a progress line, not an
+/// answer. Callers that hand work to a person, a supervisor or another process
+/// need one sentence that says so, names the budget that was hit, and keeps the
+/// worker's own last words without quoting the machine marker in
+/// [`INCOMPLETE_PREFIX`].
+///
+/// `text` is the loop's output (which starts with that prefix); `max_turns` is
+/// the budget the loop was given, or `0` when the caller only knows that a
+/// budget was hit (a parent reading a child's exit, for instance). The returned
+/// line never exceeds ~240 chars, because it becomes a board row and a ticket's
+/// `detail`.
+pub fn incomplete_summary(max_turns: u32, text: &str) -> String {
+    let budget = match max_turns {
+        0 => String::new(),
+        1 => " (the 1-turn budget)".to_string(),
+        n => format!(" (the {n}-turn budget)"),
+    };
+    let body = text
+        .strip_prefix(INCOMPLETE_PREFIX)
+        .or_else(|| text.strip_prefix(INCOMPLETE_PREFIX.trim_end()))
+        .unwrap_or(text);
+    let last = body
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or("");
+    let mut said: String = last.chars().take(160).collect();
+    if last.chars().count() > 160 {
+        said.push('…');
+    }
+    if said.is_empty() {
+        format!("{INCOMPLETE_SUMMARY_TAG}{budget}: the work is incomplete")
+    } else {
+        format!("{INCOMPLETE_SUMMARY_TAG}{budget}: the work is incomplete; last: {said}")
+    }
+}
+
+/// Whether `summary` is an [`incomplete_summary`] line.
+///
+/// Used where only the text travels (a board row, a HUD reminder): "ran out of
+/// budget" is a different call to action from "failed", and the person deciding
+/// whether to retry needs the difference.
+pub fn is_incomplete_summary(summary: &str) -> bool {
+    summary.trim_start().starts_with(INCOMPLETE_SUMMARY_TAG)
+}
+
 /// Configuration for [`extract_spawn_outcome`].
 #[derive(Debug, Clone)]
 pub struct OutcomeConfig {
@@ -24,6 +82,10 @@ impl Default for OutcomeConfig {
 pub enum TerminationKind {
     /// Assistant responded with text and no tool calls (natural stop).
     NaturalStop { assistant_text: String },
+    /// A tool result ended the turn (`ToolResult::ends_turn`): the work is
+    /// waiting on something outside the loop, so another round would ask the
+    /// model to continue a turn that is already over.
+    ToolEndedTurn { assistant_text: String },
     /// Turn budget exhausted while the assistant still had tool calls pending.
     MaxTurnsReached { last_assistant_text: String },
     /// Parent or sub-session cancel token fired.
@@ -43,6 +105,15 @@ pub struct SpawnOutcome {
 pub fn extract_spawn_outcome(kind: TerminationKind, config: &OutcomeConfig) -> SpawnOutcome {
     match kind {
         TerminationKind::NaturalStop { assistant_text } => SpawnOutcome {
+            status: LoopStatus::Complete,
+            text: assistant_text,
+        },
+        // A tool ended the turn: the loop stopped where the tool said it
+        // should, so this is a normal ending, not a failure. The text is the
+        // last assistant line before the tool call — often empty, because the
+        // call itself was the whole answer. Callers that own the reason (a
+        // supervisor question) read their own slot instead of this string.
+        TerminationKind::ToolEndedTurn { assistant_text } => SpawnOutcome {
             status: LoopStatus::Complete,
             text: assistant_text,
         },
@@ -113,6 +184,21 @@ mod tests {
     }
 
     #[test]
+    fn test_tool_ended_turn_is_complete_not_fatal() {
+        // `ask_supervisor` ends its turn; that must read as a normal ending,
+        // because a worker reported as `Fatal` fails the ticket instead of
+        // parking it on the person who was asked.
+        let outcome = extract_spawn_outcome(
+            TerminationKind::ToolEndedTurn {
+                assistant_text: String::new(),
+            },
+            &config(),
+        );
+        assert_eq!(outcome.status, LoopStatus::Complete);
+        assert!(outcome.text.is_empty());
+    }
+
+    #[test]
     fn test_max_turns_incomplete_with_prefix_and_last_text() {
         let outcome = extract_spawn_outcome(
             TerminationKind::MaxTurnsReached {
@@ -177,5 +263,41 @@ mod tests {
         let messages = vec![ChatMessage::user("task"), assistant];
 
         assert!(extract_spawn_outcome_from_messages(&messages, &config()).is_none());
+    }
+
+    #[test]
+    fn incomplete_summary_names_the_budget_and_quotes_the_last_line() {
+        let outcome = extract_spawn_outcome(
+            TerminationKind::MaxTurnsReached {
+                last_assistant_text: "analyzing the third crate".to_string(),
+            },
+            &config(),
+        );
+        let line = incomplete_summary(60, &outcome.text);
+        assert!(line.contains("60-turn"), "{line}");
+        assert!(is_incomplete_summary(&line), "{line}");
+        assert!(line.contains("incomplete"), "{line}");
+        assert!(line.contains("work is incomplete"), "{line}");
+        assert!(line.contains("analyzing the third crate"), "{line}");
+        // The machine marker is for the model, not for a person's board row.
+        assert!(!line.contains("[incomplete:"), "{line}");
+        assert!(!line.contains('\n'), "one line: {line}");
+    }
+
+    #[test]
+    fn incomplete_summary_stands_alone_when_the_worker_said_nothing() {
+        let line = incomplete_summary(60, INCOMPLETE_PREFIX);
+        assert!(line.contains("60-turn"), "{line}");
+        assert!(!is_incomplete_summary("the work failed"), "{line}");
+        assert!(!line.contains("last:"), "{line}");
+        assert!(!line.contains('\n'), "one line: {line}");
+    }
+
+    #[test]
+    fn incomplete_summary_bounds_a_long_last_line() {
+        let text = format!("{INCOMPLETE_PREFIX}{}", "y".repeat(1000));
+        let line = incomplete_summary(60, &text);
+        assert!(line.chars().count() <= 260, "{line}");
+        assert!(line.contains('…'), "{line}");
     }
 }

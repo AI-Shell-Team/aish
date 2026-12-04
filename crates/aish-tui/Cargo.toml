@@ -1,0 +1,20 @@
+[package]
+name = "aish-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Fullscreen (alternate-screen) cell-grid UI for aish"
+
+[dependencies]
+aish-core.workspace = true
+aish-i18n.workspace = true
+aish-md-render.workspace = true
+aish-md-table.workspace = true
+chrono.workspace = true
+crossterm.workspace = true
+unicode-width.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

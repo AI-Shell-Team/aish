@@ -18,7 +18,8 @@ pub use mock_llm::{
     mock_tool_call_response_with_usage,
 };
 pub use outcome::{
-    extract_spawn_outcome, OutcomeConfig, SpawnOutcome, TerminationKind, INCOMPLETE_PREFIX,
+    extract_spawn_outcome, incomplete_summary, is_incomplete_summary, OutcomeConfig, SpawnOutcome,
+    TerminationKind, INCOMPLETE_PREFIX, INCOMPLETE_SUMMARY_TAG,
 };
 pub use registry::{AgentDefinition, AgentRegistry, ToolStrategy};
 pub use spawn::{

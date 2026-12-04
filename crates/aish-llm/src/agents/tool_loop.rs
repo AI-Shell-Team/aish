@@ -1,12 +1,16 @@
 //! Reusable native tool calling loop for sub-agent spawn paths.
 
+use std::collections::HashMap;
+
 use aish_core::{LlmEvent, LlmEventType};
 
 use crate::client::LlmResponse;
+use crate::llm_stream::LlmStream;
 use crate::prompt::{PromptAssembly, PromptContext};
 use crate::session::LlmSession;
-use crate::streaming::{extract_message_text, StreamParser};
-use crate::types::{ChatMessage, MessageContent};
+use crate::streaming::{SseEvent, StreamParser};
+use crate::types::{ChatMessage, MessageContent, ToolCall, ToolSpec};
+use crate::usage::TokenUsage;
 use aish_core::AishError;
 
 use super::outcome::{extract_spawn_outcome, OutcomeConfig, TerminationKind, INCOMPLETE_PREFIX};
@@ -22,6 +26,15 @@ pub struct ToolLoopConfig {
     pub prompt_context: PromptContext,
     /// Prefix prepended to the final text when max turns is reached.
     pub incomplete_prefix: String,
+    /// Consume the SSE stream instead of a one-shot JSON response.
+    ///
+    /// Off by default so existing callers keep their exact wire behaviour. When
+    /// on, this loop emits `ContentDelta` / `ReasoningDelta` as the model
+    /// produces them (the supervisor renders them live) and rebuilds the
+    /// assistant turn from the accumulated deltas. A transport failure — one
+    /// that breaks the stream mid-flight — falls back to a single non-streaming
+    /// request for the same turn before the turn is reported fatal.
+    pub stream: bool,
 }
 
 impl Default for ToolLoopConfig {
@@ -31,6 +44,7 @@ impl Default for ToolLoopConfig {
             system_message: None,
             prompt_context: PromptContext::MainChat,
             incomplete_prefix: INCOMPLETE_PREFIX.to_string(),
+            stream: false,
         }
     }
 }
@@ -88,8 +102,12 @@ impl LoopOutcome {
     }
 }
 
-/// Run the native (non-streaming) tool calling loop until the assistant stops calling tools,
-/// cancellation, max turns, or a fatal LLM error.
+/// Run the native tool calling loop until the assistant stops calling tools, a
+/// tool result ends the turn (`ToolResult::ends_turn`), cancellation, max turns,
+/// or a fatal LLM error.
+///
+/// The transport is the caller's choice ([`ToolLoopConfig::stream`]); the turn
+/// accounting, tool dispatch and termination rules are the same either way.
 pub async fn run_tool_loop_until_done(
     session: &LlmSession,
     user_msg: &ChatMessage,
@@ -130,31 +148,65 @@ pub async fn run_tool_loop_until_done(
 
         messages = session.prepare_messages_for_send(messages).await;
 
+        // Record the prompt depth before the request, the same way the main
+        // chat path does: the context meter on a worker's card reads this.
+        let prompt_estimate = session.note_prompt_estimate(&messages);
+
         session.emit_event(LlmEvent {
             event_type: LlmEventType::GenerationStart,
-            data: serde_json::json!({}),
+            data: serde_json::json!({ "prompt_estimate": prompt_estimate }),
             timestamp: now_timestamp(),
             metadata: None,
         });
 
-        let response = match session
-            .chat_completion_raw(
-                &messages,
-                if has_tools { Some(&tool_specs) } else { None },
-                false,
-                session.loop_temperature(),
-                session.loop_max_tokens(),
-            )
-            .await
-        {
-            Ok(r) => r,
+        let requested_turn = request_turn(
+            session,
+            &messages,
+            if has_tools { Some(&tool_specs) } else { None },
+            config.stream,
+            iterations,
+        )
+        .await;
+
+        // A stream that dies mid-flight loses the turn, not the work: the same
+        // turn is re-requested exactly once without streaming, which is the
+        // shape every provider is guaranteed to answer. Only a second failure
+        // is fatal. The retry stays inside the generation span opened above —
+        // it is the same generation, asked twice — so no second
+        // `GenerationStart` is emitted.
+        let reply = match requested_turn {
+            Ok(reply) => reply,
+            Err(AishError::Cancelled) => {
+                emit_generation_end(session);
+                return LoopOutcome::cancelled();
+            }
+            Err(first) if config.stream => {
+                tracing::warn!(
+                    error = %first,
+                    "streamed turn failed; retrying once without streaming"
+                );
+                match request_turn(
+                    session,
+                    &messages,
+                    if has_tools { Some(&tool_specs) } else { None },
+                    false,
+                    iterations,
+                )
+                .await
+                {
+                    Ok(reply) => reply,
+                    Err(AishError::Cancelled) => {
+                        emit_generation_end(session);
+                        return LoopOutcome::cancelled();
+                    }
+                    Err(second) => {
+                        emit_generation_end(session);
+                        return LoopOutcome::fatal_with_messages(second, loop_messages);
+                    }
+                }
+            }
             Err(e) => {
-                session.emit_event(LlmEvent {
-                    event_type: LlmEventType::GenerationEnd,
-                    data: serde_json::json!({}),
-                    timestamp: now_timestamp(),
-                    metadata: None,
-                });
+                emit_generation_end(session);
                 return LoopOutcome::fatal_with_messages(e, loop_messages);
             }
         };
@@ -166,45 +218,35 @@ pub async fn run_tool_loop_until_done(
             metadata: None,
         });
 
-        let LlmResponse::Json(json) = response else {
-            return LoopOutcome::fatal_with_messages(
-                AishError::Llm("run_tool_loop_until_done requires non-streaming responses".into()),
-                loop_messages,
-            );
-        };
-
-        let (content, _reasoning, tool_calls, usage) = StreamParser::parse_response(&json);
-        if let Some(u) = usage {
-            session.record_usage_public(u);
+        if reply.truncated {
+            // The provider stopped at the token limit. Reporting the prefix as
+            // an answer would claim work the model never finished.
+            return LoopOutcome::fatal_with_messages(AishError::IncompleteResponse, loop_messages);
         }
 
-        if tool_calls.is_empty() {
+        if reply.tool_calls.is_empty() {
             let outcome = extract_spawn_outcome(
                 TerminationKind::NaturalStop {
-                    assistant_text: content.unwrap_or_default(),
+                    assistant_text: reply.content.unwrap_or_default(),
                 },
                 &config.outcome_config(),
             );
             return LoopOutcome::from_spawn_outcome(outcome, loop_messages, None);
         }
 
-        if let Some(text) = content {
-            last_assistant_text = text;
+        let tool_calls = reply.tool_calls;
+        if let Some(text) = reply.content.as_deref() {
+            last_assistant_text = text.to_string();
         }
 
-        let assistant_msg = json
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .and_then(|a| a.first())
-            .and_then(|c| c.get("message"));
-
-        if let Some(msg) = assistant_msg {
-            let mut chat_msg = ChatMessage::assistant("");
-            chat_msg.content = extract_message_text(msg.get("content")).map(MessageContent::Text);
-            chat_msg.tool_calls = Some(tool_calls.clone());
-            messages.push(chat_msg.clone());
-            loop_messages.push(chat_msg);
-        }
+        let mut chat_msg = ChatMessage::assistant("");
+        chat_msg.content = reply.content.map(MessageContent::Text);
+        chat_msg.tool_calls = Some(tool_calls.clone());
+        // Reasoning is echoed back for thinking-mode models; dropping it would
+        // make the replayed assistant turn differ from what was answered.
+        chat_msg.reasoning_content = reply.reasoning.filter(|r| !r.is_empty());
+        messages.push(chat_msg.clone());
+        loop_messages.push(chat_msg);
 
         // Apply the same same-round duplicate-ID normalization the main tool
         // loop uses: a repeated ID must not execute twice, and providers reject
@@ -221,7 +263,7 @@ pub async fn run_tool_loop_until_done(
             }
         }
 
-        for tc in &normalized.calls {
+        for (index, tc) in normalized.calls.iter().enumerate() {
             let result = if normalized.conflicting_ids.contains(&tc.id) {
                 crate::types::ToolResult::error(format!(
                     "conflicting duplicate tool call ID rejected: {}; no call was dispatched",
@@ -230,6 +272,9 @@ pub async fn run_tool_loop_until_done(
             } else {
                 session.execute_tool_external(tc).await
             };
+            // Read before the result is moved into the message below: the flag
+            // decides whether there is another round at all.
+            let end_turn = result.ends_turn();
             let tool_msg = ChatMessage::tool_result(&tc.id, result.output);
             messages.push(tool_msg.clone());
             loop_messages.push(tool_msg);
@@ -238,8 +283,343 @@ pub async fn run_tool_loop_until_done(
             if session.cancellation_token().is_cancelled() {
                 return LoopOutcome::cancelled();
             }
+            if end_turn {
+                // The tool ended the turn. Asking the model to continue would
+                // spend a round on work that is already waiting on something
+                // outside this loop (a person's answer, for one), and the
+                // result says as much to the model anyway.
+                //
+                // Remaining calls in this batch never ran. They still get a
+                // record: the returned messages are what a caller persists as
+                // this turn's evidence, and a call with neither a result nor a
+                // skip notice reads as work that silently vanished.
+                for rest in &normalized.calls[index + 1..] {
+                    let skipped = ChatMessage::tool_result(
+                        &rest.id,
+                        "[skipped: the turn ended on a tool call]",
+                    );
+                    loop_messages.push(skipped);
+                }
+                let outcome = extract_spawn_outcome(
+                    TerminationKind::ToolEndedTurn {
+                        assistant_text: last_assistant_text.clone(),
+                    },
+                    &config.outcome_config(),
+                );
+                return LoopOutcome::from_spawn_outcome(outcome, loop_messages, None);
+            }
         }
     }
+}
+
+/// Close the generation span a `GenerationStart` opened.
+fn emit_generation_end(session: &LlmSession) {
+    session.emit_event(LlmEvent {
+        event_type: LlmEventType::GenerationEnd,
+        data: serde_json::json!({}),
+        timestamp: now_timestamp(),
+        metadata: None,
+    });
+}
+
+/// One assistant turn as the loop consumes it, whichever transport produced it.
+struct TurnReply {
+    content: Option<String>,
+    reasoning: Option<String>,
+    tool_calls: Vec<ToolCall>,
+    /// The provider cut the reply at the token limit. The text is a prefix,
+    /// not an answer, so the loop must not report it as one.
+    truncated: bool,
+}
+
+/// Ask for one assistant turn, in either transport.
+///
+/// `stream` picks the wire shape only: both paths return the same
+/// [`TurnReply`], so the loop's termination logic is identical. While a stream
+/// is being consumed the deltas are emitted as they arrive — that is the whole
+/// point of streaming a worker turn — plus `GenerationEnd` once the stream
+/// closes, mirroring the main chat path's event shape.
+async fn request_turn(
+    session: &LlmSession,
+    messages: &[ChatMessage],
+    tools: Option<&[ToolSpec]>,
+    stream: bool,
+    turn_seq: u32,
+) -> Result<TurnReply, AishError> {
+    let response = session
+        .chat_completion_raw(
+            messages,
+            tools,
+            stream,
+            session.loop_temperature(),
+            session.loop_max_tokens(),
+        )
+        .await?;
+
+    match response {
+        LlmResponse::Json(json) => {
+            let (content, reasoning, tool_calls, usage) = StreamParser::parse_response(&json);
+            if let Some(u) = usage {
+                session.record_usage_public(u);
+            }
+            Ok(TurnReply {
+                content,
+                reasoning,
+                tool_calls,
+                truncated: false,
+            })
+        }
+        LlmResponse::Stream(body) => {
+            // A caller that asked for JSON must not silently accept a stream:
+            // its reply parser expects a complete body.
+            if !stream {
+                return Err(AishError::Llm(
+                    "run_tool_loop_until_done requires non-streaming responses".into(),
+                ));
+            }
+            consume_turn_stream(session, body, turn_seq).await
+        }
+    }
+}
+
+/// Drain one SSE stream into a [`TurnReply`], emitting deltas as they arrive.
+///
+/// The accumulation shape mirrors the main chat path (`session.rs`): content and
+/// reasoning deltas are appended, tool-call deltas are keyed by `index` and
+/// assembled in index order. `tool_calls_seen` / `frame_has_tool_call` gate the
+/// content preview the same way the main path does — a plain conversation's
+/// text is rendered by the caller once the turn completes, so re-emitting it as
+/// deltas would duplicate it.
+async fn consume_turn_stream(
+    session: &LlmSession,
+    mut stream: LlmStream,
+    turn_seq: u32,
+) -> Result<TurnReply, AishError> {
+    let mut accumulated = String::with_capacity(4096);
+    let mut reasoning_accumulated = String::with_capacity(1024);
+    // index -> (id, name, arguments)
+    let mut tool_calls_accum: HashMap<usize, (String, String, String, Option<serde_json::Value>)> =
+        HashMap::with_capacity(8);
+
+    let mut stream_done = false;
+    let mut stream_eof = false;
+    let mut stream_completed = false;
+    let mut finish_reason: Option<String> = None;
+    let mut text_buffer = String::with_capacity(4096);
+    let mut reasoning_started = false;
+    let mut tool_calls_seen = false;
+    let mut content_preview_started = false;
+    let mut usage = TokenUsage::default();
+
+    while !stream_done {
+        if session.cancellation_token().is_cancelled() {
+            return Err(AishError::Cancelled);
+        }
+
+        match stream.chunk().await {
+            Ok(Some(chunk)) => {
+                text_buffer.push_str(&String::from_utf8_lossy(&chunk));
+            }
+            Ok(None) => {
+                stream_eof = true;
+                if !text_buffer.is_empty() {
+                    // A stream may end without the blank line that delimits its
+                    // last event; flush it so a final finish reason is not lost.
+                    text_buffer.push_str("\n\n");
+                }
+            }
+            Err(e) => {
+                if reasoning_started {
+                    session.emit_event(LlmEvent {
+                        event_type: LlmEventType::ReasoningEnd,
+                        data: serde_json::json!({}),
+                        timestamp: now_timestamp(),
+                        metadata: None,
+                    });
+                }
+                return Err(e);
+            }
+        }
+
+        while let Some(pos) = text_buffer.find("\n\n") {
+            let block = text_buffer[..pos].to_string();
+            text_buffer = text_buffer[pos + 2..].to_string();
+
+            for line in block.lines() {
+                let (events, chunk_usage) = StreamParser::parse_sse_chunk(line);
+                if let Some(u) = chunk_usage {
+                    // The final chunk carries cumulative totals, so assign
+                    // instead of accumulating.
+                    usage = u;
+                }
+                // Content is parsed before the tool call in the same frame, so
+                // a frame that introduces the first tool call must still
+                // preview the text that came with it.
+                let frame_has_tool_call = events
+                    .iter()
+                    .any(|event| matches!(event, SseEvent::ToolCallDelta { .. }));
+                for event in events {
+                    match event {
+                        SseEvent::ContentDelta(delta) => {
+                            accumulated.push_str(&delta);
+                            if tool_calls_seen || frame_has_tool_call {
+                                if !content_preview_started {
+                                    content_preview_started = true;
+                                    session.emit_content_delta(&accumulated, &accumulated);
+                                } else {
+                                    session.emit_content_delta(&delta, &accumulated);
+                                }
+                            }
+                        }
+                        SseEvent::ReasoningDelta(delta) => {
+                            reasoning_accumulated.push_str(&delta);
+                            if !reasoning_started {
+                                reasoning_started = true;
+                                session.emit_event(LlmEvent {
+                                    event_type: LlmEventType::ReasoningStart,
+                                    data: serde_json::json!({}),
+                                    timestamp: now_timestamp(),
+                                    metadata: None,
+                                });
+                            }
+                            session.emit_event(LlmEvent {
+                                event_type: LlmEventType::ReasoningDelta,
+                                data: serde_json::json!({ "delta": delta }),
+                                timestamp: now_timestamp(),
+                                metadata: None,
+                            });
+                        }
+                        SseEvent::ToolCallDelta {
+                            index,
+                            id,
+                            name,
+                            arguments,
+                            provider_metadata,
+                        } => {
+                            tool_calls_seen = true;
+                            let entry = tool_calls_accum.entry(index).or_insert_with(|| {
+                                (String::new(), String::new(), String::new(), None)
+                            });
+                            if let Some(i) = id {
+                                if !i.is_empty() {
+                                    entry.0 = i;
+                                }
+                            }
+                            if let Some(n) = name {
+                                if !n.is_empty() {
+                                    entry.1 = n;
+                                }
+                            }
+                            if let Some(a) = arguments {
+                                entry.2.push_str(&a);
+                            }
+                            if provider_metadata.is_some() {
+                                entry.3 = provider_metadata;
+                            }
+                        }
+                        SseEvent::Finish(reason) => {
+                            finish_reason = Some(reason);
+                        }
+                        SseEvent::Done => {
+                            stream_done = true;
+                            stream_completed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if stream_eof {
+            break;
+        }
+    }
+
+    if reasoning_started {
+        session.emit_event(LlmEvent {
+            event_type: LlmEventType::ReasoningEnd,
+            data: serde_json::json!({}),
+            timestamp: now_timestamp(),
+            metadata: None,
+        });
+    }
+
+    if usage.prompt_tokens > 0 || usage.completion_tokens > 0 {
+        session.record_usage_public(usage);
+    }
+
+    // A cut-off stream is not a transport failure: retrying it would spend a
+    // second request to learn the same thing, so the loop reports it instead.
+    // Both shapes are cut off — the provider's token limit, and an EOF with
+    // neither `[DONE]` nor a finish reason — exactly as the main chat path
+    // classifies them.
+    let truncated = finish_reason.as_deref() == Some("length")
+        || (!stream_completed && finish_reason.is_none());
+
+    let mut sorted_calls: Vec<(usize, (String, String, String, Option<serde_json::Value>))> =
+        tool_calls_accum.into_iter().collect();
+    sorted_calls.sort_by_key(|(index, _)| *index);
+
+    let mut missing_names = Vec::new();
+    let tool_calls: Vec<ToolCall> = sorted_calls
+        .into_iter()
+        .enumerate()
+        .filter_map(
+            |(seq_idx, (orig_idx, (id, name, args, provider_metadata)))| {
+                // Providers do not always repeat the id in every delta; a synthetic
+                // one keeps the call executable and unique within the turn.
+                let id = if id.is_empty() {
+                    format!("tc_{turn_seq}_{orig_idx}")
+                } else {
+                    id
+                };
+                if name.is_empty() {
+                    missing_names.push(seq_idx);
+                    None
+                } else {
+                    Some(ToolCall {
+                        id,
+                        name,
+                        arguments: args,
+                        provider_metadata,
+                    })
+                }
+            },
+        )
+        .collect();
+
+    if !missing_names.is_empty() {
+        tracing::warn!(
+            "Dropping streamed tool calls with missing name at indexes: {:?}",
+            missing_names
+        );
+        session.emit_event(LlmEvent {
+            event_type: LlmEventType::Error,
+            data: serde_json::json!({
+                "error_type": "stream_chunk_builder_error",
+                "error_message": format!(
+                    "tool_calls missing name at indexes: {:?}",
+                    missing_names
+                ),
+            }),
+            timestamp: now_timestamp(),
+            metadata: None,
+        });
+    }
+
+    Ok(TurnReply {
+        content: if accumulated.is_empty() {
+            None
+        } else {
+            Some(accumulated)
+        },
+        reasoning: if reasoning_accumulated.is_empty() {
+            None
+        } else {
+            Some(reasoning_accumulated)
+        },
+        tool_calls,
+        truncated,
+    })
 }
 
 fn now_timestamp() -> f64 {
@@ -481,6 +861,134 @@ mod tests {
         );
     }
 
+    /// A tool that ends the turn, like `ask_supervisor` does.
+    struct TurnEndingTool {
+        name: String,
+    }
+
+    impl Tool for TurnEndingTool {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn description(&self) -> &str {
+            "mock turn-ending tool"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+
+        fn execute(&self, _args: serde_json::Value) -> crate::types::ToolResult {
+            crate::types::ToolResult {
+                ok: true,
+                output: "the turn ends here".into(),
+                meta: Some(serde_json::json!({ "end_turn": true })),
+            }
+        }
+    }
+
+    /// A turn-ending tool result must stop the loop where the tool said so.
+    ///
+    /// The regression this guards: `ask_supervisor` recorded its question but
+    /// the loop asked the model to continue, so the worker spent another model
+    /// round on a turn whose only remaining input was a person's answer — and
+    /// reported `Running` until that round came back. The second scripted
+    /// response below stands in for that wasted round: it must never be
+    /// requested.
+    #[tokio::test]
+    async fn test_loop_stops_after_a_turn_ending_tool() {
+        let mut session = test_session_with_responses(vec![
+            Ok(mock_tool_call_response(&[("c1", "ask_supervisor", "{}")])),
+            Ok(mock_text_response("this round must never run")),
+        ]);
+        session.register_tool(Box::new(TurnEndingTool {
+            name: "ask_supervisor".to_string(),
+        }));
+
+        let outcome = run_tool_loop_until_done(
+            &session,
+            &ChatMessage::user("ask the person"),
+            &[],
+            &ToolLoopConfig {
+                max_turns: 5,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(
+            outcome.status,
+            LoopStatus::Complete,
+            "a turn-ending tool is a normal ending, not a failure"
+        );
+        // The tool result is kept: the turn's record says what stopped it.
+        assert!(
+            outcome
+                .new_messages
+                .iter()
+                .any(|m| m.role == "tool" && m.text_content() == Some("the turn ends here")),
+            "the tool result must survive the early exit: {:?}",
+            outcome.new_messages
+        );
+        // The scripted second response never ran: had the loop continued, this
+        // turn's text would be that response's text.
+        assert!(
+            outcome.text.is_empty(),
+            "the loop must not request another round after a turn-ending tool: {:?}",
+            outcome.text
+        );
+    }
+
+    /// A turn-ending result must not leave sibling calls without a result: a
+    /// provider rejects an assistant message whose tool_call has no matching
+    /// tool_result.
+    #[tokio::test]
+    async fn test_turn_ending_tool_backfills_the_rest_of_its_batch() {
+        let mut session = test_session_with_responses(vec![Ok(mock_tool_call_response(&[
+            ("c1", "ask_supervisor", "{}"),
+            ("c2", "grep", "{}"),
+        ]))]);
+        session.register_tool(Box::new(TurnEndingTool {
+            name: "ask_supervisor".to_string(),
+        }));
+        session.register_tool(Box::new(MockTool::new("grep", "must not run")));
+
+        let outcome = run_tool_loop_until_done(
+            &session,
+            &ChatMessage::user("ask and search"),
+            &[],
+            &ToolLoopConfig {
+                max_turns: 5,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(outcome.status, LoopStatus::Complete);
+        let answered: Vec<&str> = outcome
+            .new_messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(
+            answered,
+            vec!["c1", "c2"],
+            "every call in the batch needs a result"
+        );
+        let ran: Vec<&str> = outcome
+            .new_messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .filter_map(|m| m.text_content())
+            .collect();
+        assert!(
+            !ran.contains(&"must not run"),
+            "the sibling after the turn-ending call never ran: {ran:?}"
+        );
+    }
+
     #[tokio::test]
     async fn test_loop_fatal_after_one_tool_preserves_messages() {
         // First turn: assistant calls `grep` and the tool returns a unique
@@ -570,8 +1078,305 @@ mod tests {
             "read_file result must survive"
         );
     }
-}
 
+    mod streaming {
+        use super::*;
+        use crate::llm_stream::LlmStream;
+        use futures::stream;
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+
+        /// One `data:` frame as it arrives on the wire.
+        fn frame(json: serde_json::Value) -> String {
+            format!("data: {json}\n\n")
+        }
+
+        fn sse_response(chunks: Vec<Result<bytes::Bytes, AishError>>) -> LlmResponse {
+            LlmResponse::Stream(LlmStream::from_translated(Box::pin(stream::iter(chunks))))
+        }
+
+        fn ok_chunks(blocks: &[String]) -> Vec<Result<bytes::Bytes, AishError>> {
+            blocks
+                .iter()
+                .map(|block| Ok(bytes::Bytes::from(block.clone())))
+                .collect()
+        }
+
+        fn content_frame(text: &str) -> String {
+            frame(serde_json::json!({
+                "choices": [{"delta": {"content": text}}]
+            }))
+        }
+
+        fn reasoning_frame(text: &str) -> String {
+            frame(serde_json::json!({
+                "choices": [{"delta": {"reasoning_content": text}}]
+            }))
+        }
+
+        fn tool_frame(index: usize, id: &str, name: &str, args: &str) -> String {
+            frame(serde_json::json!({
+                "choices": [{"delta": {"tool_calls": [{
+                    "index": index,
+                    "id": id,
+                    "function": {"name": name, "arguments": args}
+                }]}}]
+            }))
+        }
+
+        fn finish_frame(reason: &str) -> String {
+            frame(serde_json::json!({
+                "choices": [{"delta": {}, "finish_reason": reason}]
+            }))
+        }
+
+        fn done_frame() -> String {
+            "data: [DONE]\n\n".to_string()
+        }
+
+        fn capture_events(session: &mut LlmSession) -> Arc<Mutex<Vec<LlmEvent>>> {
+            let events: Arc<Mutex<Vec<LlmEvent>>> = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&events);
+            session.set_event_callback(Arc::new(move |event| {
+                sink.lock().push(event);
+                None
+            }));
+            events
+        }
+
+        fn content_deltas(events: &[LlmEvent]) -> Vec<String> {
+            events
+                .iter()
+                .filter(|event| event.event_type == LlmEventType::ContentDelta)
+                .filter_map(|event| event.data.get("delta").and_then(|v| v.as_str()))
+                .map(str::to_string)
+                .collect()
+        }
+
+        /// A streamed turn with tool calls must run the tools and complete,
+        /// exactly as the non-streaming turn does — and the prose the model
+        /// wrote alongside the call must have reached the listener as deltas.
+        #[tokio::test]
+        async fn streamed_turn_with_tool_calls_completes_and_emits_content_deltas() {
+            let mut session = test_session_with_responses(vec![
+                Ok(sse_response(ok_chunks(&[
+                    reasoning_frame("let me look"),
+                    content_frame("reading "),
+                    tool_frame(0, "c1", "read_file", r#"{"path":"a.txt"}"#),
+                    content_frame("the "),
+                    content_frame("file"),
+                    finish_frame("tool_calls"),
+                    done_frame(),
+                ]))),
+                Ok(sse_response(ok_chunks(&[
+                    content_frame("done"),
+                    finish_frame("stop"),
+                    done_frame(),
+                ]))),
+            ]);
+            session.register_tool(Box::new(MockTool::new("read_file", "contents of a.txt")));
+            let events = capture_events(&mut session);
+
+            let outcome = run_tool_loop_until_done(
+                &session,
+                &ChatMessage::user("read a.txt"),
+                &[],
+                &ToolLoopConfig {
+                    max_turns: 5,
+                    stream: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            assert_eq!(outcome.status, LoopStatus::Complete);
+            assert_eq!(outcome.text, "done");
+            assert!(
+                outcome
+                    .new_messages
+                    .iter()
+                    .any(|m| m.role == "tool" && m.text_content() == Some("contents of a.txt")),
+                "the streamed tool call must execute: {:?}",
+                outcome.new_messages
+            );
+
+            // The assistant turn rebuilt from the deltas carries the full text.
+            let assistant = outcome
+                .new_messages
+                .iter()
+                .find(|m| m.role == "assistant")
+                .expect("assistant turn");
+            assert_eq!(
+                assistant.text_content(),
+                Some("reading the file"),
+                "deltas must accumulate into the assistant message"
+            );
+
+            let events = events.lock();
+            let deltas = content_deltas(&events);
+            // Text parsed before the first tool call was not emitted on its
+            // own (a plain conversation's prose is rendered once the turn
+            // completes). The first emission therefore repeats everything
+            // accumulated so far — the main chat path's preview shape — and
+            // each delta after it is incremental.
+            assert_eq!(deltas, vec!["reading the ", "file"]);
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.event_type == LlmEventType::ReasoningDelta),
+                "reasoning deltas must reach the listener"
+            );
+            assert!(events
+                .iter()
+                .any(|e| e.event_type == LlmEventType::ReasoningEnd));
+            // One GenerationStart/End pair per turn.
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.event_type == LlmEventType::GenerationStart)
+                    .count(),
+                2
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.event_type == LlmEventType::GenerationEnd)
+                    .count(),
+                2
+            );
+        }
+
+        /// A transport failure mid-stream loses one attempt, not the turn: the
+        /// loop re-requests the same turn without streaming and finishes.
+        #[tokio::test]
+        async fn stream_transport_failure_falls_back_to_one_non_streaming_request() {
+            let mut session = test_session_with_responses(vec![
+                Ok(sse_response(vec![
+                    Ok(bytes::Bytes::from(content_frame("partial"))),
+                    Err(AishError::Llm("connection reset".into())),
+                ])),
+                Ok(mock_text_response("recovered")),
+            ]);
+            let events = capture_events(&mut session);
+
+            let outcome = run_tool_loop_until_done(
+                &session,
+                &ChatMessage::user("answer"),
+                &[],
+                &ToolLoopConfig {
+                    max_turns: 3,
+                    stream: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            assert_eq!(outcome.status, LoopStatus::Complete);
+            // The scripted queue held exactly one non-streaming response: the
+            // fact that this is its text is the proof the fallback ran once.
+            assert_eq!(outcome.text, "recovered");
+            // The retry is the same generation asked twice: one span, closed.
+            let events = events.lock();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.event_type == LlmEventType::GenerationStart)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.event_type == LlmEventType::GenerationEnd)
+                    .count(),
+                1
+            );
+        }
+
+        /// Two failed attempts are fatal: the fallback is one retry, not a loop.
+        #[tokio::test]
+        async fn stream_failure_then_fallback_failure_is_fatal() {
+            let session = test_session_with_responses(vec![
+                Ok(sse_response(vec![Err(AishError::Llm(
+                    "connection reset".into(),
+                ))])),
+                Err(AishError::Llm("still down".into())),
+            ]);
+
+            let outcome = run_tool_loop_until_done(
+                &session,
+                &ChatMessage::user("answer"),
+                &[],
+                &ToolLoopConfig {
+                    max_turns: 3,
+                    stream: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            assert_eq!(outcome.status, LoopStatus::Fatal);
+            assert!(outcome.error.is_some());
+        }
+
+        /// With streaming off, an `LlmResponse::Stream` stays a hard error: a
+        /// caller that asked for JSON must not silently get a stream.
+        #[tokio::test]
+        async fn non_streaming_caller_rejects_a_stream_response() {
+            let session = test_session_with_responses(vec![Ok(sse_response(ok_chunks(&[
+                content_frame("text"),
+                done_frame(),
+            ])))]);
+
+            let outcome = run_tool_loop_until_done(
+                &session,
+                &ChatMessage::user("answer"),
+                &[],
+                &ToolLoopConfig {
+                    max_turns: 3,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            assert_eq!(outcome.status, LoopStatus::Fatal);
+            let error = format!("{}", outcome.error.expect("error"));
+            assert!(error.contains("non-streaming"), "{error}");
+        }
+
+        /// A truncated stream (`finish_reason: length`) is incomplete, not a
+        /// clean stop — the non-streaming path makes the same call.
+        #[tokio::test]
+        async fn stream_finishing_on_length_is_incomplete() {
+            // One scripted response only: a truncation is terminal, so no
+            // fallback request may be spent on it.
+            let session = test_session_with_responses(vec![Ok(sse_response(ok_chunks(&[
+                content_frame("half an ans"),
+                finish_frame("length"),
+                done_frame(),
+            ])))]);
+
+            let outcome = run_tool_loop_until_done(
+                &session,
+                &ChatMessage::user("answer"),
+                &[],
+                &ToolLoopConfig {
+                    max_turns: 3,
+                    stream: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            assert_eq!(
+                outcome.status,
+                LoopStatus::Fatal,
+                "a cut-off reply is not an answer"
+            );
+            assert!(matches!(outcome.error, Some(AishError::IncompleteResponse)));
+        }
+    }
+}
 #[cfg(test)]
 mod sub_agent_dedupe_tests {
     use super::*;

@@ -8,6 +8,29 @@ use std::time::{Duration, Instant};
 
 use crate::theme;
 
+/// Whether drawing animated frames can help the current process.
+///
+/// An animation is a redrawing progress line: it only means anything on a
+/// terminal. When stdout is a pipe or a file — `aish --exec`, a caller capturing
+/// the answer, output redirected to a log — the frames become noise in the
+/// captured text, and `\r`-based redraws turn into visible `思考中 0.1s思考中
+/// 0.2s…` runs. So the animations stay silent unless stdout is a terminal.
+///
+/// Cached: `isatty` is a syscall, and this is asked on every animation start.
+pub fn animation_allowed() -> bool {
+    use std::sync::OnceLock;
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        // SAFETY: `isatty` only inspects the descriptor.
+        unsafe { libc_isatty(1) == 1 }
+    })
+}
+
+extern "C" {
+    #[link_name = "isatty"]
+    fn libc_isatty(fd: i32) -> i32;
+}
+
 /// Global lock that serializes animation frame rendering against ad-hoc
 /// terminal writes (notably tracing log lines). Both the animation threads
 /// and [`LogLineWriter`] must hold this lock while emitting bytes to stdout,
@@ -80,7 +103,12 @@ impl SharedAnimation {
     }
 
     /// Start a shimmer animation with the given label text.
+    ///
+    /// A no-op when stdout is not a terminal: see [`animation_allowed`].
     pub fn start(&self, text: &str) {
+        if !animation_allowed() {
+            return;
+        }
         self.stop();
 
         let active = self.active.clone();
@@ -181,8 +209,13 @@ impl SubAgentThinkingAnimation {
     }
 
     /// Animate `prefix` (dimmed) + shimmer sweep on `label`.
+    ///
+    /// A no-op when stdout is not a terminal: see [`animation_allowed`].
     pub fn start(&self, prefix: &str, label: &str) {
         self.stop();
+        if !animation_allowed() {
+            return;
+        }
 
         let active = self.active.clone();
         active.store(true, Ordering::SeqCst);

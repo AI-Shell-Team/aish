@@ -4,7 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+aish-config.workspace = true
 aish-core.workspace = true
 serde.workspace = true
 chrono.workspace = true
-dirs.workspace = true
+tracing.workspace = true
+libc.workspace = true

@@ -180,6 +180,7 @@ pub enum SettingKey {
     LangfuseHost,
     EnableScripts,
     PtyDaemonEnabled,
+    SupervisorEnabled,
     CodexAuthPath,
     SessionDbPath,
     SkillAutoSearch,
@@ -239,6 +240,7 @@ impl SettingKey {
             SettingKey::LangfuseHost => "langfuse_host",
             SettingKey::EnableScripts => "enable_scripts",
             SettingKey::PtyDaemonEnabled => "pty_daemon_enabled",
+            SettingKey::SupervisorEnabled => "supervisor_enabled",
             SettingKey::CodexAuthPath => "codex_auth_path",
             SettingKey::SessionDbPath => "session_db_path",
             SettingKey::SkillAutoSearch => "skill_auto_search",
@@ -518,6 +520,11 @@ pub const SETTINGS: &[SettingDef] = &[
     },
     SettingDef {
         key: SettingKey::PtyDaemonEnabled,
+        category: SettingCategory::Advanced,
+        kind: SettingKind::Bool,
+    },
+    SettingDef {
+        key: SettingKey::SupervisorEnabled,
         category: SettingCategory::Advanced,
         kind: SettingKind::Bool,
     },
@@ -803,6 +810,7 @@ pub fn current_raw(cfg: &ConfigModel, key: SettingKey) -> String {
         SettingKey::CodexAuthPath => cfg.codex_auth_path.clone().unwrap_or_default(),
         SettingKey::SessionDbPath => cfg.session_db_path.clone().unwrap_or_default(),
         SettingKey::PtyDaemonEnabled => bool_str(cfg.pty_daemon_enabled),
+        SettingKey::SupervisorEnabled => bool_str(cfg.supervisor_enabled()),
         SettingKey::SkillAutoSearch => bool_str(cfg.skills.auto_search),
     };
     // Normalize Choice values to their canonical option so the display and
@@ -958,6 +966,7 @@ pub fn apply(cfg: &mut ConfigModel, key: SettingKey, value: &str) -> Result<(), 
         SettingKey::LangfuseHost => cfg.langfuse_host = opt_string(value),
         SettingKey::EnableScripts => cfg.enable_scripts = parse_bool(value)?,
         SettingKey::PtyDaemonEnabled => cfg.pty_daemon_enabled = parse_bool(value)?,
+        SettingKey::SupervisorEnabled => cfg.supervisor.enabled = parse_bool(value)?,
         SettingKey::CodexAuthPath => cfg.codex_auth_path = opt_string(value),
         SettingKey::SessionDbPath => cfg.session_db_path = opt_string(value),
         SettingKey::SkillAutoSearch => cfg.skills.auto_search = parse_bool(value)?,
@@ -999,7 +1008,11 @@ pub fn requires_restart(key: SettingKey) -> bool {
         // SkillAutoSearch is read once at AiHandler construction, so a change
         // only takes effect after restart (live toggling silently failed
         // before). SkillRegistries likewise (AI tools capture a config
-        // snapshot at registration time).
+        // snapshot at registration time). SupervisorEnabled is decided once
+        // at startup too: the daemon client is built in `run()` before the
+        // first prompt, so a live toggle would leave this shell's decision
+        // stale — the panel shows the ↻ badge instead of pretending it
+        // applied.
         _ => true,
     }
 }
@@ -1173,6 +1186,7 @@ mod tests {
             SettingKey::LangfuseHost,
             SettingKey::EnableScripts,
             SettingKey::PtyDaemonEnabled,
+            SettingKey::SupervisorEnabled,
             SettingKey::CodexAuthPath,
             SettingKey::SessionDbPath,
             SettingKey::SkillAutoSearch,
@@ -1346,6 +1360,21 @@ mod tests {
         assert!(!cfg.inline_completion.enabled);
         apply(&mut cfg, SettingKey::InlineCompletion, "on").unwrap();
         assert!(cfg.inline_completion.enabled);
+    }
+
+    #[test]
+    fn supervisor_master_switch_round_trips() {
+        // Factory default is on; a restart-required Bool toggles through the
+        // same parse_bool vocabulary as every other Bool row.
+        let mut cfg = default_cfg();
+        assert!(cfg.supervisor_enabled());
+        assert_eq!(current_raw(&cfg, SettingKey::SupervisorEnabled), "true");
+        apply(&mut cfg, SettingKey::SupervisorEnabled, "off").unwrap();
+        assert!(!cfg.supervisor_enabled());
+        assert_eq!(current_raw(&cfg, SettingKey::SupervisorEnabled), "false");
+        assert!(requires_restart(SettingKey::SupervisorEnabled));
+        apply(&mut cfg, SettingKey::SupervisorEnabled, "true").unwrap();
+        assert!(cfg.supervisor_enabled());
     }
 
     #[test]

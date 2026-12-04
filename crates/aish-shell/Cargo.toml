@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 aish-core.workspace = true
 aish-md-table.workspace = true
+aish-md-render.workspace = true
 base64.workspace = true
 aish-config.workspace = true
 aish-hosts.workspace = true
@@ -20,6 +21,9 @@ aish-context.workspace = true
 aish-skills.workspace = true
 aish-memory.workspace = true
 aish-ui.workspace = true
+aish-supervisor.workspace = true
+aish-supervisor-exec.workspace = true
+aish-tui.workspace = true
 aish-tools.workspace = true
 aish-prompts.workspace = true
 aish-security.workspace = true
@@ -51,6 +55,7 @@ open.workspace = true
 cliclack.workspace = true
 parking_lot.workspace = true
 sha2.workspace = true
+blake3.workspace = true
 iana-time-zone.workspace = true
 
 [dev-dependencies]

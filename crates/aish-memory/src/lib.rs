@@ -17,6 +17,16 @@ pub mod manager;
 pub mod models;
 pub mod ttl;
 
+use std::sync::{Arc, Mutex};
+
 pub use manager::MemoryManager;
 pub use models::{MemoryEntry, MemorySource};
 pub use ttl::{default_ttl, resolve_ttl, ENVIRONMENT_CAP_SECS, HOST_SCOPE_CAP_SECS};
+
+/// Shared handle for a [`MemoryManager`], so the shell, the tool wiring and
+/// worker paths can reach the same store.
+///
+/// `None` means the memory file could not be opened (an unwritable config
+/// directory, for example); every consumer degrades to a no-op instead of
+/// failing the session.
+pub type SharedMemoryManager = Arc<Mutex<Option<MemoryManager>>>;

@@ -487,6 +487,80 @@ shell:
     }
 
     #[test]
+    fn supervisor_hud_keys_present_in_all_embedded_locales() {
+        // The prompt reminder has one kind per thing a person can be asked to
+        // do; a locale missing one renders a raw dotted key above the prompt,
+        // which is exactly the line a person is meant to act on.
+        for &(tag, yaml) in EMBEDDED_LOCALES {
+            let translations = parse_yaml(yaml);
+            let mgr = I18nManager {
+                translations: translations.clone(),
+                fallback_translations: english_fallback_translations(None),
+                locale: tag.to_string(),
+            };
+            for key in [
+                "shell.hud.remind",
+                "shell.hud.kind_answer",
+                "shell.hud.kind_approval",
+                "shell.hud.kind_review",
+                "shell.hud.kind_retry",
+                "shell.hud.kind_out_of_budget",
+                "shell.hud.action_panel",
+                "shell.hud.action_approval",
+            ] {
+                assert!(
+                    translations.contains_key(key),
+                    "embedded locale {:?} is missing key {:?}",
+                    tag,
+                    key
+                );
+                assert_ne!(
+                    mgr.t(key),
+                    key,
+                    "embedded locale {:?} is missing key {:?} (returned the key itself)",
+                    tag,
+                    key
+                );
+            }
+        }
+    }
+
+    /// The supervisor master switch names itself in the panel and in the
+    /// refusal hint; a locale missing either renders a raw dotted key at
+    /// exactly the moment a person is trying to re-enable the feature.
+    #[test]
+    fn supervisor_switch_keys_present_in_all_embedded_locales() {
+        for &(tag, yaml) in EMBEDDED_LOCALES {
+            let translations = parse_yaml(yaml);
+            let mgr = I18nManager {
+                translations: translations.clone(),
+                fallback_translations: english_fallback_translations(None),
+                locale: tag.to_string(),
+            };
+            for key in [
+                "shell.supervisor.disabled_hint",
+                "shell.supervisor.disabled_open",
+                "shell.setting.k.supervisor_enabled.label",
+                "shell.setting.k.supervisor_enabled.desc",
+            ] {
+                assert!(
+                    translations.contains_key(key),
+                    "embedded locale {:?} is missing key {:?}",
+                    tag,
+                    key
+                );
+                assert_ne!(
+                    mgr.t(key),
+                    key,
+                    "embedded locale {:?} is missing key {:?} (returned the key itself)",
+                    tag,
+                    key
+                );
+            }
+        }
+    }
+
+    #[test]
     fn audit_export_keys_present_in_all_embedded_locales() {
         // Regression guard: /audit export initially shipped its keys in
         // en-US/zh-CN only, so four locales rendered raw dotted keys.

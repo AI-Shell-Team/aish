@@ -1,0 +1,23 @@
+[package]
+name = "aish-supervisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Live agent and background-task state shared by every aish front end"
+
+[dependencies]
+aish-core.workspace = true
+aish-security.workspace = true
+blake3.workspace = true
+parking_lot.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+dirs.workspace = true
+libc.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+aish-supervisor-exec.workspace = true

@@ -361,9 +361,17 @@ fn unescape_ansi_c(body: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::Mutex;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    /// Serialize with the rest of the crate's env-mutating tests.
+    ///
+    /// These tests snapshot the *whole* process environment and restore it on
+    /// drop, which deletes every variable a sibling test set after the
+    /// snapshot. A private lock here would still race with `app.rs`'s
+    /// `EnvGuard` tests (they repoint `AISH_CONFIG_DIR`), so the crate-wide
+    /// lock is the only correct one — see `crate::env_test_lock`.
+    fn env_lock() -> &'static std::sync::Mutex<()> {
+        crate::env_test_lock()
+    }
 
     #[test]
     fn full_state_lines_are_the_agreed_set() {
@@ -424,7 +432,7 @@ mod tests {
 
     #[test]
     fn session_copy_matches_after_state_lines() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
         let saved_cwd = std::env::current_dir().ok();
         let saved_env: HashMap<String, String> = std::env::vars().collect();
         let _restore = EnvRestore {
@@ -512,7 +520,7 @@ mod tests {
 
     #[test]
     fn probe_keeps_an_exported_pager() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
         let mut pty = start_pty("/tmp");
         pty.run_unwrapped_line("export PAGER=aish-pager-sentinel")
             .expect("export");
@@ -526,7 +534,7 @@ mod tests {
 
     #[test]
     fn failed_line_keeps_session_status() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
         let mut pty = start_pty("/tmp");
         pty.run_unwrapped_line("false").expect("false");
         assert!(probe(&mut pty).is_some());
@@ -594,7 +602,7 @@ mod tests {
 
     #[test]
     fn adopt_leaves_process_vars_the_session_did_not_change() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
         let saved_env: HashMap<String, String> = std::env::vars().collect();
         let _restore = EnvRestore {
             cwd: None,
@@ -638,7 +646,7 @@ mod tests {
 
     #[test]
     fn first_read_drops_a_baseline_var_the_session_unset() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
         let saved_env: HashMap<String, String> = std::env::vars().collect();
         let _restore = EnvRestore {
             cwd: None,
