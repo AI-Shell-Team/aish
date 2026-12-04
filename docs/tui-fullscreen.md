@@ -3,7 +3,7 @@
 状态：**已实现**。Shift+Tab 在「PTY 滚动模式 ↔ 全屏模式」之间切换；布局照 `troupe`
 重写（ROLES/STAGES/ACTIVITY + FLOW 依赖图 + detail + live window）；全屏期间 fd 1 被
 隔离，别人的输出不会进入画面。架构与调度见 `docs/tui-superagent.md`。
-参考实现：`/home/xzx/nfs/xzx/github/aish/troupe`（TypeScript）。
+参考实现：`troupe`（同级检出）（TypeScript）。
 
 ## 1. 目标
 

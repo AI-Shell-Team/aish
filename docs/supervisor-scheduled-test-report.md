@@ -6,7 +6,7 @@
 ## 0. 环境与可复制命令
 
 ```bash
-cd /home/xzx/nfs/xzx/github/aish
+cd <aish-repo>
 cargo build --release                       # 验收项 1：退出码 0
 
 # 单元 + 集成测试（验收项 3）

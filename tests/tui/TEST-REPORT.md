@@ -5,8 +5,8 @@
 | 项 | 值 |
 | --- | --- |
 | 日期 | 2026-11-20 |
-| 旧构建 | `/home/xzx/nfs/xzx/github/aish/target/release/aish`（`d0accf4`，main） |
-| 新构建 | `/home/xzx/nfs/xzx/github/aish-bg-task/target/release/aish`（`0e1ef8b`，`feat/bg-task`） |
+| 旧构建 | `<aish-repo>/target/release/aish`（`d0accf4`，main） |
+| 新构建 | `<aish-bg-task>/target/release/aish`（`0e1ef8b`，`feat/bg-task`） |
 | 驱动 | `microsoft/tui-test` 0.1.1 Python 绑定 + pytest 9.0.2，真实 PTY |
 | 隔离 | `XDG_CONFIG/DATA/STATE/CACHE/RUNTIME` 全部重定向到临时目录 |
 
@@ -138,7 +138,7 @@ HUD 行（row 0）在两个版本的空闲态都是空白的。新版只在 supe
 原 `conftest.py` 用 `tmp_path / uuid.uuid4().hex` 作沙箱根。`tmp_path` 子目录名含测试函数名（pytest 还为重名追加 `0`、`1`…），再加 32 位 uuid，PTY socket 路径达 **119 字节**：
 
 ```
-/tmp/pytest-of-xzx/pytest-41/test_prompt_and_banner_render0/aaaaaaaa…(32)/run/aish/pty-12345678.sock
+/tmp/pytest-of-user/pytest-41/test_prompt_and_banner_render0/aaaaaaaa…(32)/run/aish/pty-12345678.sock
 ```
 
 超过 Linux `sun_path` 的 108 字节上限。daemon 无法 bind，aish 打印 `[aish] PTY daemon failed: … Falling back to standalone shell.` 后静默降级——**所有用例都还在跑**，只是覆盖了错误的代码路径。
@@ -171,14 +171,14 @@ HUD 行（row 0）在两个版本的空闲态都是空白的。新版只在 supe
 ## 7. 复现命令
 
 ```bash
-cd /home/xzx/nfs/xzx/github/aish
+cd <aish-repo>
 
 # 旧二进制
 AISH_BIN=target/release/aish \
   env -u NO_COLOR .venv/bin/python -m pytest tests/tui -q -p no:cacheprovider
 
 # 新二进制
-AISH_BIN=/home/xzx/nfs/xzx/github/aish-bg-task/target/release/aish \
+AISH_BIN=<aish-bg-task>/target/release/aish \
   env -u NO_COLOR .venv/bin/python -m pytest tests/tui -q -p no:cacheprovider
 ```
 

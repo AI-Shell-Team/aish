@@ -2,8 +2,8 @@
 
 状态：**设计**（未实现）。取代 `docs/tui-fullscreen.md` 中「FLOW 画布 + 静态四页」的临时方案。
 参考实现：
-- `/home/xzx/nfs/xzx/github/aish/dsh-superagent-prototype`（架构与状态机，TypeScript）
-- `/home/xzx/nfs/xzx/github/aish/troupe`（面板布局与视觉语言，TypeScript）
+- `dsh-superagent-prototype`（同级检出）（架构与状态机，TypeScript）
+- `troupe`（同级检出）（面板布局与视觉语言，TypeScript）
 
 ## 0. 为什么需要重做
 
