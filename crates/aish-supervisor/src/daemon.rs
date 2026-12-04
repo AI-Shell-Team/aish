@@ -13,8 +13,8 @@
 //! - the daemon is the only writer of `supervisor.db`
 
 use crate::domain::Trigger;
-use crate::{Delivery, Executor, Runtime, Store, Supervisor, TimerSpec};
-use aish_core::WorkerOutput;
+use crate::{DelegateHandoff, Delivery, Executor, Runtime, Store, Supervisor, TimerSpec};
+use aish_core::{OutputBlock, WorkerBlocks, WorkerOutput};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -24,7 +24,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Protocol version; a client against a mismatched daemon is refused early.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// Bumped to 2 when `Delegate` started answering a structured handoff
+/// (`decision` + `created` + `effect` + `tickets`) instead of a bare decision
+/// string: the old payload cannot express "accepted, but nothing was queued",
+/// so a client must never silently talk to a daemon that still sends it.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// How long one request may take before the client gives up on it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -33,6 +38,16 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const OUTPUT_TAIL_PER_TICKET: usize = 60;
 /// Cap on total output tail lines across all rows in one View response.
 pub const OUTPUT_TAIL_TOTAL: usize = 200;
+
+/// Structured blocks carried per ticket in a View response.
+///
+/// Smaller than the ticket's own ring ([`aish_core::WORKER_BLOCK_LINES`]) for
+/// the same reason the line tail is: a View is a glance, and the whole
+/// transcript is available from the ring when somebody opens the detail.
+pub const BLOCKS_PER_TICKET: usize = 120;
+
+/// Cap on total blocks across all rows in one View response.
+pub const BLOCKS_TOTAL: usize = 400;
 
 /// Where the socket lives. Same rules as the PTY daemon's socket dir:
 /// `$XDG_RUNTIME_DIR/aish`, falling back to `/tmp/aish-<uid>/aish` with an
@@ -304,6 +319,9 @@ pub struct DaemonState {
     /// Shared worker output ring; the daemon's executors write into it and
     /// View responses read the tails out of it.
     pub output: WorkerOutput,
+    /// Shared worker block ring: the structured twin of [`Self::output`].
+    /// View responses carry its tails as `blocks_tail`.
+    pub blocks: WorkerBlocks,
     /// The exploration plugin's controls. Lives here (not only in the pass loop)
     /// because two readers need the same answer: the loop decides whether to
     /// propose, and the View projection reports whether the plugin is on. A
@@ -338,18 +356,34 @@ impl DaemonState {
                 // thread alone (as this check used to) refused every later
                 // delegation in a session, including legitimate follow-ups
                 // after the first ticket had ended.
-                if self
+                //
+                // A re-delivery of the very same trigger id is answered here,
+                // naming the ticket that carries it. Previously the caller got
+                // a bare `No duplicate trigger` with no way to tell which
+                // request it collided with, and had to hunt the board for it.
+                // The same *text* under a second id is a different case with
+                // the same answer, and `receive_with_tickets` reports it as a
+                // `duplicate` effect itself.
+                if let Some(ticket) = self
                     .supervisor
-                    .open_ticket_carries(&trigger.thread, &trigger.id)
+                    .open_ticket_carrying(&trigger.thread, &trigger.id)
                 {
-                    return ResponseBody::no("duplicate trigger");
+                    return self.persisted(ResponseBody::yes(
+                        serde_json::to_value(DelegateHandoff::duplicate(&ticket))
+                            .unwrap_or_default(),
+                    ));
                 }
-                match self.supervisor.receive(trigger) {
-                    Some(decision) => self.persisted(ResponseBody::yes(serde_json::json!({
-                        "decision": format!("{decision:?}"),
-                    }))),
-                    None => ResponseBody::no("duplicate trigger"),
-                }
+                // Deliberately never `No`: the daemon accepted the request and
+                // its *answer* is what the caller has to report. The intake can
+                // still queue nothing — `Ignore` (the gate refused it) or
+                // `Duplicate` (an open ticket already carries the same text) —
+                // and the wire has to say so instead of answering "Yes" with a
+                // decision string that reads like success.
+                let outcome = self.supervisor.receive_with_tickets(trigger);
+                self.persisted(ResponseBody::yes(
+                    serde_json::to_value(DelegateHandoff::from_outcome(&outcome))
+                        .unwrap_or_default(),
+                ))
             }
             Request::AcceptPlan {
                 thread,
@@ -359,7 +393,19 @@ impl DaemonState {
                 if steps.is_empty() || steps.len() > 16 {
                     return ResponseBody::no("invalid plan size");
                 }
-                if let Err(error) = crate::plan::validate(steps) {
+                // An edge may name a step of this plan or a ticket already on
+                // the board: the daemon is the side that knows the board, so the
+                // external id space is resolved here. Plan ids stay strict —
+                // everything else is refused whole with the edge named. Session
+                // ids are excluded: a session is independent work, not a
+                // prerequisite a new step can wait on (`hub::SESSION_ID_PREFIX`).
+                let known: Vec<String> = self
+                    .supervisor
+                    .known_ticket_ids()
+                    .into_iter()
+                    .filter(|id| !id.starts_with(crate::hub::SESSION_ID_PREFIX))
+                    .collect();
+                if let Err(error) = crate::plan::validate_with_known(steps, &known) {
                     return ResponseBody::no(error.reason());
                 }
                 let created = self.supervisor.accept_plan(thread, goal, steps);
@@ -467,7 +513,7 @@ impl DaemonState {
             }
             Request::View => {
                 let view = self.supervisor.view();
-                let mut wire = ViewWire::from_with_output(&view, &self.output)
+                let mut wire = ViewWire::from_with_output(&view, &self.output, &self.blocks)
                     .with_live(&self.supervisor, crate::now_secs());
                 // The plugin's switch is the daemon's live policy, so the board
                 // cannot claim "looking ahead" while the loop would refuse.
@@ -894,20 +940,33 @@ pub struct TicketRowWire {
     /// ticket has produced no output yet.
     #[serde(default)]
     pub output_tail: Vec<String>,
+    /// Recent structured blocks (tail of the shared block ring), oldest first.
+    ///
+    /// The twin of [`Self::output_tail`] for the inspector's transcript. An
+    /// older daemon omits the field and an older client ignores it, so the two
+    /// stay compatible in both directions.
+    #[serde(default)]
+    pub blocks_tail: Vec<OutputBlock>,
 }
 
 impl ViewWire {
     pub fn from(view: &crate::View) -> Self {
-        Self::from_with_output(view, &Default::default())
+        Self::from_with_output(view, &Default::default(), &Default::default())
     }
 
     /// Build the wire projection with output tails read from the shared ring.
     ///
     /// Each row carries up to [`OUTPUT_TAIL_PER_TICKET`] lines; the total is
     /// capped at [`OUTPUT_TAIL_TOTAL`] lines across rows so a View response
-    /// stays small even with many active tickets.
-    pub fn from_with_output(view: &crate::View, output: &WorkerOutput) -> Self {
+    /// stays small even with many active tickets. `blocks` is the structured
+    /// twin, capped independently by [`BLOCKS_PER_TICKET`]/[`BLOCKS_TOTAL`].
+    pub fn from_with_output(
+        view: &crate::View,
+        output: &WorkerOutput,
+        blocks: &WorkerBlocks,
+    ) -> Self {
         let mut total = 0usize;
+        let mut block_total = 0usize;
         let rows = view
             .rows()
             .iter()
@@ -921,6 +980,16 @@ impl ViewWire {
                         let lines: Vec<String> = ring.iter().skip(skip).cloned().collect();
                         total += lines.len();
                         wire.output_tail = lines;
+                    }
+                }
+                if block_total < BLOCKS_TOTAL {
+                    let guard = blocks.lock();
+                    let budget = (BLOCKS_PER_TICKET).min(BLOCKS_TOTAL - block_total);
+                    if let Some(ring) = guard.get(&row.id) {
+                        let skip = ring.len().saturating_sub(budget);
+                        let tail: Vec<OutputBlock> = ring.iter().skip(skip).cloned().collect();
+                        block_total += tail.len();
+                        wire.blocks_tail = tail;
                     }
                 }
                 wire
@@ -1070,6 +1139,7 @@ impl From<&crate::TicketRow> for TicketRowWire {
             dependency_held: row.dependency_held,
             waiting_on: row.waiting_on.clone(),
             output_tail: Vec::new(),
+            blocks_tail: Vec::new(),
         }
     }
 }
@@ -1274,11 +1344,20 @@ impl DaemonClient {
         Ok(payload.get("version").and_then(|v| v.as_u64()).unwrap_or(0) as u32)
     }
 
-    pub fn delegate(&self, trigger: &Trigger) -> Result<(), ClientError> {
-        self.exchange(&Request::Delegate {
+    /// Hand a task trigger to the daemon.
+    ///
+    /// The daemon always answers, and its answer is what the person has to be
+    /// told: a request it already carries comes back `created: false`,
+    /// `effect: "duplicate"` with the ticket that holds it, instead of a bare
+    /// `No` the caller could only print as a failure. A daemon older than this
+    /// payload answers `{"decision": "…"}`, which decodes with `created:
+    /// false` and an empty ticket list — read as "no new ticket", the
+    /// conservative meaning, never as a phantom success.
+    pub fn delegate(&self, trigger: &Trigger) -> Result<DelegateHandoff, ClientError> {
+        let payload = self.exchange(&Request::Delegate {
             trigger: trigger.clone(),
         })?;
-        Ok(())
+        Ok(serde_json::from_value(payload).unwrap_or_default())
     }
 
     pub fn accept_plan(
@@ -1583,6 +1662,7 @@ mod tests {
             actor: Actor::User,
             text: "do the thing".to_string(),
             thread: crate::domain::ThreadKey("sess".into()),
+            acceptance: Vec::new(),
             at: 0,
         }
     }
@@ -1595,6 +1675,7 @@ mod tests {
             runtime,
             store: Some(crate::store::Location::Memory.open().expect("memory store")),
             output: Default::default(),
+            blocks: Default::default(),
             explore: Arc::new(crate::explore::ExploreControls::new(
                 crate::explore::ExplorePolicy::default(),
             )),
@@ -1622,11 +1703,19 @@ mod tests {
     #[test]
     fn a_delegate_creates_a_ticket_and_view_shows_it() {
         let state = state();
-        state
-            .handle(&Request::Delegate {
-                trigger: trigger("t-1"),
-            })
-            .yes_payload();
+        let handoff = DelegateHandoff::from_payload(
+            state
+                .handle(&Request::Delegate {
+                    trigger: trigger("t-1"),
+                })
+                .yes_payload(),
+        );
+        assert!(
+            handoff.created,
+            "a fresh trigger mints a ticket: {handoff:?}"
+        );
+        assert_eq!(handoff.effect, "created");
+        assert_eq!(handoff.tickets, vec!["tk-t-1".to_string()]);
         let view = state.handle(&Request::View).yes_payload();
         let wire: ViewWire = serde_json::from_value(view).unwrap();
         assert_eq!(wire.rows.len(), 1);
@@ -1634,16 +1723,184 @@ mod tests {
     }
 
     #[test]
+    fn a_delegated_wire_request_shows_its_acceptance_on_the_board() {
+        // The socket is the path a delegating client takes; criteria stated
+        // there must land on the ticket, which the View wire then carries to
+        // the review card.
+        let state = state();
+        let mut delegated = trigger("t-acc");
+        delegated.acceptance = vec![
+            "the report names the host".to_string(),
+            "the uptime load average appears".to_string(),
+        ];
+        state
+            .handle(&Request::Delegate { trigger: delegated })
+            .yes_payload();
+        let view = state.handle(&Request::View).yes_payload();
+        let wire: ViewWire = serde_json::from_value(view).unwrap();
+        assert_eq!(wire.rows.len(), 1);
+        assert_eq!(
+            wire.rows[0].acceptance,
+            vec![
+                "the report names the host".to_string(),
+                "the uptime load average appears".to_string()
+            ]
+        );
+        assert_eq!(
+            state.supervisor.ticket_mandate(&wire.rows[0].id).unwrap().1,
+            wire.rows[0].acceptance
+        );
+    }
+
+    /// The daemon validates plan edges against its own board, so a plan that
+    /// waits on a ticket already there is accepted, and an unknown id is still
+    /// refused with the edge named.
+    #[test]
+    fn an_accept_plan_request_resolves_edges_against_the_live_board() {
+        let state = state();
+        state
+            .handle(&Request::Delegate {
+                trigger: trigger("t-dep"),
+            })
+            .yes_payload();
+        let existing = state.supervisor.known_ticket_ids();
+        assert_eq!(existing, vec!["tk-t-dep".to_string()]);
+
+        let step = |id: &str, dep: &str| crate::plan::PlanStep {
+            id: id.to_string(),
+            title: id.to_string(),
+            prompt: format!("do {id}"),
+            depends_on: vec![dep.to_string()],
+            priority: 0,
+            acceptance: Vec::new(),
+        };
+        let accepted = state.handle(&Request::AcceptPlan {
+            thread: crate::domain::ThreadKey("thread-plan".to_string()),
+            goal: "follow up".to_string(),
+            steps: vec![step("follow", "tk-t-dep")],
+        });
+        let ResponseBody::Yes { payload } = accepted else {
+            panic!("an Agenda edge must be accepted: {accepted:?}");
+        };
+        assert_eq!(
+            payload["created"].as_array().map(Vec::len),
+            Some(1),
+            "{payload}"
+        );
+        let created = payload["created"][0].as_str().expect("created id");
+        assert_eq!(
+            state.supervisor.open_prereqs(created),
+            vec!["tk-t-dep".to_string()],
+            "the edge has to reach the board, not be dropped"
+        );
+
+        let refused = state.handle(&Request::AcceptPlan {
+            thread: crate::domain::ThreadKey("thread-plan".to_string()),
+            goal: "follow up".to_string(),
+            steps: vec![step("follow", "ghost")],
+        });
+        let ResponseBody::No { error } = refused else {
+            panic!("an unknown id must be refused: {refused:?}");
+        };
+        assert!(error.contains("\"ghost\""), "{error}");
+        assert!(error.contains("\"follow\""), "{error}");
+
+        // A session id is on the board but is not a prerequisite: the daemon
+        // excludes that id space, so the turn is refused rather than gated on
+        // independent work.
+        state
+            .handle(&Request::CreateSession {
+                thread: crate::domain::ThreadKey("thread-plan".to_string()),
+                goal: "separate work".to_string(),
+                priority: 0,
+            })
+            .yes_payload();
+        let session = state
+            .supervisor
+            .known_ticket_ids()
+            .into_iter()
+            .find(|id| id.starts_with(crate::hub::SESSION_ID_PREFIX))
+            .expect("a session id exists");
+        let session_edge = state.handle(&Request::AcceptPlan {
+            thread: crate::domain::ThreadKey("thread-plan".to_string()),
+            goal: "follow up".to_string(),
+            steps: vec![step("follow-session", session.as_str())],
+        });
+        let ResponseBody::No { error } = session_edge else {
+            panic!("a session id is not a prerequisite: {session_edge:?}");
+        };
+        assert!(error.contains(&format!("\"{session}\"")), "{error}");
+    }
+
+    #[test]
     fn a_duplicate_delegate_is_refused_not_silently_dropped() {
         let state = state();
-        let first = state.handle(&Request::Delegate {
-            trigger: trigger("t-1"),
-        });
-        let second = state.handle(&Request::Delegate {
-            trigger: trigger("t-1"),
-        });
-        assert!(matches!(first, ResponseBody::Yes { .. }));
-        assert!(matches!(second, ResponseBody::No { .. }));
+        let first = state
+            .handle(&Request::Delegate {
+                trigger: trigger("t-1"),
+            })
+            .yes_payload();
+        assert_eq!(first["created"], true);
+        let second = DelegateHandoff::from_payload(
+            state
+                .handle(&Request::Delegate {
+                    trigger: trigger("t-1"),
+                })
+                .yes_payload(),
+        );
+        assert!(!second.created, "no second ticket: {second:?}");
+        assert_eq!(second.effect, "duplicate");
+        assert_eq!(
+            second.tickets,
+            vec!["tk-t-1".to_string()],
+            "the refusal names the ticket that already carries the request"
+        );
+        let view = state.handle(&Request::View).yes_payload();
+        let wire: ViewWire = serde_json::from_value(view).unwrap();
+        assert_eq!(wire.rows.len(), 1, "still exactly one ticket");
+    }
+
+    /// The same *text* under a second trigger id is the same request in the
+    /// same scope, and the in-receive dedup swallows it. The wire must say so:
+    /// this is the path that produced a bare `Yes` with no ticket for a live
+    /// caller during the evaluation.
+    #[test]
+    fn the_same_request_under_a_new_id_reports_duplicate_not_created() {
+        let state = state();
+        state
+            .handle(&Request::Delegate {
+                trigger: trigger("t-1"),
+            })
+            .yes_payload();
+        let mut again = trigger("t-2");
+        again.text = trigger("t-1").text;
+        let handoff = DelegateHandoff::from_payload(
+            state
+                .handle(&Request::Delegate { trigger: again })
+                .yes_payload(),
+        );
+        assert!(!handoff.created, "the open ticket already carries it");
+        assert_eq!(handoff.effect, "duplicate");
+        assert_eq!(handoff.tickets, vec!["tk-t-1".to_string()]);
+    }
+
+    /// A trigger the gate refuses must not read as success either.
+    #[test]
+    fn a_refused_trigger_reports_ignored_with_no_ticket() {
+        let state = state();
+        let mut done = trigger("t-done");
+        done.kind = crate::domain::TriggerKind::TaskDone;
+        let handoff = DelegateHandoff::from_payload(
+            state
+                .handle(&Request::Delegate { trigger: done })
+                .yes_payload(),
+        );
+        assert!(!handoff.created, "nothing was minted: {handoff:?}");
+        assert_eq!(handoff.effect, "ignored");
+        assert!(handoff.tickets.is_empty(), "nothing was touched");
+        let view = state.handle(&Request::View).yes_payload();
+        let wire: ViewWire = serde_json::from_value(view).unwrap();
+        assert!(wire.rows.is_empty());
     }
 
     #[test]
@@ -1685,6 +1942,101 @@ mod tests {
     }
 
     #[test]
+    fn view_blocks_tail_is_capped_per_ticket() {
+        let state = state();
+        state
+            .handle(&Request::Delegate {
+                trigger: trigger("t-1"),
+            })
+            .yes_payload();
+        for i in 0..BLOCKS_PER_TICKET + 40 {
+            aish_core::record_block(
+                &state.blocks,
+                "tk-t-1",
+                OutputBlock {
+                    kind: aish_core::BlockKind::Status,
+                    text: format!("block {i}"),
+                    tool: String::new(),
+                    ok: None,
+                    at: i as u64,
+                },
+            );
+        }
+        let payload = state.handle(&Request::View).yes_payload();
+        let wire: ViewWire = serde_json::from_value(payload).unwrap();
+        assert_eq!(wire.rows[0].blocks_tail.len(), BLOCKS_PER_TICKET);
+        assert_eq!(
+            wire.rows[0].blocks_tail.last().unwrap().text,
+            format!("block {}", BLOCKS_PER_TICKET + 39)
+        );
+        // The tail is ordered oldest first, so the panel can append it.
+        assert_eq!(wire.rows[0].blocks_tail[0].text, "block 40");
+    }
+
+    #[test]
+    fn view_blocks_tail_is_capped_across_tickets() {
+        let state = state();
+        for n in 0..4 {
+            let mut t = trigger(&format!("t-{n}"));
+            t.thread = crate::domain::ThreadKey(format!("sess-{n}"));
+            state
+                .handle(&Request::Delegate { trigger: t })
+                .yes_payload();
+        }
+        let per_ticket = BLOCKS_PER_TICKET + 10;
+        for n in 0..4 {
+            for i in 0..per_ticket {
+                aish_core::record_block(
+                    &state.blocks,
+                    &format!("tk-t-{n}"),
+                    OutputBlock {
+                        kind: aish_core::BlockKind::Status,
+                        text: format!("b{n}-{i}"),
+                        tool: String::new(),
+                        ok: None,
+                        at: i as u64,
+                    },
+                );
+            }
+        }
+        let payload = state.handle(&Request::View).yes_payload();
+        let wire: ViewWire = serde_json::from_value(payload).unwrap();
+        let total: usize = wire.rows.iter().map(|row| row.blocks_tail.len()).sum();
+        assert_eq!(
+            total, BLOCKS_TOTAL,
+            "the whole response must stay within the budget"
+        );
+        assert!(wire
+            .rows
+            .iter()
+            .all(|row| row.blocks_tail.len() <= BLOCKS_PER_TICKET));
+    }
+
+    #[test]
+    fn view_without_blocks_leaves_the_field_empty_and_parses() {
+        // Compatibility both ways: a row with no blocks serialises an empty
+        // list, and a wire from an older daemon (no field at all) still parses.
+        let state = state();
+        state
+            .handle(&Request::Delegate {
+                trigger: trigger("t-1"),
+            })
+            .yes_payload();
+        let payload = state.handle(&Request::View).yes_payload();
+        let wire: ViewWire = serde_json::from_value(payload).unwrap();
+        assert!(wire.rows[0].blocks_tail.is_empty());
+        let old = serde_json::json!({
+            "rows": [{
+                "id": "tk-old", "title": "t", "stage": "Running", "retryable": false,
+                "detail": "", "question": null, "thread": "s", "worker": "aish"
+            }],
+            "pending_effects": 0, "waiting_count": 0, "open_count": 1, "summary": ""
+        });
+        let parsed: ViewWire = serde_json::from_value(old).expect("an old wire still parses");
+        assert!(parsed.rows[0].blocks_tail.is_empty());
+    }
+
+    #[test]
     fn view_does_not_persist_but_delegate_does() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::store::Location::File(dir.path().join("sv.db"))
@@ -1697,6 +2049,7 @@ mod tests {
             runtime,
             store: Some(store),
             output: Default::default(),
+            blocks: Default::default(),
             explore: Arc::new(crate::explore::ExploreControls::new(
                 crate::explore::ExplorePolicy::default(),
             )),
@@ -1950,6 +2303,7 @@ mod tests {
             runtime,
             store: Some(crate::store::Location::Memory.open().expect("memory store")),
             output: Default::default(),
+            blocks: Default::default(),
             explore: Arc::new(crate::explore::ExploreControls::new(
                 crate::explore::ExplorePolicy::off(),
             )),

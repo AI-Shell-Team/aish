@@ -180,6 +180,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aish-md-render"
+version = "1.1.2"
+dependencies = [
+ "aish-md-table",
+ "pulldown-cmark",
+ "richrs",
+ "unicode-width",
+]
+
+[[package]]
 name = "aish-md-table"
 version = "1.1.2"
 dependencies = [
@@ -282,6 +292,7 @@ dependencies = [
  "aish-i18n",
  "aish-llm",
  "aish-mcp",
+ "aish-md-render",
  "aish-md-table",
  "aish-memory",
  "aish-prompts",
@@ -351,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "aish-supervisor"
-version = "1.1.0"
+version = "1.1.2"
 dependencies = [
  "aish-core",
  "aish-security",
@@ -369,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "aish-supervisor-exec"
-version = "1.1.0"
+version = "1.1.2"
 dependencies = [
  "aish-config",
  "aish-context",
@@ -418,9 +429,12 @@ dependencies = [
 
 [[package]]
 name = "aish-tui"
-version = "1.1.0"
+version = "1.1.2"
 dependencies = [
+ "aish-core",
  "aish-i18n",
+ "aish-md-render",
+ "aish-md-table",
  "chrono",
  "crossterm 0.28.1",
  "tempfile",

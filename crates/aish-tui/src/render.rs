@@ -19,6 +19,150 @@
 
 use unicode_width::UnicodeWidthChar;
 
+use crate::screen::CellStyle;
+
+// ───────────────────────────────────────────────────────────────────────────
+// Palette and tones. Carried over from the v1 workspace unchanged: the
+// semantic names are what the layout reads.
+// ───────────────────────────────────────────────────────────────────────────
+
+/// A semantic colour, resolved through [`Palette`].
+///
+/// Tones rather than names keep the layout readable and let a theme re-point
+/// every use at once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Tone {
+    /// Body text. The default, because a slot with no colour of its own should
+    /// draw in the body colour rather than in something arbitrary.
+    #[default]
+    Bright,
+    /// Selection and links.
+    Accent,
+    /// A lighter accent for emphasis.
+    AccentBright,
+    /// Secondary chrome: rules, dividers, borders.
+    Chrome,
+    /// Waiting on the user.
+    Warn,
+    /// Finished successfully.
+    Ok,
+    /// Failed.
+    Error,
+    /// De-emphasised text.
+    Dim,
+    /// Warm highlight.
+    Coral,
+    /// Cool highlight.
+    Cyan,
+    /// The orchestrator.
+    Violet,
+    /// Soft highlight.
+    Pink,
+}
+
+impl Tone {
+    /// The 24-bit colour of this tone.
+    pub fn rgb(self, palette: &Palette) -> (u8, u8, u8) {
+        match self {
+            Tone::Bright => palette.bright,
+            Tone::Accent => palette.accent,
+            Tone::AccentBright => palette.accent_bright,
+            Tone::Chrome => palette.chrome,
+            Tone::Warn => palette.warn,
+            Tone::Ok => palette.ok,
+            Tone::Error => palette.error,
+            Tone::Dim => palette.dim,
+            Tone::Coral => palette.coral,
+            Tone::Cyan => palette.cyan,
+            Tone::Violet => palette.violet,
+            Tone::Pink => palette.pink,
+        }
+    }
+
+    /// The cell style of this tone.
+    pub fn style(self, palette: &Palette) -> CellStyle {
+        palette.style(self.rgb(palette))
+    }
+}
+
+/// Palette, as 24-bit values. Semantics rather than names, so a theme can
+/// re-point them without touching the layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Palette {
+    /// Body text.
+    pub bright: (u8, u8, u8),
+    /// Selection and links.
+    pub accent: (u8, u8, u8),
+    /// A lighter accent for emphasis.
+    pub accent_bright: (u8, u8, u8),
+    /// Secondary chrome: rules, footers, borders.
+    pub chrome: (u8, u8, u8),
+    /// Waiting on the user.
+    pub warn: (u8, u8, u8),
+    /// Finished successfully.
+    pub ok: (u8, u8, u8),
+    /// Failed.
+    pub error: (u8, u8, u8),
+    /// De-emphasised text.
+    pub dim: (u8, u8, u8),
+    /// Warm highlight.
+    pub coral: (u8, u8, u8),
+    /// Cool highlight.
+    pub cyan: (u8, u8, u8),
+    /// The orchestrator.
+    pub violet: (u8, u8, u8),
+    /// Soft highlight.
+    pub pink: (u8, u8, u8),
+}
+
+impl Palette {
+    /// The default palette, matching the reference panel's twelve tones.
+    pub const fn default_palette() -> Self {
+        Self {
+            bright: (0xe8, 0xea, 0xf0),
+            accent: (0x6f, 0xa8, 0xff),
+            accent_bright: (0x9a, 0xc2, 0xff),
+            chrome: (0x4e, 0x69, 0x91),
+            warn: (0xf4, 0xbe, 0x5c),
+            ok: (0x98, 0xc3, 0x79),
+            error: (0xe0, 0x6c, 0x75),
+            dim: (0x9a, 0xa3, 0xad),
+            coral: (0xf0, 0x8a, 0x7e),
+            cyan: (0x65, 0xcb, 0xd4),
+            violet: (0xb9, 0x94, 0xf0),
+            pink: (0xe5, 0x8f, 0xc0),
+        }
+    }
+
+    /// Every tone, in the order the reference panel declares them.
+    pub const fn tones(&self) -> [Tone; 12] {
+        [
+            Tone::Bright,
+            Tone::Accent,
+            Tone::AccentBright,
+            Tone::Chrome,
+            Tone::Warn,
+            Tone::Ok,
+            Tone::Error,
+            Tone::Dim,
+            Tone::Coral,
+            Tone::Cyan,
+            Tone::Violet,
+            Tone::Pink,
+        ]
+    }
+
+    fn style(&self, rgb: (u8, u8, u8)) -> CellStyle {
+        CellStyle::fg(rgb)
+    }
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self::default_palette()
+    }
+}
+
 /// Column a tab advances to (multiples of this, counted from the row origin).
 pub const TAB_WIDTH: usize = 8;
 

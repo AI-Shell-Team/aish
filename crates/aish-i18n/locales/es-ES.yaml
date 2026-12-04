@@ -156,6 +156,9 @@ shell:
     started: "Tarea programada {id} registrada."
     needs_daemon: "Las tareas programadas necesitan el daemon supervisor residente (supervisor.mode != local)."
     planner_fallback: "El planner no pudo leer su propia respuesta ({error}); la solicitud se convirtió en un ticket único, el trabajo igualmente arranca."
+  supervisor:
+    disabled_hint: "El supervisor está apagado: no hay daemon en ejecución ni tickets despachados. Los tickets pendientes conservan su estado en disco y pueden reanudarse desde el store al reactivarlo."
+    disabled_open: "Reactivarlo en /setting → Avanzado → «Interruptor maestro del supervisor» (supervisor.enabled)."
   # Fullscreen supervisor board: key hints and action lines
   board:
     confirm_stop: "¿Detener {id}?  x confirma   Esc cancela"
@@ -165,10 +168,11 @@ shell:
     hint_input: "⏎ enviar   Tab → CHAT   ? ayuda"
     hint_chat: "↑↓ scroll [ ] tarjeta y aprobar n negar ⏎ detalle End/G fin Tab → lado Esc"
     chat_pending: "▲ te necesita"
+    chat_watch_pending: "◇ ¿activar este monitor?"
     chat_newer_input: "↓{rows} nuevas · ↓/PgDn"
     chat_newer_chat: "↓{rows} nuevas · End/G"
     chat_newer_side: "↓{rows} nuevas · Shift+Tab → CHAT"
-    hint_side: "↑↓ fila   PgUp/PgDn secc.   u deshacer   x x parar   d d borrar   ⏎ detalle"
+    hint_side: "↑↓ fila  PgUp/Dn  u deshacer  r fallo  x parar  d borrar  ⏎ detalle"
     hub_help: "j/k elegir · ⏎ detalle · / filtrar · r revivir · x detener · d eliminar · Tab estrecho · Esc volver"
     no_agent: "aún no hay agentes"
     not_in_side: "esta columna no tiene filas"
@@ -201,7 +205,7 @@ shell:
     help_tab: "Cambiar panel: entrada → CHAT → lateral → entrada; Shift+Tab invierte"
     help_input: "escribe directamente · ⏎ enviar al supervisor · ←→ Home End · Ctrl+U/W"
     help_chat: "↑↓ desplazar · [ ] tarjeta anterior/siguiente · y aprobar · n rechazar · ⏎ detalle · End/G fin"
-    help_side: "↑↓ fila · PgUp/PgDn sección · u deshacer auto(60s) · x x detener · d d eliminar definitivamente"
+    help_side: "↑↓ fila · PgUp/PgDn sección · u deshacer auto(60s) · r borrar fallo antiguo · x detener (2×) · d eliminar definitivamente (2×)"
     help_overlay: "⏎ detalle · Esc cierra · otras teclas se ignoran"
     help_any: "Esc vuelve a entrada · escribir vuelve a entrada · ? ayuda · Ctrl+C sale"
     help_key_tab: "Tab"
@@ -217,6 +221,8 @@ shell:
     sec_current: "Actual"
     sec_tools: "Herramientas"
     sec_output: "Salida"
+    output_earlier: "… {n} anteriores"
+    output_more_lines: "… {n} líneas más"
     sec_actions: "Acciones"
     no_agent_selected: "Ningún agente seleccionado"
     pick_agent: "j/k elige uno"
@@ -926,6 +932,9 @@ shell:
       skill_registries:
         label: "Fuentes de registro de skills"
         desc: "Gestionar fuentes de búsqueda (skills.sh, skillhub.cn). Enter para gestor interactivo"
+      supervisor_enabled:
+        label: "Interruptor maestro del supervisor"
+        desc: "Apagado: no se lanza el daemon, no se despachan tickets, el panel no abre y los temporizadores no se disparan (tras reiniciar)"
 
   session:
     iteration_limit_reached: "Se han completado {count} iteraciones de llamadas a herramientas."

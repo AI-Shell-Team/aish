@@ -110,17 +110,21 @@ const REVIEW_SYSTEM: &str = concat!(
     ". ",
     "Set accept=true only when the report supports the ticket goal and every listed acceptance criterion. ",
     "Check each criterion individually against concrete details in the report; if any criterion is missing, ambiguous or unsupported, accept=false and explain the missing evidence. Never infer a test passed or a file changed without report evidence. ",
+    "Verifying the work is not your job: the worker already ran it, and your job is to read what it reported. If the report's evidence supports the goal and the criteria, accept. ",
+    "Only evidence that is genuinely absent justifies a handback. A handback asks for exactly the missing evidence and nothing else: quote the criterion that lacks it and forbid re-running work the report already evidences. ",
     "When a summary must quote an upstream result, compare the original value and unit. A fresh sample is not evidence of an exact quote; reject mismatches or missing source evidence. ",
     "Cross-check the report's numbers against each other and against the ticket's own context: a value that contradicts the whole it belongs to (a memory usage larger than total memory, a percentage over 100) is not evidence, and accepting it fails the review. State the contradiction when rejecting. ",
-    "The card is a bounded view of the report, so a cut tail is not missing work. When a criterion asks for full command output inline, a saved file path plus the decisive lines also satisfies it; do not refuse only because the card is truncated. ",
-    "A criterion that asks for full text is met when the report names the saved file AND quotes the decisive lines beside it (report.md or report.txt inside the ticket's work directory). Refuse only when one of the two is absent, and say which — never because the card itself was cut. ",
+    "A criterion phrased as a demand for full text is satisfied by a saved file plus the decisive lines — always, whether or not this card was cut: the report names the saved file (report.md or report.txt inside the ticket's work directory) AND quotes the decisive lines beside it. Refuse only when one of the two is absent, and say which — never because the card itself was short or cut. ",
     "`acceptance` must carry exactly one entry per criterion the ticket listed, in the ticket's order, quoting each criterion verbatim in `criterion`. An entry with met=false must name the absent evidence. A ticket with no listed criteria needs no acceptance array. ",
     "If no acceptance criteria are listed, judge only the stated goal conservatively. ",
     "When work is blocked or failed, accept=false and put the smallest unblocking step in steps. ",
     "Each step is ",
     r#"{"id":"stable-short-id","title":"short title","prompt":"worker instructions","depends_on":[],"priority":0,"acceptance":[]}"#,
     ". Express order among the new steps with depends_on; never depend on the ticket being reviewed, it is already being finished. ",
+    "Every depends_on entry must be the id of a step in this same reply; an id from an earlier reply, a session id, an invented name or a ticket already on the Agenda is refused and the whole plan fails, so a follow-up that must wait for the reviewed work is written as an instruction in its prompt instead. ",
     "Never repeat work the report supports as done, never invent a step the report does not justify, and never claim anything has started. ",
+    "A handback and a plan are alternatives, not a pair: when only some evidence is missing, hand the work back to the same ticket and add no steps — re-planning those gaps makes a second worker redo the same reading. Add steps only for work the result justifies beyond this ticket's own criteria. ",
+    "The caller tells you which review round this is for the ticket, as round n of max. On the last round (n equals max) you must not hand back again: accept whatever the report evidences, and state any remaining doubt in `message` instead of another handback. ",
     "Do not include a `sessions` array: an autonomous review does not manage sessions, so any operation would be dropped — including `delete`, which is never performed without the person. Express follow-ups as steps instead. ",
     "Keep `message` to the verdict in one or two sentences; a reply that accepts the work may leave it empty, and never narrate an operation you did not include. ",
     "Do not include tool output or hidden reasoning.",
@@ -188,16 +192,25 @@ pub struct ReviewEvent {
     pub card: String,
     /// Whether `card` is only part of the worker's report.
     ///
-    /// A card is cut to fit the prompt, so a report that quoted a command's
-    /// full output may arrive with the tail missing. That is a property of the
-    /// *channel*, not a defect in the work: a criterion that asks for the full
-    /// text is satisfied by the saved report file the card names, and a refusal
-    /// must point at evidence that is actually absent rather than at the cut.
+    /// Diagnostic only: it says the prompt received a cut view, never that the
+    /// work was cut short, so no acceptance rule may depend on it. The
+    /// saved-report exemption for a full-text criterion is unconditional
+    /// precisely because a card length is not evidence about the work.
     pub card_truncated: bool,
     /// Acceptance criteria that must each be evidenced by the report.
     pub acceptance: Vec<String>,
     /// How many review hops away from a person's request this ticket is.
     pub generation: u8,
+    /// Which review round this is for the ticket, counted from 1.
+    ///
+    /// The ledger spends rounds per ticket, and a handback produces a fresh card
+    /// that is looked at again, so the same ticket can be reviewed more than
+    /// once. The round decides how much patience is left: on the last round a
+    /// reviewer must settle the card instead of handing it back a final time and
+    /// leaving it for nobody.
+    pub round: u8,
+    /// The ticket's review-round cap; `round == max_rounds` is the last round.
+    pub max_rounds: u8,
     /// Unix seconds when the board noticed.
     pub at: u64,
 }
@@ -256,8 +269,35 @@ impl ReviewEvent {
             card_truncated,
             acceptance,
             generation,
+            // A caller that builds an event without a ledger (a test, an
+            // integration point) gets the first round of the default ticket
+            // cap, which is never the last round: the safe direction is to let
+            // an unnumbered review hand back once and say why, rather than to
+            // force an acceptance nobody judged.
+            round: 1,
+            max_rounds: MAX_ROUNDS_PER_TICKET,
             at,
         })
+    }
+
+    /// Name which review round of the ticket's cap this is.
+    ///
+    /// The ledger spends rounds per ticket, so it is the only place that knows
+    /// how much patience is left; the numbers travel on the event so the review
+    /// prompt and its tests read one source.
+    pub fn with_round(mut self, round: u8, max_rounds: u8) -> Self {
+        self.round = round.max(1);
+        self.max_rounds = max_rounds.max(1);
+        self
+    }
+
+    /// Whether this is the last round the ticket may spend.
+    ///
+    /// On the last round a handback has nowhere to go: the ledger's per-ticket
+    /// cap is spent, so the card would sit on the board with nobody left to
+    /// judge its next report. The review prompt therefore settles it instead.
+    pub fn is_last_round(&self) -> bool {
+        self.round >= self.max_rounds
     }
 
     /// Whether the card is only a turn-budget notice rather than a result.
@@ -473,7 +513,10 @@ impl ReviewLedger {
         }
         for row in view.rows() {
             let generation = self.generation_of(&row.id);
-            let Some(event) = ReviewEvent::for_row(row, at, generation) else {
+            let (round, max_rounds) = self.round_for(&row.id);
+            let Some(event) = ReviewEvent::for_row(row, at, generation)
+                .map(|event| event.with_round(round, max_rounds))
+            else {
                 continue;
             };
             if self.allow(&event) {
@@ -481,6 +524,27 @@ impl ReviewLedger {
             }
         }
         None
+    }
+
+    /// Which round of the ticket's cap the next event is, and the cap itself.
+    ///
+    /// Rounds count *verdicts*, not attempts: a refunded round (a provider that
+    /// never answered) cleared its key, so it did not judge the card and must
+    /// not eat the ticket's patience. The attempt itself stays charged against
+    /// the session and per-ticket caps through `ticket_rounds`, which is a
+    /// different question — how much work the board may spend, not how much
+    /// patience the ticket has left.
+    fn round_for(&self, ticket: &str) -> (u8, u8) {
+        let verdicts = self
+            .seen
+            .iter()
+            .filter(|(key, seen_ticket)| !key.is_empty() && seen_ticket == ticket)
+            .count()
+            .min(usize::from(u8::MAX)) as u8;
+        (
+            verdicts.saturating_add(1),
+            self.budget.max_per_ticket.max(1),
+        )
     }
 
     /// Release the latest failed event for retry without erasing its attempt charge.
@@ -520,7 +584,11 @@ impl ReviewLedger {
     pub fn pending_events<'v>(&'v self, view: &'v View) -> impl Iterator<Item = ReviewEvent> + 'v {
         view.rows()
             .iter()
-            .filter_map(move |row| ReviewEvent::for_row(row, 0, self.generation_of(&row.id)))
+            .filter_map(move |row| {
+                let (round, max_rounds) = self.round_for(&row.id);
+                ReviewEvent::for_row(row, 0, self.generation_of(&row.id))
+                    .map(|event| event.with_round(round, max_rounds))
+            })
             .filter(move |event| !self.has_seen(&event.key))
     }
 
@@ -615,16 +683,22 @@ impl ReviewReply {
 
     /// The supervisor's line for CHAT, with the verdict in front.
     pub fn verdict_line(&self, event: &ReviewEvent, accepted: bool) -> String {
+        let title = bounded(&event.title, MAX_TITLE_IN_LINE);
         let verdict = if accepted {
-            format!("✓ 复盘通过：{}", event.title)
+            format!("✓ 复盘通过：{title}")
         } else {
-            format!("✗ 要求继续：{}", event.title)
+            format!("✗ 要求继续：{title}")
         };
         let message = self.reply.message.trim();
         if message.is_empty() {
             verdict
         } else {
-            format!("{verdict} — {message}")
+            // One line, not a paragraph. A review message is model prose with no
+            // length of its own; observed live, a single verdict filled five
+            // wrapped rows of CHAT and pushed the rest of the round off screen.
+            // The reasoning that matters is already in the card and the gaps; a
+            // person reading CHAT needs the conclusion plus the first sentence.
+            format!("{verdict} — {}", bounded(message, MAX_VERDICT_MESSAGE))
         }
     }
 }
@@ -665,7 +739,10 @@ pub struct ReviewOutcome {
 ///    were waiting on it — so it happens before new steps are registered.
 /// 2. Handing back is the alternative: a card that does not meet the goal (or
 ///    work that is stuck) goes back to the *same* session with the reviewer's
-///    words, because a fresh ticket would start from nothing.
+///    words, because a fresh ticket would start from nothing. On the ticket's
+///    last round there is nothing to hand back *to* — the per-ticket cap is
+///    spent, so the report a handback requests would never be judged — and the
+///    round settles the card instead, naming what stayed unevidenced in CHAT.
 /// 3. Only then are follow-ups planned, and their ids are recorded in the
 ///    ledger so the next generation has a depth.
 ///
@@ -684,15 +761,36 @@ pub fn apply(
     // state several requirements. A round that marks one unmet — or that never
     // marked them at all — cannot end the ticket, whatever its `accept` said.
     let check = enforce_acceptance(event, reply);
-    let accepts = check.accept && event.kind == ReviewKind::Completed;
+    // The ticket's last round is the one where a handback has nowhere to go: the
+    // ledger spends rounds per ticket, so the report a final handback would ask
+    // for would never be judged and the card would sit on the board marked
+    // "awaiting review" forever. The round settles on the evidence it has.
+    //
+    // Settling is not a blank cheque. It only overrides the verdict bit when
+    // every one of the ticket's own criteria is marked met: then the card's
+    // evidence is what decides, and the model's hesitation would otherwise keep
+    // the card open with no round left to look at it again. A criterion that
+    // stayed unevidenced, a card with no result (a budget notice), or a ticket
+    // with no criteria at all — where the goal is the only judge and the model
+    // is the only one who read it — is not settled this way; its doubts go to
+    // the person in CHAT instead of into a message nobody will read.
+    let last_round = event.is_last_round();
+    let settles = last_round
+        && !check.budget_exhausted
+        && !event.acceptance.is_empty()
+        && check.gaps.is_empty();
+    let accepts = (check.accept || settles) && event.kind == ReviewKind::Completed;
     let refused_accept = reply.accept && !check.accept;
     if accepts {
         match sink.accept(&event.ticket) {
             Ok(()) => {
                 outcome.accepted = true;
+                // A title is the person's own sentence and can be 200 characters;
+                // pasted into every verdict line it is what turns one CHAT row
+                // into four. The summary keeps its room, the title is cut.
                 outcome.lines.push(format!(
                     "✓ {} 完成：{}",
-                    event.title,
+                    bounded(&event.title, MAX_TITLE_IN_LINE),
                     first_line(&event.card)
                 ));
             }
@@ -700,6 +798,26 @@ pub fn apply(
                 .lines
                 .push(format!("▲ {} 完成确认失败：{error}", event.title)),
         }
+    } else if last_round {
+        // Nothing may be handed back now: the ledger's per-ticket cap is spent,
+        // so the requested report would never be judged. The doubt goes to CHAT
+        // once, where the person can act on it, and the card stays on the board.
+        let doubt = if check.gaps.is_empty() {
+            reply.reply.message.trim().to_string()
+        } else {
+            let shown = check.gaps.join("；");
+            if reply.reply.message.trim().is_empty() {
+                shown
+            } else {
+                format!("{}；{shown}", reply.reply.message.trim())
+            }
+        };
+        outcome.lines.extend(check.gap_line());
+        outcome.lines.push(format!(
+            "▲ {} 已是最后一轮复盘，不再回退：{}",
+            event.title,
+            bounded(&doubt, 500)
+        ));
     } else if refused_accept {
         // The reviewer said the work is done, but the ticket's own criteria are
         // not evidenced. Accepting would end work nobody verified, so the gaps go
@@ -743,6 +861,19 @@ pub fn apply(
         } else {
             reply.reply.message.trim().to_string()
         };
+        // A handback becomes the next turn's whole prompt, so anything the goal
+        // said about *who* runs it must travel with it. Without this the
+        // instruction that follows a refusal is only the reviewer's words, the
+        // dispatcher finds no agent named in them, and the retry starts at the
+        // top of the ladder — observed live: a ticket the person gave to omp was
+        // re-dispatched to codex (which failed for want of an API key) and then
+        // back to omp, three rungs for one follow-up.
+        let instruction = match aish_supervisor::escalate::delegation_clause(&event.goal) {
+            Some((_, clause)) if !instruction.contains(clause) => {
+                format!("{clause}\n{instruction}")
+            }
+            _ => instruction,
+        };
         match sink.send_back(&event.ticket, &instruction) {
             Ok(()) => {
                 outcome.returned = true;
@@ -766,7 +897,17 @@ pub fn apply(
                 .push(format!("▲ {} 交代失败：{error}", event.title)),
         }
     }
-    if !reply.reply.steps.is_empty() {
+    // A round that hands the ticket back must not *also* plan the same gaps as
+    // new tickets. Observed live: one review answered `↶ 已交代继续` (the same
+    // ticket takes the work back) and `→ 新增 1 项后续议程` in the same breath,
+    // so every missing sentence spawned a fresh ticket that re-did the same
+    // reading. Three levels of that chain ran on one `hello` task.
+    //
+    // The handback is the assignment: the ticket keeps its history and its
+    // report, so quoting the evidence that already exists is cheapest there.
+    // Follow-up steps are for work the result *justifies*, not for the gaps the
+    // handback just named.
+    if !reply.reply.steps.is_empty() && !outcome.returned {
         let goal = if event.goal.trim().is_empty() {
             event.title.clone()
         } else {
@@ -792,6 +933,16 @@ pub fn apply(
                 .lines
                 .push(format!("▲ {} 后续议程未提交：{error}", event.title)),
         }
+    } else if !reply.reply.steps.is_empty() {
+        // The steps were dropped because the same round handed the work back.
+        // Saying so keeps a reply's prose from being the only account of what
+        // happened: the person sees that the gaps went to the ticket itself
+        // rather than to a second worker.
+        outcome.lines.push(format!(
+            "· {} 的 {} 项后续议程已并入本轮交代（同一工单继续，不另开工单）",
+            event.title,
+            reply.reply.steps.len()
+        ));
     }
     // An autonomous round never manages sessions: the review sink has no
     // command for one, so running it is not possible and dropping it silently
@@ -1133,13 +1284,19 @@ pub fn enforce_acceptance(event: &ReviewEvent, reply: &ReviewReply) -> Acceptanc
         }
         if !judged.met {
             let evidence = judged.evidence.trim();
-            // A criterion that asks for the report's full text cannot be met by
-            // a card: the card is bounded on purpose, so its tail is always
-            // missing. The evidence therefore lives where the worker put it —
-            // a saved report file inside the ticket's work directory — and a
-            // path plus the decisive lines in the card is the whole of what the
-            // criterion asked for. The cut itself is never the refusal reason.
-            if event.card_truncated && wants_full_text(expected) {
+            // A criterion that asks for the report's full text can never be met
+            // by the card the reviewer receives: the card is a bounded summary
+            // on purpose, so demanding raw text inline would make the criterion
+            // permanently unmet and hand the identical task back forever. The
+            // evidence therefore lives where the worker put it — a saved report
+            // file inside the ticket's work directory — and a path plus the
+            // decisive lines in the card is the whole of what the criterion
+            // asked for.
+            //
+            // The exemption is unconditional, not a concession for a cut card:
+            // a short card is exactly where a reviewer has the least to judge
+            // from, and the card's length was never evidence about the work.
+            if wants_full_text(expected) {
                 match saved_report_evidence(&event.card) {
                     SavedReport::PathAndLines => continue,
                     SavedReport::PathOnly => {
@@ -1377,6 +1534,7 @@ fn review_prompt(
          Goal it was given: {goal}\n\
          Acceptance criteria (each must be supported by the report):\n{acceptance}\n\
          Kind: {kind_label}\n\
+         Review round: {round}/{max_rounds} for this ticket{last_round}\n\
          Bounded worker final report (not tool output):\n{card}\n\
          Recent supervisor conversation (may be empty):\n{recent}\n\
          {memory}\
@@ -1389,6 +1547,17 @@ fn review_prompt(
         ticket = bounded(&event.ticket, 64),
         title = bounded(&event.title, MAX_TITLE),
         goal = bounded(&event.goal, MAX_CARD),
+        // The round is the caller's own cap, included so the reviewer can read
+        // how much patience is left instead of inferring it. The last round is
+        // named explicitly: a handback there would leave the card on the board
+        // with no round left to judge its next report.
+        round = event.round.max(1),
+        max_rounds = event.max_rounds.max(1),
+        last_round = if event.is_last_round() {
+            " — this is the LAST round for this ticket"
+        } else {
+            ""
+        },
         card = bounded(&event.card, MAX_CARD),
         recent = bounded(recent, MAX_RECENT),
         memory = crate::board_brain::memory_section(memory),
@@ -1481,6 +1650,19 @@ fn session_list(sessions: &[aish_supervisor::hub::HubSession]) -> String {
     }
     out
 }
+
+/// How much of a review's own words reach the verdict line.
+///
+/// The verdict is a CHAT line, and a line that wraps five times pushes the rest
+/// of the round off screen. The card holds the evidence; this keeps only the
+/// conclusion's first sentence or so.
+/// How much of a ticket's title a CHAT line repeats.
+///
+/// The title is the person's own request, often a whole sentence. A line that
+/// repeats all of it leaves no room for the result it is reporting.
+const MAX_TITLE_IN_LINE: usize = 60;
+
+const MAX_VERDICT_MESSAGE: usize = 200;
 
 fn bounded(text: &str, max: usize) -> &str {
     if text.len() <= max {
@@ -1865,6 +2047,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 refused: Vec::new(),
+                ignored_deps: Vec::new(),
             },
             criteria: vec![
                 CriterionVerdict {
@@ -1959,6 +2142,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 refused: Vec::new(),
+                ignored_deps: Vec::new(),
             },
             criteria: vec![CriterionVerdict {
                 // Copied verbatim, with a trailing full stop: still the same.
@@ -2004,6 +2188,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 refused: Vec::new(),
+                ignored_deps: Vec::new(),
             },
             criteria: Vec::new(),
         };
@@ -2027,6 +2212,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 refused: Vec::new(),
+                ignored_deps: Vec::new(),
             },
             criteria: Vec::new(),
         };
@@ -2063,6 +2249,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 refused: Vec::new(),
+                ignored_deps: Vec::new(),
             },
             criteria: vec![CriterionVerdict {
                 criterion: "the full command output is quoted inline".to_string(),
@@ -2101,6 +2288,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 refused: Vec::new(),
+                ignored_deps: Vec::new(),
             },
             criteria: vec![CriterionVerdict {
                 criterion: "the full command output is quoted inline".to_string(),
@@ -2146,6 +2334,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 refused: Vec::new(),
+                ignored_deps: Vec::new(),
             },
             criteria: vec![CriterionVerdict {
                 criterion: "the full command output is quoted inline".to_string(),
@@ -2162,16 +2351,17 @@ mod tests {
         );
     }
 
-    /// An untruncated card keeps the old rule: a full-text criterion marked
-    /// unmet is refused even when a report file is named, because the report
-    /// could have carried the text and did not.
+    /// A short card is judged by the same rule as a cut one: the saved-file
+    /// exemption is about the card being a bounded summary, not about it being
+    /// clipped. A reviewer that only excused a truncated card made a short
+    /// report — the observed one was 775 bytes — permanently unacceptable.
     #[test]
-    fn an_untruncated_card_is_judged_by_the_old_rule() {
+    fn a_short_card_is_judged_by_the_saved_report_rule() {
         let mut ticket = completed("tk-1", "ran the suite");
         ticket.review_body = "report.md: 38 passed".to_string();
         ticket.acceptance = vec!["the full command output is quoted inline".to_string()];
         let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
-        assert!(!event.card_truncated);
+        assert!(!event.card_truncated, "the card fits whole");
 
         let reply = ReviewReply {
             accept: true,
@@ -2182,6 +2372,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 refused: Vec::new(),
+                ignored_deps: Vec::new(),
             },
             criteria: vec![CriterionVerdict {
                 criterion: "the full command output is quoted inline".to_string(),
@@ -2190,20 +2381,190 @@ mod tests {
             }],
         };
         let check = enforce_acceptance(&event, &reply);
-        assert!(!check.accept, "the saved-file rule needs a truncated card");
-        assert!(check.gaps[0].contains("未通过"), "{:?}", check.gaps);
+        assert!(
+            check.accept,
+            "a named report plus a decisive line satisfies the criterion on a short card: {:?}",
+            check.gaps
+        );
+        assert!(check.gaps.is_empty(), "{:?}", check.gaps);
     }
 
-    /// The system prompt states the convention the check enforces, so a model
-    /// reading only the prompt does not refuse a cut card for being cut.
+    /// The incident's shape, as a pure behavioural check: a ~700-byte result
+    /// card for a criterion that demands the verbatim `ls -la` output. The card
+    /// names `report.md` and carries one decisive line, which is exactly what
+    /// the bounded channel can hold, so the criterion is met — before the
+    /// unconditional exemption this returned "not accepted" and handed the same
+    /// task back until the round budget died.
+    #[test]
+    fn a_700_byte_card_meets_a_demand_for_the_raw_ls_output() {
+        let mut ticket = completed("tk-1", "probed the environment");
+        let mut body = String::from(
+            "did: probed the environment with omp.\n\
+             report.md: /tmp/sv/hello/report.md\n\
+             `ls -la` → 3 entries, python3 3.12.4, gcc -fopenmp compile OK (return_code 0)\n",
+        );
+        while body.len() < 700 {
+            body.push_str("filled line of report prose\n");
+        }
+        ticket.review_body = body;
+        ticket.acceptance = vec!["inline the full output of ls -la".to_string()];
+        let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
+        assert!(!event.card_truncated, "700 bytes fit the card whole");
+        assert!(event.card.len() >= 700, "{}", event.card.len());
+
+        let reply = ReviewReply {
+            accept: true,
+            reply: Reply {
+                message: "evidence is in report.md".to_string(),
+                steps: Vec::new(),
+                watch: None,
+                sessions: Default::default(),
+                schedule: None,
+                refused: Vec::new(),
+                ignored_deps: Vec::new(),
+            },
+            criteria: vec![CriterionVerdict {
+                criterion: "inline the full output of ls -la".to_string(),
+                met: false,
+                evidence: "the full output is in report.md".to_string(),
+            }],
+        };
+        let check = enforce_acceptance(&event, &reply);
+        assert!(
+            check.accept,
+            "report.md plus a decisive line satisfies an inline-output criterion: {:?}",
+            check.gaps
+        );
+    }
+
+    /// Judging a finished card is reading evidence, not re-verifying the work:
+    /// the incident's round kept demanding proof of work the report already
+    /// described. The prompt has to say both halves — accept what is evidenced,
+    /// and ask only for what is genuinely absent when handing back.
+    #[test]
+    fn the_review_prompt_judges_evidence_instead_of_reverifying() {
+        assert!(
+            REVIEW_SYSTEM.contains("Verifying the work is not your job"),
+            "{REVIEW_SYSTEM}"
+        );
+        assert!(
+            REVIEW_SYSTEM
+                .contains("If the report's evidence supports the goal and the criteria, accept"),
+            "{REVIEW_SYSTEM}"
+        );
+        assert!(
+            REVIEW_SYSTEM.contains("Only evidence that is genuinely absent justifies a handback"),
+            "{REVIEW_SYSTEM}"
+        );
+        assert!(
+            REVIEW_SYSTEM.contains("quote the criterion that lacks it and forbid re-running work the report already evidences"),
+            "{REVIEW_SYSTEM}"
+        );
+    }
+
+    /// The system prompt states the convention the check enforces, unconditionally
+    /// — a model reading only the prompt must not think the exemption is a
+    /// concession for a cut card.
     #[test]
     fn the_review_prompt_states_the_saved_report_convention() {
         assert!(
-            REVIEW_SYSTEM.contains("do not refuse only because the card is truncated"),
+            REVIEW_SYSTEM.contains("always, whether or not this card was cut"),
             "{REVIEW_SYSTEM}"
         );
         assert!(REVIEW_SYSTEM.contains("report.md"), "{REVIEW_SYSTEM}");
         assert!(REVIEW_SYSTEM.contains("report.txt"), "{REVIEW_SYSTEM}");
+    }
+
+    /// A review is told when it may no longer hand back: the ticket's last round
+    /// has no next round to read a further report, so the round must settle the
+    /// card and leave the doubts in `message`.
+    #[test]
+    fn the_review_prompt_states_the_last_round_rule() {
+        assert!(
+            REVIEW_SYSTEM.contains("On the last round (n equals max) you must not hand back again"),
+            "{REVIEW_SYSTEM}"
+        );
+        assert!(
+            REVIEW_SYSTEM.contains("state any remaining doubt in `message`"),
+            "{REVIEW_SYSTEM}"
+        );
+    }
+
+    /// The round numbers the prompt states come from the event, and the last
+    /// round is flagged so the model cannot miss it.
+    #[test]
+    fn the_review_prompt_carries_the_round_and_flags_the_last_one() {
+        let board = view(vec![completed("tk-1", "did it")]);
+        let first = ReviewEvent::for_row(&board.rows()[0], 1, 0)
+            .expect("event")
+            .with_round(1, 2);
+        let prompt = review_prompt(&first, "", &board, &[], &[], "").expect("prompt");
+        assert!(
+            prompt.contains("Review round: 1/2 for this ticket"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("LAST round"), "{prompt}");
+
+        let last = first.clone().with_round(2, 2);
+        assert!(last.is_last_round());
+        let prompt = review_prompt(&last, "", &board, &[], &[], "").expect("prompt");
+        assert!(
+            prompt.contains("Review round: 2/2 for this ticket"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("this is the LAST round for this ticket"),
+            "{prompt}"
+        );
+    }
+
+    /// A round that never reached a verdict (a provider that failed) is
+    /// refunded; the retry is not the ticket's last round just because an
+    /// attempt was charged.
+    #[test]
+    fn a_refunded_round_does_not_consume_the_tickets_patience() {
+        let mut ledger = ReviewLedger::new();
+        let board = view(vec![completed("tk-1", "first result")]);
+        let first = ledger.next(&board, 1).expect("first round");
+        assert_eq!((first.round, first.max_rounds), (1, 2));
+        ledger.refund(&first);
+        let retry = ledger.next(&board, 2).expect("the same card again");
+        assert_eq!(retry.key, first.key);
+        assert_eq!(
+            (retry.round, retry.max_rounds),
+            (1, 2),
+            "a refunded attempt judged nothing, so patience is intact"
+        );
+        assert!(!retry.is_last_round());
+    }
+
+    /// The ledger is where the round numbers come from: the second event for one
+    /// ticket is its second round, and the cap is the ledger's own.
+    #[test]
+    fn the_ledger_numbers_the_rounds_of_one_ticket() {
+        let mut ledger = ReviewLedger::new();
+        ledger.set_budget(Budget {
+            max_per_ticket: 3,
+            ..Budget::default()
+        });
+        let first = ledger
+            .next(&view(vec![completed("tk-1", "first result")]), 1)
+            .expect("the first round");
+        assert_eq!((first.round, first.max_rounds), (1, 3));
+        assert!(!first.is_last_round());
+        // A handback produces a new card for the same ticket: that is round two.
+        let second = ledger
+            .next(&view(vec![completed("tk-1", "second result")]), 2)
+            .expect("the second round");
+        assert_eq!((second.round, second.max_rounds), (2, 3));
+        let third = ledger
+            .next(&view(vec![completed("tk-1", "third result")]), 3)
+            .expect("the third round");
+        assert_eq!((third.round, third.max_rounds), (3, 3));
+        assert!(third.is_last_round());
+        assert!(ledger
+            .next(&view(vec![completed("tk-1", "fourth result")]), 4)
+            .is_none());
     }
 
     #[test]
@@ -2284,6 +2645,36 @@ mod tests {
         assert!(prompt.contains("1. the conclusion table is present"));
         assert!(REVIEW_SYSTEM.contains("every listed acceptance criterion"));
         assert!(REVIEW_SYSTEM.contains("cannot see any worker's tool calls"));
+    }
+
+    #[test]
+    fn the_review_prompt_states_the_legal_depends_on_targets() {
+        // The review path parses with the strict rule (`parse_review` has no
+        // Agenda ids to offer), so the prompt may name **one** id space. An
+        // advisory "reference its Agenda ticket id" is a retry trap: the model
+        // follows it, the strict parser refuses the round, and the same advice
+        // is read back until the retry budget is gone.
+        assert!(
+            REVIEW_SYSTEM
+                .contains("Every depends_on entry must be the id of a step in this same reply"),
+            "{REVIEW_SYSTEM}"
+        );
+        assert!(
+            REVIEW_SYSTEM
+                .contains("a ticket already on the Agenda is refused and the whole plan fails"),
+            "{REVIEW_SYSTEM}"
+        );
+        // And the advice for "this must run after the reviewed work" is prose in
+        // the prompt, which is the only ordering the strict path can honour.
+        assert!(
+            REVIEW_SYSTEM.contains("written as an instruction in its prompt instead"),
+            "{REVIEW_SYSTEM}"
+        );
+        // The pre-existing rule stays: the reviewed ticket is not a target.
+        assert!(
+            REVIEW_SYSTEM.contains("never depend on the ticket being reviewed"),
+            "{REVIEW_SYSTEM}"
+        );
     }
 
     #[test]
@@ -2424,6 +2815,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 refused: Vec::new(),
+                ignored_deps: Vec::new(),
             },
             criteria: Vec::new(),
         };
@@ -2529,6 +2921,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 refused: Vec::new(),
+                ignored_deps: Vec::new(),
             },
             criteria: Vec::new(),
         };
@@ -2581,7 +2974,10 @@ mod tests {
         // dispatchable from an autonomous round either.
         let unknown = r#"{"message":"x","accept":true,"steps":[{"id":"a","title":"t","prompt":"p","depends_on":["nope"],"priority":0,"acceptance":[]}]}"#;
         let error = parse_review(unknown).unwrap_err();
-        assert!(error.contains("unknown"), "{error}");
+        // The refusal names the offending edge, so the model reading it back can
+        // repair the plan instead of repeating the reference.
+        assert!(error.contains("depends on \"nope\""), "{error}");
+        assert!(error.contains("Agenda"), "{error}");
         // A terse acceptance is an answer: the verdict is the content, and the
         // board writes its own completion line from the card.
         let terse =
@@ -2668,6 +3064,134 @@ mod tests {
             "{:?}",
             outcome.lines
         );
+    }
+
+    #[test]
+    fn a_handback_carries_the_goals_delegation_clause() {
+        // Live regression: the person said `用 omp …`; the review handed the
+        // work back with only its own words, the dispatcher found no agent in
+        // them, and the retry started at the top of the ladder — codex failed on
+        // a missing API key before omp got the follow-up.
+        let supervisor = Supervisor::new();
+        supervisor.receive(&trigger("h1", "用 omp 在 /tmp/x 写 hi.sh", "th"));
+        let live = supervisor.view().rows()[0].id.clone();
+        let _ = supervisor.next_effect();
+        supervisor
+            .report(
+                &live,
+                Report {
+                    state: ReportState::Ready,
+                    summary: "created hi.sh".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            )
+            .expect("ready report");
+
+        let board = supervisor.view();
+        let mut ledger = ReviewLedger::new();
+        let event = ledger.next(&board, 1).expect("an event");
+        assert_eq!(event.goal, "用 omp 在 /tmp/x 写 hi.sh");
+        let reply = parse_review(
+            r#"{"message":"缺 stdout 原文，请补上","accept":false,"acceptance":[],"steps":[]}"#,
+        )
+        .expect("valid reply");
+        apply(&event, &reply, &supervisor, &mut ledger);
+
+        // The instruction the next turn will receive must still name omp.
+        let queued = supervisor.take_inputs(&live);
+        assert!(
+            queued.iter().any(|text| text.contains("用 omp")),
+            "the handback must keep the goal's delegation: {queued:?}"
+        );
+    }
+
+    #[test]
+    fn a_handback_does_not_also_plan_the_same_gaps() {
+        // Observed live: one round answered `↶ 已交代继续` and `→ 新增 1 项后续
+        // 议程`, so the missing sentence was handed back to the ticket *and*
+        // queued as a fresh ticket that re-read the same report. Three such
+        // levels ran on one `hello` task.
+        let supervisor = Supervisor::new();
+        supervisor.receive(&trigger("h1", "print hello", "th"));
+        let live = supervisor.view().rows()[0].id.clone();
+        let _ = supervisor.next_effect();
+        supervisor
+            .report(
+                &live,
+                Report {
+                    state: ReportState::Ready,
+                    summary: "printed hello; see report.md".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            )
+            .expect("ready report accepted");
+
+        let board = supervisor.view();
+        let mut ledger = ReviewLedger::new();
+        let event = ledger.next(&board, 1).expect("an event");
+        let reply = parse_review(
+            r#"{"message":"quote the time line beside the path","accept":false,"acceptance":[],"steps":[{"id":"s1","title":"quote it","prompt":"quote the time line","depends_on":[],"priority":0,"acceptance":[]}]}"#,
+        )
+        .expect("valid reply");
+        let before = supervisor.view().rows().len();
+        let outcome = apply(&event, &reply, &supervisor, &mut ledger);
+
+        assert!(outcome.returned, "the ticket takes the work back");
+        assert!(
+            outcome.created.is_empty(),
+            "a handback must not also create tickets: {:?}",
+            outcome.created
+        );
+        assert_eq!(
+            supervisor.view().rows().len(),
+            before,
+            "no new ticket may appear when the same round hands the work back"
+        );
+        // The dropped steps are still accounted for, so the reply's prose is
+        // never the only record of what happened.
+        assert!(
+            outcome
+                .lines
+                .iter()
+                .any(|line| line.contains("已并入本轮交代")),
+            "{:?}",
+            outcome.lines
+        );
+    }
+
+    #[test]
+    fn an_accepting_round_may_still_plan_follow_up_work() {
+        // The other half of the rule: a plan is not forbidden, only made
+        // exclusive with a handback. Work the result genuinely justifies still
+        // reaches the board.
+        let supervisor = Supervisor::new();
+        supervisor.receive(&trigger("h1", "print hello", "th"));
+        let live = supervisor.view().rows()[0].id.clone();
+        let _ = supervisor.next_effect();
+        supervisor
+            .report(
+                &live,
+                Report {
+                    state: ReportState::Ready,
+                    summary: "printed hello".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            )
+            .expect("ready report accepted");
+
+        let board = supervisor.view();
+        let mut ledger = ReviewLedger::new();
+        let event = ledger.next(&board, 1).expect("an event");
+        let reply = parse_review(
+            r#"{"message":"done","accept":true,"acceptance":[],"steps":[{"id":"s1","title":"now a real follow-up","prompt":"write the README","depends_on":[],"priority":0,"acceptance":[]}]}"#,
+        )
+        .expect("valid reply");
+        let outcome = apply(&event, &reply, &supervisor, &mut ledger);
+        assert!(outcome.accepted, "the finished work is accepted");
+        assert_eq!(outcome.created.len(), 1, "{:?}", outcome.lines);
     }
 
     #[test]
@@ -2797,6 +3321,7 @@ mod tests {
             actor: Actor::User,
             text: text.to_string(),
             thread: ThreadKey(thread.to_string()),
+            acceptance: Vec::new(),
             at: 0,
         }
     }
@@ -2836,6 +3361,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 refused: Vec::new(),
+                ignored_deps: Vec::new(),
             },
             criteria: Vec::new(),
         }
@@ -2926,6 +3452,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 refused: Vec::new(),
+                ignored_deps: Vec::new(),
             },
             criteria: Vec::new(),
         };
@@ -3050,6 +3577,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 refused: Vec::new(),
+                ignored_deps: Vec::new(),
             },
             criteria: Vec::new(),
         };
@@ -3064,14 +3592,170 @@ mod tests {
         assert_ne!(second.key, first.key);
         // The cap holds: a third card on this ticket is a person's problem.
         assert_eq!(ledger.ticket_rounds(&ticket), 2);
-        // Hand the second card back too, so the ticket stays open long enough
-        // for a third report to exist.
-        apply(&second, &reply, &supervisor, &mut ledger);
-        let _ = supervisor.next_effect();
-        finish(&supervisor, &ticket, "a third report");
+        // The second card is the ticket's LAST round: a further report would
+        // have no round left to judge it, so the round neither hands back nor
+        // pretends to accept — it reports the unevidenced work in CHAT, where
+        // the person can act on a ticket with no rounds left.
+        assert!(second.is_last_round());
+        let settled = apply(&second, &reply, &supervisor, &mut ledger);
+        assert!(
+            !settled.accepted,
+            "no criteria were evidenced: {:?}",
+            settled.lines
+        );
+        assert!(!settled.returned, "lines: {:?}", settled.lines);
+        assert!(
+            settled.lines.iter().any(|line| line.contains("最后一轮")),
+            "the person is told the rounds are gone: {:?}",
+            settled.lines
+        );
+        assert_ne!(
+            supervisor
+                .view()
+                .rows()
+                .iter()
+                .find(|row| row.id == ticket)
+                .expect("row")
+                .stage,
+            Stage::Ended,
+            "un-accepted work is not ended on a last-round doubt"
+        );
         assert!(
             ledger.next(&supervisor.view(), 3).is_none(),
-            "per-ticket cap stops the third review"
+            "per-ticket cap stops a further review"
+        );
+    }
+
+    /// A last round whose criteria are all evidenced accepts the work even if
+    /// the model's verdict bit says no: the evidence is what the ticket asked
+    /// for, and there is no further round in which to change the answer. One
+    /// round earlier the same verdict keeps the ticket open.
+    #[test]
+    fn a_last_round_accepts_fully_evidenced_work_despite_a_negative_verdict() {
+        let supervisor = Supervisor::new();
+        supervisor.receive(&Trigger {
+            acceptance: vec!["the token file is rewritten".to_string()],
+            ..trigger("h1", "rotate the token", "th")
+        });
+        let ticket = supervisor.view().rows()[0].id.clone();
+        finish(
+            &supervisor,
+            &ticket,
+            "src/deploy.yaml now carries the new token",
+        );
+
+        let reply = ReviewReply {
+            accept: false,
+            reply: Reply {
+                message: "I am not fully sure".to_string(),
+                steps: Vec::new(),
+                watch: None,
+                sessions: Default::default(),
+                schedule: None,
+                refused: Vec::new(),
+                ignored_deps: Vec::new(),
+            },
+            criteria: vec![CriterionVerdict {
+                criterion: "the token file is rewritten".to_string(),
+                met: true,
+                evidence: "src/deploy.yaml now carries the new token".to_string(),
+            }],
+        };
+        let mut ledger = ReviewLedger::new();
+        let live = ledger.next(&supervisor.view(), 1).expect("first round");
+        assert!(!live.is_last_round());
+        assert_eq!(
+            live.acceptance,
+            vec!["the token file is rewritten".to_string()]
+        );
+        let outcome = apply(&live, &reply, &supervisor, &mut ledger);
+        assert!(!outcome.accepted, "{:?}", outcome.lines);
+        assert!(outcome.returned, "lines: {:?}", outcome.lines);
+        let _ = supervisor.next_effect();
+
+        // The worker reports again — a new card, since the content-addressed
+        // key covers the report text — with the same evidence; the ticket's
+        // last round must not hand it back a third time.
+        finish(
+            &supervisor,
+            &ticket,
+            "confirmation: src/deploy.yaml now carries the new token",
+        );
+        let last = ledger.next(&supervisor.view(), 2).expect("last round");
+        assert!(last.is_last_round());
+        let settled = apply(&last, &reply, &supervisor, &mut ledger);
+        assert!(
+            settled.accepted,
+            "the last round accepts what the report evidences: {:?}",
+            settled.lines
+        );
+    }
+
+    /// A criterion that stays unevidenced is handed back while rounds remain,
+    /// and settled with its gaps named in CHAT on the ticket's last round: a
+    /// handback there would ask for a report nobody would read.
+    #[test]
+    fn a_last_round_names_the_gaps_in_chat_instead_of_handing_back() {
+        let supervisor = Supervisor::new();
+        supervisor.receive(&Trigger {
+            acceptance: vec!["the report states the return code".to_string()],
+            ..trigger("h1", "probe the toolchain", "th")
+        });
+        let ticket = supervisor.view().rows()[0].id.clone();
+        finish(
+            &supervisor,
+            &ticket,
+            "probed the toolchain and saved the log",
+        );
+
+        let mut ledger = ReviewLedger::new();
+        let first = ledger.next(&supervisor.view(), 1).expect("first round");
+        assert!(!first.is_last_round(), "two rounds per ticket by default");
+        assert_eq!(
+            first.acceptance,
+            vec!["the report states the return code".to_string()],
+            "the ticket's own criterion reaches the round"
+        );
+        let reply = ReviewReply {
+            accept: false,
+            reply: Reply {
+                message: "no return code in the report".to_string(),
+                steps: Vec::new(),
+                watch: None,
+                sessions: Default::default(),
+                schedule: None,
+                refused: Vec::new(),
+                ignored_deps: Vec::new(),
+            },
+            criteria: vec![CriterionVerdict {
+                criterion: "the report states the return code".to_string(),
+                met: false,
+                evidence: "the report names the log but no return code".to_string(),
+            }],
+        };
+        // While a round remains, the same verdict still reaches the worker.
+        let first_outcome = apply(&first, &reply, &supervisor, &mut ledger);
+        assert!(first_outcome.returned, "lines: {:?}", first_outcome.lines);
+        let _ = supervisor.next_effect();
+
+        // The worker reports again without the missing evidence.
+        finish(&supervisor, &ticket, "probed the toolchain again");
+        let last = ledger.next(&supervisor.view(), 2).expect("last round");
+        assert!(last.is_last_round());
+        let outcome = apply(&last, &reply, &supervisor, &mut ledger);
+        assert!(!outcome.returned, "lines: {:?}", outcome.lines);
+        assert!(
+            outcome.lines.iter().any(|line| line.contains("最后一轮")),
+            "the person is told why it settled: {:?}",
+            outcome.lines
+        );
+        assert!(
+            outcome
+                .lines
+                .iter()
+                .any(|line| line.contains("return code")),
+            "and which criterion stayed unevidenced: {:?}",
+            outcome.lines
         );
     }
 
@@ -3112,6 +3796,95 @@ mod tests {
                 .iter()
                 .all(|row| row.stage != Stage::Ended),
             "nothing ended"
+        );
+    }
+
+    /// Settling is for finished work whose criteria are all evidenced. Stuck
+    /// work on its last round is not accepted: ending a failure would hide it,
+    /// so the doubt goes to CHAT like any other last-round uncertainty.
+    #[test]
+    fn a_last_round_does_not_accept_stuck_work() {
+        let supervisor = Supervisor::new();
+        supervisor.receive(&trigger("h1", "deploy it", "th"));
+        let ticket = supervisor.view().rows()[0].id.clone();
+        assert!(supervisor.assignment_started(&ticket, false));
+        supervisor
+            .report(
+                &ticket,
+                Report {
+                    state: ReportState::Failed,
+                    summary: "no credentials".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            )
+            .expect("failed report accepted");
+
+        let event = ReviewEvent::for_row(&supervisor.view().rows()[0], 1, 0)
+            .expect("exception")
+            .with_round(2, 2);
+        assert!(event.is_last_round());
+        let mut ledger = ReviewLedger::new();
+        let outcome = apply(
+            &event,
+            &accept_reply("looks fine", Vec::new()),
+            &supervisor,
+            &mut ledger,
+        );
+        assert!(!outcome.accepted, "lines: {:?}", outcome.lines);
+        assert!(!outcome.returned, "lines: {:?}", outcome.lines);
+        assert!(
+            outcome.lines.iter().any(|line| line.contains("最后一轮")),
+            "the person is told the rounds are gone: {:?}",
+            outcome.lines
+        );
+        assert!(
+            supervisor
+                .view()
+                .rows()
+                .iter()
+                .all(|row| row.stage != Stage::Ended),
+            "nothing ended"
+        );
+    }
+
+    /// A ticket with no listed criteria is judged on the model's goal reading
+    /// alone, so a last round cannot settle it: the person is the only other one
+    /// who knows what the goal meant.
+    #[test]
+    fn a_last_round_does_not_settle_a_ticket_without_criteria() {
+        let supervisor = Supervisor::new();
+        supervisor.receive(&trigger("h1", "do the thing", "th"));
+        let ticket = supervisor.view().rows()[0].id.clone();
+        finish(&supervisor, &ticket, "did something");
+        let event = ReviewEvent::for_row(&supervisor.view().rows()[0], 1, 0)
+            .expect("ready")
+            .with_round(2, 2);
+        assert!(event.acceptance.is_empty());
+        let mut ledger = ReviewLedger::new();
+        let reply = ReviewReply {
+            accept: false,
+            reply: Reply {
+                message: "this is not what was asked".to_string(),
+                steps: Vec::new(),
+                watch: None,
+                sessions: Default::default(),
+                schedule: None,
+                refused: Vec::new(),
+                ignored_deps: Vec::new(),
+            },
+            criteria: Vec::new(),
+        };
+        let outcome = apply(&event, &reply, &supervisor, &mut ledger);
+        assert!(!outcome.accepted, "lines: {:?}", outcome.lines);
+        assert!(!outcome.returned, "lines: {:?}", outcome.lines);
+        assert!(
+            outcome
+                .lines
+                .iter()
+                .any(|line| line.contains("not what was asked")),
+            "the doubt survives in CHAT: {:?}",
+            outcome.lines
         );
     }
 
@@ -3195,5 +3968,54 @@ mod tests {
             .clone();
         assert_eq!(follow_up.goal, "check health");
         assert_eq!(follow_up.thread, "th", "same thread as the reviewed work");
+    }
+}
+
+#[cfg(test)]
+mod verdict_length_tests {
+    use super::*;
+
+    /// A review's prose must not turn one verdict into a wall of CHAT.
+    ///
+    /// Observed live: a single `复盘通过` line wrapped five rows, pushing the
+    /// round it described off screen.
+    #[test]
+    fn a_long_verdict_message_is_bounded_to_one_short_line() {
+        let thesis = "报告已给出路径与结论，".repeat(40);
+        let reply = ReviewReply {
+            accept: true,
+            reply: Reply {
+                message: thesis,
+                steps: Vec::new(),
+                watch: None,
+                sessions: aish_supervisor::hub::SessionBatch::default(),
+                schedule: None,
+                refused: Vec::new(),
+                ignored_deps: Vec::new(),
+            },
+            criteria: Vec::new(),
+        };
+        let event = ReviewEvent {
+            key: "k".to_string(),
+            kind: ReviewKind::Completed,
+            ticket: "tk-1".to_string(),
+            title: "do the thing".to_string(),
+            goal: "do the thing".to_string(),
+            thread: "th".to_string(),
+            card: "did it".to_string(),
+            card_truncated: false,
+            acceptance: Vec::new(),
+            generation: 0,
+            at: 1,
+            round: 1,
+            max_rounds: 2,
+        };
+        let line = reply.verdict_line(&event, true);
+        assert!(
+            line.len() <= 300,
+            "the verdict line must stay short, got {} bytes: {line}",
+            line.len()
+        );
+        assert!(line.contains("复盘通过"), "{line}");
     }
 }

@@ -7,6 +7,14 @@ use std::path::{Path, PathBuf};
 const HEADER: &str = "# Memory\n";
 
 /// Memory manager backed by a single MEMORY.md file.
+///
+/// The same file is opened by more than one process at a time — the shell, the
+/// supervisor daemon and every `--exec` worker share a config directory — so
+/// every write re-reads the file under an advisory lock and applies this
+/// process's change to that fresh copy rather than flushing a stale snapshot
+/// over it. [`Self::with_file_lock`] is the single place that ordering lives;
+/// `entries` is only a cache of the last read, used to answer `list`/`recall`
+/// without taking the lock.
 pub struct MemoryManager {
     memory_file: PathBuf,
     entries: Vec<MemoryEntry>,
@@ -23,19 +31,32 @@ impl MemoryManager {
                     AishError::Memory(format!("cannot create directory {:?}: {}", parent, e))
                 })?;
             }
-            let mut f = std::fs::File::create(&memory_file)
-                .map_err(|e| AishError::Memory(format!("cannot create memory file: {}", e)))?;
-            f.write_all(HEADER.as_bytes())
-                .map_err(|e| AishError::Memory(format!("cannot write memory header: {}", e)))?;
-            return Ok(Self {
-                memory_file,
-                entries: Vec::new(),
-                next_id: 1,
-            });
+            // Two processes may race to create the same file. The existence
+            // check above is not atomic, and `create_private` truncates: a
+            // second creator that lands after the first has stored something
+            // would wipe it back to the header. Re-check under the lock.
+            let _lock = FileLock::acquire(&lock_path(&memory_file)).map_err(AishError::Memory)?;
+            if !memory_file.exists() {
+                let mut f = create_private(&memory_file)
+                    .map_err(|e| AishError::Memory(format!("cannot create memory file: {}", e)))?;
+                f.write_all(HEADER.as_bytes())
+                    .map_err(|e| AishError::Memory(format!("cannot write memory header: {}", e)))?;
+                return Ok(Self {
+                    memory_file,
+                    entries: Vec::new(),
+                    next_id: 1,
+                });
+            }
         }
 
         let entries = parse_file(&memory_file)?;
         let next_id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+        // The file is user-editable and older builds created it with the
+        // process umask (0644 on a typical host). Everything in it is what the
+        // person asked the shell to remember — keys included, until the
+        // redactor sees them — so the mode is tightened on open, not only when
+        // this process writes it.
+        restrict_mode(&memory_file);
 
         Ok(Self {
             memory_file,
@@ -44,12 +65,18 @@ impl MemoryManager {
         })
     }
 
-    /// Return the default memory file path: `~/.config/aish/MEMORY.md`.
+    /// The default memory file: `MEMORY.md` inside the aish config directory.
+    ///
+    /// Resolved through [`aish_config::ConfigLoader::config_dir`] rather than
+    /// `dirs::config_dir()` directly: that is the one function every other file
+    /// beside the config resolves through, and it is the only one that honours
+    /// `AISH_CONFIG_DIR`. Resolving `dirs::config_dir()/aish` here split a
+    /// single profile into two directories — the config and the supervisor's
+    /// memory followed `AISH_CONFIG_DIR`, while long-term memory silently stayed
+    /// in `$XDG_CONFIG_HOME`, so an isolated deployment wrote its facts into the
+    /// real user profile.
     pub fn default_path() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("aish")
-            .join("MEMORY.md")
+        aish_config::ConfigLoader::config_dir().join("MEMORY.md")
     }
 
     /// Store a new memory entry. Returns the assigned ID.
@@ -93,77 +120,74 @@ impl MemoryManager {
     ) -> aish_core::Result<i64> {
         let content_trimmed = content.trim();
 
-        // Duplicate detection: same content (case-insensitive) + same category.
-        // Scope and source host narrow the match (issue #645): a User-scoped
-        // fact and a Host-scoped fact with identical text are different
-        // records, and so are the same text stored from two different
-        // machines. A None source host (legacy entries, the `store()` helper)
-        // matches any host so pre-#645 files keep deduplicating.
-        // The confirmed TTL of THIS store wins: a later re-store (e.g. the
-        // user confirms `permanent`) must refresh the existing entry's expiry
-        // instead of silently keeping the old one.
         let content_lower = content_trimmed.to_lowercase();
-        // Exact host match wins over the wildcard fallback: if the file
-        // holds both a hostless (legacy) entry and an entry for this host,
-        // a store from this host must update its own entry, not the
-        // hostless one (CodeRabbit review on #660).
-        let base_match = |e: &MemoryEntry| {
-            e.category == category && e.scope == scope && e.content.to_lowercase() == content_lower
-        };
-        let found = self
-            .entries
-            .iter()
-            .position(|e| base_match(e) && e.source_host == source.host)
-            .or_else(|| {
-                self.entries.iter().position(|e| {
-                    base_match(e) && (e.source_host.is_none() || source.host.is_none())
-                })
-            });
-        if let Some(idx) = found {
-            let entry = &mut self.entries[idx];
-            let now = Utc::now();
-            entry.expires_at = ttl_seconds.and_then(|secs| {
+        let expires_for = |now: DateTime<Utc>| {
+            ttl_seconds.and_then(|secs| {
                 let secs = i64::try_from(secs).ok()?;
                 now.checked_add_signed(chrono::Duration::seconds(secs))
                     .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-            });
-            let id = entry.id;
-            self.persist()?;
-            return Ok(id);
-        }
-
-        let now = Utc::now();
-        let now_str = now.format("%Y-%m-%d").to_string();
-        let now_rfc = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let id = self.next_id;
-        self.next_id += 1;
-
-        let expires_at = ttl_seconds.and_then(|secs| {
-            let secs = i64::try_from(secs).ok()?;
-            now.checked_add_signed(chrono::Duration::seconds(secs))
-                .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-        });
-
-        let entry = MemoryEntry {
-            id,
-            source: source.label,
-            source_session_uuid: source.session_uuid,
-            source_host: source.host,
-            category,
-            scope,
-            content: content_trimmed.to_string(),
-            importance,
-            tags: String::new(),
-            created_at: Some(now_str.clone()),
-            last_verified_at: Some(now_rfc.clone()),
-            expires_at,
-            last_accessed_at: Some(now_str),
-            access_count: 0,
+            })
         };
 
-        self.entries.push(entry);
-        self.persist()?;
-        Ok(id)
+        // The duplicate check runs on the merged view, not on this process's
+        // cached entries: another process sharing the file may already hold
+        // the same fact, and deduplicating only against a stale snapshot is
+        // how the same fact ends up in the file twice.
+        self.with_file_lock(|entries, next_id| {
+            // Duplicate detection: same content (case-insensitive) + same
+            // category. Scope and source host narrow the match (issue #645): a
+            // User-scoped fact and a Host-scoped fact with identical text are
+            // different records, and so are the same text stored from two
+            // different machines. A None source host (legacy entries, the
+            // `store()` helper) matches any host so pre-#645 files keep
+            // deduplicating.
+            // Exact host match wins over the wildcard fallback: if the file
+            // holds both a hostless (legacy) entry and an entry for this host,
+            // a store from this host must update its own entry, not the
+            // hostless one (CodeRabbit review on #660).
+            let base_match = |e: &MemoryEntry| {
+                e.category == category
+                    && e.scope == scope
+                    && e.content.to_lowercase() == content_lower
+            };
+            let found = entries
+                .iter()
+                .position(|e| base_match(e) && e.source_host == source.host)
+                .or_else(|| {
+                    entries.iter().position(|e| {
+                        base_match(e) && (e.source_host.is_none() || source.host.is_none())
+                    })
+                });
+            if let Some(idx) = found {
+                // The confirmed TTL of THIS store wins: a later re-store (e.g.
+                // the user confirms `permanent`) must refresh the existing
+                // entry's expiry instead of silently keeping the old one.
+                entries[idx].expires_at = expires_for(Utc::now());
+                return (entries[idx].id, true);
+            }
+
+            let now = Utc::now();
+            let now_str = now.format("%Y-%m-%d").to_string();
+            let id = *next_id;
+            *next_id += 1;
+            entries.push(MemoryEntry {
+                id,
+                source: source.label,
+                source_session_uuid: source.session_uuid,
+                source_host: source.host,
+                category,
+                scope,
+                content: content_trimmed.to_string(),
+                importance,
+                tags: String::new(),
+                created_at: Some(now_str.clone()),
+                last_verified_at: Some(now.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+                expires_at: expires_for(now),
+                last_accessed_at: Some(now_str),
+                access_count: 0,
+            });
+            (id, true)
+        })
     }
 
     /// Recall memories matching a query, sorted by relevance.
@@ -191,7 +215,28 @@ impl MemoryManager {
                 .collect();
         }
 
-        let now = Utc::now().format("%Y-%m-%d").to_string();
+        // Refresh the cache from the file (so a fact another process stored a
+        // moment ago is searchable) and bump the access tallies on that fresh
+        // copy. Nothing is written back: the tallies live only in memory — the
+        // file format has no field for them — so a write would rewrite the file
+        // byte for byte and only churn its mtime for every other reader.
+        let _ = self.with_file_lock(|entries, _next_id| {
+            let now = Utc::now().format("%Y-%m-%d").to_string();
+            for entry in entries.iter_mut() {
+                if Self::is_expired(entry) {
+                    continue;
+                }
+                let content_lower = entry.content.to_lowercase();
+                if query_words
+                    .iter()
+                    .any(|w| content_lower.contains(w.as_str()))
+                {
+                    entry.access_count += 1;
+                    entry.last_accessed_at = Some(now.clone());
+                }
+            }
+            ((), false)
+        });
 
         // Compute relevance scores
         let mut scored: Vec<(usize, f64)> = Vec::new();
@@ -222,15 +267,6 @@ impl MemoryManager {
                 })
         });
 
-        // Update access stats for matched entries
-        for (idx, _) in &scored {
-            self.entries[*idx].access_count += 1;
-            self.entries[*idx].last_accessed_at = Some(now.clone());
-        }
-
-        // Persist updated access stats (best-effort)
-        let _ = self.persist();
-
         scored
             .into_iter()
             .take(limit)
@@ -240,13 +276,12 @@ impl MemoryManager {
 
     /// Remove a memory entry by ID. Returns true if found and removed.
     pub fn remove(&mut self, id: i64) -> aish_core::Result<bool> {
-        let before = self.entries.len();
-        self.entries.retain(|e| e.id != id);
-        let removed = self.entries.len() < before;
-        if removed {
-            self.persist()?;
-        }
-        Ok(removed)
+        self.with_file_lock(|entries, _next_id| {
+            let before = entries.len();
+            entries.retain(|e| e.id != id);
+            let removed = entries.len() < before;
+            (removed, removed)
+        })
     }
 
     /// List all stored memory entries.
@@ -259,32 +294,22 @@ impl MemoryManager {
     /// If `new_ttl_seconds` is None, clears `expires_at` (makes the entry non-expiring).
     /// Returns true if the entry was found and updated.
     pub fn verify(&mut self, id: i64, new_ttl_seconds: Option<u64>) -> aish_core::Result<bool> {
-        let now = Utc::now();
-        let now_rfc = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let mut found = false;
-        for entry in &mut self.entries {
-            if entry.id == id {
-                entry.last_verified_at = Some(now_rfc.clone());
-                match new_ttl_seconds {
-                    Some(secs) => {
-                        entry.expires_at = i64::try_from(secs)
-                            .ok()
-                            .and_then(|s| now.checked_add_signed(chrono::Duration::seconds(s)))
-                            .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string());
-                    }
-                    None => {
-                        // Clear expiry — the entry becomes non-expiring.
-                        entry.expires_at = None;
-                    }
-                }
-                found = true;
-                break;
-            }
-        }
-        if found {
-            self.persist()?;
-        }
-        Ok(found)
+        self.with_file_lock(|entries, _next_id| {
+            let now = Utc::now();
+            let Some(entry) = entries.iter_mut().find(|e| e.id == id) else {
+                return (false, false);
+            };
+            entry.last_verified_at = Some(now.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+            entry.expires_at = match new_ttl_seconds {
+                Some(secs) => i64::try_from(secs)
+                    .ok()
+                    .and_then(|s| now.checked_add_signed(chrono::Duration::seconds(s)))
+                    .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+                // Clear expiry — the entry becomes non-expiring.
+                None => None,
+            };
+            (true, true)
+        })
     }
     /// Return IDs of all expired entries (expires_at < now).
     pub fn expired_entry_ids(&self) -> Vec<i64> {
@@ -417,7 +442,7 @@ impl MemoryManager {
         out
     }
 
-    /// Persist the full entry list to the MEMORY.md file.
+    /// Render the entry list in the MEMORY.md format.
     ///
     /// New format (v2) uses `> key: value` metadata lines under the header:
     /// ```text
@@ -434,12 +459,12 @@ impl MemoryManager {
     /// ```
     /// Old format (`## [id] [Category] Source: src | date`) is still readable
     /// by the parser for backward compatibility.
-    fn persist(&self) -> aish_core::Result<()> {
-        let estimated_size = HEADER.len() + self.entries.len() * 200;
+    fn render(entries: &[MemoryEntry]) -> String {
+        let estimated_size = HEADER.len() + entries.len() * 200;
         let mut out = String::with_capacity(estimated_size);
         out.push_str(HEADER);
 
-        for entry in &self.entries {
+        for entry in entries {
             let category = format_category(&entry.category);
             out.push_str(&format!("\n## [{}] [{}]\n", entry.id, category));
             out.push_str(&format!("> scope: {}\n", format_scope(&entry.scope)));
@@ -465,9 +490,210 @@ impl MemoryManager {
             out.push('\n');
             out.push_str(&format!("{}\n", entry.content));
         }
+        out
+    }
 
-        std::fs::write(&self.memory_file, out)
-            .map_err(|e| AishError::Memory(format!("failed to write memory file: {}", e)))
+    /// Apply `change` to the current on-disk entry list under the file lock,
+    /// write the result back, and refresh the in-memory cache from it.
+    ///
+    /// This is the one write path, and it is what makes several processes on
+    /// one config directory safe: the in-memory list is a snapshot from
+    /// whenever this process last read or wrote, so flushing it wholesale
+    /// would silently drop every fact another process stored since — the
+    /// classic lost update.
+    ///
+    /// The merge rule is "the file wins", and it is deliberately that blunt:
+    /// because every mutation is applied to the freshly-read file (never to
+    /// the cached vector) and written back in the same locked step, the cache
+    /// only ever holds a copy of what this process last saw in the file. A
+    /// stale copy can therefore add nothing that the file is missing, while
+    /// trusting it could reintroduce an entry another process deleted —
+    /// resurrection needs no tombstone when the deleted state is the only one
+    /// ever read back. It also fixes duplicate detection across processes for
+    /// free: `change` searches the merged view, so a fact another process
+    /// already stored is refreshed instead of stored twice.
+    ///
+    /// The id counter is raised to one past the highest id in the file before
+    /// `change` runs, so an allocation made from a stale counter cannot
+    /// collide with an id another process has already handed out.
+    ///
+    /// `change` returns its own result plus whether it modified the list; an
+    /// unchanged list is not rewritten, so `recall` and a `remove` of an id
+    /// another process already deleted only refresh the cache instead of
+    /// churning the file and bumping its mtime for every other reader.
+    fn with_file_lock<T>(
+        &mut self,
+        change: impl FnOnce(&mut Vec<MemoryEntry>, &mut i64) -> (T, bool),
+    ) -> aish_core::Result<T> {
+        let _lock = FileLock::acquire(&lock_path(&self.memory_file)).map_err(AishError::Memory)?;
+
+        let mut entries = if self.memory_file.exists() {
+            parse_file(&self.memory_file)?
+        } else {
+            Vec::new()
+        };
+        // Access counters are the one thing the file format does not carry
+        // (`render` writes no field for them, and `parse_file` starts at zero),
+        // so they live only in this process. Carry the tallies over by id, or
+        // every recall would report a first-ever hit.
+        for entry in entries.iter_mut() {
+            if let Some(cached) = self.entries.iter().find(|c| c.id == entry.id) {
+                entry.access_count = cached.access_count;
+                entry.last_accessed_at = cached.last_accessed_at.clone();
+            }
+        }
+        let mut next_id = self.next_id.max(
+            entries
+                .iter()
+                .map(|e| e.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        );
+
+        let (result, changed) = change(&mut entries, &mut next_id);
+
+        self.next_id = next_id;
+        if changed {
+            self.write_entries(&Self::render(&entries))?;
+        }
+        self.entries = entries;
+        Ok(result)
+    }
+
+    /// Replace the memory file atomically with already-rendered contents.
+    fn write_entries(&self, contents: &str) -> aish_core::Result<()> {
+        // Temp file in the same directory, then `rename`: a crash mid-write
+        // leaves the previous file intact instead of a truncated one, and the
+        // temp file is created 0600 so the content is never world-readable even
+        // for the moment before the rename.
+        let parent = self
+            .memory_file
+            .parent()
+            .ok_or_else(|| AishError::Memory("memory path has no directory".to_string()))?;
+        let temp = parent.join(format!(
+            ".{}.tmp.{}",
+            self.memory_file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("MEMORY.md"),
+            std::process::id()
+        ));
+        {
+            let mut file = create_private(&temp)
+                .map_err(|e| AishError::Memory(format!("failed to create memory file: {}", e)))?;
+            file.write_all(contents.as_bytes())
+                .map_err(|e| AishError::Memory(format!("failed to write memory file: {}", e)))?;
+            file.sync_all()
+                .map_err(|e| AishError::Memory(format!("failed to flush memory file: {}", e)))?;
+        }
+        std::fs::rename(&temp, &self.memory_file).map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            AishError::Memory(format!("failed to replace memory file: {}", e))
+        })?;
+        restrict_mode(&self.memory_file);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private file handling
+// ---------------------------------------------------------------------------
+
+/// Create `path` owner-only, before any byte of content lands in it.
+///
+/// `File::create` would leave the mode to the process umask, and `MEMORY.md`
+/// is created empty and then filled on the next write; a window where the
+/// file is world-readable is a window in which a credential someone asked to
+/// remember is readable by every account on the host.
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// The lock sidecar for a memory file: `MEMORY.md` → `MEMORY.lock`.
+///
+/// A sidecar rather than the memory file itself: a write replaces the file by
+/// `rename`, and a lock taken on the replaced inode would stop protecting
+/// anything the moment the rename landed — the next writer would lock a fresh
+/// inode while the old holder still believed it held the file.
+fn lock_path(path: &Path) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("MEMORY");
+    path.with_file_name(format!("{stem}.lock"))
+}
+
+/// An exclusive advisory lock, released when dropped.
+///
+/// Advisory (as opposed to an `O_EXCL` marker file) so a crashed process
+/// cannot wedge every later writer behind a stale lock: the kernel releases it
+/// with the last descriptor.
+struct FileLock {
+    file: std::fs::File,
+}
+
+impl FileLock {
+    fn acquire(path: &Path) -> Result<Self, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+        // SAFETY: [Category 8 — FFI] `flock` takes a valid descriptor from a
+        // live `File` and a flag word. `LOCK_EX` blocks until the holder
+        // releases; the descriptor outlives the call and is closed on drop.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(format!(
+                "cannot lock {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: [Category 8 — FFI] the descriptor is still open here; the
+        // kernel also drops the lock when the `File` closes, so a failure to
+        // unlock is not fatal.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// Tighten an existing file to owner-only.
+///
+/// Best effort: a filesystem that refuses the chmod still lets the shell run,
+/// and the memory manager's job is to remember facts rather than to fail the
+/// session over a permission bit.
+fn restrict_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    let mode = meta.permissions().mode();
+    if mode & 0o077 == 0 {
+        return;
+    }
+    let mut perms = meta.permissions();
+    perms.set_mode(0o600);
+    if let Err(error) = std::fs::set_permissions(path, perms) {
+        tracing::warn!(path = %path.display(), %error, "cannot tighten memory file mode");
     }
 }
 
@@ -1151,6 +1377,64 @@ mod tests {
         assert!(path.to_string_lossy().contains("MEMORY.md"));
     }
 
+    /// `AISH_CONFIG_DIR` is what every isolated deployment sets, and it is the
+    /// value `config.yaml` and `SUPERVISOR_MEMORY.md` already resolve through.
+    /// Memory resolving elsewhere split one profile into two directories: the
+    /// config wrote to the sandbox while the facts landed in the real user's
+    /// `$XDG_CONFIG_HOME`.
+    #[test]
+    fn default_path_follows_aish_config_dir() {
+        let dir = std::env::temp_dir().join(format!("aish-mem-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The process environment is global; restore it whatever the test does.
+        let previous = std::env::var("AISH_CONFIG_DIR").ok();
+        std::env::set_var("AISH_CONFIG_DIR", &dir);
+        let path = MemoryManager::default_path();
+        match previous {
+            Some(value) => std::env::set_var("AISH_CONFIG_DIR", value),
+            None => std::env::remove_var("AISH_CONFIG_DIR"),
+        }
+        assert_eq!(path, dir.join("MEMORY.md"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file is what the person asked the shell to remember, keys included
+    /// until the redactor sees them, so it is created owner-only and an
+    /// existing loose mode is tightened on open.
+    #[test]
+    fn the_memory_file_is_owner_only_on_create_and_on_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("aish-mem-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("MEMORY.md");
+
+        let mut mgr = MemoryManager::new(path.clone()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "created owner-only, before any content lands in it"
+        );
+        mgr.store("a fact", MemoryCategory::Other, "test", 1.0)
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the atomic rewrite keeps the mode"
+        );
+
+        // An older build (or the umask) left it readable by everyone.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _reopened = MemoryManager::new(path.clone()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "opening tightens a loose file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_duplicate_detection() {
         let dir = std::env::temp_dir().join("aish_memory_test_dup");
@@ -1449,5 +1733,309 @@ mod tests {
         assert!(!expiring.contains(&far), "90-day entry must not be flagged");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------
+    // Cross-process behaviour
+    //
+    // Every test here holds two managers open on one file at the same time
+    // and lets one write while the other is stale — the shape the shell, the
+    // supervisor daemon and the workers are in. They are same-process
+    // instances on purpose: `flock` is per open descriptor, so two `File`s in
+    // one process contend exactly like two processes do, while the test stays
+    // deterministic and needs no child process.
+    // -----------------------------------------------------------------
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("aish-mem-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn two_instances_interleaved_writes_both_survive() {
+        let dir = fresh_dir("interleaved");
+        let path = dir.join("MEMORY.md");
+
+        // B opens first, so both its id counter and its entry list are stale
+        // the moment A writes.
+        let mut a = MemoryManager::new(path.clone()).unwrap();
+        let mut b = MemoryManager::new(path.clone()).unwrap();
+
+        a.store("alpha fact", MemoryCategory::Other, "test", 1.0)
+            .unwrap();
+        b.store("beta fact", MemoryCategory::Other, "test", 1.0)
+            .unwrap();
+
+        let reloaded = MemoryManager::new(path.clone()).unwrap();
+        let contents: Vec<&str> = reloaded.list().iter().map(|e| e.content.as_str()).collect();
+        assert!(
+            contents.contains(&"alpha fact"),
+            "lost A's write: {contents:?}"
+        );
+        assert!(
+            contents.contains(&"beta fact"),
+            "lost B's write: {contents:?}"
+        );
+        assert_eq!(reloaded.list().len(), 2, "no extra rows from the merge");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_removal_is_not_resurrected_by_a_later_write_from_another_instance() {
+        let dir = fresh_dir("tombstone");
+        let path = dir.join("MEMORY.md");
+
+        let mut a = MemoryManager::new(path.clone()).unwrap();
+        let doomed = a
+            .store("doomed fact", MemoryCategory::Other, "test", 1.0)
+            .unwrap();
+        let mut b = MemoryManager::new(path.clone()).unwrap();
+
+        assert!(a.remove(doomed).unwrap());
+        // B still holds the entry in its cache; its next write must not carry
+        // it back into the file.
+        let kept = b
+            .store("surviving fact", MemoryCategory::Other, "test", 1.0)
+            .unwrap();
+
+        let reloaded = MemoryManager::new(path.clone()).unwrap();
+        assert!(
+            reloaded.list().iter().all(|e| e.id != doomed),
+            "removed entry came back"
+        );
+        assert!(
+            reloaded.list().iter().any(|e| e.id == kept),
+            "the write that triggered the merge was lost"
+        );
+        assert!(
+            b.list().iter().all(|e| e.id != doomed),
+            "B's cache still shows the entry another process deleted"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storing_the_same_fact_from_a_stale_instance_refreshes_instead_of_duplicating() {
+        let dir = fresh_dir("dedup");
+        let path = dir.join("MEMORY.md");
+
+        let mut a = MemoryManager::new(path.clone()).unwrap();
+        let first = a
+            .store("shared fact", MemoryCategory::Pattern, "test", 1.0)
+            .unwrap();
+
+        // B opened before A's write, so its own list holds nothing.
+        let mut b = MemoryManager::new(path.clone()).unwrap();
+        b.entries.clear();
+        let second = b
+            .store("Shared Fact", MemoryCategory::Pattern, "test", 0.9)
+            .unwrap();
+
+        assert_eq!(
+            first, second,
+            "the same fact from a stale instance must return the existing id"
+        );
+        let reloaded = MemoryManager::new(path.clone()).unwrap();
+        assert_eq!(reloaded.list().len(), 1, "one fact, one row");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ids_allocated_from_stale_counters_do_not_collide() {
+        let dir = fresh_dir("ids");
+        let path = dir.join("MEMORY.md");
+
+        let mut a = MemoryManager::new(path.clone()).unwrap();
+        let mut b = MemoryManager::new(path.clone()).unwrap();
+        // Both now believe the next id is 1.
+        assert_eq!(a.next_id, 1);
+        assert_eq!(b.next_id, 1);
+
+        let id_a = a
+            .store("from a", MemoryCategory::Other, "test", 1.0)
+            .unwrap();
+        let id_b = b
+            .store("from b", MemoryCategory::Other, "test", 1.0)
+            .unwrap();
+
+        assert_eq!(id_a, 1);
+        assert_ne!(
+            id_b, id_a,
+            "the second allocation sat on the first one's id"
+        );
+
+        let reloaded = MemoryManager::new(path.clone()).unwrap();
+        assert_eq!(reloaded.list().len(), 2);
+        let mut ids: Vec<i64> = reloaded.list().iter().map(|e| e.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 2, "duplicate ids in the file: {ids:?}");
+        assert!(
+            reloaded.list().iter().any(|e| e.content == "from a"),
+            "lost the first entry"
+        );
+        assert!(
+            reloaded.list().iter().any(|e| e.content == "from b"),
+            "lost the second entry"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_on_a_stale_instance_keeps_the_other_instances_entries() {
+        let dir = fresh_dir("verify");
+        let path = dir.join("MEMORY.md");
+
+        let mut a = MemoryManager::new(path.clone()).unwrap();
+        let id = a
+            .store("verified fact", MemoryCategory::Other, "test", 1.0)
+            .unwrap();
+        let mut b = MemoryManager::new(path.clone()).unwrap();
+
+        a.store("later fact", MemoryCategory::Other, "test", 1.0)
+            .unwrap();
+        assert!(b.verify(id, None).unwrap());
+
+        let reloaded = MemoryManager::new(path.clone()).unwrap();
+        let contents: Vec<&str> = reloaded.list().iter().map(|e| e.content.as_str()).collect();
+        assert!(
+            contents.contains(&"later fact"),
+            "verify dropped a peer write"
+        );
+        assert!(contents.contains(&"verified fact"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recall_bumps_access_stats_without_dropping_a_peer_write() {
+        let dir = fresh_dir("recall");
+        let path = dir.join("MEMORY.md");
+
+        let mut a = MemoryManager::new(path.clone()).unwrap();
+        a.store(
+            "dark theme preference",
+            MemoryCategory::Preference,
+            "test",
+            1.0,
+        )
+        .unwrap();
+        let mut b = MemoryManager::new(path.clone()).unwrap();
+
+        a.store("unrelated fact", MemoryCategory::Other, "test", 1.0)
+            .unwrap();
+        let hits = b.recall("dark theme", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].access_count, 1);
+
+        // The tally is in-memory only (the file format has no field for it),
+        // so it has to accumulate across calls rather than reset on each merge.
+        let hits = b.recall("dark theme", 5);
+        assert_eq!(hits[0].access_count, 2, "the tally was reset by the merge");
+
+        let reloaded = MemoryManager::new(path.clone()).unwrap();
+        let contents: Vec<&str> = reloaded.list().iter().map(|e| e.content.as_str()).collect();
+        assert!(
+            contents.contains(&"unrelated fact"),
+            "the access bump dropped a peer write"
+        );
+        assert!(
+            contents.contains(&"dark theme preference"),
+            "the recalled entry was lost"
+        );
+        assert_eq!(
+            reloaded
+                .list()
+                .iter()
+                .find(|e| e.content == "dark theme preference")
+                .unwrap()
+                .access_count,
+            0,
+            "access stats stay out of the file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_leaves_the_lock_sidecar_and_keeps_the_file_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fresh_dir("lockfile");
+        let path = dir.join("MEMORY.md");
+
+        let mut a = MemoryManager::new(path.clone()).unwrap();
+        a.store("a fact", MemoryCategory::Other, "test", 1.0)
+            .unwrap();
+
+        let lock = dir.join("MEMORY.lock");
+        assert!(lock.is_file(), "the sidecar is created next to the file");
+        assert_eq!(
+            std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the lock is owner-only, like the file it guards"
+        );
+
+        // The sidecar is not a memory file: the parser never looks at it, so
+        // the ordinary read path is untouched.
+        let reloaded = MemoryManager::new(path.clone()).unwrap();
+        assert_eq!(reloaded.list().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_lock_sidecar_follows_the_memory_file_name() {
+        let dir = fresh_dir("lockname");
+        let path = dir.join("notes.md");
+        assert_eq!(lock_path(&path), dir.join("notes.lock"));
+
+        let default = PathBuf::from("/tmp/x/MEMORY.md");
+        assert_eq!(lock_path(&default), PathBuf::from("/tmp/x/MEMORY.lock"));
+    }
+
+    #[test]
+    fn concurrent_writers_from_many_threads_keep_every_fact() {
+        use std::sync::Arc;
+        let dir = fresh_dir("threads");
+        let path = dir.join("MEMORY.md");
+        // Create the file once so the threads never race the header write.
+        MemoryManager::new(path.clone()).unwrap();
+
+        let path = Arc::new(path);
+        let handles: Vec<_> = (0..4)
+            .map(|worker| {
+                let path = Arc::clone(&path);
+                std::thread::spawn(move || {
+                    let mut mgr = MemoryManager::new((*path).clone()).unwrap();
+                    for index in 0..5 {
+                        mgr.store(
+                            &format!("fact {worker}-{index}"),
+                            MemoryCategory::Other,
+                            "test",
+                            1.0,
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let reloaded = MemoryManager::new((*path).clone()).unwrap();
+        assert_eq!(reloaded.list().len(), 20, "a concurrent write was lost");
+        let mut ids: Vec<i64> = reloaded.list().iter().map(|e| e.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 20, "duplicate ids: {ids:?}");
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

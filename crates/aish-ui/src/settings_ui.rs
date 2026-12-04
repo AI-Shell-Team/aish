@@ -1196,4 +1196,37 @@ mod tests {
             let _ = panel.desired_height(80, h);
         }
     }
+
+    /// The supervisor master switch is reachable through the real key path:
+    /// search narrows to the row, Space flips the stored Bool, and the panel
+    /// submits `Applied { value: "false" }` for the shell to persist.
+    #[test]
+    fn supervisor_switch_searches_toggles_and_submits_off() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let items = vec![
+            bool_item("model", "Model", "gpt-x"),
+            bool_item("supervisor.enabled", "Supervisor", "true"),
+            bool_item("enable_scripts", "Scripts", "true"),
+        ];
+        let mut panel = SettingsPanel::new("t", vec![cat("A", Color::Cyan)], items);
+
+        // Type the filter letters; none of them toggles a Bool row.
+        for ch in "superv".chars() {
+            let ev = Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            assert!(matches!(panel.handle_event(ev), PanelEvent::Continue));
+        }
+        let vis = panel.visible_indices();
+        assert_eq!(vis, vec![1], "query must narrow to exactly the switch row");
+
+        // Space on the Bool row flips and submits the new value.
+        let ev = Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        match panel.handle_event(ev) {
+            PanelEvent::Submit(SettingsOutcome::Applied { key, value, .. }) => {
+                assert_eq!(key, "supervisor.enabled");
+                assert_eq!(value, "false");
+            }
+            other => panic!("expected Applied(supervisor.enabled,false), got {other:?}"),
+        }
+    }
 }

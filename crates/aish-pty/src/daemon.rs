@@ -1216,11 +1216,25 @@ pub fn run_pty_daemon_shell(
                 }
                 libc::close(master_pty);
                 crate::fd_util::close_inherited_fds_from(3);
-                std::env::set_var("TERM", "xterm-256color");
-                std::env::set_var("AISH_PTY_DAEMON", "0");
-                std::env::set_var("AISH_SESSION_ID", session_id);
-                std::env::set_var("AISH_DAEMON_MODE", "1");
-                let _ = std::env::set_current_dir(cwd);
+                // Raw libc calls: `std::env::set_var` / `set_current_dir` take
+                // process locks a forked child can inherit in a held state,
+                // which would deadlock it before `execvp`.
+                // SAFETY: single-threaded child; all strings are
+                // NUL-terminated literals or valid UTF-8.
+                let term = c"TERM";
+                let xterm = c"xterm-256color";
+                libc::setenv(term.as_ptr(), xterm.as_ptr(), 1);
+                let daemon_key = c"AISH_PTY_DAEMON";
+                let daemon_val = c"0";
+                libc::setenv(daemon_key.as_ptr(), daemon_val.as_ptr(), 1);
+                let session_key = c"AISH_SESSION_ID";
+                let session_c = std::ffi::CString::new(session_id).unwrap_or_default();
+                libc::setenv(session_key.as_ptr(), session_c.as_ptr(), 1);
+                let mode_key = c"AISH_DAEMON_MODE";
+                let mode_val = c"1";
+                libc::setenv(mode_key.as_ptr(), mode_val.as_ptr(), 1);
+                let cwd_c = std::ffi::CString::new(cwd).unwrap_or_default();
+                libc::chdir(cwd_c.as_ptr());
             }
             {
                 let err = nix::unistd::execvp(&shell_args[0], &shell_argv);

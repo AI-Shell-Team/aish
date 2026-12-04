@@ -113,18 +113,70 @@ pub fn parse_verdict(answer: &str) -> Verdict {
 /// States the claim, the directory and the exact reply format. The tool budget
 /// is left to the caller: the checker is told to look, not to change anything,
 /// and the caller restricts the tools to match.
+///
+/// The *named paths* matter as much as `dir`. A ticket whose work lives outside
+/// its own directory (`/tmp/sv-b/greet.sh`) was checked by looking
+/// only at the ticket's work dir, where nothing about the claim exists: the
+/// checker spent its whole turn discovering that and answered nothing, which the
+/// caller then read as "the work is false" and escalated — two more agents re-did
+/// work that was already done. The prompt therefore points at the paths the claim
+/// itself names, and says that a path outside `dir` is expected rather than
+/// suspicious.
 pub fn prompt(claim: &str, dir: &Path) -> String {
+    let named = paths_in(claim);
+    let outside = if named.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nThe report names these paths; look at each one that exists, wherever it is:\n{}\n\
+             A path outside {dir} is normal — tickets routinely work in a project directory. \
+             Judge the claim, not the location.\n",
+            named
+                .iter()
+                .map(|path| format!("  - {path}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            dir = dir.display()
+        )
+    };
     format!(
-        "Another agent was asked to do the work below in {dir}. It reports:\n\n\
+        "Another agent was asked to do the work below. It reports:\n\n\
          --- its report ---\n{claim}\n--- end of report ---\n\n\
-         Check whether that report is true, by looking at {dir} yourself. Do not change \
-         anything; this is a check, not a repair. Answer with exactly one of these two \
-         words on the first line:\n\
-         {CONFIRMED} — the work described is present in {dir}\n\
+         Check whether that report is true, by looking at the artifacts yourself \
+         (the ticket's own working directory is {dir}).{outside}\n\
+         Do not change anything; this is a check, not a repair. Answer with exactly one of \
+         these two words on the first line:\n\
+         {CONFIRMED} — the work described is present\n\
          {REFUTED} — it is not, or only partly\n\
          Then, on the following lines, say what you looked at and what you found.",
         dir = dir.display()
     )
+}
+
+/// Absolute paths a claim mentions, in order, de-duplicated.
+///
+/// Only absolute paths are taken: a claim full of relative names ("greet.sh")
+/// would point the checker at whatever happens to be in its own directory, which
+/// is worse than not pointing at all. A path is kept when it starts with `/` and
+/// contains no whitespace, which is what a report quotes verbatim.
+pub fn paths_in(claim: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for raw in claim.split(|ch: char| {
+        ch.is_whitespace()
+            || ch.is_ascii_punctuation() && ch != '/' && ch != '.' && ch != '-' && ch != '_'
+    }) {
+        let trimmed = raw.trim_end_matches(['.', ',', ')', ']', '`', '"', '\'']);
+        if !trimmed.starts_with('/') || trimmed.len() < 2 {
+            continue;
+        }
+        // A path with no file-like tail (a bare `/home`) still helps: it is a
+        // place to look. Keep both, de-duplicated, in the order stated.
+        if !found.iter().any(|seen| seen == trimmed) {
+            found.push(trimmed.to_string());
+        }
+    }
+    found.truncate(12);
+    found
 }
 
 #[cfg(test)]
@@ -205,5 +257,40 @@ mod tests {
     fn only_a_confirmation_has_no_reason_to_show() {
         assert!(Verdict::Confirmed.reason().is_none());
         assert!(Verdict::Refuted("missing".into()).reason().is_some());
+    }
+
+    #[test]
+    fn the_check_is_pointed_at_the_paths_the_claim_names() {
+        // Observed live: omp created `/tmp/sv-b/greet.sh` and the
+        // checker was told to look only at the ticket's work dir, where nothing
+        // about the claim exists. It burned its whole turn and answered nothing,
+        // which escalated into two more agents redoing the work.
+        let claim = "did: created and ran /tmp/sv-b/greet.sh; stdout `hello`";
+        let text = prompt(claim, &PathBuf::from("/work/tk-1"));
+        assert!(
+            text.contains("/tmp/sv-b/greet.sh"),
+            "the claim's own path must be quoted at the checker: {text}"
+        );
+        assert!(
+            text.contains("outside"),
+            "a path outside the work dir must be stated as normal: {text}"
+        );
+    }
+
+    #[test]
+    fn a_claim_without_paths_keeps_the_prompt_free_of_a_path_list() {
+        let text = prompt("rotated the token", &PathBuf::from("/work/tk-2"));
+        assert!(text.contains("/work/tk-2"), "{text}");
+        assert!(!text.contains("The report names these paths"), "{text}");
+    }
+
+    #[test]
+    fn named_paths_are_deduplicated_and_bounded() {
+        let claim = "/a/b /a/b /c/d /e/f";
+        assert_eq!(paths_in(claim), vec!["/a/b", "/c/d", "/e/f"]);
+        // Relative names are not paths the checker could stand on.
+        assert!(paths_in("greet.sh report.md").is_empty());
+        let many: String = (0..30).map(|n| format!("/p/{n} ")).collect();
+        assert_eq!(paths_in(&many).len(), 12, "the list is bounded");
     }
 }

@@ -138,7 +138,14 @@ pub trait SupervisorClient: Send + Sync {
     /// a pass loop the daemon owns, a timer only it can fire — not for
     /// deciding whether reading is affordable.
     fn is_daemon(&self) -> bool;
-    fn receive(&self, trigger: &Trigger) -> Result<Option<String>, ClientError>;
+    /// Hand a task trigger to the supervisor.
+    ///
+    /// The answer says what actually happened: `created` is false for a
+    /// request the gate refused and for one that merged into a ticket already
+    /// running it, both of which used to look identical to a fresh ticket
+    /// from the caller's side. `/delegate` reports it, so a swallow is visible
+    /// instead of a silent "delegated" line.
+    fn receive(&self, trigger: &Trigger) -> Result<aish_supervisor::DelegateHandoff, ClientError>;
     /// Register a periodic task (daemon mode only; local mode refuses).
     fn schedule(&self, timer: &aish_supervisor::TimerSpec) -> Result<(), ClientError>;
     /// Remove a periodic task by id; unknown ids are fine.
@@ -224,6 +231,17 @@ pub trait SupervisorClient: Send + Sync {
     /// Recent worker output for `ticket`, newest last. In-process this is the
     /// shared ring; against the daemon it is whatever the last `View` carried.
     fn output_tail(&self, ticket: &str, max_lines: usize) -> Vec<String>;
+
+    /// The structured transcript for `ticket`, oldest first.
+    ///
+    /// Same data as [`Self::output_tail`], shaped: tool calls carry their
+    /// argument summary, results carry `ok`, prose is separate from reasoning.
+    /// Defaulted to an empty vector so a client written before the block ring
+    /// existed still compiles and the panel falls back to the plain tail.
+    fn output_blocks(&self, ticket: &str, max_blocks: usize) -> Vec<aish_core::OutputBlock> {
+        let _ = (ticket, max_blocks);
+        Vec::new()
+    }
 }
 
 /// The supervisor inside this process. Every call maps 1:1 onto the crate API,
@@ -231,6 +249,9 @@ pub trait SupervisorClient: Send + Sync {
 pub struct InProcessClient {
     supervisor: std::sync::Arc<Supervisor>,
     output: aish_supervisor_exec::WorkerOutput,
+    /// The structured twin of `output`, when the caller keeps one. `None` is a
+    /// client that only ever had plain lines.
+    blocks: Option<aish_supervisor_exec::WorkerBlocks>,
 }
 
 impl InProcessClient {
@@ -238,7 +259,17 @@ impl InProcessClient {
         supervisor: std::sync::Arc<Supervisor>,
         output: aish_supervisor_exec::WorkerOutput,
     ) -> Self {
-        Self { supervisor, output }
+        Self {
+            supervisor,
+            output,
+            blocks: None,
+        }
+    }
+
+    /// Serve the structured transcript from `blocks`.
+    pub fn with_blocks(mut self, blocks: aish_supervisor_exec::WorkerBlocks) -> Self {
+        self.blocks = Some(blocks);
+        self
     }
 }
 
@@ -246,11 +277,10 @@ impl SupervisorClient for InProcessClient {
     fn is_daemon(&self) -> bool {
         false
     }
-    fn receive(&self, trigger: &Trigger) -> Result<Option<String>, ClientError> {
-        Ok(self
-            .supervisor
-            .receive(trigger)
-            .map(|decision| format!("{decision:?}")))
+    fn receive(&self, trigger: &Trigger) -> Result<aish_supervisor::DelegateHandoff, ClientError> {
+        Ok(aish_supervisor::DelegateHandoff::from_outcome(
+            &self.supervisor.receive_with_tickets(trigger),
+        ))
     }
 
     fn accept_plan(
@@ -430,6 +460,23 @@ impl SupervisorClient for InProcessClient {
         guard
             .get(ticket)
             .map(|buf| buf.iter().rev().take(max_lines).rev().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn output_blocks(&self, ticket: &str, max_blocks: usize) -> Vec<aish_core::OutputBlock> {
+        if max_blocks == 0 {
+            return Vec::new();
+        }
+        let Some(blocks) = self.blocks.as_ref() else {
+            return Vec::new();
+        };
+        let guard = blocks.lock();
+        guard
+            .get(ticket)
+            .map(|ring| {
+                let skip = ring.len().saturating_sub(max_blocks);
+                ring.iter().skip(skip).cloned().collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -627,10 +674,10 @@ impl SupervisorClient for DaemonClientHost {
     fn is_daemon(&self) -> bool {
         true
     }
-    fn receive(&self, trigger: &Trigger) -> Result<Option<String>, ClientError> {
-        self.ipc.delegate(trigger)?;
+    fn receive(&self, trigger: &Trigger) -> Result<aish_supervisor::DelegateHandoff, ClientError> {
+        let handoff = self.ipc.delegate(trigger)?;
         self.refresh_now();
-        Ok(None)
+        Ok(handoff)
     }
 
     fn schedule(&self, timer: &aish_supervisor::TimerSpec) -> Result<(), ClientError> {
@@ -806,6 +853,26 @@ impl SupervisorClient for DaemonClientHost {
                 } else {
                     let skip = row.output_tail.len().saturating_sub(max_lines);
                     row.output_tail[skip..].to_vec()
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    fn output_blocks(&self, ticket: &str, max_blocks: usize) -> Vec<aish_core::OutputBlock> {
+        // Like the line tail, the daemon carries this in the View sample: no
+        // extra round trip, and the panel cannot see a block it will not also
+        // see the next time the sample refreshes.
+        let guard = self.cache.state.lock();
+        guard
+            .wire
+            .as_ref()
+            .and_then(|wire| wire.rows.iter().find(|row| row.id == ticket))
+            .map(|row| {
+                if max_blocks == 0 {
+                    Vec::new()
+                } else {
+                    let skip = row.blocks_tail.len().saturating_sub(max_blocks);
+                    row.blocks_tail[skip..].to_vec()
                 }
             })
             .unwrap_or_default()
@@ -1005,6 +1072,7 @@ mod tests {
             actor: Actor::User,
             text: "task".into(),
             thread: ThreadKey("s".into()),
+            acceptance: Vec::new(),
             at: 0,
         }
     }
@@ -1015,11 +1083,30 @@ mod tests {
             std::sync::Arc::new(Supervisor::new()),
             std::sync::Arc::new(parking_lot::Mutex::new(Default::default())),
         );
-        client.receive(&trigger("t-1")).unwrap();
+        let handoff = client.receive(&trigger("t-1")).unwrap();
+        assert!(handoff.created, "the first request starts a ticket");
+        assert_eq!(handoff.effect, "created");
+        assert_eq!(handoff.tickets, vec!["tk-t-1".to_string()]);
         let view = client.view().unwrap();
         assert_eq!(view.rows().len(), 1);
         assert_eq!(view.rows()[0].id, "tk-t-1");
         assert!(matches!(view.rows()[0].stage, Stage::Working { .. }));
+    }
+
+    /// The in-process host answers the same handoff the daemon does, so a
+    /// duplicate is visible in local mode too.
+    #[test]
+    fn in_process_client_reports_a_duplicate_handoff() {
+        let client = InProcessClient::new(
+            std::sync::Arc::new(Supervisor::new()),
+            std::sync::Arc::new(parking_lot::Mutex::new(Default::default())),
+        );
+        client.receive(&trigger("t-1")).unwrap();
+        let duplicate = client.receive(&trigger("t-1")).unwrap();
+        assert!(!duplicate.created, "no second ticket: {duplicate:?}");
+        assert_eq!(duplicate.effect, "duplicate");
+        assert_eq!(duplicate.tickets, vec!["tk-t-1".to_string()]);
+        assert_eq!(client.view().unwrap().rows().len(), 1);
     }
 
     /// F4.5: local mode must refuse to register a timer, with a message that
@@ -1353,6 +1440,7 @@ mod tests {
                 dependency_held: false,
                 waiting_on: Vec::new(),
                 output_tail: vec!["[worker] start: t".into()],
+                blocks_tail: Vec::new(),
             }],
             pending_effects: 2,
             waiting_count: 0,
@@ -1395,6 +1483,7 @@ mod tests {
                 dependency_held: false,
                 waiting_on: Vec::new(),
                 output_tail: vec!["a".into(), "b".into(), "c".into()],
+                blocks_tail: Vec::new(),
             }],
             pending_effects: 0,
             waiting_count: 0,
@@ -1442,6 +1531,7 @@ mod tests {
                 dependency_held: false,
                 waiting_on: vec!["tk-1".into()],
                 output_tail: Vec::new(),
+                blocks_tail: Vec::new(),
             }],
             ..Default::default()
         };

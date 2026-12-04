@@ -53,6 +53,11 @@ pub fn chat_pending() -> String {
     aish_i18n::t("shell.board.chat_pending")
 }
 
+/// The CHAT tail when the waiting card is a watch proposal.
+pub fn chat_watch_pending() -> String {
+    aish_i18n::t("shell.board.chat_watch_pending")
+}
+
 /// CHAT's off-bottom navigation signal: how many rows newer than the window,
 /// and the key that returns to the newest one.
 ///
@@ -174,6 +179,130 @@ pub fn delete_only_side() -> String {
 /// `⏎` on a row the shell has no overlay for.
 pub fn no_detail(id: &str) -> String {
     line("shell.board.no_detail", &[("id", id)])
+}
+
+/// `⏎` on an AUTO schedule row: task, period, due-in and thread.
+///
+/// Built here rather than asked of the shell because the row already carries
+/// every field: a timer is future work, and what a person needs is exactly the
+/// text that got truncated to fit the column plus when it fires and where.
+pub fn schedule_detail(row: &crate::state::ScheduleRow) -> crate::state::Detail {
+    let due = if row.due_in == 0 {
+        aish_i18n::t("shell.board.due_now")
+    } else {
+        row.countdown()
+    };
+    let session = if row.session.is_empty() {
+        aish_i18n::t("shell.board.no_session")
+    } else {
+        row.session.clone()
+    };
+    crate::state::Detail::new(
+        aish_i18n::t("shell.board.detail_schedule"),
+        vec![
+            (
+                aish_i18n::t("shell.board.field_task"),
+                row.task.clone(),
+                false,
+            ),
+            (
+                aish_i18n::t("shell.board.field_kind"),
+                row.kind.label().to_string(),
+                false,
+            ),
+            (
+                aish_i18n::t("shell.board.field_period"),
+                row.period.clone(),
+                false,
+            ),
+            (aish_i18n::t("shell.board.field_due"), due, false),
+            (aish_i18n::t("shell.board.field_thread"), session, false),
+        ],
+    )
+}
+
+/// `⏎` on an AUTO verdict row: what was decided and when.
+///
+/// The row is one line, and a denial's reason is truncated to it; the overlay
+/// is where the decision the supervisor reached on its own can be read in
+/// full — including whether the 60 s `u` window is still open.
+pub fn verdict_detail(entry: &crate::state::AutoEntry) -> crate::state::Detail {
+    let mut lines = vec![
+        (
+            aish_i18n::t("shell.board.field_session"),
+            if entry.session.is_empty() {
+                aish_i18n::t("shell.board.no_session")
+            } else {
+                entry.session.clone()
+            },
+            false,
+        ),
+        (
+            aish_i18n::t("shell.board.field_tool"),
+            entry.tool.clone(),
+            false,
+        ),
+        (
+            aish_i18n::t("shell.board.field_arg"),
+            entry.arg.clone(),
+            false,
+        ),
+        (
+            aish_i18n::t("shell.board.field_risk"),
+            entry.risk.clone(),
+            false,
+        ),
+        (
+            aish_i18n::t("shell.board.field_verdict"),
+            aish_i18n::t(if entry.ok {
+                "shell.board.verdict_approved"
+            } else {
+                "shell.board.verdict_denied"
+            }),
+            false,
+        ),
+        (aish_i18n::t("shell.board.field_at"), entry.at.clone(), true),
+    ];
+    if !entry.why.is_empty() {
+        lines.push((
+            aish_i18n::t("shell.board.field_why"),
+            entry.why.clone(),
+            true,
+        ));
+    }
+    lines.push((
+        aish_i18n::t("shell.board.field_undo"),
+        aish_i18n::t(if entry.undoable {
+            "shell.board.undo_then"
+        } else {
+            "shell.board.undo_not"
+        }),
+        !entry.undoable,
+    ));
+    crate::state::Detail::new(aish_i18n::t("shell.board.detail_verdict"), lines)
+}
+
+/// `r` on a row that is not an AUTO verdict.
+pub fn clear_only_verdicts() -> String {
+    aish_i18n::t("shell.board.clear_only_verdicts")
+}
+
+/// The line `a` writes before accepting `work`, naming the criterion count.
+pub fn accept_criteria(work: &str, count: usize) -> String {
+    line(
+        "shell.board.accept_criteria",
+        &[("work", work), ("count", &count.to_string())],
+    )
+}
+
+/// The line `a` writes when the host could not report a criterion count.
+pub fn accept_criteria_unknown(work: &str) -> String {
+    line("shell.board.accept_criteria_unknown", &[("work", work)])
+}
+
+/// Why a verdict row could not be cleared: the supervisor has no such request.
+pub fn cannot_clear_verdict(id: &str) -> String {
+    line("shell.board.cannot_clear_verdict", &[("id", id)])
 }
 
 #[cfg(test)]

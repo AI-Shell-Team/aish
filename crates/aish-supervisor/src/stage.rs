@@ -87,14 +87,18 @@ pub fn ticket_stage(ticket: &Ticket) -> Stage {
         return Stage::Person(PersonAction::Answer);
     }
     let assignment = ticket.latest_assignment();
-    let report = assignment.and_then(|a| a.report.as_ref());
+    // The *report* is looked up separately from the trailing row: a crashed or
+    // cancelled tail carries no report and must not hide the result behind it
+    // (see `Ticket::latest_report`). The trailing row's own state still decides
+    // the "nothing reported at all" branches below.
+    let report = ticket.latest_report();
     match report.map(|r| r.state) {
         Some(ReportState::Ready) => return Stage::Person(PersonAction::Review),
         Some(ReportState::Blocked) if ticket.waits_for_person() => {
-            return Stage::Person(PersonAction::Blocked)
+            return Stage::Person(PersonAction::Blocked);
         }
         Some(ReportState::Failed) if ticket.waits_for_person() => {
-            return Stage::Person(PersonAction::Failed)
+            return Stage::Person(PersonAction::Failed);
         }
         _ => {}
     }
@@ -467,6 +471,47 @@ mod tests {
         t
     }
 
+    /// A ticket whose finished turn was followed by a crashed follow-up: the
+    /// ready result is still the last thing anybody can judge.
+    fn with_crashed_tail() -> Ticket {
+        let mut t = with_ended_report(ReportState::Ready);
+        t.assignments.push(Assignment {
+            id: "a2".to_string(),
+            state: AssignmentState::Interrupted,
+            report: None,
+            worker: String::new(),
+        });
+        t
+    }
+
+    #[test]
+    fn a_crashed_tail_does_not_hide_the_finished_result() {
+        let t = with_crashed_tail();
+        assert_eq!(
+            ticket_stage(&t),
+            Stage::Person(PersonAction::Review),
+            "an unreported crashed turn after finished work must still read as \
+             reviewable: the result is on the board"
+        );
+    }
+
+    #[test]
+    fn a_live_tail_is_still_authoritative() {
+        let mut t = with_ended_report(ReportState::Ready);
+        t.assignments.push(Assignment {
+            id: "a2".to_string(),
+            state: AssignmentState::Running,
+            report: None,
+            worker: String::new(),
+        });
+        assert_eq!(
+            ticket_stage(&t),
+            Stage::Working { queued: false },
+            "a running follow-up has not reported yet, so the previous result \
+             must not be offered for review"
+        );
+    }
+
     #[test]
     fn an_ended_ticket_wins_over_everything() {
         let mut t = with_report(ReportState::Ready);
@@ -816,6 +861,7 @@ mod tests {
             actor: Actor::User,
             text: "do it".to_string(),
             thread: ThreadKey("t".to_string()),
+            acceptance: Vec::new(),
             at: 0,
         };
         assert!(ask.is_human());

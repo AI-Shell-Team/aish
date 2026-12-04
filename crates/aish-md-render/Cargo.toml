@@ -1,0 +1,13 @@
+[package]
+name = "aish-md-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Neutral markdown renderer shared by the inline shell and the fullscreen UI"
+
+[dependencies]
+pulldown-cmark.workspace = true
+aish-md-table.workspace = true
+richrs.workspace = true
+unicode-width.workspace = true

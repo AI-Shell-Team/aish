@@ -153,6 +153,7 @@ fn trigger(id: &str, text: &str, thread: &str) -> Trigger {
         actor: Actor::User,
         text: text.to_string(),
         thread: ThreadKey(thread.to_string()),
+        acceptance: Vec::new(),
         at: 0,
     }
 }
@@ -544,6 +545,7 @@ async fn a_plain_text_planner_answer_over_http_plans_nothing() {
         &view,
         &watches,
         &sessions,
+        "aish",
         "",
     )
     .await
@@ -569,6 +571,7 @@ async fn a_plain_text_planner_answer_over_http_plans_nothing() {
         &view,
         &watches,
         &sessions,
+        "aish",
         "",
     )
     .await
@@ -583,6 +586,7 @@ async fn a_plain_text_planner_answer_over_http_plans_nothing() {
         &view,
         &watches,
         &sessions,
+        "aish",
         "",
     )
     .await
@@ -596,6 +600,7 @@ async fn a_plain_text_planner_answer_over_http_plans_nothing() {
         &view,
         &watches,
         &sessions,
+        "aish",
         "",
     )
     .await
@@ -604,6 +609,65 @@ async fn a_plain_text_planner_answer_over_http_plans_nothing() {
     // Nothing was dispatched by any of the four turns: the supervisor only ever
     // saw the one ticket the person's own request created.
     assert_eq!(supervisor.view().rows().len(), 1);
+}
+
+/// A planner reply may order new work behind a ticket already on the Agenda.
+///
+/// The id is not a step of the reply, so the strict parser alone would refuse
+/// the plan; the planner path supplies the board's ids. The edge has to survive
+/// all the way into the supervisor, or the follow-up work would start before
+/// the work it was told to wait for.
+#[tokio::test]
+async fn a_planner_reply_may_depend_on_an_agenda_ticket_over_http() {
+    let supervisor = Supervisor::new();
+    supervisor.receive(&trigger("h1", "migrate the schema", "th-1"));
+    let existing = supervisor.view().rows()[0].id.clone();
+
+    let plan = serde_json::json!({
+        "message": "migration first, then the follow-up",
+        "steps": [{
+            "id": "follow",
+            "title": "clean up the old column",
+            "prompt": "drop the old column now that the migration ran",
+            "depends_on": [existing],
+            "priority": 1,
+            "acceptance": [],
+        }],
+    })
+    .to_string();
+    let provider = Provider::start(vec![completion(&plan)]);
+    let base = session(&provider);
+    let view = supervisor.view();
+    let watches: Vec<aish_supervisor::watch::WatchItem> = Vec::new();
+    let sessions = supervisor.sessions_overview();
+
+    let reply = aish_shell::board_brain::respond(
+        &base,
+        "migrate then clean up",
+        "",
+        &view,
+        &watches,
+        &sessions,
+        "aish",
+        "",
+    )
+    .await
+    .expect("an Agenda id is a legal prerequisite");
+    assert_eq!(reply.steps[0].depends_on, vec![existing.clone()]);
+    assert!(
+        reply.ignored_deps.is_empty(),
+        "an Agenda edge is not an ignored one: {:?}",
+        reply.ignored_deps
+    );
+
+    let thread = ThreadKey("th-1".to_string());
+    let created = supervisor.accept_plan(&thread, "migrate then clean up", &reply.steps);
+    assert_eq!(created.len(), 1);
+    assert_eq!(
+        supervisor.open_prereqs(&created[0]),
+        vec![existing],
+        "the follow-up waits for the Agenda ticket"
+    );
 }
 
 /// A sink that records the commands instead of applying them.
@@ -652,6 +716,7 @@ fn a_verdict_runs_accept_before_plan_and_reports_each_failure() {
             sessions: Default::default(),
             schedule: None,
             refused: Vec::new(),
+            ignored_deps: Vec::new(),
         },
         criteria: Vec::new(),
     };

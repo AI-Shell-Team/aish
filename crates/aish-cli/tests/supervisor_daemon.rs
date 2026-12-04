@@ -370,6 +370,69 @@ fn delegate_view_reports_worker_output_tail() {
 }
 
 #[test]
+fn a_scripted_worker_publishes_blocks_that_the_view_carries_in_order() {
+    // The whole L2 pipeline end to end: the scripted worker writes blocks into
+    // the daemon's ring, the View projects them as `blocks_tail`, and the order
+    // and content survive the wire. A `block` event and a `delta` pair are both
+    // exercised because they take different paths into the ring (append vs.
+    // replace-last).
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let script = concat!(
+        r#"{"report":"ready","summary":"did the thing","blocks":["#,
+        r#"{"block":{"kind":"status","text":"[worker] start: probe task"}},"#,
+        r#"{"delta":{"kind":"thinking","text":"hmm"}},"#,
+        r#"{"delta":{"kind":"thinking","replace":true,"text":"hmm, then more"}},"#,
+        r#"{"block":{"kind":"tool_call","tool":"bash","text":"cargo test"}},"#,
+        r#"{"block":{"kind":"tool_result","tool":"bash","ok":true,"text":"1 passed"}},"#,
+        r#"{"block":{"kind":"text","text":"done"}}]}"#,
+        "\n"
+    );
+    let scripted = ScriptedDaemon::start("blocks", script);
+    let mut client = scripted.daemon.client();
+    client.delegate("task-1", "probe task", "sess-1");
+
+    let row = wait_for(
+        || {
+            let mut c = scripted.daemon.client();
+            c.view_rows()
+                .iter()
+                .any(|r| r["blocks_tail"].as_array().is_some_and(|t| t.len() >= 5))
+        },
+        Duration::from_secs(20),
+    )
+    .then(|| {
+        scripted
+            .daemon
+            .client()
+            .view_rows()
+            .into_iter()
+            .find(|r| r["id"] == "tk-task-1")
+    })
+    .flatten()
+    .expect("the ticket's blocks reach the View");
+    let blocks = row["blocks_tail"].as_array().expect("blocks_tail array");
+    let kinds: Vec<&str> = blocks
+        .iter()
+        .map(|b| b["kind"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["status", "thinking", "tool_call", "tool_result", "text"],
+        "blocks must arrive in the order the worker produced them: {blocks:?}"
+    );
+    assert_eq!(blocks[0]["text"], "[worker] start: probe task");
+    assert_eq!(
+        blocks[1]["text"], "hmm, then more",
+        "the replace=true delta must extend the thinking block in place"
+    );
+    assert_eq!(blocks[2]["tool"], "bash");
+    assert_eq!(blocks[2]["text"], "cargo test");
+    assert_eq!(blocks[3]["ok"], true);
+    assert_eq!(blocks[3]["text"], "1 passed");
+    assert_eq!(blocks[4]["text"], "done");
+}
+
+#[test]
 fn a_daemon_discovers_a_stub_agent_and_says_why_it_dispatched_to_it() {
     // End to end, over the real socket, with the real executor: a stub `omp`
     // on the daemon's PATH must be discovered, chosen because the ticket names
@@ -537,11 +600,24 @@ fn delegate_view_stop_flow_over_a_real_socket() {
         "a finished ticket must not block the same request again: {after_end}"
     );
 
-    // While that run is open, repeating it *is* a duplicate.
+    // While that run is open, repeating it *is* a duplicate: the daemon says so
+    // in the handoff (`created: false`, `effect: "duplicate"`) and names the
+    // ticket the request landed on, instead of a bare "No" the panel cannot
+    // explain.
     let repeated = delegate_raw(&daemon, "task-1", "probe task", "sess-1");
+    assert_eq!(repeated["ok"], "Yes", "the daemon answered: {repeated}");
     assert_eq!(
-        repeated["ok"], "No",
-        "an open ticket refuses the same request: {repeated}"
+        repeated["payload"]["created"], false,
+        "an open ticket cannot gain a second run of the same request: {repeated}"
+    );
+    assert_eq!(
+        repeated["payload"]["effect"], "duplicate",
+        "the handoff names the swallow: {repeated}"
+    );
+    assert_eq!(
+        repeated["payload"]["tickets"],
+        serde_json::json!(["tk-task-1-2"]),
+        "the handoff names the ticket that already carries it: {repeated}"
     );
 
     // A different request on the same thread is a follow-up, not a duplicate.
@@ -571,6 +647,34 @@ fn delegate_raw(daemon: &Daemon, trigger_id: &str, text: &str, thread: &str) -> 
         .read_line(&mut line)
         .unwrap();
     serde_json::from_str(line.trim_end()).unwrap()
+}
+
+/// Acceptance criteria stated on the wire must land on the ticket, because the
+/// judge and the review card check the work against them.
+#[test]
+fn delegate_over_the_socket_keeps_the_stated_acceptance_criteria() {
+    let daemon = Daemon::start("acceptance-wire");
+    let mut client = daemon.client();
+    let trigger = serde_json::json!({
+        "id": "acc-1", "kind": "UserAsk", "actor": "User",
+        "text": "report the disk usage", "thread": "sess-acc",
+        "acceptance": ["every mount is listed", "the output is a table"],
+        "at": 0,
+    });
+    let response = client.call("Delegate", serde_json::json!({ "trigger": trigger }));
+    assert_eq!(response["ok"], "Yes", "delegate accepted: {response}");
+
+    let rows = daemon.client().view_rows();
+    let row = rows
+        .iter()
+        .find(|r| r["id"] == "tk-acc-1")
+        .unwrap_or_else(|| panic!("ticket missing from the view: {rows:?}"));
+    assert_eq!(
+        row["acceptance"],
+        serde_json::json!(["every mount is listed", "the output is a table"]),
+        "the wire row carries the requester's criteria: {row}"
+    );
+    daemon.client().stop("tk-acc-1");
 }
 
 #[test]
@@ -1248,6 +1352,122 @@ fn a_store_that_cannot_be_opened_refuses_to_start() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// With `supervisor.enabled: false` the daemon must refuse to start: no
+/// socket take-over, no store ownership, no pass loop.
+///
+/// A config that says the feature is off outranks a stale `/tmp` socket or an
+/// OS unit that still wants to run the daemon — an explicit refusal is the
+/// honest answer, and it leaves nothing behind to clean up.
+#[test]
+fn a_disabled_supervisor_refuses_to_start_the_daemon() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = fresh_sandbox("switch-off");
+    // The master switch goes into the config the daemon reads.
+    let config_path = root.join("config/aish/config.yaml");
+    std::fs::write(
+        &config_path,
+        "model: probe-model\napi_key: probe-key\napi_base: http://127.0.0.1:9/v1\n\
+         check_update_on_startup: false\nsupervisor:\n  enabled: false\n",
+    )
+    .expect("config");
+
+    // Bounded: a daemon that *did* start serves forever and this test would
+    // hang instead of fail.
+    let mut child = daemon_command(&root, &[])
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .expect("spawn daemon");
+    let deadline = Instant::now() + READY_TIMEOUT;
+    let status = loop {
+        match child.try_wait().expect("wait") {
+            Some(status) => break status,
+            None if Instant::now() > deadline => {
+                // SAFETY: the group is the one this test created and the child
+                // is not reaped yet.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                let _ = child.wait();
+                panic!("a disabled supervisor must refuse the daemon instead of serving");
+            }
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        use std::io::Read;
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+
+    assert!(
+        !status.success(),
+        "a disabled supervisor must not run a daemon: stderr {stderr}"
+    );
+    assert!(
+        stderr.contains("supervisor feature is disabled"),
+        "the refusal must name the switch, not something downstream: {stderr}"
+    );
+    // Taking nothing over means leaving nothing behind: no store, no socket.
+    assert!(
+        !root.join("data/aish/supervisor.db").exists(),
+        "the daemon must not even create the store while disabled"
+    );
+    assert!(
+        !root.join("run/supervisor.sock").exists(),
+        "the daemon must not bind the socket while disabled"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A config that cannot be parsed must refuse the daemon too: defaulting to
+/// the shipped config there would be fail-open — a broken YAML silently
+/// starting the feature the user never asked for. The refusal names the
+/// config, not the switch, so the person fixes the right file.
+#[test]
+fn a_broken_config_config_refuses_the_daemon_fail_closed() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = fresh_sandbox("config-broken");
+    // Overwrite the sandbox config with unparseable YAML.
+    let config_path = root.join("config/aish/config.yaml");
+    std::fs::write(&config_path, "supervisor:\n  enabled: [unclosed\n").expect("broken config");
+
+    let mut child = daemon_command(&root, &[])
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .expect("spawn daemon");
+    let deadline = Instant::now() + READY_TIMEOUT;
+    let status = loop {
+        match child.try_wait().expect("wait") {
+            Some(status) => break status,
+            None if Instant::now() > deadline => {
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                let _ = child.wait();
+                panic!("a broken config must refuse the daemon instead of serving");
+            }
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        use std::io::Read;
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+
+    assert!(
+        !status.success(),
+        "a broken config must not fall back to defaults and run: stderr {stderr}"
+    );
+    assert!(
+        stderr.contains("config load failed"),
+        "the refusal must attribute the failure to the config, not the switch: {stderr}"
+    );
+    assert!(
+        !root.join("run/supervisor.sock").exists(),
+        "the daemon must not bind the socket on a config-load failure"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A daemon whose worker is a scripted one (the real daemon, a deterministic
 /// worker), so a multi-round conversation can be driven end to end.
 struct ScriptedDaemon {
@@ -1908,16 +2128,17 @@ fn a_refused_card_is_handed_back_and_the_ticket_stays_open() {
     assert!(said, "the hand-back must speak in CHAT: {payload:?}");
 }
 
-/// With the allowance spent and cards still waiting, the daemon says so once and
-/// stops calling the model.
+/// With the allowance spent and a card still waiting, the daemon delivers it
+/// instead of nagging.
 ///
 /// The budget is the panel's own (`MAX_ROUNDS_PER_SESSION`); the daemon honors
 /// the same numbers. Each finished ticket costs one round, so eight accepted
-/// cards exhaust the session allowance; the ninth card must not buy a round, and
-/// the person gets one line explaining why it is still there — not a silent stall
-/// and not a model call per tick.
+/// cards exhaust the session allowance; the ninth card must not buy a round. It
+/// also must not sit on the board behind a "留给你确认" reminder: the worker
+/// produced a result, so the daemon accepts the ticket and CHAT says what came
+/// back. The person asked for the work, not for a second reading of it.
 #[test]
-fn a_spent_review_allowance_is_reported_once_and_no_more_rounds_run() {
+fn a_spent_review_allowance_delivers_the_waiting_card_instead_of_nagging() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     // Every reply accepts, so each reviewed ticket ends and the allowance is
     // spent cleanly. Past the eighth, the provider must not be called again.
@@ -1958,7 +2179,19 @@ fn a_spent_review_allowance_is_reported_once_and_no_more_rounds_run() {
         "a spent allowance must stop the rounds at the session cap"
     );
 
-    // One card is left waiting, and the person is told once — not every tick.
+    // The ninth card is delivered: the ticket ends without a review round, and
+    // CHAT carries the result summary rather than a reminder to go read it.
+    let ended = wait_for(
+        || row_of(&scripted.daemon, "tk-task-9").is_some_and(|row| row["stage"] == "Ended"),
+        Duration::from_secs(20),
+    );
+    assert!(
+        ended,
+        "the waiting card must be delivered once the allowance is spent; row={:?}; log={}",
+        row_of(&scripted.daemon, "tk-task-9"),
+        std::fs::read_to_string(scripted.daemon.root.join("daemon.log")).unwrap_or_default()
+    );
+
     // A fresh connection: the daemon closes an idle one after its read timeout,
     // and this test waits out the whole review allowance.
     let payload = scripted
@@ -1966,18 +2199,90 @@ fn a_spent_review_allowance_is_reported_once_and_no_more_rounds_run() {
         .client()
         .call("View", serde_json::Value::Null)["payload"]
         .clone();
-    let budget_lines: Vec<String> = payload["notices"]
+    let texts: Vec<String> = payload["notices"]
         .as_array()
         .cloned()
         .unwrap_or_default()
         .iter()
         .filter_map(|notice| notice["text"].as_str().map(str::to_string))
-        .filter(|text| text.contains("复盘轮次已用尽"))
+        .collect();
+    let delivered: Vec<&String> = texts
+        .iter()
+        .filter(|text| text.contains("task 9 finished"))
         .collect();
     assert_eq!(
-        budget_lines.len(),
+        delivered.len(),
         1,
-        "the spent allowance is reported exactly once: {budget_lines:?}"
+        "the delivered card is reported exactly once: {texts:?}"
+    );
+    assert!(
+        delivered[0].contains("已交付（未复核）"),
+        "the line says the work was delivered unreviewed: {delivered:?}"
+    );
+    let summaries: Vec<&String> = texts
+        .iter()
+        .filter(|text| text.contains("已交付 1 项"))
+        .collect();
+    assert_eq!(
+        summaries.len(),
+        1,
+        "the pass closes with one summary line: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("留给你确认")),
+        "the board must stop asking for a second reading: {texts:?}"
+    );
+}
+
+/// Accepting a card names the paths its tools produced.
+///
+/// "Done" alone leaves the person to open the card to find out *what* was
+/// produced. The acceptance line therefore appends the artifact paths the
+/// session row recorded, so the result is readable in CHAT.
+#[test]
+fn an_accepted_card_names_its_artifact_paths_in_chat() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let provider = ReviewProvider::start(vec![
+        r#"{"message":"the parser change is in","accept":true,"acceptance":[],"steps":[]}"#
+            .to_string(),
+    ]);
+    let scripted = ScriptedDaemon::start_with(
+        "autoreview-artifacts",
+        "{\"report\":\"ready\",\"summary\":\"rewrote the parser\",\
+         \"tools\":[{\"name\":\"write_file\",\"target\":\"src/parse.rs\",\"ok\":true}]}\n",
+        Some(&provider),
+        "",
+    );
+    let mut client = scripted.daemon.client();
+    client.delegate("task-1", "rewrite the parser", "sess-1");
+
+    let ended = wait_for(
+        || row_of(&scripted.daemon, "tk-task-1").is_some_and(|row| row["stage"] == "Ended"),
+        Duration::from_secs(30),
+    );
+    assert!(
+        ended,
+        "the daemon must review and accept the card; row={:?}; log={}",
+        row_of(&scripted.daemon, "tk-task-1"),
+        std::fs::read_to_string(scripted.daemon.root.join("daemon.log")).unwrap_or_default()
+    );
+
+    let payload = client.call("View", serde_json::Value::Null)["payload"].clone();
+    let accepted = payload["notices"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|notice| notice["text"].as_str().map(str::to_string))
+        .find(|text| text.contains("完成"))
+        .unwrap_or_else(|| panic!("the acceptance must speak in CHAT: {payload:?}"));
+    assert!(
+        accepted.contains("src/parse.rs"),
+        "the acceptance line must name the artifact: {accepted}"
+    );
+    assert!(
+        accepted.contains("rewrote the parser"),
+        "the acceptance line must carry the result summary: {accepted}"
     );
 }
 
@@ -2241,4 +2546,80 @@ fn two_concurrent_clients_never_cross_their_ids() {
     }
     assert_eq!(first_ids.len(), 4);
     assert_eq!(second_ids.len(), 4);
+}
+
+// ---------------------------------------------------------------------------
+// Regression: the "用 omp 打印 hello" incident.
+//
+// A finished ticket was followed by a crashed (interrupted, unreported) turn.
+// The crashed row hid the ready result behind it, so the ticket never reached
+// the review stage, `accept` refused it forever, and the person saw a card they
+// could not judge. These two tests drive the real daemon through the shape the
+// live store showed: `[ended/ready, interrupted/no-report]`.
+// ---------------------------------------------------------------------------
+
+/// A ready card with a crashed tail is still reviewable: the daemon reviews it
+/// and ends the ticket without a board open.
+#[test]
+fn a_ready_result_with_a_crashed_tail_is_still_reviewed_and_ended() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let provider = ReviewProvider::start(vec![
+        r#"{"message":"evidence is sufficient","accept":true,"acceptance":[],"steps":[]}"#
+            .to_string(),
+    ]);
+    // One ready turn, then the follow-up the review sends back never answers —
+    // the harness ends the worker's script, which is exactly the crashed shape.
+    let scripted = ScriptedDaemon::start_with(
+        "crashed-tail",
+        "{\"report\":\"ready\",\"summary\":\"printed hello and the time; see report.md\"}\n",
+        Some(&provider),
+        "",
+    );
+    let mut client = scripted.daemon.client();
+    client.delegate("task-1", "print hello and the time with omp", "sess-1");
+
+    assert!(
+        wait_for(
+            || row_of(&scripted.daemon, "tk-task-1").is_some_and(|row| row["stage"] == "Ended"),
+            Duration::from_secs(30)
+        ),
+        "a ready card must be reviewable even when a later turn crashed; row={:?}; log={}",
+        row_of(&scripted.daemon, "tk-task-1"),
+        std::fs::read_to_string(scripted.daemon.root.join("daemon.log")).unwrap_or_default()
+    );
+}
+
+/// The review prompt the shipped daemon sends carries the rules the incident
+/// needed: saved-artifact evidence is enough, verification is not the reviewer's
+/// job, and the round budget is stated.
+#[test]
+fn the_shipped_review_prompt_carries_the_incident_rules() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let provider = ReviewProvider::start(vec![r#"{"message":"no work","steps":[]}"#.to_string()]);
+    let scripted = ScriptedDaemon::start_with(
+        "planner-rules",
+        "{\"report\":\"ready\",\"summary\":\"done\"}\n",
+        Some(&provider),
+        "",
+    );
+    let mut client = scripted.daemon.client();
+    client.delegate("task-1", "用 omp 打印 hello 和当前时间", "sess-1");
+
+    // The daemon's own review prompt is the same session the planner uses, so
+    // any captured body proves the shipped prompt text. Give it a moment to
+    // reach the provider.
+    let _ = wait_for(|| !provider.bodies().is_empty(), Duration::from_secs(20));
+    let bodies = provider.bodies();
+    assert!(
+        !bodies.is_empty(),
+        "the daemon must call the model at least once"
+    );
+    let all = bodies.join("\n");
+    for needle in ["report.md", "Review round"] {
+        assert!(
+            all.contains(needle),
+            "the shipped prompt must carry {needle:?}; captured bodies: {}",
+            &all[..all.len().min(4000)]
+        );
+    }
 }

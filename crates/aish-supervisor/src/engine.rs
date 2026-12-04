@@ -188,6 +188,59 @@ impl EffectQueue {
         self.pending.pop_front()
     }
 
+    /// Take the highest-ranked runnable effect.
+    ///
+    /// The queue keeps its insertion order; only the *choice* is ranked. The
+    /// callback returns `None` for an effect that must not be taken now (it is
+    /// waiting on something this queue cannot see) and `Some(key)` otherwise;
+    /// the largest key wins, and ties fall back to the smallest sequence number
+    /// so a re-queued effect does not jump ahead of work decided earlier.
+    pub fn take_best_by<K: Ord>(
+        &mut self,
+        rank: impl Fn(&QueuedEffect) -> Option<K>,
+    ) -> Option<QueuedEffect> {
+        let mut best: Option<(usize, K, u64)> = None;
+        for (index, queued) in self.pending.iter().enumerate() {
+            let Some(key) = rank(queued) else {
+                continue;
+            };
+            let wins = match &best {
+                None => true,
+                Some((_, best_key, best_seq)) => match key.cmp(best_key) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => queued.seq < *best_seq,
+                    std::cmp::Ordering::Less => false,
+                },
+            };
+            if wins {
+                best = Some((index, key, queued.seq));
+            }
+        }
+        best.and_then(|(index, _, _)| self.pending.remove(index))
+    }
+
+    /// Take the first queued effect a predicate accepts, in queue order.
+    ///
+    /// Used for the effects that are not ranked: a `deliver` or a `cancel` keeps
+    /// FIFO order, which is what stops a message to a live worker from being
+    /// overtaken by work decided later.
+    pub fn take_first_where(
+        &mut self,
+        accept: impl Fn(&QueuedEffect) -> bool,
+    ) -> Option<QueuedEffect> {
+        let index = self.pending.iter().position(accept)?;
+        self.pending.remove(index)
+    }
+
+    /// Drop the effects a predicate rejects.
+    ///
+    /// Used for work that can never run — a dependency cycle cannot resolve no
+    /// matter how many times the effect is retried, so leaving it queued would
+    /// defer it forever and burn a pass budget on every tick.
+    pub fn retain(&mut self, keep: impl FnMut(&QueuedEffect) -> bool) {
+        self.pending.retain(keep);
+    }
+
     /// Record how an attempt went, putting the effect back when it should run
     /// again.
     ///
@@ -208,6 +261,33 @@ impl EffectQueue {
                 }
             }
         }
+    }
+
+    /// Whether an effect for `ticket_id` of the same kind is already waiting.
+    ///
+    /// The dedupe that keeps a busy ticket from stacking work: two `say`
+    /// messages, a person's answer and a relay all hand inputs to one worker,
+    /// and the turn takes every unread input at once. A second `deliver` for the
+    /// same ticket would run a turn that finds nothing to do and reports
+    /// "no input", which the board shows as a real (if empty) result.
+    pub fn carries(&self, ticket_id: &str, kind: &str) -> bool {
+        self.pending.iter().any(|queued| {
+            queued.effect.kind() == kind
+                && match &queued.effect {
+                    Effect::Launch { ticket_id: id }
+                    | Effect::Deliver { ticket_id: id }
+                    | Effect::Cancel { ticket_id: id } => id == ticket_id,
+                }
+        })
+    }
+
+    /// Whether any effect aimed at `ticket_id` is waiting.
+    pub fn touches(&self, ticket_id: &str) -> bool {
+        self.pending.iter().any(|queued| match &queued.effect {
+            Effect::Launch { ticket_id: id }
+            | Effect::Deliver { ticket_id: id }
+            | Effect::Cancel { ticket_id: id } => id == ticket_id,
+        })
     }
 
     /// Iterate the queued effects without removing them.
@@ -243,6 +323,7 @@ mod tests {
             actor,
             text: "do the thing".to_string(),
             thread: ThreadKey("th".to_string()),
+            acceptance: Vec::new(),
             at: 0,
         }
     }
@@ -386,6 +467,73 @@ mod tests {
         let effect = queue.take_next().expect("queued");
         queue.settle(effect, Outcome::Done);
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn take_best_by_prefers_the_largest_key_and_falls_back_to_sequence() {
+        let mut queue = EffectQueue::new();
+        queue.enqueue(Effect::Launch {
+            ticket_id: "low".to_string(),
+        });
+        queue.enqueue(Effect::Launch {
+            ticket_id: "high".to_string(),
+        });
+        queue.enqueue(Effect::Launch {
+            ticket_id: "high-too".to_string(),
+        });
+        let rank = |queued: &QueuedEffect| match &queued.effect {
+            Effect::Launch { ticket_id } if ticket_id == "high" || ticket_id == "high-too" => {
+                Some(2u8)
+            }
+            _ => Some(1u8),
+        };
+        let first = queue.take_best_by(rank).expect("ranked");
+        assert!(
+            matches!(&first.effect, Effect::Launch { ticket_id } if ticket_id == "high"),
+            "equal keys break the tie by the smaller sequence number"
+        );
+        let second = queue.take_best_by(rank).expect("ranked");
+        assert!(matches!(&second.effect, Effect::Launch { ticket_id } if ticket_id == "high-too"));
+        let third = queue.take_best_by(rank).expect("ranked");
+        assert!(matches!(&third.effect, Effect::Launch { ticket_id } if ticket_id == "low"));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn take_best_by_skips_effects_the_callback_refuses() {
+        let mut queue = EffectQueue::new();
+        queue.enqueue(Effect::Cancel {
+            ticket_id: "stop".to_string(),
+        });
+        queue.enqueue(Effect::Launch {
+            ticket_id: "go".to_string(),
+        });
+        let rank = |queued: &QueuedEffect| match &queued.effect {
+            Effect::Launch { .. } => Some(1u8),
+            _ => None,
+        };
+        let taken = queue.take_best_by(rank).expect("the launch");
+        assert_eq!(taken.effect.kind(), "launch");
+        assert_eq!(queue.len(), 1, "the refused effect is left for later");
+    }
+
+    #[test]
+    fn take_first_where_keeps_queue_order() {
+        let mut queue = EffectQueue::new();
+        queue.enqueue(Effect::Deliver {
+            ticket_id: "a".to_string(),
+        });
+        queue.enqueue(Effect::Cancel {
+            ticket_id: "b".to_string(),
+        });
+        let first = queue
+            .take_first_where(|queued| !matches!(queued.effect, Effect::Launch { .. }))
+            .expect("first unranked");
+        assert_eq!(first.effect.kind(), "deliver");
+        let second = queue
+            .take_first_where(|queued| !matches!(queued.effect, Effect::Launch { .. }))
+            .expect("second unranked");
+        assert_eq!(second.effect.kind(), "cancel");
     }
 
     #[test]

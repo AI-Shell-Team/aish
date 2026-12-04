@@ -1215,6 +1215,7 @@ mod tests {
             actor: Actor::User,
             text: text.to_string(),
             thread: ThreadKey(thread.to_string()),
+            acceptance: Vec::new(),
             at: 0,
         }
     }
@@ -1485,6 +1486,7 @@ mod tests {
             actor: crate::domain::Actor::User,
             text: "finish the job".to_string(),
             thread: crate::domain::ThreadKey("t".to_string()),
+            acceptance: Vec::new(),
             at: 0,
         };
         supervisor.receive(&trigger);

@@ -427,6 +427,10 @@ impl SessionState {
     }
 
     /// The label the session column shows when it is not running a tool.
+    ///
+    /// This is the bare word: use [`SessionState::label_with`] for a row, which
+    /// appends *what* is waiting. A `◆ 待验收` with no ticket says only that
+    /// somebody owes an acceptance, not which finished work owes it.
     pub fn label(self) -> &'static str {
         match self {
             SessionState::Running => "running",
@@ -436,6 +440,22 @@ impl SessionState {
             SessionState::Idle => "idle",
             SessionState::Done => "done",
             SessionState::Failed => "failed",
+        }
+    }
+
+    /// The label a row shows, naming what it waits on: the parked tool, the
+    /// question, or the ticket awaiting acceptance.
+    ///
+    /// One helper for all three "a person is needed" labels so the column, the
+    /// hub's inspector and the shell's own wording cannot drift apart. The
+    /// glyph stays first, which is what makes the column scannable without
+    /// colour and what the glyph assertions test.
+    pub fn label_with(self, what: &str) -> String {
+        let what = what.trim();
+        if what.is_empty() {
+            self.label().to_string()
+        } else {
+            format!("{} · {what}", self.label())
         }
     }
 }
@@ -470,6 +490,35 @@ pub struct SessionRow {
     pub tool: String,
     /// How long an idle session has been idle, already formatted (`4m`).
     pub idle: String,
+}
+
+impl SessionRow {
+    /// The label this row prints for its lifecycle, naming what is waiting.
+    ///
+    /// A bare `◆ 待验收` says somebody owes an acceptance but not which work
+    /// owes it, so a review row carries the work it is about — the agenda item
+    /// it ran, which is what the person recognises. The ticket id would name
+    /// the row, not the job: `tk-plan-3f2a…` does not tell anyone what to
+    /// accept. One helper for all three "a person is needed" labels, so the
+    /// column and the hub's inspector cannot drift apart.
+    pub fn state_label(&self) -> String {
+        match self.state {
+            SessionState::Waiting | SessionState::Answer => self.state.label_with(&self.tool),
+            SessionState::Review => {
+                // The work is what a person recognises; the row's own id is
+                // already in its identity column. A ticket with no title still
+                // has to be identifiable, so the id is the fallback rather than
+                // a bare label that names nothing.
+                let work = if self.task.trim().is_empty() {
+                    &self.id
+                } else {
+                    &self.task
+                };
+                self.state.label_with(work)
+            }
+            other => other.label().to_string(),
+        }
+    }
 }
 
 /// One watch item in the WATCH section.
@@ -611,6 +660,13 @@ pub struct Snapshot {
     pub auto: Vec<AutoRow>,
     /// AGENDA: open items plus the last two finished ones.
     pub agenda: Vec<AgendaItem>,
+    /// Finished tickets the AGENDA list leaves out.
+    ///
+    /// The list keeps only the two most recently finished items so a long-lived
+    /// board does not grow without end, but a person looking at four finished
+    /// sessions and two AGENDA rows has no way to tell a hidden row from a
+    /// missing one. The count is drawn in the section's tail.
+    pub agenda_hidden: usize,
     /// SESSIONS.
     pub sessions: Vec<SessionRow>,
     /// WATCH.
@@ -629,6 +685,17 @@ impl Snapshot {
     /// The number of pending cards.
     pub fn pending_count(&self) -> usize {
         self.pending().count()
+    }
+
+    /// What the oldest pending card asks the person to decide.
+    ///
+    /// The cards are not the same question: a risky-tool card is an approval,
+    /// while a proposed watch asks whether a monitor should be switched on. The
+    /// CHAT tail used to call both "needs your approval", which told a person an
+    /// approval was blocked when nothing was — the only card on the board was a
+    /// watch proposal.
+    pub fn pending_kind(&self) -> Option<CardKind> {
+        self.pending().next().map(|card| card.kind)
     }
 
     /// One card by id, decided or not.
@@ -1634,6 +1701,69 @@ mod tests {
         ] {
             assert!(!quiet.needs_person(), "{} asks nobody", quiet.label());
         }
+    }
+
+    /// A review row must name the work waiting on the person, and still start
+    /// with the `◆` glyph the column scans for. The bare word said only that
+    /// somebody owed an acceptance.
+    #[test]
+    fn a_review_row_label_names_the_work_and_keeps_the_glyph() {
+        let row = SessionRow {
+            id: "s5".to_string(),
+            backend: "aish".to_string(),
+            task: "⑤ deploy".to_string(),
+            state: SessionState::Review,
+            ctx_percent: 0.5,
+            tools: Vec::new(),
+            tool: String::new(),
+            idle: String::new(),
+        };
+        let label = row.state_label();
+        assert!(label.starts_with('◆'), "the glyph leads: {label:?}");
+        assert!(label.contains("待验收"), "{label:?}");
+        assert!(label.contains("deploy"), "names the work: {label:?}");
+
+        // Every other lifecycle keeps its bare word: only a wait owes an
+        // explanation of *what* it waits on.
+        let bare = SessionRow {
+            state: SessionState::Running,
+            ..row.clone()
+        };
+        assert_eq!(bare.state_label(), "running");
+        let idle = SessionRow {
+            state: SessionState::Idle,
+            ..row
+        };
+        assert_eq!(idle.state_label(), "idle");
+    }
+
+    /// A label never ends in a bare separator: a wait with no tool name says
+    /// its state alone, and a review with no task title falls back to the row
+    /// id so it is still identifiable.
+    #[test]
+    fn a_wait_with_nothing_to_name_keeps_a_usable_label() {
+        let row = SessionRow {
+            id: "s1".to_string(),
+            backend: "aish".to_string(),
+            task: String::new(),
+            state: SessionState::Review,
+            ctx_percent: 0.0,
+            tools: Vec::new(),
+            tool: String::new(),
+            idle: String::new(),
+        };
+        assert_eq!(row.state_label(), "◆ 待验收 · s1");
+        let waiting = SessionRow {
+            state: SessionState::Waiting,
+            ..row
+        };
+        assert_eq!(waiting.state_label(), "◆ 等审批");
+        let answered = SessionRow {
+            state: SessionState::Answer,
+            tool: "  ".to_string(),
+            ..waiting
+        };
+        assert_eq!(answered.state_label(), "◆ 等回答");
     }
 
     /// A vanished row hands the cursor to the row that slid into its slot, not

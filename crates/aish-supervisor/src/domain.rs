@@ -62,6 +62,11 @@ pub struct Trigger {
     pub text: String,
     /// The thread it belongs to (a conversation, a ticket's follow-ups).
     pub thread: ThreadKey,
+    /// Acceptance criteria the requester stated for this event. Empty for a
+    /// plain ask; a trigger that carries them must have them reach the
+    /// ticket, because the judge and the review card check work against them.
+    #[serde(default)]
+    pub acceptance: Vec<String>,
     /// When it happened, in the caller's clock.
     pub at: u64,
 }
@@ -299,8 +304,32 @@ impl Ticket {
     }
 
     /// The most recent report, if any.
+    ///
+    /// A trailing row is authoritative only while it is *live*: a running or
+    /// pending assignment has not reported yet, and reading past it would hand
+    /// a review the previous turn's result as though it were this one.
+    ///
+    /// Any other trailing row that carries no report — a crashed turn, a
+    /// persona-cancelled one — must not hide the last real result behind it.
+    /// It used to: a ticket with `[ended/ready, interrupted/no-report]` read as
+    /// "no report at all", staged as `Interrupted`, and could never be accepted
+    /// or reviewed, even though its work was finished and its card was on the
+    /// board. Scanning back past that row is what lets the finished work be
+    /// judged (`docs/supervisor-requirements.md` §"a crash is not a verdict").
     pub fn latest_report(&self) -> Option<&Report> {
-        self.latest_assignment().and_then(|a| a.report.as_ref())
+        let live = self.assignments.last().is_some_and(|assignment| {
+            matches!(
+                assignment.state,
+                AssignmentState::Running | AssignmentState::Pending
+            )
+        });
+        if live {
+            return self.latest_assignment().and_then(|a| a.report.as_ref());
+        }
+        self.assignments
+            .iter()
+            .rev()
+            .find_map(|a| a.report.as_ref())
     }
 
     /// Whether a report is waiting on a person and nobody has spoken since.
@@ -318,5 +347,55 @@ impl Ticket {
         }
         // `inputs[0]` is the creating ask; anything after it is a follow-up.
         !self.inputs.iter().skip(1).any(|input| !input.read)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trigger() -> Trigger {
+        Trigger {
+            id: "t-1".to_string(),
+            kind: TriggerKind::UserAsk,
+            actor: Actor::User,
+            text: "ship the report".to_string(),
+            thread: ThreadKey("th".to_string()),
+            acceptance: vec!["the return code is shown".to_string()],
+            at: 7,
+        }
+    }
+
+    #[test]
+    fn a_trigger_carries_its_acceptance_criteria_on_the_wire() {
+        let json = serde_json::to_value(trigger()).expect("serializes");
+        assert_eq!(
+            json["acceptance"],
+            serde_json::json!(["the return code is shown"])
+        );
+    }
+
+    #[test]
+    fn a_trigger_without_acceptance_still_deserializes() {
+        // Clients older than the field send no `acceptance` key; a missing one
+        // must mean "the ask stated no criteria", not a decode error.
+        let json = serde_json::json!({
+            "id": "t-2",
+            "kind": "UserAsk",
+            "actor": "User",
+            "text": "ship it",
+            "thread": "th",
+            "at": 3,
+        });
+        let decoded: Trigger = serde_json::from_value(json).expect("decodes");
+        assert!(decoded.acceptance.is_empty());
+        assert_eq!(decoded.id, "t-2");
+    }
+
+    #[test]
+    fn acceptance_round_trips_through_serde() {
+        let decoded: Trigger =
+            serde_json::from_str(&serde_json::to_string(&trigger()).unwrap()).expect("decodes");
+        assert_eq!(decoded, trigger());
     }
 }

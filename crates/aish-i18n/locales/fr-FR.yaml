@@ -156,6 +156,9 @@ shell:
     started: "Tâche planifiée {id} enregistrée."
     needs_daemon: "Les tâches planifiées exigent le daemon superviseur résident (supervisor.mode != local)."
     planner_fallback: "Le planner n'a pas pu lire sa propre réponse ({error}) ; la demande est devenue un ticket unique, le travail démarre quand même."
+  supervisor:
+    disabled_hint: "Le superviseur est désactivé : aucun daemon ne tourne et aucun ticket n'est distribué. Les tickets en cours gardent leur état sur disque et reprennent depuis le store après réactivation."
+    disabled_open: "Le réactiver : /setting → Avancé → « Interrupteur principal du superviseur » (supervisor.enabled)."
   # Fullscreen supervisor board: key hints and action lines
   board:
     confirm_stop: "Arrêter {id} ?  x confirme   Esc annule"
@@ -165,10 +168,11 @@ shell:
     hint_input: "⏎ envoyer   Tab → CHAT   ? aide"
     hint_chat: "↑↓ défiler [ ] carte y approuver n refuser ⏎ détail End/G bas Tab côté"
     chat_pending: "▲ on a besoin de toi"
+    chat_watch_pending: "◇ activer cette surveillance ?"
     chat_newer_input: "↓{rows} plus récentes · ↓/PgDn"
     chat_newer_chat: "↓{rows} plus récentes · End/G"
     chat_newer_side: "↓{rows} plus récentes · Shift+Tab → CHAT"
-    hint_side: "↑↓ ligne   PgUp/PgDn sect.   u annuler   x x stop   d d suppr.   ⏎ détail"
+    hint_side: "↑↓ ligne  PgUp/Dn  u annuler  r verdict  x arrêt  d suppr  ⏎ détail"
     hub_help: "j/k choisir · ⏎ détail · / filtrer · r relancer · x arrêter · d supprimer · Tab étroit · Esc retour"
     no_agent: "aucun agent pour l'instant"
     not_in_side: "cette colonne n'a aucune ligne"
@@ -201,7 +205,7 @@ shell:
     help_tab: "Changer de volet : saisie → CHAT → colonne → saisie ; Shift+Tab inverse"
     help_input: "taper directement · ⏎ envoyer au superviseur · ←→ Home End · Ctrl+U/W"
     help_chat: "↑↓ défiler · [ ] carte précédente/suivante · y approuver · n refuser · ⏎ détail · End/G bas"
-    help_side: "↑↓ ligne · PgUp/PgDn section · u annuler auto(60s) · x x arrêter · d d supprimer définitivement"
+    help_side: "↑↓ ligne · PgUp/PgDn section · u annuler auto(60s) · r effacer un ancien verdict · x arrêter (2×) · d supprimer définitivement (2×)"
     help_overlay: "⏎ détail · Esc ferme · les autres touches sont ignorées"
     help_any: "Esc revient à la saisie · taper y revient · ? aide · Ctrl+C quitte"
     help_key_tab: "Tab"
@@ -217,6 +221,8 @@ shell:
     sec_current: "Actuel"
     sec_tools: "Outils"
     sec_output: "Sortie"
+    output_earlier: "… {n} lignes précédentes"
+    output_more_lines: "… {n} lignes de plus"
     sec_actions: "Actions"
     no_agent_selected: "Aucun agent sélectionné"
     pick_agent: "j/k en choisit un"
@@ -926,6 +932,9 @@ shell:
       skill_registries:
         label: "Sources de registres de compétences"
         desc: "Gérer les sources de recherche (skills.sh, skillhub.cn). Entrée pour gestionnaire interactif"
+      supervisor_enabled:
+        label: "Interrupteur principal du superviseur"
+        desc: "Désactivé : aucun daemon lancé, aucun ticket distribué, le panneau ne s'ouvre pas et les minuteries ne se déclenchent jamais (après redémarrage)"
 
   session:
     iteration_limit_reached: "{count} iterations d'appels d'outils terminees."

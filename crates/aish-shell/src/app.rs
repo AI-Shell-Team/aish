@@ -834,8 +834,191 @@ fn delegate_trigger(
         actor: aish_supervisor::domain::Actor::User,
         text: task,
         thread: aish_supervisor::domain::ThreadKey(format!("delegate-{session_uuid}")),
+        acceptance: Vec::new(),
         at: 0,
     })
+}
+
+/// One line saying what a `/delegate` actually did.
+///
+/// A ticket the caller started, or one its request merged into, reads as
+/// success; a request the supervisor swallowed says so instead of printing the
+/// old unconditional "delegated", which claimed a ticket that may not exist.
+/// A handoff with `created: false` is the only case worth a warning, and it
+/// names the effect plus the ticket the request landed on when there is one.
+fn delegate_handoff_line(handoff: &aish_supervisor::DelegateHandoff) -> String {
+    if let Some(ticket) = handoff.single_ticket() {
+        let mut args = std::collections::HashMap::new();
+        args.insert("id".to_string(), ticket.to_string());
+        if handoff.created {
+            return t_with_args("shell.delegate.started", &args);
+        }
+        args.insert("effect".to_string(), handoff.effect.clone());
+        return theme::warning(&t_with_args("shell.delegate.merged", &args));
+    }
+    let mut args = std::collections::HashMap::new();
+    args.insert("effect".to_string(), handoff.effect.clone());
+    args.insert("decision".to_string(), handoff.decision.clone());
+    theme::warning(&t_with_args("shell.delegate.not_started", &args))
+}
+
+/// Upper bound on one CHAT line naming a delivered card.
+///
+/// A card is bounded at 12 KiB, which is right for a report and far too long
+/// for a notice: the line is cut here so the ring stays readable and one
+/// report's opening paragraph cannot push everything else off the screen.
+pub const DELIVERED_LINE_MAX_BYTES: usize = 600;
+
+/// How much of a card's first line one CHAT line may spend.
+const DELIVERED_SUMMARY_MAX_BYTES: usize = 200;
+
+/// The CHAT line for a card the review allowance could not judge.
+///
+/// Both front ends post this — the panel (`Hooks::maybe_review`) and the
+/// resident daemon (`DaemonReview::report_exhaustion`) — because the two must
+/// word the same fact the same way: the work is delivered, nobody reviewed
+/// it, and this is what it produced. A second copy of the format would drift
+/// the moment one side gained a field.
+pub fn delivered_line(title: &str, card: &str, artifacts: &[String]) -> String {
+    let summary = first_substantive_line(card, DELIVERED_SUMMARY_MAX_BYTES);
+    let summary = if summary.is_empty() {
+        // A card with no text still delivered *something*; saying so beats a
+        // line that ends on a colon and reads as truncated.
+        "无文字摘要".to_string()
+    } else {
+        summary
+    };
+    let prefix = format!("✓ {} 已交付（未复核）：", title.trim());
+    let clause = artifact_clause(artifacts);
+    // The summary is cut, not the paths: a line that lost its artifacts would
+    // hide exactly what the person needs to open.
+    let room = DELIVERED_LINE_MAX_BYTES
+        .saturating_sub(prefix.len() + clause.len())
+        .min(DELIVERED_SUMMARY_MAX_BYTES);
+    let line = format!("{prefix}{}{clause}", clip_bytes(&summary, room));
+    clip_bytes(&line, DELIVERED_LINE_MAX_BYTES)
+}
+
+/// The cards a spent allowance should settle, in display order.
+///
+/// [`ReviewLedger::pending_events`] answers "what would a review act on"; this
+/// narrows it to the cards the ledger would still have reviewed *if it had
+/// budget*. A ticket past its per-ticket cap, or a generation deep enough that
+/// nobody but the person reviews it, was never going to buy a round — settling
+/// it here would end work the policy deliberately left open, which is not what
+/// "the allowance ran out" means.
+pub fn deliverable_on_exhaustion(
+    ledger: &crate::board_review::ReviewLedger,
+    view: &aish_supervisor::View,
+) -> Vec<crate::board_review::ReviewEvent> {
+    if !ledger.exhausted() {
+        return Vec::new();
+    }
+    let budget = ledger.budget();
+    ledger
+        .pending_events(view)
+        .filter(|event| event.generation <= budget.max_generation)
+        .filter(|event| ledger.ticket_rounds(&event.ticket) < budget.max_per_ticket)
+        .collect()
+}
+
+/// The one line that closes a delivery pass, so the count is visible without
+/// reading every card above it.
+pub fn delivered_summary_line(delivered: usize) -> String {
+    format!("✓ 已交付 {delivered} 项（未复核），卡片已收尾")
+}
+
+/// One review round's CHAT lines, with the card's artifact paths added to the
+/// acceptance line.
+///
+/// `board_review::apply` words the verdict (`✓ {title} 完成：{summary}`) but
+/// only sees the bounded card text, so the paths its tools named are added
+/// here, where the session projection that carries them is available. The
+/// verdict is the first line `apply` pushes when it accepts, which is the only
+/// line this touches.
+pub fn review_lines(mut lines: Vec<String>, accepted: bool, artifacts: &[String]) -> Vec<String> {
+    if accepted {
+        if let Some(verdict) = lines.first_mut() {
+            *verdict = clip_bytes(
+                &format!("{}{}", verdict.trim_end(), artifact_clause(artifacts)),
+                DELIVERED_LINE_MAX_BYTES,
+            );
+        }
+    }
+    lines
+}
+
+/// The artifact clause a CHAT line appends, empty when the card named none.
+fn artifact_clause(artifacts: &[String]) -> String {
+    let mut seen: Vec<&str> = Vec::new();
+    for path in artifacts {
+        let path = path.trim();
+        if path.is_empty() || seen.contains(&path) {
+            continue;
+        }
+        seen.push(path);
+    }
+    if seen.is_empty() {
+        String::new()
+    } else {
+        format!(" · 产物: {}", seen.join(", "))
+    }
+}
+
+/// One line of a card for a CHAT summary, preferring the result over narration.
+///
+/// The card's first line is usually the outcome, but an external agent's final
+/// reply can open with a remark about its own tooling — observed live: a
+/// completed SUMMARY.md task was summarised as "`bg_1` 只是先前那条 grep 的收尾
+/// 结果", which tells a person nothing about the delivered file. A line that only
+/// talks about a tool result, a process id or an internal handle is skipped when a
+/// later line says something substantive; when every line is like that, the first
+/// one is still returned rather than an empty summary.
+fn first_substantive_line(card: &str, max: usize) -> String {
+    let lines: Vec<&str> = card
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let pick = lines
+        .iter()
+        .find(|line| !is_tool_noise(line))
+        .or_else(|| lines.first())
+        .copied()
+        .unwrap_or("");
+    clip_bytes(pick, max)
+}
+
+/// Whether a card line is chatter about execution rather than about the work.
+///
+/// Kept deliberately narrow: an internal handle (`bg_1`), a log file name, or a
+/// line that opens by explaining a tool's exit status. A line that names a path
+/// or a value is never noise, however it starts.
+fn is_tool_noise(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    // An internal job handle as the opening token: `bg_1`, `bg_42`, and the
+    // backtick-wrapped form an agent's prose usually carries.
+    let head = trimmed.trim_start_matches(['`', '*', '"', '\'']);
+    if let Some(rest) = head.strip_prefix("bg_") {
+        let handle: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        if !handle.is_empty() {
+            return true;
+        }
+    }
+    const OPENERS: [&str; 5] = ["[worker]", "→ ", "✓ ", "✗ ", ".aish-omp.log"];
+    OPENERS.iter().any(|opener| trimmed.starts_with(opener))
+}
+
+/// Cut `text` to `max` bytes without splitting a character.
+fn clip_bytes(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max.saturating_sub('…'.len_utf8());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
 }
 
 /// Format prompt + command as displayed after Enter (without trailing newline).
@@ -2020,6 +2203,9 @@ pub struct AishShell {
     /// Recent worker output per ticket, shared with every `DetachedExecutor` and
     /// read by the fullscreen window.
     worker_output: WorkerOutput,
+    /// Structured worker blocks per ticket: the twin of `worker_output` that
+    /// the agent hub renders. Same lifetime, same sharing.
+    worker_blocks: aish_core::WorkerBlocks,
     /// Retarget handle for the append-only AI transcript (issue #530):
     /// updated on `/resume` and `/fork` so later appends follow the active
     /// session.
@@ -2208,30 +2394,44 @@ impl AishShell {
     /// stays a single foreground turn, so nothing is ever run twice.
     ///
     /// Daemon mode forwards the trigger and stops there: the daemon owns the
-    /// store and the pass loop. Local mode is unchanged (receive + persist).
+    /// store and the pass loop. Local mode receives and persists. Both print
+    /// the handoff, so a request that created no ticket says so instead of the
+    /// old unconditional "delegated".
     fn handle_delegate_command(&mut self, parts: &[&str]) {
         let Some(trigger) = delegate_trigger(parts, self.session_uuid.as_str()) else {
             println!("{}", t("shell.delegate.usage"));
             return;
         };
-        match self.supervisor_client.as_ref() {
-            Some(client) => {
-                if let Err(err) = client.receive(&trigger) {
+        // The master switch outranks the client: with the feature off, no
+        // daemon is consulted and no ticket is created — locally or remotely.
+        if !self.config.supervisor_enabled() {
+            println!("{}", theme::warning(&t("shell.supervisor.disabled_hint")));
+            return;
+        }
+        let handoff = match self.supervisor_client.as_ref() {
+            Some(client) => match client.receive(&trigger) {
+                Ok(handoff) => handoff,
+                Err(err) => {
                     println!("{}", theme::error(&format!("delegate failed: {err}")));
                     return;
                 }
-            }
+            },
             None => {
-                self.supervisor.receive(&trigger);
+                // Local mode answers the same way the daemon does: the
+                // decision alone cannot tell a created ticket from a request
+                // the open ticket already carries, so the handoff is what gets
+                // printed.
+                let handoff = aish_supervisor::DelegateHandoff::from_outcome(
+                    &self.supervisor.receive_with_tickets(&trigger),
+                );
                 // Persist before telling the user: a ticket accepted in memory
                 // but not on disk would vanish on a crash right after
                 // "started".
                 self.persist_supervisor();
+                handoff
             }
-        }
-        let mut args = std::collections::HashMap::new();
-        args.insert("id".to_string(), format!("tk-{}", trigger.id));
-        println!("{}", t_with_args("shell.delegate.started", &args));
+        };
+        println!("{}", delegate_handoff_line(&handoff));
     }
 
     /// `/schedule <every Ns|Nm|Nh> <task>` — register a periodic task.
@@ -2241,6 +2441,12 @@ impl AishShell {
     /// clock here), so registering without a daemon is refused rather than
     /// silently accepted.
     fn handle_schedule_command(&mut self, parts: &[&str]) {
+        // The master switch outranks the client: with the feature off, no
+        // daemon is consulted and no timer is registered anywhere.
+        if !self.config.supervisor_enabled() {
+            println!("{}", theme::warning(&t("shell.supervisor.disabled_hint")));
+            return;
+        }
         let Some(client) = self.supervisor_client.clone() else {
             println!("{}", theme::warning(&t("shell.schedule.needs_daemon")));
             return;
@@ -2323,6 +2529,11 @@ impl AishShell {
     /// foreign user's file must not make the shell unusable — the supervisor is
     /// an enhancement, and the shell around it works without durable tickets.
     fn open_local_supervisor_store(&mut self) -> Option<StoreNotice> {
+        // A disabled supervisor never owns the store: taking the lease here
+        // would block a future daemon for a feature the user turned off.
+        if !self.config.supervisor_enabled() {
+            return None;
+        }
         let path = supervisor_store_path()?;
 
         // Serialized against daemon spawning: `build_supervisor_client` either
@@ -2451,6 +2662,12 @@ impl AishShell {
     /// being logged: a board that silently stops being durable is exactly how
     /// accepted work appears to disappear on the next start.
     fn persist_supervisor(&self) {
+        // A disabled supervisor keeps its in-memory state but never writes:
+        // the store stays with whoever owns it (a daemon), and no ticket
+        // state changes while the feature sleeps. Nothing is erased.
+        if !self.config.supervisor_enabled() {
+            return;
+        }
         let Some(store) = self.supervisor_store.as_ref() else {
             return;
         };
@@ -2490,6 +2707,12 @@ impl AishShell {
     /// seam is not an error: the watch simply has no rate to show. Failure is
     /// logged at debug because it happens once per prompt line.
     fn report_command_outcome(&self, ok: bool) {
+        // The feature is off: no one owns the `cmdfail` watch, so the report
+        // would land nowhere. Keep it that way instead of feeding an in-memory
+        // supervisor that is not supposed to be running.
+        if !self.config.supervisor_enabled() {
+            return;
+        }
         match self.supervisor_client.as_ref() {
             Some(client) => {
                 if let Err(err) = client.record_command(ok) {
@@ -2510,6 +2733,18 @@ impl AishShell {
     fn run_fullscreen_mode(&mut self) {
         use crate::supervisor_client::SupervisorClient as _;
         use aish_supervisor::decision::{Decision as DecisionRecord, DecisionKind, DecisionState};
+
+        // Shift+Tab must answer with a friendly line rather than a crash or a
+        // silent no-op when the feature is switched off: the board is the
+        // supervisor's view, and there is nothing to view — nor any daemon to
+        // spawn — while `supervisor.enabled` is false. Say where to turn it
+        // back on and why data stays safe (tickets are persisted, not
+        // dropped).
+        if !self.config.supervisor_enabled() {
+            println!("{}", theme::warning(&t("shell.supervisor.disabled_hint")));
+            println!("{}", theme::faint(&t("shell.supervisor.disabled_open")));
+            return;
+        }
 
         /// Bridges the panel to the supervisor and the AI handler.
         ///
@@ -2625,10 +2860,16 @@ impl AishShell {
             /// window to fill, but the pass still needs the ring to tell a
             /// working ticket from a stalled one.
             output: WorkerOutput,
+            /// Structured worker blocks per ticket: what the inspector's
+            /// transcript is built from.
+            blocks: aish_core::WorkerBlocks,
             /// Watchdog knobs from `supervisor:` config, so a panel pass reaps
             /// a stalled worker exactly as the prompt-loop pass does.
             stall_timeout: std::time::Duration,
             max_attempts: u8,
+            /// The master switch, captured once: a disabled supervisor runs no
+            /// panel-side pass and no watchdog either.
+            enabled: bool,
             /// The same InputGuard the prompt runs, so a line typed on the
             /// panel clears the gate the `;` path clears. Without it the panel
             /// was a second, ungated door into the model: a destructive
@@ -2722,6 +2963,11 @@ impl AishShell {
                 if self.daemon_mode {
                     return;
                 }
+                // A disabled feature leaves the disk exactly as it is: no
+                // writes from a supervisor that should not be running.
+                if !self.enabled {
+                    return;
+                }
                 if self.store.is_none() {
                     return;
                 }
@@ -2768,14 +3014,16 @@ impl AishShell {
             /// supervisor would dispatch effects the daemon has already
             /// claimed — every worker turn would run twice.
             fn run_pass(&self) {
-                if self.daemon_mode {
+                if self.daemon_mode || !self.enabled {
                     return;
                 }
                 // Between the prompt loop's passes the panel is the only thing
                 // advancing the board, so the watchdog runs here too: without
                 // it a worker that wedged while the panel was open would spin
-                // until the person left the panel.
+                // until the person left the panel. Both rings are observed —
+                // an executor may publish blocks without a new line.
                 self.supervisor.observe_output(&self.output);
+                self.supervisor.observe_blocks(&self.blocks);
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -2966,10 +3214,15 @@ impl AishShell {
                     actor: aish_supervisor::domain::Actor::User,
                     text: task,
                     thread: aish_supervisor::domain::ThreadKey(format!("delegate-{}", self.thread)),
+                    acceptance: Vec::new(),
                     at: 0,
                 };
                 match self.client_command_ok(|client| client.receive(&trigger)) {
-                    Ok(_) => {
+                    // The fallback line promises the work started, so it is
+                    // only true when the handoff queued something. A refused
+                    // trigger answered the same `Ok` and would otherwise be
+                    // announced as a started ticket.
+                    Ok(handoff) if handoff.queued_work() => {
                         self.note(aish_i18n::t_with_args(
                             "shell.schedule.planner_fallback",
                             &std::collections::HashMap::from([(
@@ -2978,6 +3231,9 @@ impl AishShell {
                             )]),
                         ));
                         self.persist();
+                    }
+                    Ok(handoff) => {
+                        self.note(crate::app::delegate_handoff_line(&handoff));
                     }
                     Err(client_error) => {
                         self.note(format!("▲ 回退单工单失败：{client_error}"));
@@ -3069,26 +3325,35 @@ impl AishShell {
                     return Submission::Rejected(String::new());
                 };
                 // The reply decides whether the person's line joins CHAT: a
-                // dispatch the supervisor refused was never a message, so
-                // pushing it here would leave the sentence on the board with
-                // no ticket behind it — and with the draft still in the
-                // composer, the next Enter would post it twice.
+                // dispatch the supervisor refused — or one it accepted and
+                // then swallowed, because an open ticket already runs the same
+                // request — was never a new message, so pushing it here would
+                // leave the sentence on the board with no *new* work behind it.
+                // The warning names what stopped it, which is the feedback the
+                // old unconditional "delegated" line never gave.
                 let outcome = match self.client_command_ok(|client| client.receive(&trigger)) {
-                    Ok(reply) => {
-                        let status = match reply {
-                            Some(decision) => format!("→ {decision}"),
-                            None => {
-                                let mut args = std::collections::HashMap::new();
-                                args.insert("id".to_string(), format!("tk-{}", trigger.id));
-                                aish_i18n::t_with_args("shell.delegate.started", &args)
-                            }
-                        };
-                        // Taken: the line is part of the conversation, and
-                        // `snapshot` replaces CHAT wholesale, so the shell has
-                        // to hold it.
-                        self.push_notice(aish_tui::Who::You, text);
+                    Ok(handoff) => {
+                        // The handoff, not the trigger id: a request the
+                        // supervisor merged into an open ticket or refused
+                        // outright must not be announced as a new ticket.
+                        let status = self.delegate_outcome_line(&handoff).unwrap_or_else(|| {
+                            let mut args = std::collections::HashMap::new();
+                            args.insert("id".to_string(), format!("tk-{}", trigger.id));
+                            aish_i18n::t_with_args("shell.delegate.started", &args)
+                        });
+                        // A running follow-up is still a message the ticket
+                        // will read; a duplicate, a skipped timer or a refusal
+                        // queued nothing, so the draft stays and the line is
+                        // only announced, never echoed as new input.
+                        if handoff.queued_work() {
+                            self.push_notice(aish_tui::Who::You, text);
+                        }
                         self.note(status);
-                        Submission::Accepted(String::new())
+                        if handoff.queued_work() {
+                            Submission::Accepted(String::new())
+                        } else {
+                            Submission::Rejected(String::new())
+                        }
                     }
                     // The dispatch never happened, so the line never entered
                     // the conversation: the panel keeps the draft, and the
@@ -3105,6 +3370,22 @@ impl AishShell {
                 self.persist();
                 self.run_pass();
                 outcome
+            }
+
+            /// What a dispatch actually did, as one line, or `None` when it
+            /// started the ticket it asked for.
+            ///
+            /// The board's CHAT shows a produced ticket normally; a request
+            /// the supervisor merged into an open one, skipped behind a
+            /// waiting ticket, or refused outright is said as a warning with
+            /// the effect name. Silence there was the original bug: the panel
+            /// said "delegated" and no row ever appeared.
+            fn delegate_outcome_line(
+                &self,
+                handoff: &aish_supervisor::DelegateHandoff,
+            ) -> Option<String> {
+                let line = crate::app::delegate_handoff_line(handoff);
+                (!handoff.created).then_some(line)
             }
 
             /// Run a compression round on the reactor.
@@ -3143,6 +3424,15 @@ impl AishShell {
                 // lock) must never be captured into the reactor future, and the
                 // block is bounded, so building it eagerly costs nothing.
                 let memory = self.memory_block();
+                // The same ladder the header shows: the daemon's own chain in
+                // daemon mode (the shell holds no probe there), the local one
+                // otherwise. The planner can only route to a named agent if it
+                // is told which ones exist.
+                let backends = if self.daemon_mode {
+                    console.backends.clone()
+                } else {
+                    self.backends.clone()
+                };
                 let session = self.handler.supervisor_session();
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.planning = Some(rx);
@@ -3154,6 +3444,7 @@ impl AishShell {
                         &view,
                         &console.watch,
                         &console.hub,
+                        &backends,
                         &memory,
                     )
                     .await;
@@ -3345,6 +3636,12 @@ impl AishShell {
                     supervisor: &self.supervisor,
                     output: &self.output,
                 };
+                // Read before the verdict: accepting retires the session row,
+                // and the card's artifact paths live on that row.
+                let artifacts = self
+                    .artifacts_by_ticket()
+                    .remove(&event.ticket)
+                    .unwrap_or_default();
                 let outcome = crate::board_review::apply(&event, &reply, &sink, &mut self.reviewer);
                 if outcome.accepted || outcome.returned || !outcome.created.is_empty() {
                     self.persist();
@@ -3380,8 +3677,12 @@ impl AishShell {
                 if !outcome.lines.is_empty() {
                     // One line per notice: each is a separate fact (an
                     // acceptance, a hand-back, a plan), and the panel's CHAT
-                    // ordering is then the order the round acted in.
-                    for line in outcome.lines {
+                    // ordering is then the order the round acted in. The
+                    // acceptance line names the paths the work produced, which
+                    // is why they were read before the verdict retired the row.
+                    for line in
+                        crate::app::review_lines(outcome.lines, outcome.accepted, &artifacts)
+                    {
                         self.say_sup(&event.ticket, line);
                     }
                 }
@@ -3443,8 +3744,8 @@ impl AishShell {
                     return;
                 }
                 let Some(event) = self.reviewer.next(view, unix_now()) else {
-                    // Nothing to spend now. Two kinds of card can still sit on
-                    // the board, and they do not get the same treatment:
+                    // Nothing to spend now. Cards can still sit on the board,
+                    // and they do not get the same treatment:
                     //
                     // - A *budget-notice* card (`out of turn budget …`) carries
                     //   no result at all — `card_is_budget_notice` exists
@@ -3456,45 +3757,106 @@ impl AishShell {
                     //   exit. Ending it here is the supervisor finishing the
                     //   account, not overriding anyone: the CHAT line says
                     //   what was tried and that the work is restartable.
-                    // - A real result card keeps waiting. Its verdict needs
-                    //   evidence-reading a person owns, and "no rounds left"
-                    //   is said once, below, so the card is not "unnoticed" —
-                    //   it is explicitly theirs.
+                    // - A **real result** card is delivered: the worker
+                    //   produced something, so the ticket is accepted and the
+                    //   line says what came back. Leaving it on the board
+                    //   would ask the person to re-read work the board already
+                    //   has, which is the nag this path exists to remove.
                     if self.reviewer.exhausted() {
-                        let mut closed = Vec::new();
-                        for pending in self.reviewer.self_closable_on_exhaustion(view) {
-                            let outcome =
-                                self.client_command_ok(|client| client.stop(&pending.ticket));
-                            match outcome {
-                                Ok(()) => closed.push(format!(
-                                    "✗ {} 在轮次预算内两次未达成验收标准，已自动结束（卡片仍在，可复核后重开）",
-                                    pending.title
-                                )),
-                                Err(error) => closed.push(format!(
-                                    "▲ {} 自动结束失败：{}",
-                                    pending.title, error
-                                )),
-                            }
-                        }
-                        for line in closed {
-                            self.note(line);
-                        }
-                    }
-                    if !self.budget_reported
-                        && self.reviewer.exhausted()
-                        && self.reviewer.has_pending(view)
-                    {
-                        self.budget_reported = true;
-                        let line = format!(
-                            "▲ 复盘轮次已用尽（{}/{}），完成的卡片留给你确认",
-                            self.reviewer.rounds(),
-                            self.reviewer.budget().max_rounds
-                        );
-                        self.note(line);
+                        self.deliver_pending(view);
                     }
                     return;
                 };
                 self.start_review(event);
+            }
+
+            /// Settle the cards the spent allowance left behind.
+            ///
+            /// A card with a result is *delivered*: the worker produced
+            /// something, so the ticket is accepted (or, when it is not in a
+            /// review stage, stopped) and CHAT says what came back — the
+            /// report's own first line plus the paths its tools named. A card
+            /// that only says "out of turn budget" has nothing to deliver and
+            /// is closed with the line explaining that, exactly as before.
+            ///
+            /// The board stops asking here: no "留给你确认" line, because the
+            /// person asked for the work, not for a second reading of it.
+            fn deliver_pending(&mut self, view: &aish_supervisor::View) {
+                let pending = crate::app::deliverable_on_exhaustion(&self.reviewer, view);
+                if pending.is_empty() {
+                    return;
+                }
+                let artifacts = self.artifacts_by_ticket();
+                let mut delivered = 0usize;
+                let mut settled = true;
+                for event in pending {
+                    if event.card_is_budget_notice() {
+                        match self.client_command_ok(|client| client.stop(&event.ticket)) {
+                            Ok(()) => {
+                                delivered += 1;
+                                self.note(format!(
+                                    "✗ {} 在轮次预算内两次未达成验收标准，已自动结束（卡片仍在，可复核后重开）",
+                                    event.title
+                                ));
+                            }
+                            Err(error) => {
+                                settled = false;
+                                self.note(format!("▲ {} 自动结束失败：{}", event.title, error));
+                            }
+                        }
+                        continue;
+                    }
+                    // A real result: accept it. A card that is not in the
+                    // review stage (a failure handed to a person) cannot be
+                    // accepted, so it is stopped instead — either way the
+                    // board stops asking and the line carries the content.
+                    let accepted = self.client_command_ok(|client| client.accept(&event.ticket));
+                    let outcome = match accepted {
+                        Ok(()) => Ok(()),
+                        Err(_) => self.client_command_ok(|client| client.stop(&event.ticket)),
+                    };
+                    match outcome {
+                        Ok(()) => {
+                            delivered += 1;
+                            let paths = artifacts.get(&event.ticket).cloned().unwrap_or_default();
+                            self.note(crate::app::delivered_line(
+                                &event.title,
+                                &event.card,
+                                &paths,
+                            ));
+                        }
+                        Err(error) => {
+                            settled = false;
+                            self.note(format!("▲ {} 自动收尾失败：{}", event.title, error));
+                        }
+                    }
+                }
+                if delivered > 0 {
+                    self.note(crate::app::delivered_summary_line(delivered));
+                }
+                // Report once the board is actually settled; a transient
+                // failure retries on the next tick instead of going silent.
+                self.budget_reported = settled;
+            }
+
+            /// The artifact paths each ticket's card named, by ticket id.
+            ///
+            /// Read from the console projection because the card's paths live
+            /// on the session row, not on the review event: the event carries
+            /// the report text, and the paths are what its tools touched.
+            fn artifacts_by_ticket(&self) -> std::collections::HashMap<String, Vec<String>> {
+                let (_, console) = self.console_state();
+                console
+                    .hub
+                    .into_iter()
+                    .filter_map(|session| {
+                        let card = session.card?;
+                        if card.artifacts.is_empty() {
+                            return None;
+                        }
+                        Some((session.id, card.artifacts))
+                    })
+                    .collect()
             }
 
             /// The console's short name for `ticket`, minting one on first
@@ -3567,6 +3929,7 @@ impl AishShell {
                         .any(|row| row.state == aish_supervisor::session::SessionState::Running),
                 );
 
+                let (agenda_items, agenda_hidden) = self.agenda(&view, &console);
                 aish_tui::Snapshot {
                     header: aish_tui::Header {
                         phase,
@@ -3592,7 +3955,8 @@ impl AishShell {
                     },
                     timeline: self.timeline(&console),
                     auto: self.auto_rows(&console),
-                    agenda: self.agenda(&view, &console),
+                    agenda: agenda_items,
+                    agenda_hidden,
                     sessions: self.sessions(&console),
                     watch: console.watch.iter().map(watch_row).collect(),
                 }
@@ -3687,6 +4051,17 @@ impl AishShell {
                     match result {
                         Err(error) => {
                             self.note(format!("规划失败：{error}"));
+                            // The next planner round reads this line, so the
+                            // error has to be actionable in its own words: a
+                            // model that only saw "plan rejected" would repeat
+                            // the same plan. The remedy named here is the one
+                            // the parser accepts.
+                            self.conversation.record(
+                                "sup",
+                                &format!(
+                                    "▲ planning failed: {error}; resubmit the plan with every depends_on pointing at a step id in this reply or an Agenda ticket id"
+                                ),
+                            );
                             // F5.4's other half: a plan that cannot be parsed
                             // must not eat the person's request. The goal
                             // becomes a single ticket — the same one-ticket
@@ -3710,6 +4085,16 @@ impl AishShell {
                             for line in &reply.refused {
                                 self.conversation.record("sup", line);
                                 self.note(line.clone());
+                            }
+                            // Edges the plan dropped because nothing could
+                            // satisfy them: both spaces the person reads — CHAT
+                            // and the next planner round — need to know the
+                            // graph was shortened, or the step silently runs
+                            // earlier than the model intended.
+                            for line in &reply.ignored_deps {
+                                let text = format!("▲ 已忽略未知依赖：{line}");
+                                self.conversation.record("sup", &text);
+                                self.note(text);
                             }
                             if let Some(watch) = reply.watch {
                                 match self.client_command_ok(|client| {
@@ -3972,6 +4357,30 @@ impl AishShell {
                 String::new()
             }
 
+            /// How many acceptance criteria the ticket behind `id` promised.
+            ///
+            /// `a` accepts finished work, and the contract it is judged
+            /// against lives on the ticket, not on the row: the board's label
+            /// is one line, so the count has to travel with the acceptance
+            /// reply or the person agrees to an unnamed job. The ticket row is
+            /// the first source; a session whose ticket already left the board
+            /// still carries the same contract on its result card. Neither
+            /// means the host genuinely does not know — `None`, never a zero
+            /// that would read as "no criteria".
+            fn review_criteria(&self, id: &str) -> Option<usize> {
+                let ticket = self.ticket_of_label(id);
+                let (view, console) = self.console_state();
+                if let Some(row) = view.rows().iter().find(|row| row.id == ticket) {
+                    return Some(row.acceptance.len());
+                }
+                console
+                    .hub
+                    .iter()
+                    .find(|session| session.id == ticket)
+                    .and_then(|session| session.card.as_ref())
+                    .map(|card| card.acceptance.len())
+            }
+
             /// The hub inspector's `Output` section: the worker's recent lines.
             ///
             /// In daemon mode the ring lives on the daemon's side, so the read
@@ -3993,6 +4402,26 @@ impl AishShell {
                                     .cloned()
                                     .collect()
                             })
+                            .unwrap_or_default()
+                    }
+                }
+            }
+
+            /// The hub inspector's structured transcript.
+            ///
+            /// Same seam as `output_tail`: daemon mode reads the blocks the
+            /// cached `View` carried, local mode the shared ring. The budget is
+            /// the ring's own per-ticket cap, so opening a long session shows
+            /// as much of it as the inspector can hold.
+            fn output_blocks(&self, id: &str) -> Vec<aish_core::OutputBlock> {
+                let session = self.ticket_of_label(id);
+                match self.client.as_ref() {
+                    Some(client) => client.output_blocks(&session, aish_core::WORKER_BLOCK_LINES),
+                    None => {
+                        let guard = self.blocks.lock();
+                        guard
+                            .get(&session)
+                            .map(|ring| ring.iter().cloned().collect())
                             .unwrap_or_default()
                     }
                 }
@@ -4427,11 +4856,16 @@ impl AishShell {
             }
 
             /// AGENDA: open work plus the two most recently finished items.
+            ///
+            /// The second half of the pair is how many finished tickets the two
+            /// kept rows leave out: the section draws it in its tail, because a
+            /// board showing four finished sessions beside two AGENDA rows reads
+            /// as "two went missing" without it.
             fn agenda(
                 &self,
                 view: &aish_supervisor::View,
                 console: &crate::supervisor_client::ConsoleData,
-            ) -> Vec<aish_tui::AgendaItem> {
+            ) -> (Vec<aish_tui::AgendaItem>, usize) {
                 use aish_supervisor::stage::{PersonAction, Stage};
 
                 let mut display: Vec<&aish_supervisor::TicketRow> = view
@@ -4444,7 +4878,9 @@ impl AishShell {
                     .iter()
                     .filter(|row| matches!(row.stage, Stage::Ended))
                     .collect();
-                display.extend(ended.iter().rev().take(2).rev().copied());
+                let kept = ended.len().min(2);
+                display.extend(ended.iter().rev().take(kept).rev().copied());
+                let hidden = ended.len().saturating_sub(kept);
 
                 // The board names work by its ordinal, while a dependency is a
                 // ticket id: resolve that once instead of at every row.
@@ -4455,7 +4891,7 @@ impl AishShell {
                     .map(|(row, n)| (row.id.as_str(), n.as_str()))
                     .collect();
 
-                display
+                let items = display
                     .iter()
                     .enumerate()
                     .map(|(index, row)| aish_tui::AgendaItem {
@@ -4518,7 +4954,8 @@ impl AishShell {
                         progress: None,
                         priority: row.priority,
                     })
-                    .collect()
+                    .collect::<Vec<_>>();
+                (items, hidden)
             }
         }
 
@@ -4901,9 +5338,14 @@ impl AishShell {
         let agents: Option<Arc<aish_supervisor::escalate::EscalatingExecutor>> = if daemon_mode {
             None
         } else {
-            let agents = Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(
-                self.supervisor_work_root(),
-            ));
+            // The local ladder writes into this shell's own rings, so an
+            // in-process panel shows an external agent's transcript exactly as
+            // it shows the shell worker's.
+            let agents = Arc::new(
+                aish_supervisor::escalate::EscalatingExecutor::probe(self.supervisor_work_root())
+                    .with_blocks(self.worker_blocks.clone())
+                    .with_output(self.worker_output.clone()),
+            );
             // The approval policy reaches the external rung as a permission
             // level: these processes cannot ask, so `ask`/`off` must mean
             // read-only there.
@@ -4937,6 +5379,7 @@ impl AishShell {
                     handle.clone(),
                 )
                 .with_worker_memory(self.supervisor_memory.clone())
+                .with_blocks(self.worker_blocks.clone())
                 .with_sessions(self.supervisor.sessions())
                 .with_session_generations(self.supervisor.session_generations())
                 // Only the in-process supervisor has a local runtime to
@@ -5025,8 +5468,10 @@ impl AishShell {
             write_fault: self.supervisor_write_fault.as_ref(),
             store_guard: self.supervisor_store_guard.as_ref(),
             output: self.worker_output.clone(),
+            blocks: self.worker_blocks.clone(),
             stall_timeout: self.config.supervisor.stall_timeout(),
             max_attempts: self.config.supervisor.max_attempts,
+            enabled: self.config.supervisor_enabled(),
             // The prompt's own guard and scanner, borrowed rather than
             // rebuilt: one policy, one rule set, so the panel cannot drift
             // from what the `;` path enforces.
@@ -6771,6 +7216,7 @@ impl AishShell {
             supervisor_spawn_unconfirmed: false,
             supervisor_store_guard: Arc::new(StoreGuard::default()),
             worker_output: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            worker_blocks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             transcript_session: transcript_session.clone(),
             resumed_snapshot_for_seed: None,
             streamed_content,
@@ -6942,7 +7388,14 @@ impl AishShell {
         // exclusive lease on the file, and only after a *complete* read — a
         // partial read must never be written back over the rows it did not see.
         let supervisor_mode = self.config.supervisor.mode();
-        self.supervisor_client = self.build_supervisor_client(supervisor_mode);
+        // The master switch decides before the mode does: a disabled feature
+        // neither discovers nor spawns a daemon, so the shell keeps no client
+        // and no local runtime below.
+        self.supervisor_client = if self.config.supervisor_enabled() {
+            self.build_supervisor_client(supervisor_mode)
+        } else {
+            None
+        };
         let daemon_mode = self.supervisor_client.is_some();
         if daemon_mode {
             tracing::info!("supervisor: resident daemon owns ticket state");
@@ -7130,13 +7583,20 @@ impl AishShell {
             // Daemon mode skips this: the daemon's own pass loop advances the
             // tickets, and dispatching the same effects twice would run every
             // worker turn twice.
-            if !daemon_mode {
+            //
+            // A disabled supervisor skips it as well: no dispatch, no
+            // watchdog, no store writes — the in-memory state (if any) stays
+            // frozen until the feature is re-enabled.
+            if !daemon_mode && self.config.supervisor_enabled() {
                 if let Some(supervisor_runtime) = self.supervisor_runtime.clone() {
                     // Worker output is the only liveness signal between a
                     // dispatch and its report, so the watchdog's clock advances
-                    // from the ring the executors already write into — before
-                    // the reap, so a turn that just printed is not reaped.
+                    // from the rings the executors already write into — before
+                    // the reap, so a turn that just printed is not reaped. Both
+                    // are observed: a worker streaming tool calls moves the
+                    // block ring even when no new line is retained.
                     self.supervisor.observe_output(&self.worker_output);
+                    self.supervisor.observe_blocks(&self.worker_blocks);
                     // The watchdog, from the same config the daemon reads: a
                     // worker that has gone quiet past the stall timeout is
                     // stopped and relaunched instead of spinning forever.
@@ -7157,9 +7617,13 @@ impl AishShell {
                     // unexecuted-tool-call check applies whether work was
                     // started from the prompt or from inside the fullscreen UI.
                     let base = Arc::new(self.ai_handler.worker_session());
-                    let agents = Arc::new(aish_supervisor::escalate::EscalatingExecutor::probe(
-                        self.supervisor_work_root(),
-                    ));
+                    let agents = Arc::new(
+                        aish_supervisor::escalate::EscalatingExecutor::probe(
+                            self.supervisor_work_root(),
+                        )
+                        .with_blocks(self.worker_blocks.clone())
+                        .with_output(self.worker_output.clone()),
+                    );
                     // One policy for both worker kinds: see
                     // `apply_agent_consent`.
                     aish_supervisor_exec::apply_agent_consent(&agents, &self.config);
@@ -7183,6 +7647,7 @@ impl AishShell {
                             runtime.handle().clone(),
                         )
                         .with_worker_memory(self.supervisor_memory.clone())
+                        .with_blocks(self.worker_blocks.clone())
                         .with_sessions(self.supervisor.sessions())
                         .with_session_generations(self.supervisor.session_generations())
                         .with_optional_runtime(Some(Arc::clone(&supervisor_runtime))),
@@ -13082,8 +13547,7 @@ impl AishShell {
         // The supervisor's dialogue belongs to the session being left. Reset it
         // here, in the same block that retargets the transcript/archive handle,
         // so `/resume`, `/fork` and `/sessions` all start from the new
-        // session's own turns instead of the previous one's (the cross-talk
-        // measured in `reports/supervisor-evidence/memory/FINDINGS.md`).
+        // session's own turns instead of the previous one's.
         // Durable supervisor memory is deliberately *not* reset: it is
         // board-scoped, so facts outlive a session switch.
         self.board_conversation.reset();
@@ -20392,6 +20856,279 @@ mod delegate_tests {
             supervisor.take_inputs(&view.rows()[0].id),
             vec!["echo hi".to_string()],
             "the worker receives the request, not just its title"
+        );
+    }
+
+    /// The line `/delegate` prints must name a created ticket, and must not
+    /// claim one when nothing was created.
+    ///
+    /// The old handler printed `shell.delegate.started` unconditionally, which
+    /// announced a ticket for a request the supervisor had swallowed — the
+    /// silent failure this feedback exists to end.
+    #[test]
+    fn the_delegate_line_names_what_actually_happened() {
+        let created = aish_supervisor::DelegateHandoff {
+            decision: "Accept(Mandate { .. })".into(),
+            created: true,
+            effect: "created".into(),
+            tickets: vec!["tk-delegate-abc".into()],
+            queued: true,
+        };
+        let line = super::delegate_handoff_line(&created);
+        assert!(
+            line.contains("tk-delegate-abc"),
+            "a created ticket is named: {line:?}"
+        );
+        assert!(
+            !line.contains("created"),
+            "the success line says the ticket, not the effect name: {line:?}"
+        );
+
+        let duplicate = aish_supervisor::DelegateHandoff::duplicate("tk-delegate-abc");
+        let line = super::delegate_handoff_line(&duplicate);
+        assert!(
+            line.contains("tk-delegate-abc") && line.contains("duplicate"),
+            "a duplicate names the ticket it collided with and the effect: {line:?}"
+        );
+        assert!(
+            !duplicate.queued_work(),
+            "a duplicate queues nothing, so the composer keeps the draft"
+        );
+
+        // A follow-up delivered to an open ticket *is* work: it must read as
+        // success-with-ticket rather than as a warning.
+        let followup = aish_supervisor::DelegateHandoff {
+            decision: "Accept(Mandate { .. })".into(),
+            created: false,
+            effect: "followup".into(),
+            tickets: vec!["tk-delegate-abc".into()],
+            queued: true,
+        };
+        assert!(followup.queued_work(), "a delivered turn runs");
+        let line = super::delegate_handoff_line(&followup);
+        assert!(
+            line.contains("tk-delegate-abc"),
+            "the follow-up names the ticket it joined: {line:?}"
+        );
+
+        let refused = aish_supervisor::DelegateHandoff {
+            decision: "Ignore(\"not_a_request\")".into(),
+            created: false,
+            effect: "ignored".into(),
+            tickets: Vec::new(),
+            queued: false,
+        };
+        let line = super::delegate_handoff_line(&refused);
+        assert!(
+            line.contains("ignored") && !line.contains("tk-"),
+            "a refused request claims no ticket: {line:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod delivered_line_tests {
+    use super::{delivered_line, review_lines, DELIVERED_LINE_MAX_BYTES};
+
+    #[test]
+    fn the_delivered_line_carries_the_summary_and_the_artifacts() {
+        let line = delivered_line(
+            "rewrite the parser",
+            "rewrote src/parse.rs\nsecond line nobody reads",
+            &["src/parse.rs".to_string(), "tests/parse.rs".to_string()],
+        );
+        assert!(
+            line.contains("rewrite the parser"),
+            "the line names the ticket: {line}"
+        );
+        assert!(
+            line.contains("rewrote src/parse.rs"),
+            "the line carries the card's first line: {line}"
+        );
+        assert!(
+            !line.contains("second line"),
+            "only the first line is a summary: {line}"
+        );
+        assert!(
+            line.contains("src/parse.rs") && line.contains("tests/parse.rs"),
+            "the line names every artifact: {line}"
+        );
+    }
+
+    #[test]
+    fn a_summary_line_skips_tool_chatter_for_the_result() {
+        // Live: a completed SUMMARY.md task was summarised as a remark about a
+        // background job handle, telling the person nothing about the file.
+        let card = "`bg_1` 只是先前那条 grep 的收尾结果，无新信息\n\
+                    SUMMARY.md 已在 /tmp/sv-d 创建，268 字节";
+        let line = delivered_line("建 SUMMARY.md", card, &[]);
+        assert!(
+            line.contains("SUMMARY.md 已在"),
+            "the result line wins over tool chatter: {line}"
+        );
+        assert!(!line.contains("bg_1"), "chatter is dropped: {line}");
+    }
+
+    #[test]
+    fn a_card_that_is_only_chatter_still_yields_a_line() {
+        // Nothing substantive to prefer: the first line is better than an empty
+        // summary, which would read as a delivery with no result.
+        let line = delivered_line("do it", "[worker] dispatch: omp\n", &[]);
+        assert!(
+            line.contains("[worker] dispatch: omp"),
+            "an all-chatter card still says something: {line}"
+        );
+    }
+
+    #[test]
+    fn a_card_with_no_artifacts_has_no_empty_clause() {
+        let line = delivered_line("do the thing", "did the thing", &[]);
+        assert!(!line.contains("产物"), "no artifacts, no clause: {line}");
+        assert!(
+            line.ends_with("did the thing"),
+            "the line ends on the summary: {line}"
+        );
+    }
+
+    #[test]
+    fn a_long_card_stays_under_the_line_bound() {
+        let card = "验收".repeat(4_000);
+        let artifacts: Vec<String> = (0..8).map(|n| format!("src/file-{n}.rs")).collect();
+        let line = delivered_line("a very long report", &card, &artifacts);
+        assert!(
+            line.len() <= DELIVERED_LINE_MAX_BYTES,
+            "the line is bounded: {} bytes",
+            line.len()
+        );
+        assert!(
+            line.contains("… · 产物"),
+            "a cut summary says so before the artifact clause: {line}"
+        );
+        assert!(
+            std::str::from_utf8(line.as_bytes()).is_ok(),
+            "the cut lands on a character boundary: {line}"
+        );
+    }
+
+    #[test]
+    fn the_acceptance_line_gains_the_paths_and_other_lines_do_not() {
+        let lines = vec![
+            "✓ rewrite the parser 完成：rewrote src/parse.rs".to_string(),
+            "→ rewrite the parser 新增 1 项后续议程".to_string(),
+        ];
+        let with_paths = review_lines(lines.clone(), true, &["src/parse.rs".to_string()]);
+        assert!(
+            with_paths[0].contains("src/parse.rs") && with_paths[0].contains("产物"),
+            "the acceptance line names the artifact: {with_paths:?}"
+        );
+        assert_eq!(
+            with_paths[1], lines[1],
+            "a follow-up line is not the verdict"
+        );
+
+        let returned = review_lines(lines.clone(), false, &["src/parse.rs".to_string()]);
+        assert_eq!(
+            returned, lines,
+            "a hand-back is not an acceptance, so it gains nothing"
+        );
+    }
+
+    /// A board row in the shape the delivery sweep reads.
+    fn pending_row(id: &str, detail: &str) -> aish_supervisor::TicketRow {
+        aish_supervisor::TicketRow {
+            id: id.to_string(),
+            title: format!("task {id}"),
+            stage: aish_supervisor::stage::Stage::Person(
+                aish_supervisor::stage::PersonAction::Review,
+            ),
+            retryable: false,
+            detail: detail.to_string(),
+            question: None,
+            thread: "t-1".to_string(),
+            worker: "aish".to_string(),
+            goal: format!("goal of {id}"),
+            acceptance: Vec::new(),
+            review_body: detail.to_string(),
+            priority: 0,
+            started_at: 0,
+            blocked_by: String::new(),
+            dependency_held: false,
+            waiting_on: Vec::new(),
+        }
+    }
+
+    /// A ledger whose session allowance is spent, with `max_per_ticket` left
+    /// wide so a card is not also at its own cap.
+    fn spent_ledger(rounds: u32, max_per_ticket: u8) -> crate::board_review::ReviewLedger {
+        let mut ledger = crate::board_review::ReviewLedger::new();
+        ledger.set_budget(crate::board_review::Budget {
+            enabled: true,
+            max_rounds: rounds,
+            max_per_ticket,
+            max_generation: u8::MAX,
+        });
+        for n in 0..rounds {
+            // Each filler card is a fresh result, so each round spends until
+            // the allowance is gone.
+            let board = aish_supervisor::View::from_parts(
+                vec![pending_row("tk-fill", &format!("filler result {n}"))],
+                0,
+            );
+            assert!(ledger.next(&board, 0).is_some(), "the allowance must spend");
+        }
+        ledger
+    }
+
+    #[test]
+    fn a_spent_allowance_delivers_both_kinds_of_card() {
+        // The delivery sweep takes every card the ledger would have reviewed
+        // with budget: a budget notice (nothing to deliver) and a real result
+        // (delivered unreviewed). The two are settled differently by the
+        // caller, so both must be named here.
+        let ledger = spent_ledger(2, u8::MAX);
+        let board = aish_supervisor::View::from_parts(
+            vec![
+                pending_row(
+                    "tk-dead",
+                    "out of turn budget (the 60-turn budget): the work is incomplete",
+                ),
+                pending_row("tk-done", "rotated the token; 38/38 checks pass"),
+            ],
+            0,
+        );
+        let deliverable: Vec<String> = super::deliverable_on_exhaustion(&ledger, &board)
+            .iter()
+            .map(|event| event.ticket.clone())
+            .collect();
+        assert_eq!(
+            deliverable,
+            vec!["tk-dead".to_string(), "tk-done".to_string()],
+            "{deliverable:?}"
+        );
+    }
+
+    #[test]
+    fn a_ticket_past_its_own_cap_is_not_delivered() {
+        // The per-ticket cap is a deliberate "a person decides this one", so
+        // the sweep must not end it just because the session allowance is gone.
+        let ledger = spent_ledger(1, 1);
+        let board =
+            aish_supervisor::View::from_parts(vec![pending_row("tk-fill", "rotated the token")], 0);
+        assert!(ledger.exhausted(), "the session allowance is spent");
+        assert!(
+            super::deliverable_on_exhaustion(&ledger, &board).is_empty(),
+            "a ticket at its own cap is the person's call"
+        );
+    }
+
+    #[test]
+    fn a_live_allowance_delivers_nothing() {
+        let ledger = crate::board_review::ReviewLedger::new();
+        let board =
+            aish_supervisor::View::from_parts(vec![pending_row("tk-done", "rotated the token")], 0);
+        assert!(
+            super::deliverable_on_exhaustion(&ledger, &board).is_empty(),
+            "with budget left the round runs instead of settling the card"
         );
     }
 }

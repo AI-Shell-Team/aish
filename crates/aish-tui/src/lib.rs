@@ -1,35 +1,45 @@
-//! `aish-tui` — the fullscreen terminal UI.
+//! `aish-tui` — the fullscreen supervisor console.
 //!
-//! This crate owns the alternate-screen front end: an absolute-coordinate cell
-//! grid the product repaints as a whole, plus the layout that arranges a
-//! supervisor snapshot into tabs. It deliberately does **not** contain the
-//! inline REPL: the shell keeps its streaming, scrollback-driven prompt, and
-//! the two front ends are switched by the caller (`Shift+Tab`).
+//! One alternate-screen view (`docs/tui-board.md`): CHAT on the left, the AUTO /
+//! AGENDA / SESSIONS / WATCH stack on the right, an input row and a key-hint row
+//! at the bottom. There are no tabs — the console is the supervisor's whole
+//! surface.
 //!
 //! Entry points:
 //!
 //! * [`screen::Screen`] — the cell grid and its per-cell diff;
-//! * [`workspace::draw`] — the layout, a pure function of snapshot and size;
+//! * [`view::draw`] — the layout, a pure function of panel state and size;
+//! * [`state::Panel`] — the state machine between the shell and the layout;
+//! * [`hub`] — the Agent Hub overlay: a roster of every agent plus its
+//!   inspector and a full-screen detail screen;
+//! * [`motion`] — the eleven effects, pure functions of `now` over painted
+//!   cells;
 //! * [`render::prepare_line`] / [`render::visible_width`] — the shared text
 //!   normalization (ANSI-aware width, TAB expansion, CJK handling).
 //!
-//! Keeping the layout pure (data in, cells out) is what makes the fullscreen UI
-//! testable without a terminal, and what lets the same `Workspace` be fed from
-//! a live shell or a fixture.
+//! Keeping the layout pure (data in, cells out) is what makes the console
+//! testable without a terminal, and what lets the same [`Snapshot`] be fed from
+//! a live supervisor or a fixture.
 
 pub mod app;
+pub mod hub;
 pub mod motion;
 pub mod quiet;
 pub mod render;
 pub mod screen;
-pub mod workspace;
+pub mod state;
+pub mod text;
+pub mod view;
 
-pub use app::{run, AppHooks, Key, FRAME, TICK};
+pub use app::{run, AppHooks, Key, PanelEvent};
+pub use hub::{Hub, HubScreen};
 pub use motion::Motion;
 pub use quiet::{Quiet, RawWriter};
 pub use render::{prepare_line, prepare_lines, strip_escapes, visible_width, TAB_WIDTH};
 pub use screen::{Cell, CellStyle, Diff, Screen};
-pub use workspace::{
-    draw, AgentLine, AgentState, Composer, Drawn, LogLine, Palette, Scene, Slot, StageLine, Tab,
-    TaskLine, Tone, WaitKind, Workspace, MIN_HEIGHT, MIN_WIDTH,
+pub use state::{
+    AgendaItem, AgendaState, AutoEntry, AutoHeading, AutoRow, CardKind, CardState, DecisionCard,
+    Detail, DetailLine, Focus, Header, Panel, Phase, ScheduleKind, ScheduleRow, Section,
+    SessionRow, SessionState, SideItem, Snapshot, TimelineItem, ToolCallRow, WatchRow, Who,
 };
+pub use view::{draw, MIN_HEIGHT, MIN_WIDTH};

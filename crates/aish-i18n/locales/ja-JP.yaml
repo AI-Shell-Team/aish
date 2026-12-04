@@ -156,6 +156,9 @@ shell:
     started: "定时タスク {id} を登録しました。"
     needs_daemon: "定时タスクには常駐 supervisor daemon が必要です。"
     planner_fallback: "planner が自分の返信を解析できませんでした（{error}）。リクエストは単一チケットとして派発され、作業は止まりません。"
+  supervisor:
+    disabled_hint: "Supervisor 機能はオフです：daemon は動かず、チケットも派発されません。未完了チケットの状態はディスクに残り、再び有効にすれば store から再開できます。"
+    disabled_open: "有効にするには：/setting → 高度な設定 →「Supervisor マスタースイッチ」（supervisor.enabled）。"
   # Fullscreen supervisor board: key hints and action lines
   board:
     confirm_stop: "{id} を停止？ x で確定   Esc で取消"
@@ -165,10 +168,11 @@ shell:
     hint_input: "⏎ 送信   Tab → CHAT   ? ヘルプ"
     hint_chat: "↑↓ スクロール [ ] カード y 承認 n 拒否 ⏎ 詳細 End/G 末尾 Tab → 右欄 Esc"
     chat_pending: "▲ 承認待ち"
+    chat_watch_pending: "◇ この監視を有効にしますか"
     chat_newer_input: "↓{rows} 行新しい · ↓/PgDn"
     chat_newer_chat: "↓{rows} 行新しい · End/G"
     chat_newer_side: "↓{rows} 行新しい · Shift+Tab → CHAT"
-    hint_side: "↑↓ 行   PgUp/PgDn 段落   u 取消   x x 停止   d d 削除   ⏎ 詳細   Tab → 入力"
+    hint_side: "↑↓ 行  PgUp/Dn  u 取消  r 消去  x 停止  d 削除  ⏎ 詳細  Tab → 入力"
     hub_help: "j/k 選択 · ⏎ 詳細 · / 絞込 · r 復元 · x 停止 · d 削除 · Tab 狭幅 · Esc 戻る"
     no_agent: "agent はまだいません"
     not_in_side: "この欄に行がありません"
@@ -201,7 +205,7 @@ shell:
     help_tab: "ペイン切替：入力 → CHAT → 右欄 → 入力；Shift+Tab で逆順"
     help_input: "直接入力 · ⏎ supervisor へ送信 · ←→ Home End · Ctrl+U/W"
     help_chat: "↑↓ スクロール · [ ] 前/次のカード · y 承認 · n 拒否 · ⏎ 詳細 · End/G 末尾"
-    help_side: "↑↓ 行 · PgUp/PgDn セクション · u 自動判断の取消(60s) · x x 停止 · d d 完全削除"
+    help_side: "↑↓ 行 · PgUp/PgDn セクション · u 自動判断の取消(60s) · r 古い判断行を消去 · x 停止(2回) · d 完全削除(2回)"
     help_overlay: "⏎ 詳細 · Esc で閉じる · 表示中は他のキー無効"
     help_any: "Esc で入力へ · 入力で自動復帰 · ? ヘルプ · Ctrl+C 終了"
     help_key_tab: "Tab"
@@ -217,6 +221,8 @@ shell:
     sec_current: "現在"
     sec_tools: "ツール"
     sec_output: "出力"
+    output_earlier: "… 以前に {n} 行"
+    output_more_lines: "… さらに {n} 行"
     sec_actions: "操作"
     no_agent_selected: "agent 未選択"
     pick_agent: "j/k で選択"
@@ -926,6 +932,9 @@ shell:
       skill_registries:
         label: "スキルレジストリソース"
         desc: "検索ソースを管理（skills.sh、skillhub.cn）。Enter で対話式管理を開く"
+      supervisor_enabled:
+        label: "Supervisor マスタースイッチ"
+        desc: "オフにすると daemon を起動せず、チケットを派発せず、ボードは開かず、タイマーも発火しません（再起動後に有効）"
 
   session:
     iteration_limit_reached: "{count} 回のツール呼び出しが完了しました。"

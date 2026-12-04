@@ -8,11 +8,14 @@ pub struct MemoryChecker {
 
 impl MemoryChecker {
     pub fn new() -> Self {
-        let config_dir =
-            dirs::config_dir().unwrap_or_else(|| std::env::temp_dir().join("aish-fallback"));
+        // The same resolution every other file beside the config uses, so
+        // `AISH_CONFIG_DIR` applies here too: a doctor run against an isolated
+        // profile must inspect *that* profile's memory file, not the real
+        // user's.
+        let config_dir = aish_config::ConfigLoader::config_dir();
         Self {
-            memory_path: config_dir.join("aish/MEMORY.md"),
-            config_dir: config_dir.join("aish"),
+            memory_path: config_dir.join("MEMORY.md"),
+            config_dir,
         }
     }
 }

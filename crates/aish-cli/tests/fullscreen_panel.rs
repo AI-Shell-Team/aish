@@ -18,6 +18,7 @@
 
 use std::io::{Read, Write};
 use std::os::unix::io::FromRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -31,6 +32,19 @@ const ALT_ON: &str = "\x1b[?1049h";
 const ALT_OFF: &str = "\x1b[?1049l";
 /// Ctrl+C.
 const CTRL_C: &[u8] = b"\x03";
+
+/// The zone heads of the console's layout, as `aish-tui`'s golden frames paint
+/// them (`crates/aish-tui/src/view.rs`). The console has no tabs, so the title
+/// bar is the only thing naming the board and the four section rules are the
+/// only thing naming the stack.
+const ZONE_HEAD: &str = "◆ aish supervisor";
+/// CHAT's frame title; it gains a pending count (`CHAT 2`) while cards wait.
+const ZONE_CHAT: &str = "CHAT";
+/// The right-hand stack: AUTO is the box title, the rest are section rules.
+const ZONE_AUTO: &str = "AUTO";
+const ZONE_AGENDA: &str = "AGENDA";
+const ZONE_SESSIONS: &str = "SESSIONS";
+const ZONE_WATCH: &str = "WATCH";
 
 /// How long to wait for the shell's prompt or the panel before failing.
 const READY_TIMEOUT: Duration = Duration::from_secs(45);
@@ -71,6 +85,14 @@ impl Session {
     ///
     /// `sun_path` is 108 bytes, so the whole path stays short.
     fn start(case: &str) -> Option<Self> {
+        let config = "model: probe-model\napi_key: probe-key\napi_base: http://127.0.0.1:9/v1\n\
+             check_update_on_startup: false\n";
+        Self::start_with_config(case, config)
+    }
+
+    /// Start a shell with a caller-written config.yaml. Used by the tests that
+    /// need non-default configuration (the supervisor master switch).
+    fn start_with_config(case: &str, config_yaml: &str) -> Option<Self> {
         let bin = aish_binary()?;
         let root = std::env::temp_dir().join(format!("aish-fs-{}-{case}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -81,12 +103,7 @@ impl Session {
         }
         // The PTY daemon refuses a group/world-accessible socket directory.
         let _ = std::fs::set_permissions(&run, std::os::unix::fs::PermissionsExt::from_mode(0o700));
-        std::fs::write(
-            config.join("config.yaml"),
-            "model: probe-model\napi_key: probe-key\napi_base: http://127.0.0.1:9/v1\n\
-             check_update_on_startup: false\n",
-        )
-        .expect("config");
+        std::fs::write(config.join("config.yaml"), config_yaml).expect("config");
 
         let (master_fd, slave_fd) = unsafe {
             let mut master_fd = -1;
@@ -111,7 +128,13 @@ impl Session {
         let master = unsafe { std::fs::File::from_raw_fd(master_fd) };
         let slave = unsafe { std::fs::File::from_raw_fd(slave_fd) };
 
-        let child = Command::new(&bin)
+        let mut command = Command::new(&bin);
+        command
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("HOME", &root)
+            .env("SHELL", "/bin/bash")
+            .env("AISH_CONFIG_DIR", &config)
             .current_dir(&root)
             // No daemon: every command runs in this process's own PTY, which is
             // what makes the stray-output test meaningful.
@@ -127,9 +150,28 @@ impl Session {
             .env_remove("NO_COLOR")
             .stdin(Stdio::from(slave.try_clone().expect("clone slave")))
             .stdout(Stdio::from(slave.try_clone().expect("clone slave")))
-            .stderr(Stdio::from(slave))
-            .spawn()
-            .expect("spawn aish");
+            .stderr(Stdio::from(slave));
+
+        // A process that is not the session leader of its controlling terminal
+        // gets no `TIOCGWINSZ` answer, so `terminal::size()` would fall back to
+        // a default and the console would draw its "too small" line instead of
+        // the frame. The probe PTY hands the size to the *slave*, which only
+        // takes effect once the child owns it as its controlling terminal.
+        // SAFETY: plain syscalls in the child between fork and exec; no
+        // allocation or locks are touched.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let child = command.spawn().expect("spawn aish");
 
         Some(Self {
             child,
@@ -294,7 +336,7 @@ fn enter_panel(session: &mut Session) {
         session.text()
     );
     assert!(
-        session.wait_for("TICKETS", STATE_TIMEOUT),
+        session.wait_for(ZONE_CHAT, STATE_TIMEOUT),
         "the panel did not paint; saw:\n{}",
         session.text()
     );
@@ -320,6 +362,59 @@ fn shift_tab_opens_the_panel_and_ctrl_c_restores_the_shell() {
     enter_panel(&mut session);
 
     leave_panel(&mut session);
+}
+
+/// With `supervisor.enabled: false`, Shift+Tab must neither enter the
+/// alternate screen nor spawn a daemon: it prints a hint naming the setting
+/// instead, and the shell keeps its prompt.
+///
+/// The disabled feature must also stay offline on its own: no supervisor
+/// daemon child is started for this session (the `auto` mode would spawn one
+/// in the default config), and PTY/REPL around it are unaffected — the same
+/// shell answered the prompt before and after.
+#[test]
+fn shift_tab_with_a_disabled_supervisor_prints_a_hint_instead() {
+    let Some(mut session) = Session::start_with_config(
+        "disabled",
+        "model: probe-model\napi_key: probe-key\napi_base: http://127.0.0.1:9/v1\n\
+         check_update_on_startup: false\noutput_language: en-US\n\
+         supervisor:\n  enabled: false\n",
+    ) else {
+        eprintln!("skipping: build aish-cli first (target/debug/aish missing)");
+        return;
+    };
+    wait_for_prompt(&mut session);
+
+    // Shift+Tab: no alternate screen, no panel frame — the hint line and a
+    // fresh prompt instead.
+    session.clear_seen();
+    session.send(SHIFT_TAB);
+    std::thread::sleep(Duration::from_millis(800));
+    session.pump(Duration::from_millis(800));
+    let text = strip_escapes(&session.text());
+    assert!(
+        !session.text().contains(ALT_ON),
+        "the panel opened although the supervisor is disabled; saw:\n{}",
+        session.text()
+    );
+    assert!(
+        !session.text().contains(ZONE_CHAT),
+        "the panel painted although the supervisor is disabled; saw:\n{}",
+        session.text()
+    );
+    assert!(
+        text.contains("Supervisor is switched off"),
+        "the disabled hint never named the switch; saw:\n{text}"
+    );
+    // The shell is alive: the prompt still accepts commands (PTY/REPL N4).
+    let before = session.prompt_count();
+    session.send_line("echo DISABLED_OK_$((11*3))");
+    session.wait_for_new_prompt(before);
+    assert!(
+        text.contains("DISABLED_OK_33") || session.text().contains("DISABLED_OK_33"),
+        "the shell stopped answering after the refused toggle; saw:\n{}",
+        session.text()
+    );
 }
 
 #[test]
@@ -359,22 +454,22 @@ fn stray_output_never_reaches_the_panel() {
     );
     // And the frame is where it was put: the panel is still drawn, header first.
     assert!(
-        shown.contains("TICKETS"),
+        shown.contains(ZONE_HEAD),
         "the panel was scrolled away:\n{shown}"
     );
-    let header = shown.find("aish").unwrap_or(usize::MAX);
-    let tabs = shown.find("TICKETS").unwrap_or(0);
-    assert!(header < tabs, "the header moved below the tabs:\n{shown}");
+    let header = shown.find(ZONE_HEAD).unwrap_or(usize::MAX);
+    let chat = shown.find(ZONE_CHAT).unwrap_or(0);
+    assert!(header < chat, "the header moved below the panes:\n{shown}");
 
     session.send(CTRL_C);
 }
 
-/// The dashboard is three zones on the TICKETS tab: the ticket list on top,
-/// the selected ticket's detail bottom-left and its live output bottom-right.
-/// An empty supervisor still draws the section heads — the zones are fixed,
-/// not overflow-driven, so the frame must show all three.
+/// The console is two panes on one screen: CHAT on the left, the status stack
+/// (AUTO / AGENDA / SESSIONS / WATCH) on the right. An empty supervisor still
+/// draws every section head — the zones are fixed, not overflow-driven — so the
+/// frame must show all of them.
 #[test]
-fn the_dashboard_paints_all_three_zones() {
+fn the_console_paints_every_zone() {
     let Some(mut session) = Session::start("zones") else {
         eprintln!("skipping: build aish-cli first (target/debug/aish missing)");
         return;
@@ -383,14 +478,36 @@ fn the_dashboard_paints_all_three_zones() {
     enter_panel(&mut session);
 
     let shown = session.since(ALT_ON);
-    for head in ["TICKETS", "DETAIL", "OUTPUT · live"] {
+    for head in [
+        ZONE_HEAD,
+        ZONE_CHAT,
+        ZONE_AUTO,
+        ZONE_AGENDA,
+        ZONE_SESSIONS,
+        ZONE_WATCH,
+    ] {
         assert!(shown.contains(head), "zone head {head:?} missing:\n{shown}");
     }
-    // The deck hangs below the list: DETAIL and OUTPUT live after the last
-    // list row in the painted order.
-    let list = shown.find("TICKETS").unwrap_or(0);
-    let detail = shown.find("DETAIL").unwrap_or(usize::MAX);
-    assert!(detail > list, "the deck drew above the list:\n{shown}");
+    // The title bar comes first, then CHAT (the left pane), then the stack top
+    // to bottom on the right: the frame is read in painting order.
+    let order = [
+        ZONE_HEAD,
+        ZONE_CHAT,
+        ZONE_AUTO,
+        ZONE_AGENDA,
+        ZONE_SESSIONS,
+        ZONE_WATCH,
+    ];
+    for pair in order.windows(2) {
+        let first = shown.find(pair[0]).unwrap_or(usize::MAX);
+        let second = shown.find(pair[1]).unwrap_or(0);
+        assert!(
+            first < second,
+            "{} painted after {}\n{shown}",
+            pair[0],
+            pair[1]
+        );
+    }
 
     leave_panel(&mut session);
 }

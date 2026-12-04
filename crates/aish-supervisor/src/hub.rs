@@ -504,6 +504,13 @@ fn check_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Prefix of every session id.
+///
+/// Shared by the id minter and the callers that must tell a session from an
+/// ordinary ticket: a session is independent work, so a plan may not name one
+/// as a prerequisite (the planner prompt lists sessions in their own section).
+pub const SESSION_ID_PREFIX: &str = "tk-s-";
+
 /// The base id of a session created from `goal` on `thread`.
 ///
 /// Content-addressed so the same request in the same conversation always maps
@@ -517,7 +524,7 @@ pub fn session_base_id(thread: &ThreadKey, goal: &str) -> String {
     hasher.update(b"\x00");
     hasher.update(goal.trim().as_bytes());
     let digest = hasher.finalize();
-    format!("tk-s-{}", &digest.to_hex()[..12])
+    format!("{SESSION_ID_PREFIX}{}", &digest.to_hex()[..12])
 }
 
 /// The prompt a resumed session starts from.
@@ -928,6 +935,7 @@ impl crate::Supervisor {
         }
         self.dependency_cards.lock().remove(id);
         self.output_marks.lock().remove(id);
+        self.block_marks.lock().remove(id);
         Ok(())
     }
 
@@ -1087,6 +1095,7 @@ mod tests {
             actor: Actor::User,
             text: "do the thing".to_string(),
             thread: ThreadKey("th".to_string()),
+            acceptance: Vec::new(),
             at: 0,
         });
         let id = supervisor.view().rows()[0].id.clone();
@@ -1122,6 +1131,7 @@ mod tests {
             actor: Actor::User,
             text: "solve it".to_string(),
             thread: ThreadKey("th-2".to_string()),
+            acceptance: Vec::new(),
             at: 0,
         });
         let qid = other.view().rows()[0].id.clone();
@@ -2029,10 +2039,11 @@ mod tests {
 
     #[test]
     fn deleting_a_session_forgets_its_bookkeeping() {
-        // Two caches keyed by ticket id: the prerequisite-card budget and the
-        // output watermark. Both are small, but a content-addressed id is
-        // re-minted by the same request, so a leftover entry would make the new
-        // session skip its prerequisite cards and its first progress stamp.
+        // Three caches keyed by ticket id: the prerequisite-card budget and the
+        // two output watermarks (line ring and block ring). All are small, but
+        // a content-addressed id is re-minted by the same request, so a leftover
+        // entry would make the new session skip its prerequisite cards and its
+        // first progress stamp.
         let supervisor = supervisor();
         let id = supervisor.create_session(&thread(), "bookkept", 0).unwrap();
         supervisor.dependency_cards.lock().insert(id.clone());
@@ -2040,11 +2051,16 @@ mod tests {
             .output_marks
             .lock()
             .insert(id.clone(), crate::watchdog::OutputMark::default());
+        supervisor
+            .block_marks
+            .lock()
+            .insert(id.clone(), crate::watchdog::BlockMark::default());
 
         supervisor.delete_session(&id).expect("deleted");
 
         assert!(!supervisor.dependency_cards.lock().contains(&id));
         assert!(!supervisor.output_marks.lock().contains_key(&id));
+        assert!(!supervisor.block_marks.lock().contains_key(&id));
     }
 
     #[test]

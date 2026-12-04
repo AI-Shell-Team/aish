@@ -524,9 +524,12 @@ mod tests {
     use super::*;
 
     /// Serialize tests that mutate the process-global `AISH_CONFIG_DIR`.
+    ///
+    /// Shared with every other test module in this binary: two locks would let
+    /// a test in each module run at the same time and resolve each other's
+    /// config directory.
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        crate::test_env::lock()
     }
 
     /// Write a minimal skill with `script_executable` controlling whether

@@ -266,6 +266,7 @@ mod tests {
             actor: Actor::User,
             text: text.to_string(),
             thread: ThreadKey(format!("t-{id}")),
+            acceptance: Vec::new(),
             at: 0,
         }
     }

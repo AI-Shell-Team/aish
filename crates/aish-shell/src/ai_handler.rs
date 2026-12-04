@@ -9,13 +9,13 @@ use aish_context::{
 use aish_core::{LlmEvent, MemoryCategory, MemoryScope, MemoryType, PlanModeState, PlanPhase};
 use aish_llm::{ChatMessage, LlmCallbackResult, LlmSession, MessageContent, Tool};
 use aish_memory::ttl::default_ttl;
-use aish_memory::{MemoryManager, MemorySource};
+use aish_memory::MemorySource;
+/// Shared handle for the memory manager, accessible from both AiHandler and tools.
+pub use aish_memory::SharedMemoryManager;
 use aish_prompts::project_instructions::{ProjectInstructionsLimits, ProjectInstructionsState};
 use aish_prompts::PromptManager;
 use aish_session::SessionContextMessage;
 use aish_skills::SkillManager;
-/// Shared handle for the memory manager, accessible from both AiHandler and tools.
-pub type SharedMemoryManager = Arc<Mutex<Option<MemoryManager>>>;
 
 /// Prefix shared by every synthetic turn note.
 ///
@@ -218,6 +218,10 @@ pub struct AiHandler {
     project_instructions_limits: ProjectInstructionsLimits,
     project_instructions_redactor: Option<Arc<dyn Fn(&str) -> String + Send + Sync>>,
     last_partial_turn_limit: bool,
+    /// The supervisor's durable memory, injected into a worker's system prompt
+    /// as standing rules (preferences and environment facts only). `None`
+    /// leaves the prompt exactly as it was before this existed.
+    supervisor_memory: Option<aish_supervisor::memory::SharedSupervisorMemory>,
 }
 
 impl AiHandler {
@@ -257,7 +261,31 @@ impl AiHandler {
             project_instructions_redactor: None,
             last_partial_turn_steps: 0,
             last_partial_turn_limit: false,
+            supervisor_memory: None,
         }
+    }
+
+    /// Install the supervisor's durable memory for worker turns.
+    ///
+    /// Only the stable half reaches a worker (see
+    /// [`aish_supervisor::memory::MemoryKind::is_work_rule`]); the block is
+    /// built when the prompt is assembled, so a store updated between turns is
+    /// reflected without a restart.
+    pub fn set_supervisor_memory(
+        &mut self,
+        memory: Option<aish_supervisor::memory::SharedSupervisorMemory>,
+    ) {
+        self.supervisor_memory = memory;
+    }
+
+    /// The memory block a worker's system prompt carries, or `""`.
+    fn supervisor_memory_block(&self) -> String {
+        let Some(memory) = &self.supervisor_memory else {
+            return String::new();
+        };
+        memory
+            .lock()
+            .worker_block(aish_supervisor::memory::WORKER_BLOCK_BYTES)
     }
 
     /// Configure project instruction loading from config.
@@ -542,6 +570,14 @@ impl AiHandler {
     }
 
     /// A sub-session seeded with [`Self::worker_tools`].
+    /// A tool-free session for planning board conversations.
+    pub fn supervisor_session(&self) -> aish_llm::LlmSession {
+        let mut session = self.llm_session.create_subsession();
+        for tool in session.tool_specs() {
+            session.unregister_tool(&tool.function.name);
+        }
+        session
+    }
     pub fn worker_session(&self) -> aish_llm::LlmSession {
         let mut sub = self.llm_session.create_subsession();
         for tool in self.worker_tools() {
@@ -576,8 +612,13 @@ impl AiHandler {
             // `Some`, and that turn is what carries the tool appendix. With
             // `None` the tools are still offered to the model but nothing tells
             // it how to call them, and it invents an envelope of its own
-            // (`<｜｜DSML｜｜…>`) that never executes.
-            system_message: Some(String::new()),
+            // (`<｜｜​DSML｜｜…>`) that never executes. The worker contract —
+            // one dispatched ticket, no follow-up questions, the final reply is
+            // the bounded result card — is the base, with the board's standing
+            // rules appended when any exist.
+            system_message: Some(aish_supervisor::card::worker_system_message(
+                &self.supervisor_memory_block(),
+            )),
             prompt_context: PromptContext::MainChat,
             ..ToolLoopConfig::default()
         };
@@ -592,6 +633,16 @@ impl AiHandler {
             None => ChatMessage::user(prompt),
         };
         let outcome = aish_llm::run_tool_loop_until_done(&sub, &message, &[], &config).await;
+        // An exhausted turn budget is not an answer. `run_worker_turn` is the
+        // standalone `aish --exec` path and the in-process worker's turn, and
+        // both used to return the loop's text whatever its status — so a run
+        // that stopped mid-task at the budget printed a progress line as its
+        // result and exited 0. The caller cannot tell the difference from
+        // success, which is the reported defect: a half-done run reported as
+        // completed work.
+        if outcome.status == aish_llm::LoopStatus::Incomplete {
+            return Err(aish_llm::incomplete_summary(max_turns, &outcome.text));
+        }
         match outcome.text {
             text if text.is_empty() => Err(format!("worker ended with {:?}", outcome.status)),
             text => Ok(text),
@@ -3079,7 +3130,13 @@ mod tests {
     /// `AISH_CONFIG_DIR`): cargo runs tests in parallel threads and the
     /// reconciler compares the *process* cwd, so concurrent tests would
     /// observe each other's directories.
-    static PROJECT_INSTRUCTIONS_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    ///
+    /// The same crate-wide lock as `app.rs`'s EnvGuard tests: these suites
+    /// repoint one shared variable, so two locks would still let a PI test
+    /// and an app test race (`session_override_never_leaks…` read a config
+    /// path this module had just redirected).
+    static PROJECT_INSTRUCTIONS_LOCK: LazyLock<&'static Mutex<()>> =
+        LazyLock::new(|| crate::env_test_lock());
 
     /// The wire view of the PI block: the rendered block that the send path
     /// appends as a context message when it changed.
@@ -4548,5 +4605,78 @@ mod tests {
             EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             aish_llm::ToolResult::success("probe ran")
         }
+    }
+
+    /// The reported defect: a worker turn that ran out of its model-turn budget
+    /// returned its last progress line as the answer, so `aish --exec` printed
+    /// half a task on stdout and exited 0. The turn must fail with a sentence a
+    /// caller can act on instead.
+    ///
+    /// The budget is zero so the loop stops before its first request: what is
+    /// under test here is the classification `run_worker_turn` applies to the
+    /// loop's outcome, not the loop itself (`aish-llm` covers that, including
+    /// the text a real exhausted budget carries).
+    #[tokio::test]
+    async fn run_worker_turn_reports_an_exhausted_budget_instead_of_a_partial_answer() {
+        let mut handler = test_handler();
+        handler.register_tool(Box::new(CountingProbeTool));
+
+        let result = handler.run_worker_turn("port the workspace", 0, None).await;
+
+        let err = result.expect_err("an exhausted budget is not an answer");
+        assert!(
+            aish_llm::is_incomplete_summary(&err),
+            "the failure must name the budget: {err}"
+        );
+        assert!(err.to_lowercase().contains("budget"), "{err}");
+        assert!(
+            !err.contains("[incomplete:"),
+            "no machine marker reaches the caller: {err}"
+        );
+    }
+
+    /// The worker's first request must carry the shared worker contract as its
+    /// system turn. The bug this pins: `system_message` was the memory block
+    /// alone, so an empty store left a dispatched worker with no system prompt
+    /// at all and it behaved like a chat partner.
+    #[tokio::test]
+    async fn a_worker_turn_sends_the_shared_contract_as_its_system_message() {
+        let body = summary_response("canned");
+        let (url, shutdown, captured) = spawn_compact_mock_capturing(body);
+        let handler = AiHandler::new(
+            LlmSession::new(&url, "key", "model", None, None),
+            Arc::new(Mutex::new(None)),
+            SkillManager::new(),
+            MemoryConfig::default(),
+            50,
+            50,
+            None,
+            ContextBudgetPolicy::default(),
+            false,
+        );
+
+        let _ = handler
+            .run_worker_turn("probe the workspace", 1, None)
+            .await;
+
+        let requests = captured.lock().unwrap().clone();
+        let request = requests.first().expect("one worker request");
+        let parsed: serde_json::Value = serde_json::from_str(request).expect("request JSON");
+        let system = parsed["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["role"] == "system")
+            .and_then(|message| message["content"].as_str())
+            .expect("the worker sends a system message");
+        let head: String = aish_supervisor::card::WORKER_SYSTEM
+            .chars()
+            .take(40)
+            .collect();
+        assert!(
+            system.contains(&head),
+            "the worker contract must be the system prompt: {system}"
+        );
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }

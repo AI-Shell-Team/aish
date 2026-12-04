@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/aish-core",
     "crates/aish-md-table",
+    "crates/aish-md-render",
     "crates/aish-config",
     "crates/aish-hosts",
     "crates/aish-i18n",
@@ -80,6 +81,7 @@ regex = "1"
 
 # Crypto
 sha2 = "0.10"
+blake3 = "1"
 base64 = "0.22"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
@@ -128,6 +130,7 @@ tempfile = "3"
 # Internal crates
 aish-core = { path = "crates/aish-core" }
 aish-md-table = { path = "crates/aish-md-table" }
+aish-md-render = { path = "crates/aish-md-render" }
 aish-config = { path = "crates/aish-config" }
 aish-hosts = { path = "crates/aish-hosts" }
 aish-i18n = { path = "crates/aish-i18n" }

@@ -38,6 +38,8 @@ pub struct Cell {
     pub bg: Option<(u8, u8, u8)>,
     /// Bold attribute.
     pub bold: bool,
+    /// Italic attribute.
+    pub italic: bool,
     /// Whether this cell is the right half of the glyph to its left.
     pub continuation: bool,
 }
@@ -71,6 +73,7 @@ impl Cell {
             && self.fg.is_none()
             && self.bg.is_none()
             && !self.bold
+            && !self.italic
     }
 }
 
@@ -217,11 +220,47 @@ impl Screen {
         self.put(x, y, text, style);
     }
 
+    /// Write a run of styled spans at `(x, y)`, left to right.
+    ///
+    /// Each span advances the cursor by its visible width, so a wide glyph in
+    /// one span pushes the next span two columns right rather than overlapping
+    /// its continuation cell. Clipping at the right edge is [`Screen::put`]'s:
+    /// a span that does not fit is truncated, and nothing wraps onto the next
+    /// row.
+    pub fn put_spans(&mut self, x: u16, y: u16, spans: &[(String, CellStyle)]) {
+        if y >= self.height {
+            return;
+        }
+        let mut col = x;
+        for (text, style) in spans {
+            if col >= self.width {
+                break;
+            }
+            self.put(col, y, text, style);
+            col = col.saturating_add(visible_width(text));
+        }
+    }
+
     /// Fill a horizontal span with a repeated glyph.
     pub fn fill_row(&mut self, x: u16, y: u16, count: u16, ch: char, style: &CellStyle) {
         for offset in 0..count {
             if let Some(cell) = self.cell_mut(x.saturating_add(offset), y) {
                 *cell = style.apply(Cell::new(ch.to_string()));
+            }
+        }
+    }
+
+    /// Repaint the background of a horizontal span, leaving every glyph and
+    /// foreground in place.
+    ///
+    /// This is what the motion layer uses for a row glow: the layout already
+    /// put the text there, so an effect may only tint the row under it. Routing
+    /// a glow through [`Screen::fill_row`] would blank the text it is meant to
+    /// highlight.
+    pub fn tint_row(&mut self, x: u16, y: u16, count: u16, bg: Option<(u8, u8, u8)>) {
+        for offset in 0..count {
+            if let Some(cell) = self.cell_mut(x.saturating_add(offset), y) {
+                cell.bg = bg;
             }
         }
     }
@@ -364,6 +403,8 @@ pub struct CellStyle {
     pub bg: Option<(u8, u8, u8)>,
     /// Bold attribute.
     pub bold: bool,
+    /// Italic attribute.
+    pub italic: bool,
 }
 
 impl CellStyle {
@@ -381,6 +422,7 @@ impl CellStyle {
             fg: Some(fg),
             bg: Some(bg),
             bold: false,
+            italic: false,
         }
     }
 
@@ -390,10 +432,17 @@ impl CellStyle {
         self
     }
 
+    /// The same style, italicised.
+    pub fn italicised(mut self) -> Self {
+        self.italic = true;
+        self
+    }
+
     fn apply(&self, mut cell: Cell) -> Cell {
         cell.fg = self.fg;
         cell.bg = self.bg;
         cell.bold = self.bold;
+        cell.italic = self.italic;
         cell
     }
 }
@@ -411,15 +460,20 @@ fn write_goto(buf: &mut Vec<u8>, x: u16, y: u16) {
 ///
 /// Held by value rather than as a `&Cell` so the diff loop owns no borrow of
 /// the previous grid beyond the one it is reading.
-type StyleKey = (Option<(u8, u8, u8)>, Option<(u8, u8, u8)>, bool);
+type StyleKey = (Option<(u8, u8, u8)>, Option<(u8, u8, u8)>, bool, bool);
 
 fn write_cell(buf: &mut Vec<u8>, cell: &Cell, previous: &mut Option<StyleKey>) {
-    let key: StyleKey = (cell.fg, cell.bg, cell.bold);
+    let key: StyleKey = (cell.fg, cell.bg, cell.bold, cell.italic);
     let style_changed = *previous != Some(key);
     if style_changed {
         buf.extend_from_slice(RESET.as_bytes());
         if cell.bold {
             buf.extend_from_slice(b"\x1b[1m");
+        }
+        // Italics mirror bold: the reset above clears both (23 never needs
+        // emitting on its own), so this only ever turns the attribute on.
+        if cell.italic {
+            buf.extend_from_slice(b"\x1b[3m");
         }
         if let Some((r, g, b)) = cell.fg {
             buf.extend_from_slice(format!("\x1b[38;2;{r};{g};{b}m").as_bytes());
@@ -562,6 +616,75 @@ mod tests {
     }
 
     #[test]
+    fn put_spans_advances_by_visible_width() {
+        let mut screen = Screen::new(10, 1);
+        screen.put_spans(
+            1,
+            0,
+            &[
+                ("中".to_string(), CellStyle::fg((1, 2, 3))),
+                ("ab".to_string(), CellStyle::fg((4, 5, 6))),
+            ],
+        );
+        // The wide glyph claims columns 1 and 2; the next span starts at 3.
+        assert_eq!(screen.cell(1, 0).unwrap().ch, "中");
+        assert!(screen.cell(2, 0).unwrap().is_continuation());
+        assert_eq!(screen.cell(3, 0).unwrap().ch, "a");
+        assert_eq!(screen.cell(3, 0).unwrap().fg, Some((4, 5, 6)));
+        assert_eq!(screen.cell(4, 0).unwrap().ch, "b");
+    }
+
+    #[test]
+    fn put_spans_clips_at_the_right_edge_like_put() {
+        let mut screen = Screen::new(5, 1);
+        screen.put_spans(
+            3,
+            0,
+            &[
+                ("abcd".to_string(), CellStyle::fg((1, 2, 3))),
+                ("ef".to_string(), CellStyle::fg((4, 5, 6))),
+            ],
+        );
+        assert_eq!(screen.cell(3, 0).unwrap().ch, "a");
+        assert_eq!(screen.cell(4, 0).unwrap().ch, "b");
+        assert_eq!(screen.height(), 1, "nothing wraps");
+        // The second span had no room left and wrote nothing.
+        assert!(screen.cell(4, 0).unwrap().fg == Some((1, 2, 3)));
+    }
+
+    #[test]
+    fn put_spans_drops_a_wide_glyph_that_straddles_the_edge() {
+        // A wide glyph that does not fit is dropped by `put`; the next span
+        // must not assume it was written. The remaining column stays blank and
+        // nothing spills onto the next row.
+        let mut screen = Screen::new(4, 2);
+        screen.put_spans(
+            3,
+            0,
+            &[
+                ("中".to_string(), CellStyle::default()),
+                ("x".to_string(), CellStyle::default()),
+            ],
+        );
+        // The wide glyph was dropped at the last column, so `x` starts at
+        // column 5 (past the edge) and writes nothing either.
+        assert_eq!(screen.height(), 2, "nothing wraps to the next row");
+        assert_eq!(
+            screen.cell(3, 0).unwrap().ch,
+            "",
+            "the wide glyph was dropped"
+        );
+    }
+
+    #[test]
+    fn italic_is_emitted_and_reset() {
+        let mut screen = Screen::new(2, 1);
+        screen.put(0, 0, "i", &CellStyle::default().italicised());
+        let text = String::from_utf8_lossy(&screen.render_full().bytes).into_owned();
+        assert!(text.contains("\x1b[3m"), "no italic SGR: {text:?}");
+    }
+
+    #[test]
     fn continuation_cells_are_not_written_on_their_own() {
         let previous = Screen::new(6, 1);
         let mut next = Screen::new(6, 1);
@@ -646,5 +769,21 @@ mod tests {
         assert_eq!(screen.height(), 1);
         screen.put(0, 0, "x", &plain());
         assert_eq!(screen.cell(0, 0).unwrap().ch, "x");
+    }
+
+    #[test]
+    fn tint_row_colours_the_background_without_touching_the_glyphs() {
+        let mut screen = Screen::new(6, 1);
+        screen.put(0, 0, "abc", &CellStyle::fg((1, 2, 3)));
+        let before: Vec<String> = screen.cells_row(0).map(|c| c.ch.clone()).collect();
+        screen.tint_row(0, 0, 6, Some((9, 9, 9)));
+        let after: Vec<String> = screen.cells_row(0).map(|c| c.ch.clone()).collect();
+        assert_eq!(before, after, "a tint must not move or erase a glyph");
+        assert!(screen.cells_row(0).all(|c| c.bg == Some((9, 9, 9))));
+        assert_eq!(
+            screen.cell(0, 0).unwrap().fg,
+            Some((1, 2, 3)),
+            "the foreground survives too"
+        );
     }
 }

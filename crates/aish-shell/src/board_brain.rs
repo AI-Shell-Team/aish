@@ -45,15 +45,30 @@ use serde::Deserialize;
 /// `{"kind":"disk"}` would not deserialize. A test parses the example back
 /// out of this string, so the two cannot drift.
 const SYSTEM: &str = concat!(
-    "You are the user's supervisor in an AI shell. You do not execute tools. ",
+    "You are the user's supervisor in an AI shell: a dispatcher and a reviewer, never an executor. ",
+    "You have no shell, no file access and no way to probe a machine; the only way any work happens is a step you hand to a worker or to an external agent. ",
+    "You decide who does the work, in what order it runs, and whether the result that comes back is acceptable. ",
     "Reply in the user's language. ",
     "When the person only wants an answer — a status question, an explanation — reply in plain text with no JSON. ",
     "Whenever the turn asks for work or changes the board, return exactly one JSON object: ",
     r#"{"message":"...","steps":[]}"#,
     " for conversation, or ",
     r#"{"message":"...","steps":[{"id":"stable-short-id","title":"short title","prompt":"worker instructions","depends_on":[],"priority":0,"acceptance":[]}]}"#,
-    " for requested work. Express prerequisites with depends_on. ",
-    "Write each acceptance criterion as something the worker's bounded result card can evidence: when a criterion needs a command's full output, accept a saved report file (report.md or report.txt in the work directory) plus the decisive lines instead of demanding the whole text inline. ",
+    " for requested work. ",
+    "Use the fewest steps that get the work done: a task one agent finishes in one turn is exactly ONE step. ",
+    "Split only for genuinely different owners or workspaces (another agent, another repository), or for a dependency the person has to see between two stages. ",
+    "Naming a coding tool and a small task means exactly one step: never split one agent's small job into probe, write and verify steps. ",
+    "Express prerequisites with depends_on. ",
+    "Every depends_on entry must be the id of a step in this same reply, or the id of a ticket already on the Agenda; a reference to anything else is dropped and reported, so name an Agenda ticket id to run after existing work. A session id is never a prerequisite. ",
+    "Two kinds of worker receive a step. aish is the built-in worker: a full agent with bash, read, write, edit, grep, python and web access, always available, and the right default for ordinary file and command work. ",
+    "omp, claude, codex, opencode and pi are external coding-agent CLIs: full multi-turn coding agents that read, edit and run code themselves. Name one only when the person named it. ",
+    "Bare omp, codex or claude means that CLI tool — never OpenMP and never a library. ",
+    "When the person names one of those tools for the work (e.g. 用 omp … / use claude …), put that instruction verbatim as the first line of the step prompt; the dispatcher reads it and hands the step to that tool. ",
+    "Every step prompt must be self-contained: the worker sees no conversation, no sibling step and no other ticket. ",
+    "Never write \"based on the previous conclusion\", \"continue the plan\" or anything else that points at context the worker does not have; restate every fact and path the step needs. ",
+    "Write each acceptance criterion as an OUTCOME the worker's bounded result card can evidence: a concrete result value, the path of a saved artifact in the work directory, or one decisive line per result. ",
+    "Never require the inline raw output of a command, a file's full contents or a verbatim quote in the report: the reviewer sees only a bounded card, so such a criterion can never be met. ",
+    "A criterion that cannot be judged from a one-paragraph summary is badly written — rewrite it before returning the plan. ",
     "At most 16 steps per reply; a longer plan is refused whole, so split it into phases. ",
     "To propose monitoring, include an optional ",
     r#"watch: {"spec":{...},"why":"..."}"#,
@@ -137,6 +152,11 @@ const MAX_STEPS: usize = 16;
 const MAX_AGENDA: usize = 4_000;
 /// Bytes of monitored values the planner is shown.
 const MAX_WATCH: usize = 2_000;
+/// Bytes of dispatch ladder the planner is shown.
+///
+/// The ladder is a comma-separated list of agent names, so this is a guard
+/// against a pathological probe result rather than a real budget.
+const MAX_BACKENDS: usize = 400;
 /// Bytes of session list the planner is shown.
 ///
 /// A session row is id, lifecycle and one bounded card line; the budget is
@@ -153,9 +173,9 @@ const MAX_SESSION_ROWS: usize = 24;
 /// with headroom for the labels, so the per-section caps are what actually
 /// bound a prompt — this one only catches a section that forgot its own.
 /// The section caps add up to 16 000 + 4 000 (dialogue) + 4 000 (agenda) +
-/// 2 400 (sessions) + 2 000 (monitors) + 1 500 (durable memory) +
-/// 8 000 (request) = 37 900, so there is 2 100 of headroom
-/// for the fixed labels and separators.
+/// 2 400 (sessions) + 2 000 (monitors) + 400 (dispatch ladder) +
+/// 1 500 (durable memory) + 8 000 (request) = 38 300, so there is 1 700 of
+/// headroom for the fixed labels and separators.
 const MAX_CONTEXT: usize = 40_000;
 
 /// The supervisor conversation's budget, in bytes.
@@ -246,6 +266,17 @@ pub struct Reply {
     /// asked for a timer and registered none would read as "scheduled" to
     /// anyone who only saw the prose.
     pub refused: Vec<String>,
+    /// Dependency references this turn dropped because nothing could satisfy
+    /// them, one `step "b" → "ghost"` line each.
+    ///
+    /// `depends_on` may name a step of the same reply or a ticket on the
+    /// Agenda. A reference to neither used to refuse the whole plan, leaving a
+    /// model no way to repair it; the planner path now filters those edges out
+    /// (a step with no remaining edge still runs) and reports each one here so
+    /// the person and the next turn both see what was ignored. The review path
+    /// keeps the strict refusal, because a review's steps are a decision and a
+    /// silently shortened decision is worse than a refused one.
+    pub ignored_deps: Vec<String>,
 }
 
 /// A recurring task the planner asked for, already validated.
@@ -648,6 +679,9 @@ impl Conversation {
 /// `recent` is [`Conversation::recent`] taken *before* the current request
 /// was recorded; a request that was recorded anyway is stripped by
 /// [`planner_context`], so the model never reads the same sentence twice.
+/// `backends` is the dispatch ladder as the host knows it — the daemon's own
+/// chain in daemon mode, the local probe otherwise — so a step prompt names an
+/// agent that can actually be launched.
 pub async fn respond(
     base: &LlmSession,
     text: &str,
@@ -655,9 +689,10 @@ pub async fn respond(
     view: &View,
     watches: &[WatchItem],
     sessions: &[aish_supervisor::hub::HubSession],
+    backends: &str,
     memory: &str,
 ) -> Result<Reply, String> {
-    let context = planner_context(text, recent, view, watches, sessions, memory)?;
+    let context = planner_context(text, recent, view, watches, sessions, backends, memory)?;
     let session = base.create_subsession();
     if !session.tool_specs().is_empty() {
         return Err("supervisor session unexpectedly has tools".into());
@@ -666,14 +701,17 @@ pub async fn respond(
         .completion(&context, Some(SYSTEM), false)
         .await
         .map_err(|error| error.to_string())?;
-    parse_reply(&raw)
+    // The planner holds the view, so it is the one caller that can tell an
+    // Agenda ticket id from a hallucinated one: parse with that id space so a
+    // step may legitimately wait on already-planned work.
+    parse_reply_with_agenda(&raw, view)
 }
 
 /// Accept bare JSON or one explicitly labelled JSON block with optional prose.
 ///
 /// `Ok(None)` is a reply that carries no object at all: prose. Whether prose
 /// answers the turn is the caller's decision — a conversational turn's answer
-/// *is* words ([`parse_reply`]), while a review's answer is a decision and
+/// *is* words (`parse_reply`), while a review's answer is a decision and
 /// therefore still requires the object
 /// ([`parse_review`](crate::board_review::parse_review)) — but every
 /// *malformed* attempt at an object is an error here, because guessing which of
@@ -765,16 +803,116 @@ pub(crate) fn embeds_action(text: &str) -> bool {
 /// words, while a sentence — or a JSON array — that wraps an action object (one
 /// with `steps` / `sessions` / `watch` / `schedule`) is refused rather than
 /// shown as chat prose the board never acted on: see [`embeds_action`].
+///
+/// `extra_structure` says the caller's own field carries what this turn does.
+///
+/// A review carries `accept`, which is a decision even when there is no
+/// narration and no plan; that is how the review check reaches the message
+/// check without this module having to know about reviews.
+pub(crate) fn parse_reply_allowing(raw: &str, extra_structure: bool) -> Result<Reply, String> {
+    parse_reply_core(raw, extra_structure, None)
+}
+
+/// The strict parser with no extra structure and no Agenda ids.
+///
+/// Only the tests use this shape: the planner path goes through
+/// [`parse_reply_with_agenda`], and a review goes through
+/// [`parse_reply_allowing`] with its own `accept` bit.
+#[cfg(test)]
 pub(crate) fn parse_reply(raw: &str) -> Result<Reply, String> {
     parse_reply_allowing(raw, false)
 }
 
-/// [`parse_reply`], told whether the caller's own field says what the turn does.
+/// The planner path's parser: a plan may also wait on tickets already on the
+/// Agenda.
 ///
-/// A review carries `accept`, which is a decision even when there is no
-/// narration and no plan; `extra_structure` is how that reaches the message
-/// check without this module having to know about reviews.
-pub(crate) fn parse_reply_allowing(raw: &str, extra_structure: bool) -> Result<Reply, String> {
+/// `depends_on` has two legal id spaces — the steps of this same reply and the
+/// tickets listed under Agenda. The parser in `aish-supervisor` sees only the
+/// reply, so the board's ids are supplied here, from `view`; session ids are
+/// excluded because a session is independent work, not a prerequisite a new
+/// step can wait on.
+///
+/// A reference to neither space is **filtered out and reported**, not refused:
+/// one bad edge used to fail the whole plan with a message that named no id, so
+/// the model could only repeat the same mistake. The step keeps its remaining
+/// edges (or becomes a root) and reaches the person again through
+/// [`Reply::ignored_deps`]. Everything else — a duplicated id, a cycle, a
+/// missing id — is still refused whole.
+pub(crate) fn parse_reply_with_agenda(raw: &str, view: &View) -> Result<Reply, String> {
+    let known = agenda_ids(view);
+    parse_reply_core(raw, false, Some(&known))
+}
+
+/// The ids a `depends_on` entry may name besides this reply's own steps.
+///
+/// Sessions share the ticket space (`aish_supervisor::hub::SESSION_ID_PREFIX`),
+/// and a session row is a ticket with its own lifecycle, but a new step waiting
+/// on one is a request the person did not make: the prompt lists sessions in
+/// their own section for lifecycle operations, never as prerequisites.
+fn agenda_ids(view: &View) -> Vec<String> {
+    view.rows()
+        .iter()
+        .filter(|row| !row.id.starts_with(aish_supervisor::hub::SESSION_ID_PREFIX))
+        .map(|row| row.id.clone())
+        .collect()
+}
+
+/// Drop `depends_on` entries that name neither a step of this reply nor an
+/// Agenda ticket, collecting one `step "b" → "ghost"` line per dropped edge.
+///
+/// Both wire spellings are filtered (`depends_on` and its `prereqs` /
+/// `dependsOn` aliases) because the supervisor parser accepts either.
+fn filter_unknown_deps(steps: &mut [serde_json::Value], agenda: &[String]) -> Vec<String> {
+    const EDGE_KEYS: [&str; 3] = ["depends_on", "prereqs", "dependsOn"];
+    let mut legal: std::collections::HashSet<String> = agenda.iter().cloned().collect();
+    for step in steps.iter() {
+        if let Some(id) = step.get("id").and_then(|value| value.as_str()) {
+            legal.insert(id.trim().to_string());
+        }
+    }
+    let mut ignored = Vec::new();
+    for step in steps.iter_mut() {
+        let Some(fields) = step.as_object_mut() else {
+            continue;
+        };
+        let label = fields
+            .get("id")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        for key in EDGE_KEYS {
+            let Some(list) = fields.get_mut(key).and_then(|value| value.as_array_mut()) else {
+                continue;
+            };
+            list.retain(|dep| {
+                // A non-string entry is a malformed reply, not an unknown id:
+                // it is left in place so the plan parser refuses the turn by
+                // name instead of this filter silently deleting it.
+                let Some(target) = dep.as_str().map(str::trim) else {
+                    return true;
+                };
+                let keep = legal.contains(target);
+                if !keep {
+                    ignored.push(format!("step \"{label}\" → \"{target}\""));
+                }
+                keep
+            });
+        }
+    }
+    ignored
+}
+
+/// The one reply parser; `agenda` decides how unknown edges are treated.
+///
+/// `None` is the strict path (a review, or a caller with no board): an edge to
+/// an id outside the reply is a refusal. `Some` is the planner path: the ids
+/// are legal targets, anything else is filtered and reported.
+fn parse_reply_core(
+    raw: &str,
+    extra_structure: bool,
+    agenda: Option<&[String]>,
+) -> Result<Reply, String> {
     let Some(body) = response_json_body(raw)? else {
         // No object at all: the reply is prose. It answers the turn as a
         // message and nothing else — the empty structure below is what makes
@@ -799,6 +937,7 @@ pub(crate) fn parse_reply_allowing(raw: &str, extra_structure: bool) -> Result<R
             sessions: aish_supervisor::hub::SessionBatch::default(),
             schedule: None,
             refused: Vec::new(),
+            ignored_deps: Vec::new(),
         });
     };
     let parsed: ModelReply = serde_json::from_str(body).map_err(|err| {
@@ -813,11 +952,24 @@ pub(crate) fn parse_reply_allowing(raw: &str, extra_structure: bool) -> Result<R
             "supervisor plan has too many steps (max {MAX_STEPS})"
         ));
     }
-    let steps = if parsed.steps.is_empty() {
+    let mut ignored_deps = Vec::new();
+    let mut raw_steps = parsed.steps;
+    let steps = if raw_steps.is_empty() {
         Vec::new()
     } else {
-        let encoded = serde_json::to_string(&parsed.steps).map_err(|error| error.to_string())?;
-        aish_supervisor::parse_plan_detailed(&encoded)
+        // Only the planner path may repair edges: it has the board, so an id
+        // outside the reply can be told apart from a hallucinated one. The
+        // strict path (`agenda == None`) parses the reply untouched and refuses
+        // the whole plan, which is what a review needs.
+        let known: &[String] = match agenda {
+            Some(agenda) => {
+                ignored_deps = filter_unknown_deps(&mut raw_steps, agenda);
+                agenda
+            }
+            None => &[],
+        };
+        let encoded = serde_json::to_string(&raw_steps).map_err(|error| error.to_string())?;
+        aish_supervisor::parse_plan_with_known(&encoded, known)
             .map_err(|error| format!("supervisor plan rejected: {}", error.reason()))?
     };
     if steps.iter().any(|step| {
@@ -885,6 +1037,7 @@ pub(crate) fn parse_reply_allowing(raw: &str, extra_structure: bool) -> Result<R
         sessions,
         schedule,
         refused,
+        ignored_deps,
     })
 }
 
@@ -1115,6 +1268,7 @@ fn planner_context(
     view: &View,
     watches: &[WatchItem],
     sessions: &[aish_supervisor::hub::HubSession],
+    backends: &str,
     memory: &str,
 ) -> Result<String, String> {
     let text = bounded(text, MAX_INPUT);
@@ -1125,8 +1279,9 @@ fn planner_context(
     // omitted whole when empty: a store with no entries must leave the prompt
     // byte-identical to one from a build without this section.
     let memory = memory_section(memory);
+    let backends = backends_section(backends);
     let context = format!(
-        "Recent supervisor conversation (may be empty):\n{recent}\n{memory}Agenda and result summaries:\n{}\nSessions (id, lifecycle, result card):\n{}\nActive monitors:\n{}\n\nUser request:\n{text}",
+        "Recent supervisor conversation (may be empty):\n{recent}\n{memory}Agenda and result summaries:\n{}\nSessions (id, lifecycle, result card):\n{}\nActive monitors:\n{}\n{backends}\nUser request:\n{text}",
         agenda(view),
         session_list(sessions),
         monitor_list(watches),
@@ -1135,6 +1290,27 @@ fn planner_context(
         return Err("supervisor context exceeds its safety limit".into());
     }
     Ok(context)
+}
+
+/// The dispatch-ladder section, always present.
+///
+/// The planner can only route a ticket to an external agent by naming it in
+/// the step's prompt, and [`aish_supervisor::escalate::requested_agent`] only
+/// honours a name it can match against a cue. Listing the ladder the shell
+/// actually has — the local probe in local mode, the daemon's own chain in
+/// daemon mode — is what stops the model from naming `omp` on a machine where
+/// only `claude` is installed, and the empty case says so rather than printing
+/// a blank list the model would read as "anything goes".
+fn backends_section(backends: &str) -> String {
+    let list = bounded(backends.trim(), MAX_BACKENDS);
+    let body = if list.is_empty() {
+        "(none — use the built-in worker)"
+    } else {
+        list
+    };
+    format!(
+        "Coding agents available for dispatch (name them in step prompts to route work):\n{body}\n"
+    )
 }
 
 /// The durable-memory section, or `""` when the store had nothing to say.
@@ -1600,8 +1776,16 @@ mod tests {
             .expect("remember");
         let block = memory.context_block(aish_supervisor::memory::CONTEXT_BLOCK_BYTES);
         let view = View::from_parts(Vec::new(), 0);
-        let context = planner_context("keep going", "you: older\n", &view, &[], &[], &block)
-            .expect("context");
+        let context = planner_context(
+            "keep going",
+            "you: older\n",
+            &view,
+            &[],
+            &[],
+            "aish",
+            &block,
+        )
+        .expect("context");
 
         assert!(context.contains("<supervisor-memory>"), "{context}");
         assert!(
@@ -1622,8 +1806,8 @@ mod tests {
     #[test]
     fn an_empty_memory_block_leaves_the_prompt_unchanged() {
         let view = View::from_parts(Vec::new(), 0);
-        let with_empty =
-            planner_context("keep going", "you: older\n", &view, &[], &[], "").expect("context");
+        let with_empty = planner_context("keep going", "you: older\n", &view, &[], &[], "aish", "")
+            .expect("context");
         assert!(
             !with_empty.contains(aish_supervisor::memory::SECTION_HEADER),
             "{with_empty}"
@@ -1663,14 +1847,15 @@ mod tests {
         history.record("you", "rotate the token");
         let recent = history.recent();
         let view = View::from_parts(Vec::new(), 0);
-        let context = planner_context("rotate the token", &recent, &view, &[], &[], "").unwrap();
+        let context =
+            planner_context("rotate the token", &recent, &view, &[], &[], "aish", "").unwrap();
         assert_eq!(context.matches("rotate the token").count(), 1);
         assert!(context.contains("older question"));
 
         // The documented order (read, then record) needs no stripping.
         let mut history = Conversation::default();
         history.record("you", "rotate the token");
-        let without = planner_context("rotate the token", "", &view, &[], &[], "").unwrap();
+        let without = planner_context("rotate the token", "", &view, &[], &[], "aish", "").unwrap();
         assert_eq!(without.matches("rotate the token").count(), 1);
         assert_eq!(history.turn_count(), 1);
     }
@@ -1915,9 +2100,12 @@ mod tests {
         let error = parse_reply(truncated).unwrap_err();
         assert!(error.contains("invalid supervisor object"), "{error}");
         // A schema the validator rejects stays rejected — prose is not a
-        // fallback for a plan that failed its checks.
+        // fallback for a plan that failed its checks. The reason names the
+        // edge, so a model reading it back can repair the plan.
         let unknown_dep = r#"{"message":"x","steps":[{"id":"a","title":"t","prompt":"p","depends_on":["nope"],"priority":0,"acceptance":[]}]}"#;
-        assert!(parse_reply(unknown_dep).unwrap_err().contains("unknown"));
+        let error = parse_reply(unknown_dep).unwrap_err();
+        assert!(error.contains("depends on \"nope\""), "{error}");
+        assert!(error.contains("\"a\""), "{error}");
         // A reply that is a JSON array is not the wire shape, and its elements
         // name action keys, so the embedded-action rule reports it instead of
         // letting a plan through as words.
@@ -1926,6 +2114,70 @@ mod tests {
             .contains("embeds a JSON action"));
         // An empty reply is still not an answer, prose or not.
         assert!(parse_reply("   ").unwrap_err().contains("no message"));
+    }
+
+    #[test]
+    fn a_plan_may_wait_on_a_ticket_already_on_the_agenda() {
+        // A planner that splits a request into follow-up work routinely orders
+        // it behind something already on the board. The planner path knows the
+        // Agenda ids, so that edge is kept instead of failing the whole plan.
+        let existing = ticket("tk-plan-abc", "migrate the schema", "");
+        let view = View::from_parts(vec![existing], 0);
+        let raw = r#"{"message":"then","steps":[
+            {"id":"b","title":"t","prompt":"p","depends_on":["tk-plan-abc"],"priority":0,"acceptance":[]}]}"#;
+        let reply = parse_reply_with_agenda(raw, &view).expect("an Agenda edge is legal");
+        assert_eq!(reply.steps[0].depends_on, vec!["tk-plan-abc"]);
+        assert!(reply.ignored_deps.is_empty());
+
+        // The same reply through the strict parser is still refused: without a
+        // board, an id outside the reply is indistinguishable from a
+        // hallucination, and a review must not apply a shortened plan.
+        let strict = parse_reply(raw).unwrap_err();
+        assert!(strict.contains("depends on \"tk-plan-abc\""), "{strict}");
+    }
+
+    #[test]
+    fn an_unknown_dependency_is_dropped_and_reported_instead_of_refusing_the_plan() {
+        // One bad edge used to refuse the whole plan with a message that named
+        // nothing, leaving the model no way to repair it. It is now dropped and
+        // reported: the step keeps its good edges and still runs.
+        let view = View::from_parts(vec![ticket("tk-plan-good", "backup", "")], 0);
+        let raw = r#"{"message":"then","steps":[
+            {"id":"a","title":"t","prompt":"p","depends_on":[],"priority":0,"acceptance":[]},
+            {"id":"b","title":"u","prompt":"q","depends_on":["a","ghost"],"priority":0,"acceptance":[]}]}"#;
+        let reply = parse_reply_with_agenda(raw, &view).expect("the good part runs");
+        assert_eq!(reply.steps.len(), 2);
+        assert_eq!(reply.steps[1].depends_on, vec!["a"]);
+        assert_eq!(reply.ignored_deps, vec!["step \"b\" → \"ghost\""]);
+
+        // The `prereqs` alias is the same edge under another name.
+        let alias = r#"{"message":"then","steps":[
+            {"id":"a","title":"t","prompt":"p","prereqs":["ghost"],"priority":0,"acceptance":[]}]}"#;
+        let reply = parse_reply_with_agenda(alias, &view).expect("parsed");
+        assert!(reply.steps[0].depends_on.is_empty());
+        assert_eq!(reply.ignored_deps, vec!["step \"a\" → \"ghost\""]);
+    }
+
+    #[test]
+    fn a_session_id_is_never_a_plan_prerequisite() {
+        // Sessions share the ticket id space, but one is independent work, not
+        // a prerequisite: a step waiting on a session was never asked for, and
+        // the prompt lists sessions only for lifecycle operations.
+        let view = View::from_parts(
+            vec![
+                ticket("tk-plan-abc", "real work", ""),
+                ticket("tk-s-0123456789ab", "a session", ""),
+            ],
+            0,
+        );
+        let raw = r#"{"message":"then","steps":[
+            {"id":"b","title":"t","prompt":"p","depends_on":["tk-plan-abc","tk-s-0123456789ab"],"priority":0,"acceptance":[]}]}"#;
+        let reply = parse_reply_with_agenda(raw, &view).expect("parsed");
+        assert_eq!(reply.steps[0].depends_on, vec!["tk-plan-abc"]);
+        assert_eq!(
+            reply.ignored_deps,
+            vec!["step \"b\" → \"tk-s-0123456789ab\""]
+        );
     }
 
     #[test]
@@ -2100,6 +2352,59 @@ mod tests {
     }
 
     #[test]
+    fn the_planner_prompt_lists_the_dispatch_ladder() {
+        // The model can only route work by naming an agent in a step prompt,
+        // and `requested_agent` only honours a name from the real ladder. A
+        // prompt that omitted it let the model name `omp` on a machine with no
+        // `omp` installed.
+        let view = View::from_parts(Vec::new(), 0);
+        let context = planner_context(
+            "use omp to fix it",
+            "",
+            &view,
+            &[],
+            &[],
+            "claude, omp, aish-exec",
+            "",
+        )
+        .expect("context");
+        assert!(
+            context.contains(
+                "Coding agents available for dispatch (name them in step prompts to route work):"
+            ),
+            "{context}"
+        );
+        assert!(context.contains("claude, omp, aish-exec"), "{context}");
+        // It sits after the monitors and before the request, so the request is
+        // still the last thing the model reads.
+        let monitors = context.find("Active monitors:").unwrap();
+        let backends = context
+            .find("Coding agents available for dispatch")
+            .unwrap();
+        let request = context.find("User request:").unwrap();
+        assert!(monitors < backends && backends < request, "{context}");
+    }
+
+    #[test]
+    fn an_empty_dispatch_ladder_says_none_explicitly() {
+        let view = View::from_parts(Vec::new(), 0);
+        let context = planner_context("just fix it", "", &view, &[], &[], "", "").expect("context");
+        // A blank list would read as "anything goes"; the empty case names the
+        // only worker that exists.
+        assert!(
+            context.contains("(none — use the built-in worker)"),
+            "{context}"
+        );
+        // Whitespace-only is the same case.
+        let padded =
+            planner_context("just fix it", "", &view, &[], &[], "   ", "").expect("context");
+        assert!(
+            padded.contains("(none — use the built-in worker)"),
+            "{padded}"
+        );
+    }
+
+    #[test]
     fn the_planner_prompt_lists_sessions_and_the_action_shape() {
         // The prompt names the only actions a model may emit and the wire shape
         // it must use, so a reply that invents a verb is a parse error rather
@@ -2141,6 +2446,53 @@ mod tests {
             SYSTEM.contains(&format!("At most {MAX_STEPS} steps")),
             "{SYSTEM}"
         );
+        // The dependency rule the shipped planner path implements: a reference
+        // outside the reply's own steps and the Agenda is dropped and reported
+        // rather than failing the plan, so the prompt must name the two legal
+        // id spaces *and* say what happens to anything else.
+        assert!(
+            SYSTEM.contains(
+                "Every depends_on entry must be the id of a step in this same reply, or the id of a ticket already on the Agenda"
+            ),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("a reference to anything else is dropped and reported"),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("name an Agenda ticket id to run after existing work"),
+            "{SYSTEM}"
+        );
+        // A session id is the mistake the old prompt invited: resumable session
+        // ids are visible under Sessions, so the model reached for the one id
+        // space that is never a plan node.
+        assert!(
+            SYSTEM.contains("A session id is never a prerequisite"),
+            "{SYSTEM}"
+        );
+        // The tool names are CLIs, not the OpenMP library: the observed bug was
+        // a plan that split "omp" work into OpenMP-parallel steps.
+        assert!(
+            SYSTEM.contains(
+                "Bare omp, codex or claude means that CLI tool — never OpenMP and never a library"
+            ),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("put that instruction verbatim as the first line of the step prompt"),
+            "{SYSTEM}"
+        );
+        // The two worker families and their capabilities: the model has to know
+        // that the built-in worker is a full agent so it does not reach for an
+        // external CLI, and that an external CLI is only named on request.
+        assert!(
+            SYSTEM.contains("aish is the built-in worker: a full agent with bash, read, write, edit, grep, python and web access")
+        );
+        assert!(
+            SYSTEM.contains("external coding-agent CLIs: full multi-turn coding agents that read, edit and run code themselves")
+        );
+        assert!(SYSTEM.contains("Name one only when the person named it"));
         let context = planner_context(
             "clean up",
             "",
@@ -2158,6 +2510,7 @@ mod tests {
                 ctx_percent: 0,
                 updated_at: 0,
             }],
+            "aish",
             "",
         )
         .expect("context");
@@ -2252,6 +2605,102 @@ mod tests {
         // The example must be the wire shape the parser reads, or the model
         // writes a field that is silently dropped.
         assert!(SYSTEM.contains(r#"schedule: {"every":"30m""#), "{SYSTEM}");
+    }
+
+    /// The supervisor is a dispatcher, not a worker. Without this the planner
+    /// planned its own probes and verification steps: the person's three-line
+    /// request became "probe OpenMP, write the file, verify it", and the probe
+    /// ticket then froze the two behind it.
+    #[test]
+    fn the_planner_prompt_states_the_dispatcher_identity() {
+        assert!(
+            SYSTEM.contains("You are the user's supervisor in an AI shell: a dispatcher and a reviewer, never an executor."),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("You have no shell, no file access and no way to probe a machine"),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("the only way any work happens is a step you hand to a worker or to an external agent"),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("You decide who does the work, in what order it runs, and whether the result that comes back is acceptable"),
+            "{SYSTEM}"
+        );
+    }
+
+    /// One agent, one turn, one step. The split into probe/write/verify steps is
+    /// what turned a trivial hello task into three chained tickets.
+    #[test]
+    fn the_planner_prompt_requires_the_fewest_steps() {
+        assert!(
+            SYSTEM.contains("Use the fewest steps that get the work done: a task one agent finishes in one turn is exactly ONE step."),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("Split only for genuinely different owners or workspaces"),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("Naming a coding tool and a small task means exactly one step"),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("never split one agent's small job into probe, write and verify steps"),
+            "{SYSTEM}"
+        );
+    }
+
+    /// A worker gets no conversation and no sibling step, so a prompt that says
+    /// "依 据上游探测结论" cannot be carried out. The prompt has to say so, and to
+    /// restate what a step needs.
+    #[test]
+    fn the_planner_prompt_requires_self_contained_step_prompts() {
+        assert!(
+            SYSTEM.contains("Every step prompt must be self-contained"),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("the worker sees no conversation, no sibling step and no other ticket"),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains(
+                "Never write \"based on the previous conclusion\", \"continue the plan\""
+            ),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("restate every fact and path the step needs"),
+            "{SYSTEM}"
+        );
+    }
+
+    /// Acceptance criteria must be satisfiable from a bounded card. The incident
+    /// demanded "report.md 内联了 mkdir/ls … 每组注明 return_code", which a 775-byte
+    /// card can never satisfy; the prompt now forbids exactly that shape.
+    #[test]
+    fn the_planner_prompt_requires_outcome_only_acceptance() {
+        assert!(
+            SYSTEM.contains("Write each acceptance criterion as an OUTCOME the worker's bounded result card can evidence"),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("a concrete result value, the path of a saved artifact in the work directory, or one decisive line per result"),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("Never require the inline raw output of a command, a file's full contents or a verbatim quote in the report"),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains(
+                "A criterion that cannot be judged from a one-paragraph summary is badly written"
+            ),
+            "{SYSTEM}"
+        );
     }
 }
 

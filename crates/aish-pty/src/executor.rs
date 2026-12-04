@@ -693,6 +693,20 @@ impl PtyExecutor {
 // Child process
 // ---------------------------------------------------------------------------
 
+/// Interpreter for one-shot `-c` execution.
+///
+/// `$SHELL` is the user's login shell, and running the command text with it is
+/// what makes the tool feel like the user's own shell. An unset or blank value
+/// falls back to `/bin/bash`, which is also what the persistent session and the
+/// tool's own name promise.
+fn interpreter_from_shell(shell: Option<&str>) -> String {
+    shell
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("/bin/bash")
+        .to_string()
+}
+
 /// Code that runs in the child process after fork.
 fn child_main(
     slave_fd: RawFd,
@@ -727,12 +741,36 @@ fn child_main(
     let _ = close(stderr_write_fd);
 
     // Set environment variables.
+    //
+    // `std::env::set_var` takes a process-wide lock; in a forked child that
+    // lock may already be held by a thread that existed in the parent at
+    // fork() time, and the copy of the lock in the child's address space is
+    // then never released — the child deadlocks before `execve` and sits
+    // invisible to the caller's watchdog until it is killed. The variables
+    // only have to exist for the exec'd program, so `execvpe`/`execvpe`-style
+    // passing via a mutated `environ` is out for the same reason; instead the
+    // values are applied with the raw libc `setenv`, which has no Rust lock
+    // and, crucially, no dependency on the parent's threading state.
     for (k, v) in &env_vars {
-        std::env::set_var(k, v);
+        // SAFETY: single-threaded child immediately after fork; both strings
+        // are valid UTF-8 Rust strings, so their C forms are NUL-terminated.
+        unsafe {
+            let key = std::ffi::CString::new(k.as_str()).unwrap_or_default();
+            let value = std::ffi::CString::new(v.as_str()).unwrap_or_default();
+            libc::setenv(key.as_ptr(), value.as_ptr(), 1);
+        }
     }
 
-    // Build argv for: /bin/bash -c "<command>"
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+    // Build argv for: <interpreter from $SHELL> -c "<command>"
+    // Resolve the interpreter from the just-applied `$SHELL` without going
+    // through `std::env::var` (same lock concern as `set_var` above): find it
+    // among the values this child was given, defaulting like the executor.
+    let shell = env_vars
+        .iter()
+        .find(|(k, _)| k.as_str() == "SHELL")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    let shell = interpreter_from_shell(Some(shell));
     let c_shell = std::ffi::CString::new(shell)
         .unwrap_or_else(|_| std::ffi::CString::new("/bin/bash").unwrap());
     let c_arg1 = std::ffi::CString::new("-c").unwrap();
@@ -838,5 +876,36 @@ fn tail_bytes(buf: &[u8], max_len: usize) -> Vec<u8> {
         buf.to_vec()
     } else {
         buf[buf.len() - max_len..].to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interpreter_from_shell;
+
+    #[test]
+    fn interpreter_comes_from_shell_env() {
+        assert_eq!(
+            interpreter_from_shell(Some("/usr/bin/fish")),
+            "/usr/bin/fish"
+        );
+        assert_eq!(interpreter_from_shell(Some("/bin/zsh")), "/bin/zsh");
+        // A path containing spaces is still the user's chosen interpreter.
+        assert_eq!(
+            interpreter_from_shell(Some("/opt/my shell/dash")),
+            "/opt/my shell/dash"
+        );
+        // Surrounding whitespace is an environment artifact, not part of the path.
+        assert_eq!(
+            interpreter_from_shell(Some("  /usr/bin/fish  ")),
+            "/usr/bin/fish"
+        );
+    }
+
+    #[test]
+    fn interpreter_falls_back_to_bash_when_shell_is_absent_or_blank() {
+        assert_eq!(interpreter_from_shell(None), "/bin/bash");
+        assert_eq!(interpreter_from_shell(Some("")), "/bin/bash");
+        assert_eq!(interpreter_from_shell(Some("   ")), "/bin/bash");
     }
 }

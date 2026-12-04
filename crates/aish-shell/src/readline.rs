@@ -1130,7 +1130,7 @@ mod tests {
                 cmd.name
             );
         }
-        assert_eq!(SLASH_COMMANDS.len(), 30);
+        assert_eq!(SLASH_COMMANDS.len(), 31);
     }
 
     #[test]

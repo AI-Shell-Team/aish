@@ -16,6 +16,9 @@
 
 pub mod registry;
 
+pub mod ask_supervisor;
+pub mod build;
+
 pub mod agent_tool {
     mod agent_tool;
     mod prompt;
@@ -219,7 +222,7 @@ pub use fs::{EditFileTool, ReadFileTool, WriteFileTool};
 pub use glob_tool::GlobTool;
 pub use grep_tool::GrepTool;
 pub use host_note::{HostNoteEntry, HostNoteTool};
-pub use memory_tool::{MemorySearchResult, MemoryTool};
+pub use memory_tool::{MemorySearchResult, MemoryTool, MemoryWiring};
 pub use plan_tool::{EnterPlanModeTool, ExitPlanModeTool, ListTemplatesTool};
 pub use python::PythonTool;
 pub use registry::ToolRegistry;

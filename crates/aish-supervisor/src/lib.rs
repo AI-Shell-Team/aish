@@ -8,6 +8,7 @@
 //! The front end calls [`Supervisor::view`] and gets an immutable projection;
 //! it never inspects the store.
 
+pub mod agent_stream;
 pub mod agents;
 pub mod approvals;
 pub mod card;
@@ -235,9 +236,9 @@ impl std::fmt::Display for Refusal {
 /// Maximum concurrent workers; one extra slot is reserved for the person.
 pub use agents::{Agent, Availability, Consent, Failure, Readiness};
 pub use escalate::{
-    choose, choose_consenting, choose_with, eligible, escalate, escalate_consenting, is_hard, plan,
-    plan_consenting, plan_consenting_explained, plan_with, requested_agent, Choice,
-    EscalatingExecutor, Plan,
+    choose, choose_consenting, choose_with, delegation_clause, eligible, escalate,
+    escalate_consenting, is_hard, plan, plan_consenting, plan_consenting_explained, plan_with,
+    requested_agent, Choice, EscalatingExecutor, Plan,
 };
 pub use explore::{
     ExploreCandidate, ExploreControls, ExploreMemory, ExplorePolicy, ExploreRecord, ExploreRefusal,
@@ -245,7 +246,7 @@ pub use explore::{
 pub use hub::{
     HubSession, SessionAction, SessionBatch, SessionLifecycle, SessionRefusal, SessionWait,
 };
-pub use plan::{parse_plan, parse_plan_detailed, PlanError, PlanStep};
+pub use plan::{parse_plan, parse_plan_detailed, parse_plan_with_known, PlanError, PlanStep};
 pub use runtime::{Delivery, Executor, PassOutcome, Runtime};
 pub use store::{period_label, Location, Persisted, Store, TimerKind, TimerSpec};
 pub use verify::{parse_verdict, trust, Trust, Verdict};
@@ -319,10 +320,14 @@ pub struct Supervisor {
     /// It lives beside the mutex, not inside it, because the wait has to
     /// release the state lock to whoever will answer.
     decide_cv: parking_lot::Condvar,
-    /// Per-ticket length of the last observed worker output window. Lives here
-    /// (not in `State`) because it is an observation of the outside world, not
-    /// a fact about a ticket; see [`Supervisor::observe_output`].
+    /// Per-ticket watermark of the last observed line-output window. Lives
+    /// here (not in `State`) because it is an observation of the outside
+    /// world, not a fact about a ticket; see [`Supervisor::observe_output`].
     output_marks: crate::watchdog::OutputMarks,
+    /// Per-ticket watermark of the last observed block window, the twin of
+    /// [`Self::output_marks`]. The block ring is the second liveness signal;
+    /// see [`Supervisor::observe_blocks`].
+    block_marks: crate::watchdog::BlockMarks,
     /// Live worker sessions, shared with the executors that write them. Held as
     /// a handle (not inside `State`) because the workers update it on their own
     /// threads without a supervisor command behind every tool call.
@@ -429,6 +434,173 @@ impl Default for Supervisor {
     }
 }
 
+/// What an intake did to the ticket list, as opposed to what it was allowed to do.
+///
+/// [`Decision`] answers the policy question ("may this trigger start work?").
+/// It cannot answer the question a caller has to report ("did anything
+/// happen?"): the same `Accept` covers a fresh ticket, a message delivered to
+/// the ticket that already owns the thread, and a timer fire skipped because
+/// the ticket is waiting on a person. Only the last two queue nothing, and
+/// before this type existed a `/delegate` for either printed "delegated" and
+/// the person had no way to see the request had been swallowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntakeEffect {
+    /// The policy did not allow the trigger; nothing was touched.
+    Ignored,
+    /// A new ticket was minted (the only effect that creates work).
+    Created,
+    /// The text joined the open ticket on the thread as a new turn.
+    Followup,
+    /// The open ticket already carried this trigger or this request text;
+    /// nothing was queued because the work is already there.
+    Duplicate,
+    /// A timer fired behind a ticket waiting on a person; the fire was
+    /// consumed without stacking a turn that would find nothing to run.
+    SkippedTimer,
+    /// The trigger ended the thread's open ticket.
+    Stopped,
+}
+
+impl IntakeEffect {
+    /// Whether a new ticket exists because of this intake.
+    pub fn created(self) -> bool {
+        self == IntakeEffect::Created
+    }
+}
+
+/// The full answer to one intake: the policy decision, what it did, and which
+/// ticket ids it touched.
+///
+/// `tickets` is empty exactly when nothing was touched (`Ignored`), and carries
+/// the existing ticket's id for `Duplicate`/`Followup`/`SkippedTimer`/`Stopped`
+/// so a caller can name what its request landed on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiveOutcome {
+    /// What the policy said.
+    pub decision: Decision,
+    /// What that decision did in practice.
+    pub effect: IntakeEffect,
+    /// The ticket ids this intake created or touched.
+    pub tickets: Vec<String>,
+}
+
+impl ReceiveOutcome {
+    /// Whether a new ticket was created.
+    pub fn created(&self) -> bool {
+        self.effect.created()
+    }
+}
+
+/// What one `Delegate` did, as the caller reads it.
+///
+/// The daemon payload used to be `{"decision": "<Debug string>"}` and nothing
+/// else, which could not separate the three outcomes a person needs apart: a
+/// new ticket, a message merged into an open one, and a request the gate
+/// accepted and then swallowed (the ticket already carries it, or a timer fire
+/// stepped aside for a waiting ticket). `created` is the fact a caller reports;
+/// `effect` names the case when it is false, and `tickets` names what the
+/// request landed on.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct DelegateHandoff {
+    /// The policy decision's `Debug` shape (`Accept(Mandate { .. })`,
+    /// `Ignore("not_a_request")`, `Stop(_)`), kept for diagnostics.
+    #[serde(default)]
+    pub decision: String,
+    /// Whether this call minted a new ticket.
+    #[serde(default)]
+    pub created: bool,
+    /// Which intake case this was: `created`, `followup`, `duplicate`,
+    /// `skipped_timer`, `stopped` or `ignored`.
+    #[serde(default)]
+    pub effect: String,
+    /// Ticket ids this call created or touched, empty when it touched none.
+    #[serde(default)]
+    pub tickets: Vec<String>,
+    /// Whether the request put work on the queue: a new ticket, or a turn
+    /// delivered to an open one.
+    ///
+    /// Carried explicitly rather than derived from [`Self::effect`] by the
+    /// reader, so the wire has one spelling of the rule and a caller that only
+    /// wants to know "is my line going to run?" never parses a string.
+    #[serde(default)]
+    pub queued: bool,
+}
+
+impl DelegateHandoff {
+    /// A request the open ticket on the thread already carries.
+    ///
+    /// Reported with `created: false` beside the ticket that holds it: the
+    /// *request* was accepted, it just merged into work that already exists.
+    /// The old `No duplicate trigger` made a `/delegate` caller believe its
+    /// request had failed while the work was in fact running.
+    pub fn duplicate(ticket: &str) -> Self {
+        Self {
+            // The gate is not consulted on this path: the daemon already knows
+            // an open ticket carries the request, so inventing a decision
+            // string would claim a check it never ran. `effect` and `tickets`
+            // are the answer.
+            decision: String::new(),
+            created: false,
+            effect: "duplicate".to_string(),
+            tickets: vec![ticket.to_string()],
+            queued: false,
+        }
+    }
+
+    /// The handoff for a completed intake.
+    pub fn from_outcome(outcome: &ReceiveOutcome) -> Self {
+        Self {
+            decision: format!("{:?}", outcome.decision),
+            created: outcome.created(),
+            effect: match outcome.effect {
+                IntakeEffect::Created => "created",
+                IntakeEffect::Followup => "followup",
+                IntakeEffect::Duplicate => "duplicate",
+                IntakeEffect::SkippedTimer => "skipped_timer",
+                IntakeEffect::Stopped => "stopped",
+                IntakeEffect::Ignored => "ignored",
+            }
+            .to_string(),
+            tickets: outcome.tickets.clone(),
+            queued: matches!(
+                outcome.effect,
+                IntakeEffect::Created | IntakeEffect::Followup
+            ),
+        }
+    }
+
+    /// Whether this request will actually run: a new ticket, or a turn
+    /// delivered to an open one.
+    ///
+    /// False for a duplicate, a skipped timer fire, a stop and a refusal — the
+    /// four cases that queued nothing and used to be reported as success.
+    pub fn queued_work(&self) -> bool {
+        self.queued
+    }
+
+    /// The one ticket this handoff is about, when it is about exactly one.
+    ///
+    /// `/delegate` reports a single ticket id, and a handoff that created or
+    /// touched one names it. An intake that touched none (or a daemon that
+    /// answered an older payload) has no id to print.
+    pub fn single_ticket(&self) -> Option<&str> {
+        match self.tickets.as_slice() {
+            [only] => Some(only.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Read a handoff from a response payload.
+    ///
+    /// A daemon that predates this payload answers `{"decision": "…"}`, which
+    /// decodes as `created: false` with no ticket — the conservative reading,
+    /// so an old daemon can never make a caller announce a ticket it did not
+    /// create.
+    pub fn from_payload(payload: serde_json::Value) -> Self {
+        serde_json::from_value(payload).unwrap_or_default()
+    }
+}
+
 impl Supervisor {
     /// An empty supervisor.
     pub fn new() -> Self {
@@ -447,6 +619,7 @@ impl Supervisor {
             }),
             decide_cv: parking_lot::Condvar::new(),
             output_marks: Default::default(),
+            block_marks: Default::default(),
             sessions: Mutex::new(std::sync::Arc::new(Mutex::new(
                 std::collections::BTreeMap::new(),
             ))),
@@ -477,13 +650,32 @@ impl Supervisor {
     /// Returns the accepted decision, or `None` when the trigger was ignored.
     /// Accepting the same trigger twice is prevented by the caller's
     /// content-addressed id; this method is otherwise idempotent per id.
+    ///
+    /// This is [`Self::receive_with_tickets`] with the effect folded away. A
+    /// caller that reports the outcome to a person must use that one instead:
+    /// `Accept` also covers a request the ticket already carries and a timer
+    /// fire skipped behind a waiting ticket, both of which queue nothing.
     pub fn receive(&self, trigger: &Trigger) -> Option<Decision> {
+        Some(self.receive_with_tickets(trigger).decision)
+    }
+
+    /// Take in a trigger and report what it did to the ticket list.
+    ///
+    /// The decision alone cannot separate "this started work" from "this was
+    /// swallowed": a timer fire skipped behind a ticket waiting on a person,
+    /// and the same request re-delivered to the ticket that already carries
+    /// it, both answer `Accept` while queueing nothing. A front end that
+    /// printed "delegated" for either would be wrong, so the effect and the
+    /// touched ticket ids travel with the decision.
+    pub fn receive_with_tickets(&self, trigger: &Trigger) -> ReceiveOutcome {
         let mut state = self.state.lock();
         let has_open = state
             .tickets
             .iter()
             .any(|ticket| ticket.thread == trigger.thread && !ticket.ended);
 
+        let mut effect = IntakeEffect::Ignored;
+        let mut tickets: Vec<String> = Vec::new();
         let decision = decide(trigger, has_open);
         match &decision {
             Decision::Accept(mandate) => {
@@ -494,6 +686,16 @@ impl Supervisor {
                     .iter()
                     .position(|t| t.thread == trigger.thread && !t.ended)
                 {
+                    // A person sharpening the criteria on a follow-up must
+                    // reach the judge: the ticket's acceptance is the contract
+                    // the review and the approval scope check against, and an
+                    // open ticket that never had criteria would otherwise stay
+                    // blank for the whole run. Only filled when empty, so a
+                    // later message cannot loosen what was already promised.
+                    if state.tickets[index].acceptance.is_empty() && !trigger.acceptance.is_empty()
+                    {
+                        state.tickets[index].acceptance = trigger.acceptance.clone();
+                    }
                     // A timer fire is a *machine* re-delivery of the same
                     // instruction, so it must not stack work behind a ticket
                     // that is already waiting on a person. The ticket's own
@@ -518,7 +720,11 @@ impl Supervisor {
                                 trigger.at,
                             );
                             post_notice_locked(&mut state, notice);
-                            return Some(decision);
+                            return ReceiveOutcome {
+                                decision: decision.clone(),
+                                effect: IntakeEffect::SkippedTimer,
+                                tickets: vec![state.tickets[index].id.clone()],
+                            };
                         }
                     }
                     // Two identities are checked, and they answer different
@@ -546,6 +752,16 @@ impl Supervisor {
                             read: false,
                         });
                         deliver_once(&mut state, &id);
+                        effect = IntakeEffect::Followup;
+                        tickets.push(id);
+                    } else {
+                        // The ticket already carries this request. Nothing was
+                        // queued, so a caller must not report it as delivered:
+                        // `Duplicate` is the whole difference between "your
+                        // message joined the running work" and "your message
+                        // was dropped because it was already there".
+                        effect = IntakeEffect::Duplicate;
+                        tickets.push(state.tickets[index].id.clone());
                     }
                 } else {
                     let mandate = mandate.clone();
@@ -557,7 +773,10 @@ impl Supervisor {
                         ended: false,
                         prereqs: Vec::new(),
                         priority: 0,
-                        acceptance: Vec::new(),
+                        // The requester's own criteria are what the judge and
+                        // the review card check the work against, so they
+                        // travel with the ask that created the ticket.
+                        acceptance: trigger.acceptance.clone(),
                         last_progress_at: crate::watchdog::now_secs(),
                         started_at: crate::watchdog::now_secs(),
                         attempts: 0,
@@ -582,6 +801,8 @@ impl Supervisor {
                     // id. The delete retired it to fence out the old writers;
                     // this ticket owns it now.
                     crate::session::revive(&self.session_generations, &id);
+                    effect = IntakeEffect::Created;
+                    tickets.push(id);
                 }
             }
             Decision::Stop(_) => {
@@ -594,11 +815,17 @@ impl Supervisor {
                     ticket.ended = true;
                     let id = ticket.id.clone();
                     state.queue.enqueue(Effect::Cancel { ticket_id: id });
+                    effect = IntakeEffect::Stopped;
+                    tickets.push(state.tickets[index].id.clone());
                 }
             }
             Decision::Ignore(_) => {}
         }
-        Some(decision)
+        ReceiveOutcome {
+            decision,
+            effect,
+            tickets,
+        }
     }
 
     /// Whether the ticket's newest unread input came from a person.
@@ -655,14 +882,30 @@ impl Supervisor {
     /// could never be accepted. A request is a duplicate only while the ticket
     /// that carries it is still open.
     pub fn open_ticket_carries(&self, thread: &ThreadKey, trigger_id: &str) -> bool {
-        self.state.lock().tickets.iter().any(|ticket| {
-            &ticket.thread == thread
-                && !ticket.ended
-                && ticket
-                    .inputs
-                    .iter()
-                    .any(|input| input.trigger_id == trigger_id)
-        })
+        self.open_ticket_carrying(thread, trigger_id).is_some()
+    }
+
+    /// The id of the open ticket on `thread` that already carries `trigger_id`.
+    ///
+    /// Same test as [`Self::open_ticket_carries`], but a caller that refuses a
+    /// duplicate has to name the ticket that already holds the request: a bare
+    /// "duplicate" leaves the person hunting the board for what their request
+    /// collided with, and the wire has to carry the id anyway so a front end
+    /// can report "already running as tk-…".
+    pub fn open_ticket_carrying(&self, thread: &ThreadKey, trigger_id: &str) -> Option<String> {
+        self.state
+            .lock()
+            .tickets
+            .iter()
+            .find(|ticket| {
+                &ticket.thread == thread
+                    && !ticket.ended
+                    && ticket
+                        .inputs
+                        .iter()
+                        .any(|input| input.trigger_id == trigger_id)
+            })
+            .map(|ticket| ticket.id.clone())
     }
 
     /// Give a ticket id that no ticket holds yet.
@@ -1429,9 +1672,18 @@ impl Supervisor {
                         .unwrap_or_default(),
                     question: ticket.attention.clone(),
                     thread: ticket.thread.0.clone(),
+                    // The worker that produced the report being shown, not
+                    // whichever row happens to be last. A review round appends
+                    // its own assignment (`say` → a new turn), so reading `last()`
+                    // labelled finished work with the reviewer's name: a ticket
+                    // omp completed displayed `aish`, which sends a person
+                    // looking for the wrong agent's output.
                     worker: ticket
                         .assignments
-                        .last()
+                        .iter()
+                        .rev()
+                        .find(|assignment| assignment.report.is_some())
+                        .or_else(|| ticket.assignments.last())
                         .map(|a| a.worker.clone())
                         .unwrap_or_default(),
                     goal: ticket
@@ -1695,6 +1947,21 @@ impl Supervisor {
         crate::stage::pending_prereqs(entry, &state.tickets)
     }
 
+    /// Every ticket id the board currently holds, in creation order.
+    ///
+    /// A plan may order a new step behind work that is already on the board, so
+    /// a caller validating a plan's `depends_on` before [`Self::accept_plan`]
+    /// has to know these ids: they are the second namespace a reference may use
+    /// (the first being the plan's own step ids).
+    pub fn known_ticket_ids(&self) -> Vec<String> {
+        let state = self.state.lock();
+        state
+            .tickets
+            .iter()
+            .map(|ticket| ticket.id.clone())
+            .collect()
+    }
+
     /// Turn a parsed plan into tickets, one per step, with its edges.
     ///
     /// Returns the created ticket ids in step order. A plan is a decomposition
@@ -1705,10 +1972,41 @@ impl Supervisor {
     /// Ids are content-addressed from the thread, step id, prompt and
     /// acceptance criteria, so re-applying a plan adds nothing unless its
     /// contract changes.
+    ///
+    /// A step that names no agent inherits the goal's delegation clause (the
+    /// `"用 omp"` in a goal that says `"用 omp 修一下这个测试"`): the split drops
+    /// who the person named, and the dispatcher reads only the ticket text.
+    /// A step that names its own agent keeps its wording.
     pub fn accept_plan(&self, thread: &ThreadKey, goal: &str, steps: &[PlanStep]) -> Vec<String> {
         if steps.is_empty() {
             return Vec::new();
         }
+        // A planner splits one request into steps and routinely restates the
+        // goal as a task while dropping *who* does it: "用 omp 修一下这个测试"
+        // becomes "修一下这个测试". Nothing else carries the instruction — the
+        // dispatcher picks the worker from the ticket text alone (see
+        // `escalate::requested_agent`) — so the goal's clause is prepended to
+        // every step that names nobody. This is deterministic text work: no
+        // model call, no CHAT entry.
+        //
+        // Idempotence: the injection happens here, before `plan_ticket_id`
+        // hashes the prompt, so the same goal and steps hash to the same ids on
+        // a second submission and re-applying a plan still adds nothing.
+        //
+        // A goal that names nobody skips the copy entirely: the common plan
+        // must not pay to clone every step it will not change.
+        let delegation = delegation_clause(goal);
+        let planned: Option<Vec<PlanStep>> = delegation.map(|(_, clause)| {
+            steps
+                .iter()
+                .map(|step| {
+                    let mut step = step.clone();
+                    step.prompt = inject_delegation(clause, &step.prompt);
+                    step
+                })
+                .collect()
+        });
+        let steps: &[PlanStep] = planned.as_deref().unwrap_or(steps);
         let mut state = self.state.lock();
         let mandate = Mandate {
             strength: Strength::Explicit,
@@ -1754,10 +2052,24 @@ impl Supervisor {
                 }
                 continue;
             }
+            // A dependency may name a step of this plan or a ticket already on
+            // the board (the planner is allowed to order new work behind
+            // existing Agenda items). `resolved` is checked first so a dep that
+            // names an earlier step of this plan keeps its own edge; the
+            // fallback is what stops an Agenda edge from being dropped
+            // silently, which would run the step before its prerequisite.
             let prereqs: Vec<String> = step
                 .depends_on
                 .iter()
-                .filter_map(|dep| resolved.get(dep.as_str()).cloned())
+                .filter_map(|dep| {
+                    resolved.get(dep.as_str()).cloned().or_else(|| {
+                        state
+                            .tickets
+                            .iter()
+                            .any(|ticket| ticket.id == *dep)
+                            .then(|| dep.clone())
+                    })
+                })
                 .collect();
             state.tickets.push(Ticket {
                 id: id.clone(),
@@ -1883,6 +2195,9 @@ impl Supervisor {
                 // command rather than a paraphrase of it.
                 text: timer.trigger_text(),
                 thread: crate::domain::ThreadKey(timer.thread.clone()),
+                // A timer carries the ask only; its criteria are whatever the
+                // ticket already has.
+                acceptance: Vec::new(),
                 at: now,
             };
             self.receive(&trigger);
@@ -2627,7 +2942,28 @@ impl Supervisor {
                 .assignments
                 .iter()
                 .any(|assignment| assignment.state == AssignmentState::Running);
-            if !was_running {
+            // A tick that was interrupted before it ever reported is the same
+            // accident as a `Running` row: the process died (or a cancel landed)
+            // between dispatch and the report, so nothing was delivered and
+            // nobody decided anything. It used to be skipped here, which left
+            // the ticket as a tombstone with a read input: no relaunch reads it,
+            // no stage claims it is waiting, and `accept` refuses work that is
+            // not in the review stage — the exact shape of a ticket a worker
+            // finished but the board never ended.
+            //
+            // A ticket that *did* report before being stopped is deliberately
+            // excluded: a person's stop on finished work is a decision, and
+            // re-running it behind their back would undo it. A ticket that
+            // reported earlier and then crashed on a follow-up is also left
+            // alone here — its finished result is now visible through
+            // `latest_report`, so the review stage picks it up instead of a
+            // worker redoing work that is already on the board.
+            let orphaned_interrupt = !was_running
+                && ticket.assignments.last().is_some_and(|assignment| {
+                    assignment.state == AssignmentState::Interrupted && assignment.report.is_none()
+                })
+                && ticket.latest_report().is_none();
+            if !was_running && !orphaned_interrupt {
                 continue;
             }
             for assignment in &mut ticket.assignments {
@@ -2847,6 +3183,25 @@ pub(crate) fn title_from_text(text: &str) -> String {
     }
 }
 
+/// Prepend the goal's delegation clause to a step prompt that names nobody.
+///
+/// The dispatcher reads ticket text to choose a worker, so a step whose text
+/// says nothing about who runs it would lose the goal's instruction on the
+/// split. A step that already names an agent keeps its own wording: the planner
+/// may deliberately send one step elsewhere, and two names in one prompt is the
+/// ambiguity this avoids.
+fn inject_delegation(clause: &str, prompt: &str) -> String {
+    if crate::escalate::requested_agent(prompt).is_some() {
+        return prompt.to_string();
+    }
+    // A blank step would otherwise become a clause with no task: the worker
+    // would be told who runs it and never what to do.
+    if prompt.trim().is_empty() {
+        return prompt.to_string();
+    }
+    format!("{clause}\n{prompt}")
+}
+
 /// A stable ticket id for one plan step.
 ///
 /// Content-addressed by thread, step id, prompt and acceptance contract.
@@ -2940,6 +3295,7 @@ mod tests {
             actor: Actor::User,
             text: text.to_string(),
             thread: ThreadKey(thread.to_string()),
+            acceptance: Vec::new(),
             at: 0,
         }
     }
@@ -3759,6 +4115,58 @@ mod tests {
     }
 
     #[test]
+    fn a_review_turn_does_not_rename_the_worker_that_did_the_work() {
+        // Observed live: a ticket omp completed showed `aish` because the
+        // review's handback appended a second assignment whose worker was the
+        // reviewer. The board then pointed a person at the wrong agent's output.
+        let supervisor = Supervisor::new();
+        supervisor.receive(&ask("print hello with omp", "th1"));
+        let id = supervisor.view().rows()[0].id.clone();
+        supervisor.assignment_started(&id, false);
+        supervisor
+            .report_by(
+                &id,
+                Report {
+                    state: ReportState::Ready,
+                    summary: "created and ran greet.sh".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+                "omp",
+            )
+            .expect("ready report");
+        assert_eq!(
+            supervisor.view().rows()[0].worker,
+            "omp",
+            "the report came from omp"
+        );
+
+        // The review hands the work back: a new turn starts with the reviewer's
+        // own worker label, and it reports too.
+        supervisor
+            .say(&id, "quote the stdout line")
+            .expect("handback");
+        supervisor.assignment_started(&id, false);
+        supervisor
+            .report_by(
+                &id,
+                Report {
+                    state: ReportState::Ready,
+                    summary: "quoted it".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+                "aish",
+            )
+            .expect("second report");
+        assert_eq!(
+            supervisor.view().rows()[0].worker,
+            "aish",
+            "the newest report wins: the follow-up turn really was aish"
+        );
+    }
+
+    #[test]
     fn a_failed_turn_says_why_in_chat() {
         let supervisor = Supervisor::new();
         supervisor.receive(&ask("rotate the tokens", "th1"));
@@ -4196,6 +4604,7 @@ mod tests {
             actor: crate::domain::Actor::User,
             text: text.to_string(),
             thread: ThreadKey(thread.to_string()),
+            acceptance: Vec::new(),
             at: 0,
         }
     }
@@ -4229,6 +4638,61 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_trigger_reports_an_created_ticket() {
+        let supervisor = Supervisor::new();
+        let outcome = supervisor.receive_with_tickets(&trigger("delegate-aaa", "do it", "t"));
+        assert_eq!(outcome.effect, IntakeEffect::Created);
+        assert!(outcome.created());
+        assert_eq!(outcome.tickets, vec!["tk-delegate-aaa".to_string()]);
+        assert!(
+            DelegateHandoff::from_outcome(&outcome).queued_work(),
+            "a created ticket is work on the queue"
+        );
+        assert!(matches!(outcome.decision, Decision::Accept(_)));
+    }
+
+    #[test]
+    fn a_followup_reports_the_ticket_it_joined() {
+        let supervisor = Supervisor::new();
+        supervisor.receive_with_tickets(&trigger("delegate-aaa", "first", "t"));
+        let outcome = supervisor.receive_with_tickets(&trigger("delegate-bbb", "second", "t"));
+        assert_eq!(outcome.effect, IntakeEffect::Followup);
+        assert!(!outcome.created());
+        assert_eq!(outcome.tickets, vec!["tk-delegate-aaa".to_string()]);
+        assert!(
+            DelegateHandoff::from_outcome(&outcome).queued_work(),
+            "a delivered turn is work on the queue"
+        );
+    }
+
+    #[test]
+    fn the_same_text_under_a_new_id_reports_duplicate_without_queueing() {
+        let supervisor = Supervisor::new();
+        supervisor.receive_with_tickets(&trigger("delegate-aaa", "same words", "t"));
+        let outcome = supervisor.receive_with_tickets(&trigger("delegate-bbb", "same words", "t"));
+        assert_eq!(outcome.effect, IntakeEffect::Duplicate);
+        assert!(!outcome.created());
+        assert_eq!(outcome.tickets, vec!["tk-delegate-aaa".to_string()]);
+        assert!(
+            !DelegateHandoff::from_outcome(&outcome).queued_work(),
+            "a duplicate queues nothing"
+        );
+        assert_eq!(supervisor.view().rows().len(), 1, "no second ticket");
+    }
+
+    #[test]
+    fn a_refused_trigger_reports_ignored_and_touches_nothing() {
+        let supervisor = Supervisor::new();
+        let mut done = trigger("done-1", "a task finished", "t");
+        done.kind = crate::domain::TriggerKind::TaskDone;
+        let outcome = supervisor.receive_with_tickets(&done);
+        assert_eq!(outcome.effect, IntakeEffect::Ignored);
+        assert!(!outcome.created());
+        assert!(outcome.tickets.is_empty());
+        assert!(matches!(outcome.decision, Decision::Ignore(_)));
+    }
+
+    #[test]
     fn a_repeated_request_does_not_collide_with_the_finished_ticket_id() {
         let supervisor = Supervisor::new();
         let request = trigger("delegate-same", "same words", "t");
@@ -4244,6 +4708,95 @@ mod tests {
             .collect();
         assert_eq!(ids.len(), 2, "both runs exist: {ids:?}");
         assert_ne!(ids[0], ids[1], "the second run needs its own id: {ids:?}");
+    }
+
+    /// A ticket whose *last* turn crashed before reporting is as unfinished as
+    /// one whose turn was still running: nothing was delivered, so the reload
+    /// must put its message back and relaunch it. Before this, such a ticket
+    /// kept `read == true` on its input and no stage claimed it, so it sat on
+    /// the board forever.
+    #[test]
+    fn an_unreported_interrupted_assignment_is_relaunched_on_reload() {
+        use crate::domain::Assignment;
+
+        let supervisor = Supervisor::new();
+        let mut trigger = trigger("delegate-crash2", "finish the job", "t");
+        trigger.id = "delegate-crash2".to_string();
+        supervisor.receive(&trigger);
+        let _ = supervisor.next_effect();
+        let mut persisted = supervisor.export();
+        persisted.effects.clear();
+        for ticket in &mut persisted.tickets {
+            // The turn that crashed had already consumed its message.
+            for input in &mut ticket.inputs {
+                input.read = true;
+            }
+            ticket.assignments = vec![Assignment {
+                id: "a-1".to_string(),
+                state: AssignmentState::Interrupted,
+                report: None,
+                worker: "aish".to_string(),
+            }];
+        }
+
+        let restored = Supervisor::from_persisted(persisted);
+        let view = restored.view();
+        let row = &view.rows()[0];
+        assert!(
+            restored
+                .take_inputs(&row.id)
+                .iter()
+                .any(|t| t == "finish the job"),
+            "an interrupted turn that never reported must be deliverable again"
+        );
+    }
+
+    /// The opposite case: a ticket a person stopped *after* it reported keeps
+    /// its result and is not re-run behind their back.
+    #[test]
+    fn a_reported_ticket_is_not_relaunched_on_reload() {
+        use crate::domain::{Assignment, Report, ReportState};
+
+        let supervisor = Supervisor::new();
+        let mut trigger = trigger("delegate-done", "finish the job", "t");
+        trigger.id = "delegate-done".to_string();
+        supervisor.receive(&trigger);
+        let _ = supervisor.next_effect();
+        let mut persisted = supervisor.export();
+        persisted.effects.clear();
+        for ticket in &mut persisted.tickets {
+            for input in &mut ticket.inputs {
+                input.read = true;
+            }
+            ticket.assignments = vec![Assignment {
+                id: "a-1".to_string(),
+                state: AssignmentState::Interrupted,
+                report: Some(Report {
+                    state: ReportState::Ready,
+                    summary: "did it".to_string(),
+                    question: None,
+                    reviewed: false,
+                }),
+                worker: "aish".to_string(),
+            }];
+        }
+
+        let restored = Supervisor::from_persisted(persisted);
+        let view = restored.view();
+        let row = &view.rows()[0];
+        assert_eq!(
+            row.stage,
+            Stage::Person(supervisor_person_review()),
+            "a stopped-but-reported ticket stays where a person can judge it"
+        );
+        assert!(
+            restored.take_inputs(&row.id).is_empty(),
+            "finished work must not be re-run on reload"
+        );
+    }
+
+    fn supervisor_person_review() -> crate::stage::PersonAction {
+        crate::stage::PersonAction::Review
     }
 
     #[test]
@@ -4397,6 +4950,110 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_step_inherits_the_goals_delegation() {
+        // The planner restates the goal as a bare task and drops who runs it;
+        // the dispatcher reads the ticket text alone, so without the injection
+        // "用 omp …" would run on the default rung and the instruction would be
+        // silently lost.
+        let supervisor = Supervisor::new();
+        let thread = ThreadKey("delegated-plan".to_string());
+        let steps = vec![step("fix", "修一下这个测试", &[], 0)];
+        let ids = supervisor.accept_plan(&thread, "用 omp 修一下这个测试", &steps);
+        assert_eq!(ids.len(), 1);
+
+        let view = supervisor.view();
+        let row = view.rows().iter().find(|r| r.id == ids[0]).expect("row");
+        assert_eq!(row.goal, "用 omp\n修一下这个测试");
+        assert_eq!(
+            crate::escalate::requested_agent(&row.goal),
+            Some(Agent::Omp)
+        );
+        // The injection is part of the prompt that is hashed, and it happens
+        // before the hash, so a second submission of the same plan is still the
+        // same plan: nothing new is created.
+        while supervisor.next_effect().is_some() {}
+        let again = supervisor.accept_plan(&thread, "用 omp 修一下这个测试", &steps);
+        assert!(again.is_empty(), "re-applied plan added {again:?}");
+    }
+
+    #[test]
+    fn a_step_that_names_its_own_agent_keeps_it() {
+        // The planner may deliberately route one step elsewhere. Prepending the
+        // goal's agent would put two names in one prompt and leave the
+        // dispatcher picking the leftmost — the plan's own choice would lose.
+        let supervisor = Supervisor::new();
+        let thread = ThreadKey("split-plan".to_string());
+        let steps = vec![
+            step("fix", "use claude to fix the parser", &[], 0),
+            step("test", "跑测试", &[], 0),
+        ];
+        let ids = supervisor.accept_plan(&thread, "用 omp 修解析器并跑测试", &steps);
+        let view = supervisor.view();
+        let goal = |id: &str| {
+            view.rows()
+                .iter()
+                .find(|r| r.id == id)
+                .expect("row")
+                .goal
+                .clone()
+        };
+        assert_eq!(goal(&ids[0]), "use claude to fix the parser");
+        assert_eq!(
+            crate::escalate::requested_agent(&goal(&ids[0])),
+            Some(Agent::Claude)
+        );
+        // A step that names nobody still inherits the goal's instruction.
+        assert_eq!(goal(&ids[1]), "用 omp\n跑测试");
+    }
+
+    #[test]
+    fn a_goal_without_a_delegation_leaves_prompts_untouched() {
+        let supervisor = Supervisor::new();
+        let thread = ThreadKey("plain-plan".to_string());
+        let steps = vec![step("scan", "scan the tree", &[], 0)];
+        let ids = supervisor.accept_plan(&thread, "clean up the tree", &steps);
+        let view = supervisor.view();
+        let row = view.rows().iter().find(|r| r.id == ids[0]).expect("row");
+        assert_eq!(row.goal, "scan the tree");
+        // A mention is not an instruction, so nothing is injected either.
+        let ids = supervisor.accept_plan(
+            &ThreadKey("mention-plan".to_string()),
+            "the omp config is stale",
+            &[step("scan", "scan the tree", &[], 0)],
+        );
+        let view = supervisor.view();
+        let row = view.rows().iter().find(|r| r.id == ids[0]).expect("row");
+        assert_eq!(row.goal, "scan the tree");
+    }
+
+    #[test]
+    fn a_plan_step_may_depend_on_a_ticket_already_on_the_board() {
+        // The planner is allowed to order new work behind existing Agenda
+        // items, and those ids are not steps of this plan. Dropping the edge
+        // would run the step before its prerequisite without a word.
+        let supervisor = Supervisor::new();
+        let upstream = supervisor.receive_with_tickets(&ask("seed", "seed-thread"));
+        let existing = upstream.tickets[0].clone();
+        assert!(supervisor.known_ticket_ids().contains(&existing));
+        while supervisor.next_effect().is_some() {}
+
+        let thread = ThreadKey("agenda-plan".to_string());
+        let steps = vec![step("follow", "follow up", &[existing.as_str()], 0)];
+        let ids = supervisor.accept_plan(&thread, "goal", &steps);
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            supervisor.open_prereqs(&ids[0]),
+            vec![existing.clone()],
+            "the Agenda edge must be kept"
+        );
+        // An edge naming nothing at all is still discarded, never invented.
+        let steps = vec![step("orphan", "do it", &["tk-missing"], 0)];
+        let ids = supervisor.accept_plan(&thread, "goal", &steps);
+        assert_eq!(ids.len(), 1);
+        assert!(supervisor.open_prereqs(&ids[0]).is_empty());
+    }
+
+    #[test]
     fn plan_priority_and_acceptance_survive_a_store_round_trip() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = crate::store::Location::File(dir.path().join("t.db"))
@@ -4509,6 +5166,7 @@ mod tests {
             actor: crate::domain::Actor::User,
             text: "work".to_string(),
             thread: ThreadKey("t".to_string()),
+            acceptance: Vec::new(),
             at: 0,
         });
         let id = supervisor.view().rows()[0].id.clone();
@@ -4557,6 +5215,7 @@ mod tests {
             actor: crate::domain::Actor::User,
             text: "do work".to_string(),
             thread: ThreadKey("r".to_string()),
+            acceptance: Vec::new(),
             at: 0,
         });
         let id = supervisor.view().rows()[0].id.clone();
@@ -4734,6 +5393,7 @@ mod tests {
             actor: crate::domain::Actor::User,
             text: "check t1".to_string(),
             thread: ThreadKey("th".to_string()),
+            acceptance: Vec::new(),
             at: 100,
         });
         assert_eq!(
@@ -4906,6 +5566,7 @@ mod tests {
             actor: crate::domain::Actor::User,
             text: "do work".to_string(),
             thread: ThreadKey("w".to_string()),
+            acceptance: Vec::new(),
             at: 0,
         });
         let id = supervisor.view().rows()[0].id.clone();
@@ -6159,6 +6820,113 @@ mod tests {
             RetryPolicy::new(2, 0).delay_for(3),
             std::time::Duration::ZERO,
             "a switched-off backoff never delays"
+        );
+    }
+
+    #[test]
+    fn a_delegated_ask_keeps_the_acceptance_criteria_it_carried() {
+        // The judge and the review card check work against the ticket's
+        // acceptance. A requester who states criteria in the ask must have them
+        // arrive on the ticket, not on the floor.
+        let supervisor = Supervisor::new();
+        let trigger = Trigger {
+            id: "acceptance-1".to_string(),
+            kind: TriggerKind::UserAsk,
+            actor: Actor::User,
+            text: "report the disk usage".to_string(),
+            thread: ThreadKey("accept-th".to_string()),
+            acceptance: vec![
+                "every mount is listed".to_string(),
+                "the output is a table".to_string(),
+            ],
+            at: 0,
+        };
+        assert!(supervisor.receive(&trigger).is_some());
+        let id = supervisor.view().rows()[0].id.clone();
+        assert_eq!(
+            supervisor.view().rows()[0].acceptance,
+            vec![
+                "every mount is listed".to_string(),
+                "the output is a table".to_string()
+            ],
+            "the board shows the contract"
+        );
+        let (scope, acceptance) = supervisor.ticket_mandate(&id).expect("ticket known");
+        assert!(scope.contains("report the disk usage"), "{scope}");
+        assert_eq!(
+            acceptance,
+            vec![
+                "every mount is listed".to_string(),
+                "the output is a table".to_string()
+            ],
+            "the judge receives the requester's own criteria"
+        );
+    }
+
+    #[test]
+    fn a_plain_ask_leaves_acceptance_empty() {
+        let supervisor = Supervisor::new();
+        supervisor.receive(&ask("just do it", "plain-th"));
+        let id = supervisor.view().rows()[0].id.clone();
+        assert!(supervisor.view().rows()[0].acceptance.is_empty());
+        let (_, acceptance) = supervisor.ticket_mandate(&id).expect("ticket known");
+        assert!(acceptance.is_empty(), "an ask with no criteria states none");
+    }
+
+    #[test]
+    fn a_follow_up_sharpening_the_criteria_reaches_the_judge() {
+        // The first ask named no criteria; the person then states them on the
+        // same thread. The open ticket adopts them so the judge and the review
+        // card see the sharpened contract for the rest of the run.
+        let supervisor = Supervisor::new();
+        let first = Trigger {
+            id: "criteria-1".to_string(),
+            kind: TriggerKind::UserAsk,
+            actor: Actor::User,
+            text: "report the disk usage".to_string(),
+            thread: ThreadKey("criteria-th".to_string()),
+            acceptance: Vec::new(),
+            at: 0,
+        };
+        supervisor.receive(&first);
+        let id = supervisor.view().rows()[0].id.clone();
+        assert!(supervisor.ticket_mandate(&id).unwrap().1.is_empty());
+
+        let follow_up = Trigger {
+            id: "criteria-2".to_string(),
+            kind: TriggerKind::UserAsk,
+            actor: Actor::User,
+            text: "and show the inode count per mount".to_string(),
+            thread: ThreadKey("criteria-th".to_string()),
+            acceptance: vec!["each mount shows its inode count".to_string()],
+            at: 1,
+        };
+        supervisor.receive(&follow_up);
+        assert_eq!(
+            supervisor.view().rows().len(),
+            1,
+            "a follow-up stays on the open ticket"
+        );
+        assert_eq!(
+            supervisor.ticket_mandate(&id).unwrap().1,
+            vec!["each mount shows its inode count".to_string()]
+        );
+
+        // Criteria already stated are not loosened or replaced by a later
+        // message: the contract the run started under stays the contract.
+        let third = Trigger {
+            id: "criteria-3".to_string(),
+            kind: TriggerKind::UserAsk,
+            actor: Actor::User,
+            text: "also print a summary line".to_string(),
+            thread: ThreadKey("criteria-th".to_string()),
+            acceptance: vec!["something else entirely".to_string()],
+            at: 2,
+        };
+        supervisor.receive(&third);
+        assert_eq!(
+            supervisor.ticket_mandate(&id).unwrap().1,
+            vec!["each mount shows its inode count".to_string()]
         );
     }
 }

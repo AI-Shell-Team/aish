@@ -8,6 +8,8 @@ description = "Live agent and background-task state shared by every aish front e
 
 [dependencies]
 aish-core.workspace = true
+aish-security.workspace = true
+blake3.workspace = true
 parking_lot.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

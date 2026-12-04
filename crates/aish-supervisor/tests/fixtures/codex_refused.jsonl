@@ -1,0 +1,5 @@
+{"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000020"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `example-model` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."}}
+{"type":"turn.started"}
+{"type":"error","message":"Missing environment variable: `AISH_API_KEY`."}
+{"type":"turn.failed","error":{"message":"Missing environment variable: `AISH_API_KEY`."}}

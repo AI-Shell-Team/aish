@@ -1,0 +1,2068 @@
+//! The default worker: an independent `aish --exec` process.
+//!
+//! A supervisor's worker used to be a thread inside the supervisor, sharing its
+//! allocator, its runtime and its life. The default is now the opposite: each
+//! ticket gets a child process, and the supervisor talks to it over
+//! [`aish_supervisor::worker_channel`]. Three properties come from that
+//! separation and none of them can be had in-process:
+//!
+//! * **A worker cannot take the board down.** A panic, an abort, an OOM kill or
+//!   a wedged provider stops one ticket rather than every ticket.
+//! * **Stopping means stopping.** The supervisor asks over the channel and, if
+//!   the child does not respond, kills it. There is no thread to leak.
+//! * **The child is the shipped binary.** `aish --exec` is what a person would
+//!   run by hand, so a worker has exactly the tools, the policy and the prompt
+//!   the product gives any headless run — not a private approximation.
+//!
+//! The in-process loop stays as the second rung: when the child cannot even
+//! start (no binary, an environment that forbids fork), the ticket still runs.
+//!
+//! # Approvals
+//!
+//! A child has no terminal, so its preflight confirmations travel over the
+//! channel: the child sends the tool, a redacted argument summary and the risk
+//! tier; the host answers. The *host* owns the policy — autonomy mode, judge,
+//! approval sink — so `supervisor.autonomy: off` means the same thing for both
+//! kinds of worker, and there is exactly one place where a HIGH risk call waits
+//! for a person. `Block` never creates a confirmation at all, so nothing on
+//! this path can turn a refusal into a run.
+
+use std::collections::HashMap;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+use aish_config::ConfigModel;
+
+use aish_supervisor::worker_channel::{
+    ChannelEnd, WorkerChannel, WorkerClient, WorkerControl, WorkerHost,
+};
+
+use crate::{record_output, WorkerOutput};
+
+/// Environment marker set in a worker child.
+///
+/// Its only job is to make a nested supervisor impossible: a worker that
+/// started its own board would spawn workers forever.
+pub const WORKER_ENV: &str = "AISH_SUPERVISOR_WORKER";
+
+/// Hidden flag carrying the ticket id into the child.
+///
+/// Accepted by the CLI for a hand-run worker, but **not** passed by
+/// [`spawn_exec_worker`]: the ticket already travels in
+/// [`TICKET_ENV`](aish_supervisor::worker_channel::TICKET_ENV), and an argument
+/// is one more thing an older or repackaged binary can reject with a clap error
+/// (`exit status: 2`, observed), which would take the whole default rung down
+/// for no gain.
+pub const TICKET_FLAG: &str = "--exec-ticket";
+
+/// How long a child gets to react to a polite cancel before it is killed.
+///
+/// The channel message asks the child to stop its own turn, which it does as
+/// soon as it next checks the token. A child that is blocked somewhere that
+/// does not check (a tool's own subprocess) would otherwise hold the slot for
+/// the full budget, so the grace is short on purpose.
+pub const CANCEL_GRACE: Duration = Duration::from_secs(3);
+
+/// How long a launcher gets to exit after its worker reported `finished`.
+///
+/// The spawned process is usually the agent itself and is already gone by the
+/// time its last frame is parsed. When `AISH_EXEC_PATH` is a wrapper (`node`
+/// shims, `npx`, a person's own alias) it can outlive the agent it started, and
+/// waiting on *it* instead of on the channel is what made a finished turn look
+/// unfinished for thirty minutes. The grace is generous enough for a real child
+/// to finish flushing its stdout into the log; after it, the group is signalled,
+/// because the ticket is over and nothing it started may keep running.
+pub const LAUNCHER_GRACE: Duration = Duration::from_secs(2);
+
+/// How long a `Disconnected` channel waits for the exit status that explains it.
+///
+/// A socket that closes without a `finished` frame usually means the child died,
+/// and its exit status is the better reason. A launcher that outlives a silent
+/// child must not hold the turn for the full budget, so this bound turns the
+/// ambiguity into a report instead of into a wait.
+pub const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
+
+/// One spawned child, from the supervisor's side.
+///
+/// Holds the child handle and the channel, and implements the supervisor's
+/// [`WorkerControl`] so a session registry can stop it without knowing what a
+/// process is.
+pub struct ExecWorker {
+    ticket: String,
+    pid: u32,
+    child: Arc<Mutex<Option<Child>>>,
+    channel: Arc<WorkerChannel>,
+    /// Set once the child has been killed (or is known to be gone).
+    ///
+    /// Shared (`Arc`) because the reaper that enforces the cancel grace runs on
+    /// its own thread and must observe the flag without borrowing the worker.
+    killed_flag: Arc<AtomicBool>,
+    /// Set once a grace-then-kill reaper has been started for this worker.
+    ///
+    /// A stop can reach the worker twice — once through the turn's token
+    /// listener, once through the runtime's `WorkerControl` handle — and two
+    /// reapers would only poll the same child twice. The flag makes the second
+    /// one a no-op rather than a second thread.
+    reaping: Arc<AtomicBool>,
+}
+
+impl ExecWorker {
+    /// Ask the child to end its turn, and kill it if it does not.
+    ///
+    /// Called from the cancel watcher and from a person's Stop; idempotent.
+    pub fn cancel_and_reap(&self) {
+        self.channel.cancel();
+        let deadline = Instant::now() + CANCEL_GRACE;
+        loop {
+            if let Some(child) = self.child.lock().as_mut() {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => {}
+                    Err(_) => return,
+                }
+            } else {
+                return;
+            }
+            if Instant::now() >= deadline {
+                self.kill();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The child's pid, for logs and for the board's session row.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// The ticket this child is working on.
+    pub fn ticket(&self) -> &str {
+        &self.ticket
+    }
+
+    /// A shared handle on the "already killed" flag.
+    fn killed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.killed_flag)
+    }
+}
+
+impl WorkerControl for ExecWorker {
+    /// Ask the child to stop, then make sure it did.
+    ///
+    /// The runtime calls this from the pass loop, so it must return promptly:
+    /// the grace period and the kill run on a short-lived thread. A worker that
+    /// ignores the message therefore still dies, and the pass that dispatched
+    /// the next ticket is never held up by the one being stopped.
+    fn cancel(&self) {
+        self.channel.cancel();
+        if self.killed_flag.load(Ordering::SeqCst) {
+            return;
+        }
+        // A stop can reach this worker through two channels (the turn's token
+        // listener and the runtime's effect). One reaper is enough, and a
+        // second thread polling one child would only add a race with the first.
+        if self.reaping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let child = Arc::clone(&self.child);
+        let killed = self.killed_flag();
+        let pid = self.pid;
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + CANCEL_GRACE;
+            loop {
+                if killed.load(Ordering::SeqCst) {
+                    return;
+                }
+                let exited = {
+                    let mut guard = child.lock();
+                    match guard.as_mut() {
+                        Some(process) => match process.try_wait() {
+                            Ok(Some(_)) => true,
+                            Ok(None) => false,
+                            Err(_) => true,
+                        },
+                        None => true,
+                    }
+                };
+                if exited {
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    // The whole group, not only the launcher: a child that
+                    // started something and then hung leaves that something
+                    // running when only the pid is killed.
+                    aish_supervisor::process::kill_group(pid);
+                    killed.store(true, Ordering::SeqCst);
+                    if let Some(process) = child.lock().as_mut() {
+                        let _ = process.kill();
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+    }
+
+    fn kill(&self) {
+        if self.killed_flag.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        aish_supervisor::process::kill_group(self.pid);
+        let mut guard = self.child.lock();
+        if let Some(child) = guard.as_mut() {
+            let _ = child.kill();
+        }
+    }
+}
+
+impl Drop for ExecWorker {
+    fn drop(&mut self) {
+        // A worker whose supervisor is gone must not keep spending tokens. The
+        // channel is asked first: that is what makes the child end its turn on
+        // its own, and it is the same request a stop makes.
+        self.channel.cancel();
+        let mut guard = self.child.lock();
+        let Some(child) = guard.as_mut() else {
+            // The turn already reaped it (`take` after `try_wait`). Its pid may
+            // have been recycled by now, so nothing here may be signalled by
+            // number.
+            return;
+        };
+        // `try_wait` reaps an exited child as a side effect, which is exactly
+        // what makes the group signal below safe to skip in that case.
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        if self.killed_flag.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        aish_supervisor::process::kill_group(self.pid);
+        let _ = child.kill();
+    }
+}
+
+/// Spawn one worker child for `ticket`.
+///
+/// `program` is the binary that owns `--exec` — usually `Agent::self_executable`,
+/// resolved by the caller so a test can point at a stub instead of the product.
+/// The channel is bound *before* the spawn: a child that connects immediately
+/// must find a listener waiting, not a race.
+///
+/// The child's output goes to a file in the ticket's directory rather than a
+/// pipe: a worker can print for half an hour, and an undrained pipe would block
+/// it at 64 KiB.
+pub fn spawn_exec_worker(
+    program: &Path,
+    ticket: &str,
+    prompt: &str,
+    dir: &Path,
+    max_turns: u32,
+) -> std::io::Result<(Arc<ExecWorker>, Arc<WorkerChannel>)> {
+    std::fs::create_dir_all(dir)?;
+    let channel = Arc::new(WorkerChannel::bind(ticket)?);
+    let log_path = dir.join(".aish-worker.log");
+    let log = std::fs::File::create(&log_path)?;
+    let log_err = log.try_clone()?;
+
+    let mut command = Command::new(program);
+    command
+        // `--exec=<prompt>` rather than `--exec <prompt>`: a ticket prompt may
+        // begin with `-` (often a quoted command), and clap would read that as
+        // another flag and refuse to start — the ticket then failed as though
+        // the worker were broken.
+        .arg(format!("--exec={prompt}"))
+        .arg("--exec-cwd")
+        .arg(dir)
+        // The turn budget travels as argv, not a default: the child is a
+        // separate process and cannot read this config, so a person who raised
+        // `supervisor.max_turns` must see it applied to the child rung too.
+        // Without this the child silently ran on the CLI default while the
+        // in-process loop used the configured number.
+        .arg("--exec-turns")
+        .arg(max_turns.to_string())
+        // The child starts in its own directory: a worker that writes a
+        // relative path must land in the ticket's tree, never in the shell's.
+        .current_dir(dir)
+        // The channel and the ticket travel in the environment; argv is
+        // world-readable in the process list, and the rule that keeps every
+        // other handoff out of argv is worth keeping uniform.
+        .env(aish_supervisor::worker_channel::CHANNEL_ENV, channel.path())
+        .env(aish_supervisor::worker_channel::TICKET_ENV, ticket)
+        .env(WORKER_ENV, "1")
+        // A worker must never start a PTY daemon or another supervisor: it is
+        // one turn, and both would outlive it.
+        .env("AISH_PTY_DAEMON", "0")
+        .env_remove("AISH_SUPERVISOR_WORK_ROOT")
+        // No terminal: the child must not inherit our stdin and then wait on a
+        // prompt nobody will type into.
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err))
+        // Its own process group, so a Ctrl+C aimed at the shell does not reach
+        // a worker that is already being stopped through the channel.
+        .process_group(0);
+
+    let child = command.spawn()?;
+    let pid = child.id();
+    let worker = Arc::new(ExecWorker {
+        ticket: ticket.to_string(),
+        pid,
+        child: Arc::new(Mutex::new(Some(child))),
+        channel: Arc::clone(&channel),
+        killed_flag: Arc::new(AtomicBool::new(false)),
+        reaping: Arc::new(AtomicBool::new(false)),
+    });
+    Ok((worker, channel))
+}
+
+/// The host half: answers a child's approvals from the supervisor's policy.
+///
+/// One instance per turn, because the mandate, the ticket and the session row
+/// are all per-turn facts.
+pub struct TurnHost {
+    turn: aish_supervisor::session::TurnToken,
+    gate: Arc<crate::ApprovalGate>,
+    output: WorkerOutput,
+    /// The ticket's structured transcript, beside the plain line ring.
+    blocks: aish_core::WorkerBlocks,
+}
+
+impl TurnHost {
+    /// A host for one turn.
+    pub fn new(
+        turn: aish_supervisor::session::TurnToken,
+        gate: Arc<crate::ApprovalGate>,
+        output: WorkerOutput,
+    ) -> Self {
+        Self {
+            turn,
+            gate,
+            output,
+            blocks: Default::default(),
+        }
+    }
+
+    /// Serve the same turn's structured transcript into `blocks`.
+    ///
+    /// A separate builder rather than a fourth positional argument: every
+    /// existing caller keeps compiling, and a host built without it simply
+    /// writes no blocks (the plain line ring still carries the turn).
+    pub fn with_blocks(mut self, blocks: aish_core::WorkerBlocks) -> Self {
+        self.blocks = blocks;
+        self
+    }
+}
+
+impl WorkerHost for TurnHost {
+    fn decide(
+        &self,
+        request: &aish_supervisor::decision::ApprovalRequest,
+    ) -> aish_supervisor::decision::ApprovalOutcome {
+        let mut request = request.clone();
+        // The wire request carries the tool and the action, not the ticket: the
+        // host knows which ticket it is serving, and trusting the child's copy
+        // would let a confused worker address a card to somebody else's work.
+        request.ticket = self.turn.ticket().to_string();
+        self.gate.decide(request)
+    }
+
+    fn question(&self, text: &str) {
+        self.turn.edit("", |row| {
+            row.state = aish_supervisor::session::SessionState::Waiting;
+        });
+        record_output(
+            &self.output,
+            self.turn.ticket(),
+            &format!("[question] {text}"),
+        );
+    }
+
+    fn tool_start(&self, name: &str, target: &str, at: u64) {
+        self.turn.edit("", |row| {
+            row.record_tool(name, target, None, at);
+        });
+    }
+
+    fn tool_end(&self, name: &str, ok: bool) {
+        self.turn.edit("", |row| {
+            row.finish_tool(name, ok);
+        });
+    }
+
+    fn context(&self, percent: u8) {
+        self.turn.edit("", |row| {
+            row.ctx_percent = percent;
+        });
+    }
+
+    fn log(&self, text: &str) {
+        record_output(&self.output, self.turn.ticket(), text);
+    }
+
+    fn block(&self, block: &aish_core::OutputBlock) {
+        aish_core::record_block(&self.blocks, self.turn.ticket(), block.clone());
+    }
+
+    fn delta(&self, kind: &aish_core::BlockKind, replace: bool, text: &str) {
+        aish_core::record_delta(&self.blocks, self.turn.ticket(), *kind, replace, text);
+    }
+
+    fn ready(&self, pid: u32) {
+        record_output(
+            &self.output,
+            self.turn.ticket(),
+            &format!("[worker] aish --exec connected (pid {pid})"),
+        );
+    }
+}
+
+/// Called with the live handle right after the child is spawned.
+///
+/// The registration must happen *before* the child can block in a model call:
+/// a stop that arrives during the spawn window is otherwise only the
+/// cooperative token, which a child that has not started polling never sees.
+pub type OnSpawn = Arc<dyn Fn(Arc<dyn WorkerControl>) + Send + Sync>;
+
+/// Everything one process turn is spawned with.
+///
+/// A struct rather than nine arguments: every field belongs to the same turn,
+/// so a caller that gets one wrong should be wrong in one named place, and a
+/// future field does not renumber every call site.
+pub struct ProcessTurn<'a> {
+    /// The binary that owns `--exec`.
+    pub program: &'a Path,
+    /// The ticket being worked on.
+    pub ticket: &'a str,
+    /// The prompt the child receives.
+    pub prompt: &'a str,
+    /// The ticket's working directory.
+    pub dir: &'a Path,
+    /// Model turns the child may spend before it reports incomplete.
+    ///
+    /// Forwarded as `--exec-turns`: the child is a separate process, so the
+    /// configured `supervisor.max_turns` has to travel with the spawn or the
+    /// child silently runs on the CLI default.
+    pub max_turns: u32,
+    /// Where the child's confirmations are decided.
+    pub gate: Arc<crate::ApprovalGate>,
+    /// The turn this child runs for: it names the ticket and gates every
+    /// session-row write, so a child that outlives a stop cannot publish.
+    pub token: aish_supervisor::session::TurnToken,
+    /// The per-ticket output window.
+    pub output: WorkerOutput,
+    /// The per-ticket structured transcript. `None` keeps the old behaviour
+    /// (plain lines only), which is what a test that asserts lines wants.
+    pub blocks: Option<aish_core::WorkerBlocks>,
+    /// The supervisor's stop request.
+    pub cancel: &'a aish_supervisor::runtime::CancelToken,
+    /// Called with the stop handle immediately after the spawn.
+    pub on_spawn: Option<OnSpawn>,
+}
+
+/// Run one turn as an independent child process.
+///
+/// Returns the child's final text and the channel's ending. Approvals, tool
+/// events and context depth reach the host while the turn runs; the return
+/// value is what the ticket's report is built from.
+pub fn run_process_turn(turn: ProcessTurn<'_>) -> Result<TurnOutcome, String> {
+    use aish_supervisor::session::SessionState;
+
+    let ProcessTurn {
+        program,
+        ticket,
+        prompt,
+        dir,
+        max_turns,
+        gate,
+        output,
+        blocks,
+        cancel,
+        on_spawn,
+        token,
+    } = turn;
+    let (worker, channel) = spawn_exec_worker(program, ticket, prompt, dir, max_turns)
+        .map_err(|err| format!("aish --exec could not start: {err}"))?;
+    // Registered before the child can be blocked anywhere: from here a `Cancel`
+    // reaches the process itself, not only a token it may not poll yet.
+    if let Some(register) = on_spawn {
+        register(Arc::clone(&worker) as Arc<dyn WorkerControl>);
+    }
+    // The turn's own stop switch is the *real* stop path, not a fallback for
+    // the runtime's control handle. A person's Stop signals this token
+    // synchronously, and the runtime's `Cancel` effect only reaches the process
+    // on the next pass — which, in the shell's single-threaded loop, can be the
+    // other side of a worker turn. Observed: session stopped, pid still alive
+    // minutes later, because the pass that would have signalled the handle was
+    // itself waiting on another ticket.
+    //
+    // Two listeners, in this order: ask the child to end its own turn over the
+    // channel (it can then flush and exit clean), and start the grace-then-kill
+    // reaper so a child that is blocked somewhere the channel cannot reach still
+    // dies.
+    {
+        let channel = Arc::clone(&channel);
+        cancel.on_cancel(Arc::new(move || channel.cancel()));
+    }
+    {
+        let control = Arc::clone(&worker) as Arc<dyn WorkerControl>;
+        cancel.on_cancel(Arc::new(move || control.cancel()));
+    }
+    let mut host = TurnHost::new(token.clone(), Arc::clone(&gate), Arc::clone(&output));
+    if let Some(blocks) = blocks.as_ref() {
+        host = host.with_blocks(Arc::clone(blocks));
+    }
+    let host: Arc<dyn WorkerHost> = Arc::new(host);
+    channel.serve(host);
+
+    let started = Instant::now();
+    let budget = crate::process_worker::TURN_BUDGET;
+    let mut cancelled = false;
+    let mut logged_cancel = false;
+    // When the socket first closed without the child saying how its turn ended.
+    let mut disconnected_at: Option<Instant> = None;
+    // Watch the child, the channel and the supervisor's stop request on the
+    // same loop: the child may be mid-model-call with no idea the ticket is
+    // over, and — the defect this loop exists to prevent — the child may have
+    // *finished and reported* while the process the supervisor spawned is still
+    // alive.
+    //
+    // That second case is not exotic: `AISH_EXEC_PATH` is often a wrapper
+    // (`node` shims, `npx`, a user's own alias) that execs the real agent and
+    // then stays up. The channel says the turn is over the moment the child
+    // sends `finished` — the serve thread records `ChannelEnd::Finished` and
+    // closes the stream before waiting for the process — while `try_wait` keeps
+    // returning `None` for the shim. Waiting on the process alone therefore
+    // reported nothing until `TURN_BUDGET` (1800 s), and the runtime's slot
+    // stayed taken the whole time, so `MAX_WORKERS` filled up and every later
+    // ticket sat `queued`.
+    //
+    // The stop itself is not performed here: the token listeners registered
+    // above already asked the child to finish and started the grace-then-kill
+    // reaper, on the stopping thread. This loop only has to notice the stop so
+    // the outcome says so and the result is dropped.
+    loop {
+        if cancel.is_cancelled() && !logged_cancel {
+            logged_cancel = true;
+            cancelled = true;
+        }
+        let exited = {
+            let mut guard = worker.child.lock();
+            match guard.as_mut() {
+                Some(child) => match child.try_wait() {
+                    Ok(Some(status)) => Some(status),
+                    Ok(None) => None,
+                    Err(err) => return Err(format!("waiting for aish --exec failed: {err}")),
+                },
+                None => None,
+            }
+        };
+        // The channel's ending is a turn ending in its own right. `Finished`
+        // means the child reported and closed; `Cancelled` means the host asked
+        // it to stop. Either way there is a report to build, and the process
+        // behind the channel is only a launcher that may still be up.
+        let channel_end = channel.end();
+        if let Some(status) = exited {
+            return finish_turn(
+                Some(status),
+                &worker,
+                &channel,
+                &token,
+                &output,
+                ticket,
+                dir,
+                cancelled,
+            );
+        }
+        if channel_end.is_some() {
+            // `Finished`/`Cancelled` are the child's own account of how its turn
+            // ended, so they are authoritative. `Disconnected` is not: it only
+            // says the socket closed, and the exit status a moment later
+            // explains a crash far better. A launcher that outlives a *silent*
+            // child is not worth the full turn budget either, so the wait for an
+            // exit status is bounded by `DISCONNECT_GRACE`.
+            let settled = channel_end != Some(ChannelEnd::Disconnected)
+                || match disconnected_at {
+                    Some(at) => Instant::now().duration_since(at) >= DISCONNECT_GRACE,
+                    None => {
+                        disconnected_at = Some(Instant::now());
+                        false
+                    }
+                };
+            if settled {
+                return finish_turn(
+                    None,
+                    &worker,
+                    &channel,
+                    &token,
+                    &output,
+                    ticket,
+                    dir,
+                    cancelled || channel_end == Some(ChannelEnd::Cancelled),
+                );
+            }
+        }
+        if Instant::now().duration_since(started) >= budget {
+            worker.cancel_and_reap();
+            let _ = worker.child.lock().take();
+            let reason = format!("aish --exec exceeded {}s and was killed", budget.as_secs());
+            record_output(&output, ticket, &reason);
+            token.edit("", |row| {
+                row.state = SessionState::Idle;
+            });
+            channel.close();
+            return Ok(TurnOutcome {
+                text: String::new(),
+                question: None,
+                cancelled,
+                failure: Some(reason),
+                incomplete: None,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Everything one process turn produced, before it becomes a `Report`.
+#[derive(Debug, Clone, Default)]
+pub struct TurnOutcome {
+    /// The child's final text; empty when it failed or was stopped.
+    pub text: String,
+    /// The question the child ended the turn on, if any.
+    pub question: Option<String>,
+    /// Whether the supervisor stopped it.
+    pub cancelled: bool,
+    /// Why it failed, when it did.
+    pub failure: Option<String>,
+    /// Why the turn is unfinished when it ran out of turn budget.
+    ///
+    /// Separate from `failure` because the two lead somewhere different: a
+    /// failure is the worker saying it could not do the work, while this is the
+    /// budget saying the work was still going. The executor reports the second
+    /// as `Blocked` with the reason, so a person can resume it with a bigger
+    /// instruction instead of reading a `Ready` for half a task.
+    pub incomplete: Option<String>,
+}
+
+/// How long one child turn may run before the parent kills it.
+///
+/// This is a backstop for a child that is alive but doing nothing — the
+/// watchdog handles silence, and this handles a child that keeps printing. It
+/// is deliberately far above what [`crate::WORKER_MAX_TURNS`] can take: at a
+/// realistic 15–30 s per model turn, a legitimate full budget is 15–30 minutes,
+/// and a wall clock set near that would kill turns that were *working*. The
+/// number used to be ten minutes, which matched the old twenty-round budget;
+/// leaving it there while the turn count rose would have replaced "stopped at
+/// the turn budget, incomplete" with "killed at ten minutes, failed" — the same
+/// truncated work, but reported as a fault.
+///
+/// The bound is therefore thirty minutes: long enough that it never truncates a
+/// legitimate budget, short enough that a wedged process cannot hold a worker
+/// slot for an afternoon.
+pub const TURN_BUDGET: Duration = Duration::from_secs(1800);
+
+#[allow(clippy::too_many_arguments)]
+fn finish_turn(
+    status: Option<std::process::ExitStatus>,
+    worker: &ExecWorker,
+    channel: &WorkerChannel,
+    turn: &aish_supervisor::session::TurnToken,
+    output: &WorkerOutput,
+    ticket: &str,
+    dir: &Path,
+    cancelled: bool,
+) -> Result<TurnOutcome, String> {
+    use aish_supervisor::session::SessionState;
+
+    // Give the serving thread a moment to consume the child's last lines: the
+    // exit status can beat the socket by a scheduling quantum, and a `question`
+    // or `finished` line lost that way would turn a parked turn into a failure.
+    //
+    // The wait is on the *ending*, not on a fixed sleep, because a child that
+    // asked a question may close its socket several lines later. What must not
+    // happen is reading `channel.question()` while the serve thread is still
+    // parsing that frame: a question read too early is `None`, and the ticket
+    // then reports `Failed` for a turn that is actually waiting on a person.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while channel.end().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The question/greeting frames precede the ending on the same socket, so by
+    // the time the ending is visible the serve thread has already handled them.
+    // One more short grace period covers the case where the *last* frame was the
+    // question and the reader is between frames.
+    if channel.question().is_none() && channel.end().is_none() {
+        let grace = Instant::now() + Duration::from_millis(200);
+        while channel.question().is_none() && Instant::now() < grace {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let question = channel.question();
+    let finished = channel.finished();
+    let end = channel.end();
+    let log_tail = read_log_tail(dir);
+    // The launcher may still be alive when the turn ended on the channel (a
+    // wrapper that outlives the agent it started). Give it a moment to exit on
+    // its own — a real child is already gone by the time its `finished` frame is
+    // parsed — and then stop the whole group, because the ticket is over and
+    // nothing it started may keep running.
+    //
+    // The handle is taken inside its own scope: the launcher grace can last up
+    // to `LAUNCHER_GRACE`, and holding the child mutex across it would stall a
+    // stop's reaper on the same lock.
+    let launcher = { worker.child.lock().take() };
+    stop_launcher(worker, launcher);
+    channel.close();
+    // Fenced by the turn: a child that outlived a stop must not write an idle
+    // row for the session the person already closed.
+    turn.edit("", |row| {
+        row.state = SessionState::Idle;
+        row.set_approval(None);
+    });
+    let _ = std::fs::remove_file(dir.join(".aish-worker.log"));
+
+    if cancelled {
+        record_output(output, ticket, "[stopped by the person]");
+        return Ok(TurnOutcome {
+            text: String::new(),
+            question: None,
+            cancelled: true,
+            failure: None,
+            incomplete: None,
+        });
+    }
+    if let Some(question) = question {
+        return Ok(TurnOutcome {
+            text: String::new(),
+            question: Some(question),
+            cancelled: false,
+            failure: None,
+            incomplete: None,
+        });
+    }
+    // A child that ended at its turn budget reported that explicitly. Its text
+    // is a progress line, so it is surfaced as an incomplete outcome rather than
+    // a delivered answer: the executor turns that into a report the person can
+    // act on instead of a ticket marked finished.
+    if let Some(report) = finished.as_ref().filter(|report| report.incomplete) {
+        let reason = if report.text.trim().is_empty() {
+            "aish --exec stopped at its turn budget; the work is incomplete".to_string()
+        } else {
+            report.text.clone()
+        };
+        record_output(output, ticket, &reason);
+        return Ok(TurnOutcome {
+            text: String::new(),
+            question: None,
+            cancelled: false,
+            failure: None,
+            incomplete: Some(reason),
+        });
+    }
+    // The turn succeeded when the child said so — through its `finished` frame,
+    // or through a zero exit status for a child that never spoke the protocol.
+    // A `finished` frame is the stronger fact: it exists even when the process
+    // that delivered it is a launcher still running, which is exactly the case
+    // that used to hang. A `Finished` channel ending with no report read yet is
+    // the same fact observed a microsecond earlier, so it counts as success too.
+    let succeeded = finished
+        .as_ref()
+        .map(|report| report.ok)
+        .unwrap_or_else(|| {
+            end == Some(ChannelEnd::Finished) || status.is_some_and(|status| status.success())
+        });
+    if succeeded {
+        let text = finished
+            .map(|report| report.text)
+            .or_else(|| {
+                // A child that exited 0 without a `finished` line still did the
+                // work; its stdout went to the log, so the last non-empty lines
+                // are its answer rather than a lost turn.
+                log_tail
+                    .iter()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .cloned()
+            })
+            .unwrap_or_default();
+        if text.trim().is_empty() {
+            // A success frame with no text is still a finished turn; the
+            // executor treats empty text as "ended without an answer", so say
+            // why here instead of letting the launcher's silence speak.
+            let why = "aish --exec reported success without any text".to_string();
+            record_output(output, ticket, &why);
+            return Ok(TurnOutcome {
+                text: String::new(),
+                question: None,
+                cancelled: false,
+                failure: Some(why),
+                incomplete: None,
+            });
+        }
+        return Ok(TurnOutcome {
+            text,
+            question: None,
+            cancelled: false,
+            failure: None,
+            incomplete: None,
+        });
+    }
+    // The child's own words come first: a `finished{ok:false}` frame said why,
+    // and neither the launcher's exit status (which may be 0 for a wrapper) nor
+    // a wrapper that outlived it may replace that with a guess.
+    let reason = if let Some(report) = finished.as_ref().filter(|report| !report.ok) {
+        match report.text.trim() {
+            "" => "aish --exec reported failure without a reason".to_string(),
+            text => text.to_string(),
+        }
+    } else {
+        let why = match (status, end) {
+            (Some(status), _) => format!("aish --exec exited {status}"),
+            // A channel that closed without a frame is a child that died; the
+            // exit status explains it better and is preferred above.
+            (None, Some(ChannelEnd::Disconnected)) => {
+                "aish --exec exited without reporting".to_string()
+            }
+            // No status and no protocol ending: the channel closed while the
+            // child said nothing about how its turn went.
+            (None, _) => "aish --exec reported failure without a reason".to_string(),
+        };
+        match log_tail
+            .last()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+        {
+            Some(last) => format!("{why}: {last}"),
+            None => why,
+        }
+    };
+    record_output(output, ticket, &reason);
+    Ok(TurnOutcome {
+        text: String::new(),
+        question: None,
+        cancelled: false,
+        failure: Some(reason),
+        incomplete: None,
+    })
+}
+
+/// Stop a worker's launcher once its turn is over.
+///
+/// The process the supervisor spawned is usually the agent itself and has
+/// already exited when its report is read. A wrapper that outlives it (`node`
+/// shims, `npx`, a person's own alias) is given [`LAUNCHER_GRACE`] to finish on
+/// its own, and is then killed with its whole group: the ticket is over, so
+/// nothing it started may keep running. The handle is `None` when the turn
+/// already reaped it, and a pid that may have been recycled is never signalled
+/// by number alone — the group signal is sent only for a child this call still
+/// observed as running.
+fn stop_launcher(worker: &ExecWorker, launcher: Option<Child>) {
+    let mut launcher = launcher;
+    if launcher
+        .as_mut()
+        .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    {
+        let grace = Instant::now() + LAUNCHER_GRACE;
+        while Instant::now() < grace {
+            let exited = !launcher
+                .as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+            if exited {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    } else {
+        return;
+    }
+    // Re-checked after the grace: a child that exited on its own must not be
+    // signalled, because its pid may already belong to somebody else.
+    if launcher
+        .as_mut()
+        .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    {
+        aish_supervisor::process::kill_group(worker.pid());
+        if let Some(child) = launcher.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// The last few lines the child printed, for a failure's explanation.
+fn read_log_tail(dir: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(dir.join(".aish-worker.log")) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .rev()
+        .take(5)
+        .map(str::to_string)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+// --- child side -------------------------------------------------------------
+
+/// What a child did with its turn, for the CLI to turn into an exit code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildEnd {
+    /// The turn finished and its text was sent to the host.
+    Done(String),
+    /// The worker needs a person; the question was sent and the turn ends.
+    Asked(String),
+    /// The turn hit its budget with the work unfinished. The reason says so,
+    /// and the host was told the ending was incomplete.
+    Incomplete(String),
+    /// Nothing usable came out.
+    Failed(String),
+    /// The supervisor stopped the turn.
+    Cancelled,
+}
+
+/// The tool slots a `--exec` worker turn runs with.
+///
+/// A child has no terminal, so PTY, vault and the question box stay empty: it
+/// asks through `ask_supervisor` instead. The policy and memory slots are
+/// filled from disk, because a worker must still refuse what the person's
+/// policy forbids and must be able to record and recall memory.
+///
+/// Memory resolves through `MemoryManager::default_path`, which goes through
+/// `ConfigLoader::config_dir`, so `AISH_CONFIG_DIR` applies and a sandbox never
+/// reads the real profile. A file that cannot be opened degrades to "memory
+/// unavailable" — the same best-effort behaviour the shell has — rather than
+/// failing the turn. The scanner comes from the policy on disk so a secret the
+/// model chose to remember is redacted both on the way in and on the way out.
+fn worker_tool_slots() -> aish_tools::build::ToolSlots {
+    let policy = aish_security::load_policy(None);
+    let scanner = aish_security::SecurityManager::new(policy.clone())
+        .secret_scanner()
+        .clone();
+    let memory: aish_memory::SharedMemoryManager = Arc::new(std::sync::Mutex::new(
+        aish_memory::MemoryManager::new(aish_memory::MemoryManager::default_path()).ok(),
+    ));
+    aish_tools::build::ToolSlots {
+        policy: Some(Arc::new(std::sync::Mutex::new(Some(policy)))),
+        memory: Some(aish_tools::MemoryWiring {
+            mm: memory,
+            // A `--exec` child has no interactive session, so there is no
+            // session UUID or host to stamp on an entry; both are optional
+            // provenance.
+            session_uuid: None,
+            audit_host: None,
+            scanner: Some(scanner),
+        }),
+        ..aish_tools::build::ToolSlots::default()
+    }
+}
+
+/// Run one turn as a supervised worker child.
+///
+/// Called from `aish --exec` when the channel variable is present. Everything
+/// this function decides is reported to the host before it returns: a question
+/// becomes a `Question` line, a result a `Finished` line, and a stop is left as
+/// the socket closing. The host never has to guess from an exit code alone.
+pub fn run_child_turn(
+    config: &ConfigModel,
+    prompt: &str,
+    dir: &Path,
+    max_turns: u32,
+    channel_path: &Path,
+    ticket: &str,
+) -> ChildEnd {
+    use aish_llm::{PromptContext, ToolLoopConfig};
+    use aish_supervisor::worker_channel::{CHANNEL_ENV, CONNECT_BUDGET};
+
+    let _ = CHANNEL_ENV;
+    let base = Arc::new(crate::llm_session_from_config(config));
+    let cancel = aish_supervisor::runtime::CancelToken::new();
+    let client = match WorkerClient::connect(channel_path, CONNECT_BUDGET, cancel.clone()) {
+        Ok(client) => Arc::new(client),
+        Err(err) => {
+            eprintln!("aish exec: cannot reach the supervisor channel: {err}");
+            return ChildEnd::Failed(format!("channel connect failed: {err}"));
+        }
+    };
+    if let Err(err) = client.ready(ticket) {
+        eprintln!("aish exec: channel handshake failed: {err}");
+        return ChildEnd::Failed(format!("channel handshake failed: {err}"));
+    }
+
+    // The child's own session: the same provider and window the supervisor
+    // configured, with the worker tool set and no terminal-only tools.
+    let mut session = base.create_subsession();
+    let slots = worker_tool_slots();
+    for tool in
+        aish_tools::build::build_tools(config, &slots, aish_tools::build::ToolProfile::Worker)
+    {
+        session.register_tool(tool);
+    }
+
+    // Confirmation: the host owns the policy, so the child only transports the
+    // question. A missing answer is a refusal — for every tier.
+    let approval_timeout = config.supervisor.stall_timeout();
+    let request_client = Arc::clone(&client);
+    session.set_confirmation_callback(Arc::new(move |ctx| {
+        use aish_llm::ApprovalChoice;
+        let request = aish_supervisor::decision::ApprovalRequest {
+            ticket: String::new(),
+            tool: ctx.tool_name.clone(),
+            args_summary: ctx
+                .target
+                .clone()
+                .map(|target| crate::summarize(&target))
+                .unwrap_or_else(|| crate::summarize(&ctx.message)),
+            risk: crate::risk_tier(ctx),
+            why: ctx.message.clone(),
+        };
+        match request_client.request_approval(&request, approval_timeout) {
+            aish_supervisor::decision::ApprovalOutcome::Approved => ApprovalChoice::Once,
+            aish_supervisor::decision::ApprovalOutcome::Denied => ApprovalChoice::Deny,
+        }
+    }));
+
+    // Live feedback: the SESSIONS column and the output window are built from
+    // these, not from the final text.
+    let event_client = Arc::clone(&client);
+    let window = base.context_window_tokens();
+    // Streaming text is batched here, in the child, before it reaches the
+    // wire: a delta per token would be hundreds of lines a second for text the
+    // panel renders once. The batching policy lives in `crate::blocks`, so the
+    // in-process worker groups its deltas identically.
+    let stream = Arc::new(parking_lot::Mutex::new(crate::blocks::BlockStream::new()));
+    session.set_event_callback(Arc::new(move |event| {
+        use aish_core::LlmEventType;
+        match event.event_type {
+            LlmEventType::ToolExecutionStart => {
+                let name = event
+                    .data
+                    .get("tool_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let target = event
+                    .data
+                    .get("tool_args")
+                    .map(child_tool_target)
+                    .unwrap_or_default();
+                let _ = event_client.tool_start(name, &target, event.timestamp as u64);
+            }
+            LlmEventType::ToolExecutionEnd => {
+                let name = event
+                    .data
+                    .get("tool_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let ok = event
+                    .data
+                    .get("ok")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let _ = event_client.tool_end(name, ok);
+            }
+            LlmEventType::GenerationStart => {
+                if let Some(estimate) = event.data.get("prompt_estimate").and_then(|v| v.as_u64()) {
+                    let _ = event_client.context(crate::ctx_percent(estimate, window));
+                }
+            }
+            _ => {}
+        }
+        // The structured transcript: deltas are coalesced, tool boundaries
+        // close the open block and open a card of their own.
+        {
+            let actions = {
+                let mut stream = stream.lock();
+                crate::blocks::apply_event(&mut stream, &event, Instant::now())
+            };
+            for action in actions {
+                match action {
+                    crate::blocks::BlockAction::Delta(payload) => {
+                        let _ = event_client.delta(payload.kind, payload.replace, &payload.text);
+                    }
+                    crate::blocks::BlockAction::Block(block) => {
+                        let _ = event_client.block(&block);
+                    }
+                }
+            }
+        }
+        if let Some(line) = crate::worker_event_line(&event) {
+            let _ = event_client.log(&line);
+        }
+        None
+    }));
+
+    // A worker's only way to reach a person: the question is sent to the host
+    // and the turn ends, so the answer arrives as the next turn's input.
+    let questions = aish_tools::ask_supervisor::QuestionSink::new();
+    session.register_shared_tool(aish_tools::ask_supervisor::AskSupervisorTool::shared(
+        questions.clone(),
+    ));
+
+    // Bridge the host's stop into the session: the model stream, the bash tool
+    // and the Python tool all watch the session token. A listener rather than a
+    // thread polling every 100 ms, for the same reason the host side uses one:
+    // the child must stop when it is told, not at its next tick.
+    let session_cancel = session.cancellation_token_arc();
+    let channel_cancel = client.cancel_token();
+    if channel_cancel.is_cancelled() {
+        session_cancel.cancel();
+    } else {
+        let session_cancel = std::sync::Arc::clone(&session_cancel);
+        channel_cancel.on_cancel(std::sync::Arc::new(move || session_cancel.cancel()));
+    }
+
+    // The ticket's standing rules: the person's preferences and the
+    // environment facts a worker's task may depend on. Read here, in the child,
+    // because this process is the worker — the in-process path injects the same
+    // block from the same file, so a ticket behaves the same whichever rung ran
+    // it. Opened through `ConfigLoader::config_dir`, so `AISH_CONFIG_DIR`
+    // applies and a sandbox never reads the real profile. A missing or
+    // unreadable store simply means "no standing rules", never a failed turn.
+    let memory = {
+        let scanner = aish_security::load_policy(None);
+        let scanner = aish_security::SecurityManager::new(scanner);
+        aish_supervisor::memory::SupervisorMemory::open(
+            &aish_config::ConfigLoader::config_dir(),
+            scanner.secret_scanner().clone(),
+        )
+        .ok()
+        .map(|store| store.worker_block(aish_supervisor::memory::WORKER_BLOCK_BYTES))
+        .unwrap_or_default()
+    };
+
+    let loop_config = ToolLoopConfig {
+        max_turns,
+        // An empty *present* system message: the prompt assembly only emits the
+        // system turn when it is `Some`, and that turn carries the tool
+        // appendix. `None` leaves the model inventing its own envelope. The
+        // worker contract is the base the appendix is merged onto, with the
+        // person's standing rules after it — the same composition the
+        // in-process rung uses, from the same constant.
+        system_message: Some(aish_supervisor::card::worker_system_message(&memory)),
+        prompt_context: PromptContext::MainChat,
+        ..ToolLoopConfig::default()
+    };
+    let user = aish_llm::ChatMessage::user(format!(
+        "Work in this directory only: {}\n\n{prompt}",
+        dir.display()
+    ));
+
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            let why = format!("no runtime: {err}");
+            let _ = client.finished(false, &why, false);
+            return ChildEnd::Failed(why);
+        }
+    };
+    let outcome = runtime.block_on(aish_llm::agents::run_tool_loop_until_done(
+        &session,
+        &user,
+        &[],
+        &loop_config,
+    ));
+
+    if client.cancelled() {
+        let _ = client.finished(false, "stopped by the person", false);
+        return ChildEnd::Cancelled;
+    }
+    if let Some(question) = questions.take() {
+        let _ = client.question(&question);
+        return ChildEnd::Asked(question);
+    }
+    // A loop that ran out of budget did not finish the task. Its text is the
+    // last progress line, and handing that back as the answer (which the old
+    // shape did, because the text was non-empty) is how a half-done ticket
+    // reached the board marked `ready`. The host is told which it is; the CLI
+    // exits non-zero for the same reason, so the standalone `--exec` caller
+    // cannot mistake it for a result either.
+    if outcome.status == aish_llm::LoopStatus::Incomplete {
+        let why = aish_llm::incomplete_summary(max_turns, &outcome.text);
+        let _ = client.finished(false, &why, true);
+        return ChildEnd::Incomplete(why);
+    }
+    if outcome.text.trim().is_empty() {
+        let why = format!("worker ended with {:?}", outcome.status);
+        let _ = client.finished(false, &why, false);
+        return ChildEnd::Failed(why);
+    }
+    if crate::looks_like_unescaped_tool_call(&outcome.text) {
+        let why = "the model returned an unexecuted tool call instead of running it".to_string();
+        let _ = client.finished(false, &why, false);
+        return ChildEnd::Failed(why);
+    }
+    let _ = client.finished(true, &outcome.text, false);
+    ChildEnd::Done(outcome.text)
+}
+
+/// The one-line target of a tool call, from its raw arguments.
+///
+/// The child sends the same summary the in-process worker's session row shows,
+/// so both kinds of worker produce rows a person reads the same way.
+pub fn child_tool_target(args: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match args {
+        Value::Object(map) => {
+            if let Some(command) = map.get("command").and_then(|v| v.as_str()) {
+                return crate::summarize(command);
+            }
+            if let Some(path) = map.get("path").and_then(|v| v.as_str()) {
+                return crate::summarize(path);
+            }
+            if let Some(pattern) = map.get("pattern").and_then(|v| v.as_str()) {
+                return crate::summarize(pattern);
+            }
+            crate::args_summary(args)
+        }
+        other => crate::summarize(&other.to_string()),
+    }
+}
+
+/// Whether a process worker can run on this machine.
+///
+/// Both halves must exist: a binary that owns `--exec`, and a directory to run
+/// in. A ticket with no work root has nowhere to put its files and no place for
+/// the child's log, so it stays in-process rather than starting a child that
+/// can only fail.
+pub fn process_worker_available(program: Option<&Path>, work_root: Option<&Path>) -> bool {
+    program.is_some_and(|path| path.is_file()) && work_root.is_some()
+}
+
+/// A per-ticket registry of running children.
+///
+/// The executor keeps one so a `WorkerControl` can be handed to a session
+/// registry (or a test) without exposing the process machinery. Entries are
+/// removed when their turn returns.
+#[derive(Clone, Default)]
+pub struct ExecWorkerTable {
+    inner: Arc<Mutex<HashMap<String, Arc<ExecWorker>>>>,
+}
+
+impl ExecWorkerTable {
+    /// An empty table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record the worker for `ticket`.
+    pub fn insert(&self, ticket: &str, worker: Arc<ExecWorker>) {
+        self.inner.lock().insert(ticket.to_string(), worker);
+    }
+
+    /// Remove and hand back the worker for `ticket`.
+    pub fn take(&self, ticket: &str) -> Option<Arc<ExecWorker>> {
+        self.inner.lock().remove(ticket)
+    }
+
+    /// The worker for `ticket`, as the supervisor's control handle.
+    pub fn control(&self, ticket: &str) -> Option<Arc<dyn WorkerControl>> {
+        self.inner
+            .lock()
+            .get(ticket)
+            .map(|worker| Arc::clone(worker) as Arc<dyn WorkerControl>)
+    }
+
+    /// How many children are live.
+    pub fn len(&self) -> usize {
+        self.inner.lock().len()
+    }
+
+    /// Whether no child is running.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Stop and drop every recorded worker.
+    pub fn cancel_all(&self) {
+        let workers: Vec<Arc<ExecWorker>> = self.inner.lock().drain().map(|(_, w)| w).collect();
+        for worker in workers {
+            worker.cancel_and_reap();
+        }
+    }
+}
+
+/// The program that owns `--exec`, honouring the test pin.
+pub fn exec_program() -> Option<PathBuf> {
+    aish_supervisor::Agent::self_executable()
+}
+
+/// The ticket a child was started for, from the environment.
+pub fn ticket_from_env() -> Option<String> {
+    std::env::var(aish_supervisor::worker_channel::TICKET_ENV)
+        .ok()
+        .filter(|ticket| !ticket.trim().is_empty())
+}
+
+/// The channel a child was started with, from the environment.
+pub fn channel_from_env() -> Option<PathBuf> {
+    std::env::var(aish_supervisor::worker_channel::CHANNEL_ENV)
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+}
+
+/// Whether this process *is* a supervised worker child.
+pub fn is_worker_child() -> bool {
+    std::env::var(WORKER_ENV).as_deref() == Ok("1") && channel_from_env().is_some()
+}
+
+/// A no-op host for tests that only exercise transport.
+pub struct NullHost;
+
+impl WorkerHost for NullHost {
+    fn decide(
+        &self,
+        _request: &aish_supervisor::decision::ApprovalRequest,
+    ) -> aish_supervisor::decision::ApprovalOutcome {
+        aish_supervisor::decision::ApprovalOutcome::Denied
+    }
+    fn question(&self, _text: &str) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aish_llm::Tool;
+    use aish_supervisor::decision::{ApprovalOutcome, ApprovalRequest, RiskTier};
+
+    fn stub_program(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("aish-stub");
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// A table plus an open turn for `ticket`, the pair every session write in
+    /// a turn needs.
+    fn turn_for(
+        table: &aish_supervisor::session::SessionTable,
+        ticket: &str,
+    ) -> aish_supervisor::session::TurnToken {
+        let generations = aish_supervisor::session::new_generations();
+        aish_supervisor::session::turn(&generations, table, ticket)
+    }
+
+    fn gate_for(turn: aish_supervisor::session::TurnToken) -> Arc<crate::ApprovalGate> {
+        Arc::new(crate::ApprovalGate::new(
+            turn,
+            None,
+            aish_supervisor::decision::AutonomyMode::Ask,
+            None,
+            None,
+        ))
+    }
+
+    fn wait_for_exit(worker: &ExecWorker, budget: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + budget;
+        while Instant::now() < deadline {
+            if let Some(child) = worker.child.lock().as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Some(status);
+                }
+            } else {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    /// A temp config tree with the environment pointed at it.
+    ///
+    /// `worker_tool_slots` reads the security policy and opens `MEMORY.md` at
+    /// paths resolved from the environment, so a test that ran against the
+    /// developer's real profile would seed it. The guard restores the previous
+    /// values on drop; the lock is process-global because the environment is.
+    struct ConfigSandbox {
+        root: tempfile::TempDir,
+        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl ConfigSandbox {
+        fn new() -> Self {
+            let root = tempfile::tempdir().expect("tempdir");
+            let config_dir = root.path().join("config/aish");
+            std::fs::create_dir_all(&config_dir).expect("config dir");
+            let previous = ["AISH_CONFIG_DIR", "XDG_CONFIG_HOME", "HOME"]
+                .into_iter()
+                .map(|key| (key, std::env::var_os(key)))
+                .collect();
+            std::env::set_var("AISH_CONFIG_DIR", &config_dir);
+            std::env::set_var("XDG_CONFIG_HOME", root.path().join("config"));
+            std::env::set_var("HOME", root.path());
+            Self { root, previous }
+        }
+
+        fn config_dir(&self) -> PathBuf {
+            self.root.path().join("config/aish")
+        }
+    }
+
+    impl Drop for ConfigSandbox {
+        fn drop(&mut self) {
+            for (key, value) in self.previous.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// Serializes tests that mutate the process-global environment.
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A `--exec` child is a supervisor worker with no terminal: it must get the
+    /// memory tool (records and recalls through the same `MEMORY.md` the shell
+    /// uses) and must not get the terminal question box.
+    #[test]
+    fn exec_worker_slots_wire_memory_and_skip_the_terminal_question_box() {
+        let _guard = env_lock();
+        let sandbox = ConfigSandbox::new();
+        let config = aish_config::ConfigModel::default();
+        let slots = worker_tool_slots();
+        let tools =
+            aish_tools::build::build_tools(&config, &slots, aish_tools::build::ToolProfile::Worker);
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+        assert!(
+            names.contains(&"memory"),
+            "an exec worker must be able to record and recall memory: {names:?}"
+        );
+        assert!(
+            !names.contains(&"ask_user"),
+            "a worker has no terminal: {names:?}"
+        );
+        // Opening the manager creates the file with just a header. Its presence
+        // under the sandbox proves the path came from `AISH_CONFIG_DIR` and
+        // that the wiring did open a store rather than silently degrade.
+        assert!(
+            sandbox.config_dir().join("MEMORY.md").is_file(),
+            "memory must resolve inside the configured directory"
+        );
+    }
+
+    /// The wiring is not just a name: a stored fact round-trips through the
+    /// same store the shell writes, which is what makes a worker's memory
+    /// durable across tickets.
+    #[test]
+    fn exec_worker_memory_round_trips_through_the_shared_store() {
+        let _guard = env_lock();
+        let _sandbox = ConfigSandbox::new();
+        let slots = worker_tool_slots();
+        let wiring = slots.memory.expect("memory slot is wired");
+        let tool = aish_tools::MemoryTool::wire(wiring);
+        let stored = tool.execute(serde_json::json!({
+            "action": "store",
+            "content": "deploys go through the staging pipeline",
+        }));
+        assert!(stored.ok, "{}", stored.output);
+
+        let found = tool.execute(serde_json::json!({
+            "action": "search",
+            "query": "staging",
+        }));
+        assert!(found.ok);
+        assert!(
+            found
+                .output
+                .contains("deploys go through the staging pipeline"),
+            "{}",
+            found.output
+        );
+    }
+
+    #[test]
+    fn the_child_receives_its_ticket_and_a_live_channel() {
+        // A stub worker proves the contract the real binary is written against:
+        // the channel path and the ticket are in the environment, its working
+        // directory is the ticket's, and the ticket is *not* on argv (an extra
+        // flag is one more thing a repackaged binary can reject with a clap
+        // error, and the environment already carries it).
+        let tmp = tempfile::tempdir().unwrap();
+        let program = stub_program(
+            tmp.path(),
+            // Absolute paths: the stub is shell, so a relative redirect would
+            // depend on the child's working directory being the temp dir.
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s' \"$AISH_WORKER_CHANNEL\" > '{}/channel.txt'\n\
+                 printf '%s' \"$AISH_WORKER_TICKET\" > '{}/ticket.txt'\n\
+                 printf '%s' \"$*\" > '{}/argv.txt'\n\
+                 exit 0\n",
+                tmp.path().display(),
+                tmp.path().display(),
+                tmp.path().display()
+            ),
+        );
+        let (worker, channel) = spawn_exec_worker(
+            &program,
+            "tk-1",
+            "do it",
+            tmp.path(),
+            crate::WORKER_MAX_TURNS,
+        )
+        .unwrap();
+        assert!(
+            wait_for_exit(&worker, Duration::from_secs(10)).is_some(),
+            "the stub exits"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("channel.txt")).unwrap(),
+            channel.path().display().to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("ticket.txt")).unwrap(),
+            "tk-1"
+        );
+        let argv = std::fs::read_to_string(tmp.path().join("argv.txt")).unwrap();
+        assert!(argv.contains("--exec"), "{argv}");
+        // The turn budget is forwarded: the child is a separate process, so
+        // `supervisor.max_turns` only reaches it as argv.
+        assert!(
+            argv.contains(&format!("--exec-turns {}", crate::WORKER_MAX_TURNS)),
+            "the budget must ride on argv: {argv}"
+        );
+        assert!(
+            !argv.contains(TICKET_FLAG),
+            "the ticket must not ride on argv: {argv}"
+        );
+        assert!(
+            !argv.contains("tk-1"),
+            "the ticket must not ride on argv: {argv}"
+        );
+        channel.close();
+    }
+
+    #[test]
+    fn a_process_turn_reports_the_childs_text_and_strips_its_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A worker that speaks the protocol: it connects, says finished, exits.
+        let program = stub_program(
+            tmp.path(),
+            "#!/usr/bin/env python3\n\
+             import json, os, socket, sys\n\
+             s = socket.socket(socket.AF_UNIX)\n\
+             s.connect(os.environ['AISH_WORKER_CHANNEL'])\n\
+             s.sendall(b'{\"kind\":\"ready\",\"ticket\":\"tk-1\",\"pid\":1}\\n')\n\
+             s.sendall(b'{\"kind\":\"tool_start\",\"name\":\"bash\",\"target\":\"ls\",\"at\":1}\\n')\n\
+             s.sendall(b'{\"kind\":\"tool_end\",\"name\":\"bash\",\"ok\":true}\\n')\n\
+             s.sendall(b'{\"kind\":\"context\",\"percent\":12}\\n')\n\
+             s.sendall(json.dumps({\"kind\":\"finished\",\"ok\":True,\"text\":\"all done\"}).encode()+b'\\n')\n\
+             sys.exit(0)\n",
+        );
+        let sessions = aish_supervisor::session::new_table();
+        let token = turn_for(&sessions, "tk-1");
+        let output: WorkerOutput = Arc::new(parking_lot::Mutex::new(Default::default()));
+        let outcome = run_process_turn(ProcessTurn {
+            program: &program,
+            ticket: "tk-1",
+            prompt: "do it",
+            dir: tmp.path(),
+            max_turns: crate::WORKER_MAX_TURNS,
+            gate: gate_for(token.clone()),
+            token,
+            output: Arc::clone(&output),
+            blocks: None,
+            cancel: &aish_supervisor::runtime::CancelToken::new(),
+            on_spawn: None,
+        })
+        .expect("turn runs");
+        assert_eq!(outcome.failure, None);
+        assert_eq!(outcome.text, "all done");
+        assert!(!tmp.path().join(".aish-worker.log").exists());
+        let row = sessions.lock().get("tk-1").cloned().expect("row");
+        assert_eq!(row.ctx_percent, 12);
+        assert_eq!(row.tools.last().map(|t| t.name.as_str()), Some("bash"));
+        assert_eq!(row.tools.last().and_then(|t| t.ok), Some(true));
+        assert!(output.lock().get("tk-1").is_some());
+    }
+
+    #[test]
+    fn a_childs_block_and_delta_lines_land_in_the_shared_ring() {
+        // The host half of the block channel: what the child sends as `block`
+        // and `delta` must end up in the ticket's transcript, with the delta's
+        // `replace` extending the last block instead of appending.
+        let tmp = tempfile::tempdir().unwrap();
+        let program = stub_program(
+            tmp.path(),
+            "#!/usr/bin/env python3\n\
+             import json, os, socket, sys\n\
+             s = socket.socket(socket.AF_UNIX)\n\
+             s.connect(os.environ['AISH_WORKER_CHANNEL'])\n\
+             s.sendall(b'{\"kind\":\"ready\",\"ticket\":\"tk-1\",\"pid\":1}\\n')\n\
+             s.sendall(b'{\"kind\":\"delta\",\"block_kind\":{\"kind\":\"thinking\"},\"replace\":false,\"text\":\"hmm\"}\\n')\n\
+             s.sendall(b'{\"kind\":\"delta\",\"block_kind\":{\"kind\":\"thinking\"},\"replace\":true,\"text\":\"hmm, more\"}\\n')\n\
+             s.sendall(b'{\"kind\":\"block\",\"block\":{\"kind\":\"tool_call\",\"tool\":\"bash\",\"text\":\"ls -la\"}}\\n')\n\
+             s.sendall(json.dumps({\"kind\":\"finished\",\"ok\":True,\"text\":\"all done\"}).encode()+b'\\n')\n\
+             sys.exit(0)\n",
+        );
+        let sessions = aish_supervisor::session::new_table();
+        let token = turn_for(&sessions, "tk-1");
+        let output: WorkerOutput = Arc::new(parking_lot::Mutex::new(Default::default()));
+        let blocks: aish_core::WorkerBlocks = Arc::new(parking_lot::Mutex::new(Default::default()));
+        let outcome = run_process_turn(ProcessTurn {
+            program: &program,
+            ticket: "tk-1",
+            prompt: "do it",
+            dir: tmp.path(),
+            max_turns: crate::WORKER_MAX_TURNS,
+            gate: gate_for(token.clone()),
+            token,
+            output: Arc::clone(&output),
+            blocks: Some(Arc::clone(&blocks)),
+            cancel: &aish_supervisor::runtime::CancelToken::new(),
+            on_spawn: None,
+        })
+        .expect("turn runs");
+        assert_eq!(outcome.text, "all done");
+        let guard = blocks.lock();
+        let ring = guard.get("tk-1").expect("the ticket has a transcript");
+        assert_eq!(ring.len(), 2, "{ring:?}");
+        assert_eq!(ring[0].kind, aish_core::BlockKind::Thinking);
+        assert_eq!(ring[0].text, "hmm, more", "replace extends in place");
+        assert_eq!(ring[1].kind, aish_core::BlockKind::ToolCall);
+        assert_eq!(ring[1].tool, "bash");
+        assert_eq!(ring[1].text, "ls -la");
+    }
+
+    #[test]
+    fn a_child_that_exhausted_its_turn_budget_reports_incomplete_not_done() {
+        // The reported defect: a worker that ran out of model turns printed its
+        // last progress line and was recorded as a finished answer, so a
+        // half-done ticket reached the board marked `ready`. The host must see
+        // the ending as unfinished, with the child's own words as the reason.
+        let tmp = tempfile::tempdir().unwrap();
+        let program = stub_program(
+            tmp.path(),
+            "#!/usr/bin/env python3\n\
+             import json, os, socket, sys\n\
+             s = socket.socket(socket.AF_UNIX)\n\
+             s.connect(os.environ['AISH_WORKER_CHANNEL'])\n\
+             s.sendall(b'{\"kind\":\"ready\",\"ticket\":\"tk-1\",\"pid\":1}\\n')\n\
+             s.sendall(json.dumps({\"kind\":\"finished\",\"ok\":False,\"incomplete\":True,\"text\":\"out of turn budget (the 60-turn budget): the work is incomplete; last: analyzing crate 3\"}).encode()+b'\\n')\n\
+             sys.exit(5)\n",
+        );
+        let sessions = aish_supervisor::session::new_table();
+        let token = turn_for(&sessions, "tk-1");
+        let output: WorkerOutput = Arc::new(parking_lot::Mutex::new(Default::default()));
+        let outcome = run_process_turn(ProcessTurn {
+            program: &program,
+            ticket: "tk-1",
+            prompt: "do it",
+            dir: tmp.path(),
+            max_turns: crate::WORKER_MAX_TURNS,
+            gate: gate_for(token.clone()),
+            token,
+            output: Arc::clone(&output),
+            blocks: None,
+            cancel: &aish_supervisor::runtime::CancelToken::new(),
+            on_spawn: None,
+        })
+        .expect("turn runs");
+        assert_eq!(
+            outcome.failure, None,
+            "an exhausted budget is not a failure"
+        );
+        assert!(
+            outcome.text.is_empty(),
+            "the progress line must not be handed back as an answer: {outcome:?}"
+        );
+        let reason = outcome.incomplete.expect("reported as incomplete");
+        assert!(aish_llm::is_incomplete_summary(&reason), "{reason}");
+        assert!(reason.contains("crate 3"), "{reason}");
+        // The window still shows what the worker said, for the person reading it.
+        let window = output.lock();
+        let lines = window.get("tk-1").cloned().unwrap_or_default();
+        assert!(
+            lines.iter().any(|line| line.contains("crate 3")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_finished_line_without_the_flag_is_still_a_result() {
+        // Older children do not send `incomplete`; the field defaults to false,
+        // so a repackaged or downgraded binary keeps working.
+        let tmp = tempfile::tempdir().unwrap();
+        let program = stub_program(
+            tmp.path(),
+            "#!/usr/bin/env python3\n\
+             import json, os, socket, sys\n\
+             s = socket.socket(socket.AF_UNIX)\n\
+             s.connect(os.environ['AISH_WORKER_CHANNEL'])\n\
+             s.sendall(b'{\"kind\":\"ready\",\"ticket\":\"tk-1\",\"pid\":1}\\n')\n\
+             s.sendall(b'{\"kind\":\"finished\",\"ok\":true,\"text\":\"legacy answer\"}\\n')\n\
+             sys.exit(0)\n",
+        );
+        let sessions = aish_supervisor::session::new_table();
+        let token = turn_for(&sessions, "tk-1");
+        let output: WorkerOutput = Arc::new(parking_lot::Mutex::new(Default::default()));
+        let outcome = run_process_turn(ProcessTurn {
+            program: &program,
+            ticket: "tk-1",
+            prompt: "do it",
+            dir: tmp.path(),
+            max_turns: crate::WORKER_MAX_TURNS,
+            gate: gate_for(token.clone()),
+            token,
+            output,
+            blocks: None,
+            cancel: &aish_supervisor::runtime::CancelToken::new(),
+            on_spawn: None,
+        })
+        .expect("turn runs");
+        assert_eq!(outcome.text, "legacy answer");
+        assert!(outcome.incomplete.is_none(), "{outcome:?}");
+    }
+
+    #[test]
+    fn an_approval_request_from_the_child_is_answered_by_the_host_policy() {
+        // The child asks over the channel; with no sink and autonomy `ask`, the
+        // gate refuses. This is the path that keeps a daemon worker from
+        // running HIGH commands with nobody at the keyboard.
+        let tmp = tempfile::tempdir().unwrap();
+        let program = stub_program(
+            tmp.path(),
+            "#!/usr/bin/env python3\n\
+             import json, os, socket, sys, time\n\
+             s = socket.socket(socket.AF_UNIX)\n\
+             s.connect(os.environ['AISH_WORKER_CHANNEL'])\n\
+             s.sendall(b'{\"kind\":\"ready\",\"ticket\":\"tk-1\",\"pid\":1}\\n')\n\
+             s.sendall(b'{\"kind\":\"approval\",\"id\":1,\"tool\":\"bash\",\"args_summary\":\"rm -rf /etc/x\",\"risk\":\"high\",\"why\":\"destructive\"}\\n')\n\
+             f = s.makefile('r')\n\
+             line = f.readline()\n\
+             verdict = json.loads(line)['approve']\n\
+             s.sendall(json.dumps({\"kind\":\"finished\",\"ok\":verdict,\"text\":\"approve\" if verdict else \"denied\"}).encode()+b'\\n')\n\
+             # The exit code agrees with the frame: a refused turn is a failed\n\
+             # one, and the two must not disagree about it.\n\
+             sys.exit(0 if verdict else 1)\n",
+        );
+        let sessions = aish_supervisor::session::new_table();
+        let token = turn_for(&sessions, "tk-1");
+        let output: WorkerOutput = Arc::new(parking_lot::Mutex::new(Default::default()));
+        let outcome = run_process_turn(ProcessTurn {
+            program: &program,
+            ticket: "tk-1",
+            prompt: "do it",
+            dir: tmp.path(),
+            max_turns: crate::WORKER_MAX_TURNS,
+            gate: gate_for(token.clone()),
+            token,
+            output: Arc::clone(&output),
+            blocks: None,
+            cancel: &aish_supervisor::runtime::CancelToken::new(),
+            on_spawn: None,
+        })
+        .expect("turn runs");
+        // The child's verdict is the turn's verdict: it reported `ok: false`
+        // with the word "denied", so the turn failed with that word as its
+        // reason. Reading success off the exit path instead (the old shape) let
+        // a `finished{ok:false}` frame travel as a delivered answer.
+        let failure = outcome.failure.as_deref().unwrap_or_default();
+        assert!(
+            failure.contains("denied"),
+            "no sink means every confirmation is refused, and the child's own \
+             word for it is the reason: {outcome:?}"
+        );
+        assert!(
+            outcome.text.is_empty(),
+            "a refused turn must not deliver text: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn cancellation_reaches_the_child_and_ends_the_turn_promptly() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A child that connects and then waits forever.
+        let program = stub_program(
+            tmp.path(),
+            "#!/usr/bin/env python3\n\
+             import os, socket, time\n\
+             s = socket.socket(socket.AF_UNIX)\n\
+             s.connect(os.environ['AISH_WORKER_CHANNEL'])\n\
+             s.sendall(b'{\"kind\":\"ready\",\"ticket\":\"tk-1\",\"pid\":1}\\n')\n\
+             time.sleep(120)\n",
+        );
+        let sessions = aish_supervisor::session::new_table();
+        let turn_token = turn_for(&sessions, "tk-1");
+        let output: WorkerOutput = Arc::new(parking_lot::Mutex::new(Default::default()));
+        let cancel = aish_supervisor::runtime::CancelToken::new();
+        let stopper = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            stopper.cancel();
+        });
+        let started = Instant::now();
+        let outcome = run_process_turn(ProcessTurn {
+            program: &program,
+            ticket: "tk-1",
+            prompt: "do it",
+            dir: tmp.path(),
+            max_turns: crate::WORKER_MAX_TURNS,
+            gate: gate_for(turn_token.clone()),
+            token: turn_token,
+            output: Arc::clone(&output),
+            blocks: None,
+            cancel: &cancel,
+            on_spawn: None,
+        })
+        .expect("turn runs");
+        assert!(outcome.cancelled, "{outcome:?}");
+        assert!(outcome.failure.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "cancel must not wait for the child's own timeout: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_child_that_dies_without_reporting_is_a_failure_with_its_last_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let program = stub_program(
+            tmp.path(),
+            "#!/bin/sh\necho 'boom: provider rejected the key' >&2\nexit 3\n",
+        );
+        let sessions = aish_supervisor::session::new_table();
+        let token = turn_for(&sessions, "tk-1");
+        let output: WorkerOutput = Arc::new(parking_lot::Mutex::new(Default::default()));
+        let outcome = run_process_turn(ProcessTurn {
+            program: &program,
+            ticket: "tk-1",
+            prompt: "do it",
+            dir: tmp.path(),
+            max_turns: crate::WORKER_MAX_TURNS,
+            gate: gate_for(token.clone()),
+            token,
+            output,
+            blocks: None,
+            cancel: &aish_supervisor::runtime::CancelToken::new(),
+            on_spawn: None,
+        })
+        .expect("turn runs");
+        let failure = outcome.failure.expect("failed");
+        assert!(failure.contains("exited"), "{failure}");
+        assert!(failure.contains("provider rejected"), "{failure}");
+    }
+
+    #[test]
+    fn a_question_is_reported_instead_of_a_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let program = stub_program(
+            tmp.path(),
+            "#!/usr/bin/env python3\n\
+             import json, os, socket, sys\n\
+             s = socket.socket(socket.AF_UNIX)\n\
+             s.connect(os.environ['AISH_WORKER_CHANNEL'])\n\
+             s.sendall(b'{\"kind\":\"ready\",\"ticket\":\"tk-1\",\"pid\":1}\\n')\n\
+             s.sendall(json.dumps({\"kind\":\"question\",\"id\":2,\"text\":\"which branch?\"}).encode()+b'\\n')\n\
+             sys.exit(0)\n",
+        );
+        let sessions = aish_supervisor::session::new_table();
+        let token = turn_for(&sessions, "tk-1");
+        let output: WorkerOutput = Arc::new(parking_lot::Mutex::new(Default::default()));
+        let outcome = run_process_turn(ProcessTurn {
+            program: &program,
+            ticket: "tk-1",
+            prompt: "do it",
+            dir: tmp.path(),
+            max_turns: crate::WORKER_MAX_TURNS,
+            gate: gate_for(token.clone()),
+            token,
+            output,
+            blocks: None,
+            cancel: &aish_supervisor::runtime::CancelToken::new(),
+            on_spawn: None,
+        })
+        .expect("turn runs");
+        assert_eq!(outcome.question.as_deref(), Some("which branch?"));
+        assert_eq!(outcome.text, "");
+    }
+
+    #[test]
+    fn the_gate_refuses_high_risk_without_a_sink_and_never_calls_it_a_judgement() {
+        let table = aish_supervisor::session::new_table();
+        let gate = gate_for(turn_for(&table, "tk-1"));
+        let outcome = gate.decide(ApprovalRequest {
+            ticket: "tk-1".to_string(),
+            tool: "bash".to_string(),
+            args_summary: "rm -rf /etc".to_string(),
+            risk: RiskTier::High,
+            why: "destructive".to_string(),
+        });
+        assert_eq!(outcome, ApprovalOutcome::Denied);
+    }
+
+    #[test]
+    fn autonomy_off_refuses_medium_without_asking_anyone() {
+        let table = aish_supervisor::session::new_table();
+        let gate = Arc::new(crate::ApprovalGate::new(
+            turn_for(&table, "tk-1"),
+            None,
+            aish_supervisor::decision::AutonomyMode::Off,
+            None,
+            None,
+        ));
+        let outcome = gate.decide(ApprovalRequest {
+            ticket: "tk-1".to_string(),
+            tool: "write_file".to_string(),
+            args_summary: "src/a.rs".to_string(),
+            risk: RiskTier::Medium,
+            why: "writes".to_string(),
+        });
+        assert_eq!(outcome, ApprovalOutcome::Denied);
+    }
+
+    /// The `--exec` child must send the shared worker contract as its system
+    /// message.
+    ///
+    /// The defect this pins: the child's system prompt was the memory block,
+    /// which is `""` on a machine with no standing rules — so the worker got no
+    /// system prompt at all and ended its turn with an ack the bounded card
+    /// could not turn into a judgement.
+    #[test]
+    fn the_exec_child_sends_the_shared_contract_as_its_system_message() {
+        let _guard = env_lock();
+        let sandbox = ConfigSandbox::new();
+        // A provider that answers one completion and records the request body.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind provider");
+        let port = listener.local_addr().expect("addr").port();
+        let captured: std::sync::Arc<parking_lot::Mutex<Vec<String>>> =
+            std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let collected = std::sync::Arc::clone(&captured);
+        let handle = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let header_end = loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                        }
+                    }
+                };
+                if let Some(header_end) = header_end {
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + length {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    collected
+                        .lock()
+                        .push(String::from_utf8_lossy(&buf[header_end..]).to_string());
+                }
+                let payload = serde_json::json!({
+                    "id": "chatcmpl-child",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "all probes finished" },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        // The channel is bound here; the child connects to it.
+        let dir = tempfile::tempdir().expect("work dir");
+        let channel = std::sync::Arc::new(
+            aish_supervisor::worker_channel::WorkerChannel::bind_at(&dir.path().join("w.sock"))
+                .expect("bind channel"),
+        );
+        channel.serve(std::sync::Arc::new(NullHost));
+
+        let config = ConfigModel {
+            api_base: format!("http://127.0.0.1:{port}/v1"),
+            api_key: "key".to_string(),
+            model: "model".to_string(),
+            ..ConfigModel::default()
+        };
+        let ended = run_child_turn(
+            &config,
+            "probe the workspace",
+            dir.path(),
+            1,
+            channel.path(),
+            "tk-child",
+        );
+        assert!(
+            matches!(ended, ChildEnd::Done(_) | ChildEnd::Incomplete(_)),
+            "the child must reach the provider: {ended:?}"
+        );
+        handle.join().expect("provider thread");
+
+        let bodies = captured.lock().clone();
+        let request = bodies.first().expect("the child reached the provider");
+        let parsed: serde_json::Value = serde_json::from_str(request).expect("request JSON");
+        let system = parsed["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["role"] == "system")
+            .and_then(|message| message["content"].as_str())
+            .expect("a system turn reaches the worker");
+        let head: String = aish_supervisor::card::WORKER_SYSTEM
+            .chars()
+            .take(40)
+            .collect();
+        assert!(
+            system.contains(&head),
+            "the worker contract must be the system prompt: {system}"
+        );
+        channel.close();
+        drop(sandbox);
+    }
+
+    #[test]
+    fn a_process_worker_needs_both_a_program_and_a_work_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let program = stub_program(tmp.path(), "#!/bin/sh\nexit 0\n");
+        assert!(process_worker_available(Some(&program), Some(tmp.path())));
+        assert!(!process_worker_available(Some(&program), None));
+        assert!(!process_worker_available(None, Some(tmp.path())));
+        assert!(!process_worker_available(
+            Some(&tmp.path().join("nope")),
+            Some(tmp.path())
+        ));
+    }
+}

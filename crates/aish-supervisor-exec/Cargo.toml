@@ -8,11 +8,19 @@ description = "Worker execution for the aish supervisor: DetachedExecutor and it
 
 [dependencies]
 aish-config = { workspace = true }
+aish-context.workspace = true
 aish-core.workspace = true
 aish-llm.workspace = true
+aish-memory.workspace = true
 aish-pty.workspace = true
+aish-security.workspace = true
 aish-supervisor.workspace = true
 aish-tools.workspace = true
 parking_lot.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+serde_yaml.workspace = true
+tempfile.workspace = true

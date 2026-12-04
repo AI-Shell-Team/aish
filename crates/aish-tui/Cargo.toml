@@ -7,7 +7,10 @@ rust-version.workspace = true
 description = "Fullscreen (alternate-screen) cell-grid UI for aish"
 
 [dependencies]
+aish-core.workspace = true
 aish-i18n.workspace = true
+aish-md-render.workspace = true
+aish-md-table.workspace = true
 chrono.workspace = true
 crossterm.workspace = true
 unicode-width.workspace = true

@@ -42,6 +42,11 @@ mod remote_hosts;
 mod remote_identity;
 mod skill_cmd;
 mod supervisor_daemon;
+// Public: the daemon's pass loop wires it in a separate change, and until that
+// call site exists a crate-root module's unused items are dead code.
+pub mod supervisor_watch;
+#[cfg(test)]
+mod test_env;
 mod tty_watchdog;
 mod uninstall;
 mod update;
@@ -116,6 +121,12 @@ struct Cli {
     #[arg(long, hide = true)]
     supervisor_socket: Option<String>,
 
+    // Path to a scripted worker script (JSON lines of turns) for the supervisor
+    // daemon. Test-only: it replaces the model-backed worker with a deterministic
+    // one while every other part of the daemon stays the real thing.
+    #[arg(long, hide = true)]
+    supervisor_script: Option<String>,
+
     // --- Remote C/S extensions (issues #586/#587/#588), agent side ---
     // List local PTY sessions as JSON lines (remote discovery helper).
     #[arg(long, hide = true)]
@@ -188,9 +199,26 @@ struct Cli {
     #[arg(long)]
     exec_cwd: Option<String>,
 
-    /// Turn budget for `--exec` (default 20).
+    /// Turn budget for `--exec` (default: `supervisor.max_turns`, else the
+    /// shared worker budget).
+    ///
+    /// The fallback is `worker_turns_from_config`: `supervisor.max_turns` from
+    /// the config, i.e. [`aish_supervisor_exec::DEFAULT_WORKER_TURNS`] when the
+    /// key is absent. One number for every worker rung — a worker dispatched as
+    /// `aish --exec` must get the budget the supervisor's ladder promises, not
+    /// a second number that drifts from it. The supervisor passes this flag
+    /// explicitly when it spawns a child, so the child inherits the config's
+    /// value without reading the config itself.
     #[arg(long)]
     exec_turns: Option<u32>,
+
+    /// Ticket this process is working on, when the supervisor started it.
+    ///
+    /// Reported over the worker channel so the board can match the child to
+    /// its row even if the environment was sanitised on the way in. Hidden:
+    /// the supervisor passes it, a person never types it.
+    #[arg(long, hide = true)]
+    exec_ticket: Option<String>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -674,11 +702,20 @@ fn main() {
                 std::env::set_var(shell_var, value);
             }
         }
-        if let Err(error) = supervisor_daemon::run_supervisor_daemon(
-            cli.supervisor_socket
-                .as_deref()
-                .map(std::path::PathBuf::from),
-        ) {
+        let socket = cli
+            .supervisor_socket
+            .as_deref()
+            .map(std::path::PathBuf::from);
+        // The shipped path calls the plain entry point; the scripted one is
+        // only reachable through the hidden flag an end-to-end test passes.
+        let outcome = match cli.supervisor_script.as_deref() {
+            Some(script) => supervisor_daemon::run_supervisor_daemon_with(
+                socket,
+                Some(supervisor_daemon::scripted_workers(script)),
+            ),
+            None => supervisor_daemon::run_supervisor_daemon(socket),
+        };
+        if let Err(error) = outcome {
             eprintln!("supervisor daemon failed: {}", error);
             std::process::exit(1);
         }
@@ -1093,11 +1130,19 @@ fn main() {
     // subcommand match so it composes with every flag (`--model`, `--config`).
     if let Some(prompt) = cli.exec.clone() {
         tty_watchdog::disarm();
+        // The budget a standalone `aish --exec` run uses: the flag wins, then
+        // `supervisor.max_turns` from the config, then the shipped default. One
+        // number for every rung means a person who raised it sees the same
+        // budget whether a ticket ran here or in a worker child.
+        let exec_turns = cli
+            .exec_turns
+            .unwrap_or_else(|| aish_supervisor_exec::worker_turns_from_config(&config));
         let code = run_exec(
             config,
             &prompt,
             cli.exec_cwd.as_deref(),
-            cli.exec_turns.unwrap_or(20),
+            exec_turns,
+            cli.exec_ticket.as_deref(),
         );
         std::process::exit(code);
     }
@@ -2145,16 +2190,30 @@ thread_local! {
 ///
 /// Returns the process exit code. Exit codes matter here because this is the
 /// shape another agent calls aish with: 0 means the answer is on stdout, and
-/// anything else means look at stderr.
+/// anything else means look at stderr. `5` is its own code — the turn ran out of
+/// model turns with the work unfinished, so nothing is on stdout and the same
+/// instruction is worth carrying on rather than retrying from scratch.
 ///
 /// Nothing is printed but the answer. Progress goes to stderr, so a caller can
 /// capture stdout and get exactly the result — the same contract every other
 /// headless coding agent offers.
+///
+/// # Supervised workers
+///
+/// When the supervisor started this process it passes
+/// `AISH_WORKER_CHANNEL` (see [`aish_supervisor::worker_channel`]) plus
+/// `--exec-ticket`. The run then goes through
+/// [`aish_supervisor_exec::run_child_turn`] instead of the in-process shell: the
+/// child owns the turn, reports tool calls, context depth, questions and its
+/// final text over the channel, and takes its approvals from the supervisor.
+/// That path is the default worker, so it must be the *same* code the
+/// supervisor's ladder names — not a private variant.
 fn run_exec(
     config: aish_config::ConfigModel,
     prompt: &str,
     cwd: Option<&str>,
     max_turns: u32,
+    ticket: Option<&str>,
 ) -> i32 {
     // The wizard is interactive; a headless call must never open it.
     if aish_shell::needs_interactive_setup(&config) {
@@ -2173,6 +2232,19 @@ fn run_exec(
         }
         None => std::env::current_dir().ok(),
     };
+
+    // A supervised child: the whole turn belongs to the supervisor that
+    // started us, including its approval policy and its question box.
+    if let (Some(channel), Some(dir)) = (
+        aish_supervisor_exec::channel_from_env(),
+        work_dir.as_deref(),
+    ) {
+        let ticket = ticket
+            .map(str::to_string)
+            .or_else(aish_supervisor_exec::ticket_from_env)
+            .unwrap_or_else(|| "tk-unknown".to_string());
+        return run_supervised_exec(&config, prompt, dir, max_turns, &channel, &ticket);
+    }
 
     let config_source = cli_config_source(&config);
     let shell = match aish_shell::AishShell::new(config, config_source.as_deref()) {
@@ -2214,8 +2286,63 @@ fn run_exec(
             println!("{answer}");
             0
         }
+        Err(err) if aish_llm::is_incomplete_summary(&err) => {
+            // Ran out of model turns with the work unfinished. Not `1`: a
+            // caller that treats every non-zero code as "the turn failed"
+            // would retry work that was in fact progressing, and a caller that
+            // reads stdout would otherwise have seen the progress line as an
+            // answer.
+            eprintln!("aish exec: {err}");
+            5
+        }
         Err(err) => {
             eprintln!("aish exec: {err}");
+            1
+        }
+    }
+}
+
+/// Run one turn as a supervised worker child.
+///
+/// Exit codes match the unsupervised shape (`0` answer on stdout, non-zero
+/// stderr explains), because the parent reads the channel first and the exit
+/// code only when the channel said nothing. A cancelled turn exits non-zero with
+/// no answer: the ticket is already over and the runtime discards the result.
+fn run_supervised_exec(
+    config: &aish_config::ConfigModel,
+    prompt: &str,
+    dir: &std::path::Path,
+    max_turns: u32,
+    channel: &std::path::Path,
+    ticket: &str,
+) -> i32 {
+    match aish_supervisor_exec::run_child_turn(config, prompt, dir, max_turns, channel, ticket) {
+        aish_supervisor_exec::ChildEnd::Done(answer) => {
+            println!("{answer}");
+            0
+        }
+        aish_supervisor_exec::ChildEnd::Asked(question) => {
+            // The question already reached the supervisor, which turns it into
+            // a ticket waiting for an answer. Printing it as the answer would
+            // make a caller believe the work is done.
+            eprintln!("aish exec: waiting for the supervisor to answer: {question}");
+            3
+        }
+        aish_supervisor_exec::ChildEnd::Cancelled => {
+            eprintln!("aish exec: stopped by the supervisor");
+            4
+        }
+        aish_supervisor_exec::ChildEnd::Incomplete(reason) => {
+            // The supervisor already learned this over the channel; the message
+            // and the exit code exist for the other reader — a person running
+            // the worker by hand, or a caller that only reads the exit status.
+            // `5` rather than `1` because "out of budget, work unfinished" is a
+            // different retry decision from "the turn failed".
+            eprintln!("aish exec: {reason}");
+            5
+        }
+        aish_supervisor_exec::ChildEnd::Failed(reason) => {
+            eprintln!("aish exec: {reason}");
             1
         }
     }
