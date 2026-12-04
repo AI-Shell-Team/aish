@@ -145,6 +145,7 @@ impl Screen {
     /// Used for the spinner: the layout decided where the glyph goes and what
     /// colour it is, and only the character changes frame to frame.
     pub fn set_glyph(&mut self, x: u16, y: u16, ch: &str) {
+        self.release(x, y);
         if let Some(index) = self.index(x, y) {
             self.cells[index].ch = ch.to_string();
         }
@@ -156,6 +157,29 @@ impl Screen {
             return None;
         }
         Some(usize::from(y) * usize::from(self.width) + usize::from(x))
+    }
+
+    /// Blank the other half of any wide glyph that `(x, y)` belongs to.
+    ///
+    /// A double-width glyph owns two cells. Writing only one of them leaves an
+    /// orphan: an overwritten continuation cell keeps the cursor advancing two
+    /// columns for a one-cell glyph, which shifts every later cell on the row
+    /// right by one and makes it autowrap; an overwritten left half leaves a
+    /// continuation cell the diff never paints. Both are released here, before
+    /// the new content lands.
+    fn release(&mut self, x: u16, y: u16) {
+        let Some(index) = self.index(x, y) else {
+            return;
+        };
+        if self.cells[index].continuation && x > 0 {
+            let left = &mut self.cells[index - 1];
+            left.ch = " ".to_string();
+        }
+        if x + 1 < self.width && self.cells[index + 1].continuation {
+            let right = &mut self.cells[index + 1];
+            right.continuation = false;
+            right.ch = " ".to_string();
+        }
     }
 
     /// Reset every cell to blank without reallocating.
@@ -204,6 +228,10 @@ impl Screen {
             if col as usize + width > self.width as usize {
                 break;
             }
+            self.release(col, y);
+            if width == 2 {
+                self.release(col + 1, y);
+            }
             let index = y as usize * self.width as usize + col as usize;
             self.cells[index] = style.apply(Cell::new(ch.to_string()));
             if width == 2 {
@@ -244,7 +272,9 @@ impl Screen {
     /// Fill a horizontal span with a repeated glyph.
     pub fn fill_row(&mut self, x: u16, y: u16, count: u16, ch: char, style: &CellStyle) {
         for offset in 0..count {
-            if let Some(cell) = self.cell_mut(x.saturating_add(offset), y) {
+            let col = x.saturating_add(offset);
+            self.release(col, y);
+            if let Some(cell) = self.cell_mut(col, y) {
                 *cell = style.apply(Cell::new(ch.to_string()));
             }
         }
@@ -682,6 +712,31 @@ mod tests {
         screen.put(0, 0, "i", &CellStyle::default().italicised());
         let text = String::from_utf8_lossy(&screen.render_full().bytes).into_owned();
         assert!(text.contains("\x1b[3m"), "no italic SGR: {text:?}");
+    }
+
+    #[test]
+    fn overwriting_half_of_a_wide_glyph_releases_the_other_half() {
+        // Writing into a continuation cell must blank the wide glyph's left
+        // half: otherwise the renderer advances two columns for a one-cell
+        // glyph and every later cell on the row shifts right (and the row
+        // autowraps). This is what an overlay's `fill_row` does to a row of
+        // CJK text.
+        let mut screen = Screen::new(6, 1);
+        screen.put(0, 0, "中x", &plain());
+        screen.put(1, 0, "y", &plain());
+        assert_eq!(screen.cell(0, 0).unwrap().ch, " ", "left half released");
+        assert!(!screen.cell(1, 0).unwrap().continuation);
+        assert_eq!(screen.cell(1, 0).unwrap().ch, "y");
+        let text = String::from_utf8_lossy(&screen.render_full().bytes).into_owned();
+        assert!(!text.contains('中'), "the stale half is gone: {text:?}");
+
+        // The mirror case: overwriting the left half must clear the orphaned
+        // continuation cell so it is painted instead of skipped.
+        let mut screen = Screen::new(6, 1);
+        screen.put(0, 0, "中", &plain());
+        screen.put(0, 0, "a", &plain());
+        assert!(!screen.cell(1, 0).unwrap().continuation);
+        assert_eq!(screen.cell(1, 0).unwrap().ch, " ");
     }
 
     #[test]

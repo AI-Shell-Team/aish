@@ -64,6 +64,10 @@ pub const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 /// The interval alone would let a fast model produce a multi-kilobyte line that
 /// the host parses in one go; 240 bytes keeps a flush roughly one panel line
 /// worth of text.
+/// Upper bound on one channel line. A peer that never sends a newline must not
+/// grow the reader's buffer without limit.
+pub const MAX_CHANNEL_LINE_BYTES: usize = 1 << 20;
+
 pub const DELTA_FLUSH_BYTES: usize = 240;
 
 /// Environment variable naming the channel socket in a worker child.
@@ -416,7 +420,10 @@ impl WorkerChannel {
                 cancel_sent = true;
                 self.send(&HostCommand::Cancel);
             }
-            line.clear();
+            // `read_line` appends and leaves a partial line behind when the
+            // read times out; clearing first would drop those bytes and the
+            // frame they belong to (an approval or `finished` frame split on a
+            // poll boundary). Only a complete line is consumed below.
             match reader.read_line(&mut line) {
                 Ok(0) => {
                     // EOF before `finished`: the child died. Which end state
@@ -456,16 +463,28 @@ impl WorkerChannel {
                     return;
                 }
             }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+            if !line.ends_with('\n') {
+                if line.len() > MAX_CHANNEL_LINE_BYTES {
+                    tracing::warn!("worker channel: dropping an oversized line");
+                    line.clear();
+                }
                 continue;
             }
-            let Ok(event) = serde_json::from_str::<WorkerEvent>(trimmed) else {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                line.clear();
+                continue;
+            }
+            let parsed = serde_json::from_str::<WorkerEvent>(trimmed);
+            if parsed.is_err() {
                 // A malformed line is not a reason to drop the channel: the
                 // next one may be the approval the worker is blocked on.
                 tracing::warn!(line = %trimmed, "worker channel: unparseable event");
+                line.clear();
                 continue;
-            };
+            }
+            line.clear();
+            let Ok(event) = parsed else { continue };
             match event {
                 WorkerEvent::Ready { ticket, pid } => {
                     tracing::info!(ticket, pid, workspace = %self.path.display(), "worker: connected");
@@ -669,7 +688,6 @@ impl WorkerClient {
             let mut reader = BufReader::new(reader_stream);
             let mut line = String::new();
             loop {
-                line.clear();
                 match reader.read_line(&mut line) {
                     Ok(0) => break,
                     Ok(_) => {}
@@ -684,11 +702,20 @@ impl WorkerClient {
                     }
                     Err(_) => break,
                 }
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
+                if !line.ends_with('\n') {
+                    if line.len() > MAX_CHANNEL_LINE_BYTES {
+                        line.clear();
+                    }
                     continue;
                 }
-                match serde_json::from_str::<HostCommand>(trimmed) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                let parsed = serde_json::from_str::<HostCommand>(trimmed);
+                line.clear();
+                match parsed {
                     Ok(HostCommand::Approval { id, approve }) => {
                         if let Some(sender) = thread_pending.lock().remove(&id) {
                             let _ = sender.send(approve);

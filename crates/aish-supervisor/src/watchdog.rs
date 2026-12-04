@@ -26,6 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aish_core::{OutputBlock, WorkerBlocks, WorkerOutput};
 
+use crate::decision::DecisionState;
 use crate::domain::{Assignment, AssignmentState, Report, ReportState};
 use crate::engine::Effect;
 use crate::stage::{ticket_stage_in, Stage};
@@ -218,9 +219,21 @@ impl Supervisor {
         // dispatched.
         let stalled: Vec<String> = {
             let tickets = &state.tickets;
+            let open_questions = &state.decisions;
             tickets
                 .iter()
                 .filter(|ticket| !ticket.ended)
+                // A ticket whose worker is parked on a person is not silent:
+                // the wait is the work. Reaping it would cancel a turn that is
+                // about to be approved, and a re-dispatch could then run the
+                // same command a second time. Approval waits carry their own
+                // timeout (`SupervisorApprovals::timeout`), so the stall clock
+                // has nothing to add.
+                .filter(|ticket| {
+                    !open_questions.iter().any(|decision| {
+                        decision.ticket == ticket.id && decision.state == DecisionState::Pending
+                    })
+                })
                 .filter(|ticket| {
                     matches!(
                         ticket_stage_in(ticket, tickets),
@@ -470,6 +483,32 @@ mod tests {
             .iter()
             .map(|queued| queued.effect.kind())
             .collect()
+    }
+
+    #[test]
+    fn a_ticket_waiting_for_an_approval_is_not_reaped_as_stalled() {
+        let (supervisor, id) = working("rotate the staging token");
+        let progress_at = supervisor.state.lock().tickets[0].last_progress_at;
+        let decision = supervisor.request_decision(
+            crate::decision::NewDecision::tool(&id, "bash", crate::decision::RiskTier::High)
+                .with_args("kubectl delete secret api-key")
+                .why("destructive"),
+        );
+        assert_eq!(supervisor.pending_decisions().len(), 1, "{decision}");
+        let mut state = supervisor.state.lock();
+        state.queue = crate::engine::EffectQueue::new();
+        drop(state);
+
+        let reaped = supervisor.reap_stalled(progress_at + 301, Duration::from_secs(300), 2);
+        assert!(
+            reaped.is_empty(),
+            "a worker parked on a person is waiting, not silent"
+        );
+        assert_eq!(
+            supervisor.pending_decisions().len(),
+            1,
+            "the question survives the pass"
+        );
     }
 
     #[test]

@@ -879,9 +879,20 @@ pub fn requested_facts(text: &str) -> Vec<(MemoryKind, String)> {
         ("我总是", MemoryKind::Preference),
         ("我从不", MemoryKind::Preference),
     ] {
-        if let Some(rest) = lower.strip_prefix(prefix) {
+        if lower.starts_with(prefix) {
             // Use the original casing: the fact is the person's own words.
-            let start = trimmed.len() - rest.len();
+            //
+            // The offset is taken in *characters*, never as a byte-length
+            // difference against the lowered suffix: lowercasing can change a
+            // character's UTF-8 length (U+212A KELVIN SIGN is three bytes and
+            // lowercases to a one-byte `k`), and a byte offset derived from
+            // `lower` would then land inside a multi-byte character of
+            // `trimmed` and panic on the slice.
+            let start = trimmed
+                .char_indices()
+                .nth(prefix.chars().count())
+                .map(|(index, _)| index)
+                .unwrap_or(trimmed.len());
             push_fact(&mut facts, kind, &trimmed[start..]);
             return facts;
         }
@@ -1576,5 +1587,20 @@ mod tests {
         let text = "部署部署部署";
         assert_eq!(clip_chars(text, 2), "部署");
         assert_eq!(clip_chars(text, 99), text);
+    }
+
+    #[test]
+    fn a_fact_with_a_case_folding_character_is_kept_whole() {
+        // U+212A KELVIN SIGN is three bytes and lowercases to a one-byte `k`.
+        // A byte offset taken from the lowered string lands inside the original
+        // character and panics; the offset must be counted in characters.
+        let text = "remember that the \u{212A} reading is stable";
+        let facts = requested_facts(text);
+        assert_eq!(facts.len(), 1, "{facts:?}");
+        assert!(
+            facts[0].1.contains('\u{212A}'),
+            "the person's own character survives: {:?}",
+            facts[0].1
+        );
     }
 }

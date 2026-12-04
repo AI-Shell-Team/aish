@@ -42,6 +42,11 @@ pub struct DeltaPayload {
 pub struct BlockStream {
     kind: Option<BlockKind>,
     pending: String,
+    /// Bytes written since the last flush. `pending` keeps the whole block (a
+    /// batch carries the text so far), so its length cannot decide when the
+    /// next batch is due: that comparison stayed true forever after the first
+    /// 240 bytes and turned every delta into a full copy.
+    unflushed: usize,
     /// Whether the current block has been sent at least once, which decides
     /// `replace` on the next flush.
     opened: bool,
@@ -60,6 +65,7 @@ impl BlockStream {
         Self {
             kind: None,
             pending: String::new(),
+            unflushed: 0,
             opened: false,
             last_flush: Instant::now(),
         }
@@ -73,6 +79,7 @@ impl BlockStream {
         let closed = self.close();
         self.kind = Some(kind);
         self.pending.clear();
+        self.unflushed = 0;
         self.opened = false;
         self.last_flush = now;
         closed
@@ -81,6 +88,11 @@ impl BlockStream {
     /// Whether a block is open.
     pub fn is_open(&self) -> bool {
         self.kind.is_some()
+    }
+
+    /// Which kind the open block is, if any.
+    pub fn kind(&self) -> Option<BlockKind> {
+        self.kind
     }
 
     /// Feed one delta. Returns a batch when the interval or the size cap says
@@ -94,7 +106,8 @@ impl BlockStream {
             self.last_flush = now;
         }
         self.pending.push_str(delta);
-        if self.pending.len() >= DELTA_FLUSH_BYTES
+        self.unflushed = self.unflushed.saturating_add(delta.len());
+        if self.unflushed >= DELTA_FLUSH_BYTES
             || now.saturating_duration_since(self.last_flush) >= DELTA_FLUSH_INTERVAL
         {
             return self.flush(now);
@@ -120,6 +133,7 @@ impl BlockStream {
             text: self.pending.clone(),
         };
         self.opened = true;
+        self.unflushed = 0;
         self.last_flush = now;
         Some(payload)
     }
@@ -133,6 +147,7 @@ impl BlockStream {
     pub fn close(&mut self) -> Option<OutputBlock> {
         let kind = self.kind.take()?;
         let text = std::mem::take(&mut self.pending);
+        self.unflushed = 0;
         self.opened = false;
         if text.trim().is_empty() {
             return None;
@@ -195,6 +210,12 @@ pub fn apply_event(
             stream.open(BlockKind::Thinking, now);
         }
         LlmEventType::ReasoningDelta => {
+            if stream
+                .kind()
+                .is_some_and(|kind| kind != BlockKind::Thinking)
+            {
+                close_into(stream, &mut out);
+            }
             if let Some(delta) = event.data.get("delta").and_then(|v| v.as_str()) {
                 if let Some(payload) = stream.push(BlockKind::Thinking, delta, now) {
                     out.push(BlockAction::Delta(payload));
@@ -202,6 +223,9 @@ pub fn apply_event(
             }
         }
         LlmEventType::ContentDelta => {
+            if stream.kind().is_some_and(|kind| kind != BlockKind::Text) {
+                close_into(stream, &mut out);
+            }
             if let Some(delta) = event.data.get("delta").and_then(|v| v.as_str()) {
                 if let Some(payload) = stream.push(BlockKind::Text, delta, now) {
                     out.push(BlockAction::Delta(payload));
@@ -301,6 +325,49 @@ mod tests {
 
     fn delta(text: &str) -> String {
         text.to_string()
+    }
+
+    #[test]
+    fn one_full_batch_does_not_make_every_later_delta_flush() {
+        let mut stream = BlockStream::new();
+        let now = Instant::now();
+        // The first delta crosses the size cap and is batched...
+        assert!(stream
+            .push(BlockKind::Text, &"x".repeat(DELTA_FLUSH_BYTES), now)
+            .is_some());
+        // ...and the next small delta inside the interval must wait. The
+        // pending text is the whole block, so its length cannot be the trigger;
+        // keying on it flushed once per token for the rest of the block.
+        assert!(stream.push(BlockKind::Text, "y", now).is_none());
+    }
+
+    #[test]
+    fn a_switch_from_reasoning_to_prose_closes_the_reasoning_block() {
+        let mut stream = BlockStream::new();
+        let now = Instant::now();
+        assert!(stream.push(BlockKind::Thinking, "hmm", now).is_none());
+        let event = aish_core::LlmEvent {
+            event_type: aish_core::LlmEventType::ContentDelta,
+            data: serde_json::json!({ "delta": "answer" }),
+            timestamp: 0.0,
+            metadata: None,
+        };
+        let actions = apply_event(&mut stream, &event, now);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                BlockAction::Block(block)
+                    if block.kind == BlockKind::Thinking && block.text == "hmm"
+            )),
+            "the reasoning block is closed before the prose starts: {actions:?}"
+        );
+        // The prose is a new block, not a continuation of the reasoning: it is
+        // still pending (the interval has not elapsed), and what it holds is
+        // only the new text.
+        assert_eq!(stream.kind(), Some(BlockKind::Text));
+        let payload = stream.flush(now).expect("the prose flushes");
+        assert_eq!(payload.kind, BlockKind::Text);
+        assert_eq!(payload.text, "answer", "the reasoning text is not carried");
     }
 
     #[test]

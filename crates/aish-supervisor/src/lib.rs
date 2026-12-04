@@ -2218,11 +2218,24 @@ impl Supervisor {
     /// same command in the same ticket gets one question, not two, which is what
     /// keeps a retrying turn from flooding the panel with duplicates.
     pub fn request_decision(&self, new: NewDecision) -> String {
-        let id = new_decision_id(&new);
+        let base = new_decision_id(&new);
         let mut state = self.state.lock();
-        if state.decisions.iter().any(|decision| decision.id == id) {
-            return id;
+        // Reuse the id only while the question is still open: a verdict belongs
+        // to the one call it was asked for. Replaying an answered id would let a
+        // HIGH approval granted for `kubectl delete` answer the same command
+        // again on a later turn, and would make a denial permanent for the
+        // ticket — neither is what "ask before this call" means. A closed
+        // record therefore gets a fresh, sequenced id.
+        if state
+            .decisions
+            .iter()
+            .any(|decision| decision.id == base && decision.state == DecisionState::Pending)
+        {
+            // The same question is still open: a retrying turn joins it rather
+            // than stacking a second card.
+            return base;
         }
+        let id = fresh_decision_id(&state.decisions, &base);
         let at = now_secs();
         state.decisions.push(DecisionRecord {
             id: id.clone(),
@@ -2337,11 +2350,16 @@ impl Supervisor {
         new: NewDecision,
         outcome: crate::decision::ApprovalOutcome,
     ) -> String {
-        let id = format!("{AUTO_ID_PREFIX}{}", new_decision_id(&new));
+        // Every automatic verdict is its own audit row, even for a command the
+        // ticket already ran: the AUTO column is the record of what was let
+        // through and when, and the undo window is anchored to that moment.
+        // Deduplicating by content hid repeat approvals and made a fresh one
+        // look already expired.
         let mut state = self.state.lock();
-        if state.decisions.iter().any(|decision| decision.id == id) {
-            return id;
-        }
+        let id = fresh_decision_id(
+            &state.decisions,
+            &format!("{AUTO_ID_PREFIX}{}", new_decision_id(&new)),
+        );
         state.decisions.push(DecisionRecord {
             id: id.clone(),
             kind: new
@@ -3257,6 +3275,26 @@ fn new_decision_id(new: &NewDecision) -> String {
     hasher.update(new.args_summary.as_bytes());
     let digest = hasher.finalize();
     format!("d-{}", &digest.to_hex()[..12])
+}
+
+/// A decision id not yet used by `decisions`, derived from `base`.
+///
+/// The first question about a subject keeps the content-addressed id so a
+/// retrying turn joins it; a question asked again after it was answered gets
+/// `base-1`, `base-2`, … . Ids stay stable once written, because the store and
+/// the board address decisions by id.
+fn fresh_decision_id(decisions: &[DecisionRecord], base: &str) -> String {
+    if !decisions.iter().any(|decision| decision.id == base) {
+        return base.to_string();
+    }
+    let mut seq = 1u32;
+    loop {
+        let candidate = format!("{base}-{seq}");
+        if !decisions.iter().any(|decision| decision.id == candidate) {
+            return candidate;
+        }
+        seq = seq.saturating_add(1);
+    }
 }
 
 /// Keep the decision list bounded.
@@ -5623,6 +5661,43 @@ mod tests {
         // A second answer is refused rather than overwriting the first.
         assert!(supervisor.decide(&id, false).is_err());
         assert!(supervisor.decide("d-unknown", true).is_err());
+    }
+
+    #[test]
+    fn an_answered_question_asked_again_is_a_new_decision() {
+        let supervisor = Supervisor::new();
+        let first = supervisor.request_decision(high_risk("tk-1"));
+        supervisor.decide(&first, true).expect("approve");
+        let second = supervisor.request_decision(high_risk("tk-1"));
+        assert_ne!(
+            first, second,
+            "a verdict answers the call it was asked for, not the next one"
+        );
+        assert_eq!(
+            supervisor.decision(&second).map(|d| d.state),
+            Some(DecisionState::Pending),
+            "the second call asks again instead of replaying the approval"
+        );
+        assert_eq!(supervisor.pending_decisions().len(), 1);
+    }
+
+    #[test]
+    fn every_automatic_verdict_gets_its_own_audit_row() {
+        let supervisor = Supervisor::new();
+        let same = || {
+            crate::decision::NewDecision::tool("tk-1", "bash", crate::decision::RiskTier::Medium)
+                .with_args("ls -la")
+        };
+        let first =
+            supervisor.record_auto_decision(same(), crate::decision::ApprovalOutcome::Approved);
+        let second =
+            supervisor.record_auto_decision(same(), crate::decision::ApprovalOutcome::Approved);
+        assert_ne!(first, second, "a repeat approval is its own row");
+        assert_eq!(
+            supervisor.decisions().len(),
+            2,
+            "the AUTO column keeps both, with their own undo windows"
+        );
     }
 
     #[test]

