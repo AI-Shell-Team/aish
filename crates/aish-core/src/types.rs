@@ -71,7 +71,7 @@ pub enum MemoryType {
 /// Shared by aish-context and aish-session so persisted conversation
 /// snapshots can round-trip the assistant tool_calls -> tool-result pairing
 /// required by provider APIs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextToolCall {
     /// Provider-issued tool call id (matches the tool result's tool_call_id).
     pub id: String,
@@ -79,6 +79,10 @@ pub struct ContextToolCall {
     pub name: String,
     /// Raw JSON-encoded arguments string.
     pub arguments: String,
+    /// Provider-specific opaque metadata that must survive persistence and
+    /// replay (for example, a Gemini thought signature).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_metadata: Option<serde_json::Value>,
 }
 
 // ---------------------------------------------------------------------------
@@ -200,4 +204,30 @@ pub struct LlmEvent {
     pub data: serde_json::Value,
     pub timestamp: f64,
     pub metadata: Option<serde_json::Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_tool_call_provider_metadata_round_trips() {
+        use serde_json::json;
+        let call = ContextToolCall {
+            id: "c".into(),
+            name: "n".into(),
+            arguments: "{}".into(),
+            provider_metadata: Some(json!({"google": {"thoughtSignature": "s"}})),
+        };
+        let value = serde_json::to_value(&call).unwrap();
+        assert_eq!(
+            value["provider_metadata"]["google"]["thoughtSignature"],
+            "s"
+        );
+        let parsed: ContextToolCall = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            parsed.provider_metadata.unwrap()["google"]["thoughtSignature"],
+            "s"
+        );
+    }
 }

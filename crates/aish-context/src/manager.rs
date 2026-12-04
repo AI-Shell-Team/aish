@@ -1158,6 +1158,7 @@ mod tests {
                 id: "c1".to_string(),
                 name: "bash".to_string(),
                 arguments: "{}".to_string(),
+                provider_metadata: None,
             }]),
             reasoning_content: None,
         };
@@ -1214,6 +1215,7 @@ mod tests {
                 id: "c1".to_string(),
                 name: "bash".to_string(),
                 arguments: "{}".to_string(),
+                provider_metadata: None,
             }]),
             reasoning_content: None,
         };
@@ -1485,6 +1487,7 @@ mod tests {
                 id: id.to_string(),
                 name: name.to_string(),
                 arguments: "{}".to_string(),
+                provider_metadata: None,
             }]),
             reasoning_content: None,
         }
@@ -1618,6 +1621,7 @@ mod tests {
                 id: "t1".to_string(),
                 name: "bash".to_string(),
                 arguments: "y".repeat(400),
+                provider_metadata: None,
             }]),
             ..plain.clone()
         };

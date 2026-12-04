@@ -208,6 +208,11 @@ async fn collect_response(
                 .and_then(|c| c.get("finish_reason"))
                 .and_then(|r| r.as_str())
                 .map(|s| s.to_string());
+            if finish.is_none() {
+                return Err(AishError::Llm(
+                    "response ended without a finish reason (incomplete response)".to_string(),
+                ));
+            }
             Ok((content.unwrap_or_default(), Some(tool_calls), finish))
         }
         LlmResponse::Stream(mut stream) => {
@@ -325,6 +330,11 @@ async fn collect_response(
                     provider_metadata,
                 })
                 .collect();
+            if finish_reason.is_none() {
+                return Err(AishError::Llm(
+                    "stream ended without a finish reason (incomplete response)".to_string(),
+                ));
+            }
             Ok((accumulated, Some(calls), finish_reason))
         }
     }
@@ -764,5 +774,16 @@ mod tests {
 
     fn done() -> String {
         "data: [DONE]\n\n".to_string()
+    }
+    #[tokio::test]
+    async fn collect_response_rejects_missing_finish_reason() {
+        let json = serde_json::json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "hi"},
+                "finish_reason": null
+            }]
+        });
+        let result = collect_response(LlmResponse::Json(json)).await;
+        assert!(result.is_err());
     }
 }

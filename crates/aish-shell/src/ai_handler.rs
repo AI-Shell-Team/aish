@@ -1020,6 +1020,7 @@ impl AiHandler {
                                     id: tc.id.clone(),
                                     name: tc.name.clone(),
                                     arguments,
+                                    provider_metadata: tc.provider_metadata.clone(),
                                 }
                             })
                             .collect()
@@ -1730,7 +1731,7 @@ When a registry search IS warranted:\n\
                                 id: tc.id,
                                 name: tc.name,
                                 arguments: tc.arguments,
-                                provider_metadata: None,
+                                provider_metadata: tc.provider_metadata,
                             })
                             .collect()
                     }),
@@ -4206,6 +4207,7 @@ mod tests {
                     id: format!("call_{i}"),
                     name: "bash".into(),
                     arguments: format!(r#"{{"command":"{marker_cmd} round {i}"}}"#),
+                    provider_metadata: None,
                 }]),
             };
             handler
