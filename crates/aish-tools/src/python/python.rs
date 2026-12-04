@@ -77,7 +77,17 @@ impl TimeoutPolicy {
 }
 
 /// Tool for executing Python code.
-pub struct PythonTool;
+pub struct PythonTool {
+    /// Whether a call must be confirmed before it runs.
+    ///
+    /// The interactive shell keeps the historical behaviour (`Allow`): a person
+    /// typing a python snippet is right there and can stop it. A supervisor
+    /// worker has nobody at the terminal, so the worker profile registers the
+    /// gated form and every call becomes a question. The gate lives on the tool
+    /// rather than in `preflight_with_context` because the profile is known
+    /// when the set is built, not when the call arrives.
+    gate: bool,
+}
 
 impl Default for PythonTool {
     fn default() -> Self {
@@ -86,8 +96,14 @@ impl Default for PythonTool {
 }
 
 impl PythonTool {
+    /// The interactive shell's tool: no confirmation step.
     pub fn new() -> Self {
-        Self
+        Self { gate: false }
+    }
+
+    /// The worker's tool: every call needs a decision.
+    pub fn gated() -> Self {
+        Self { gate: true }
     }
 }
 
@@ -108,6 +124,33 @@ struct ChildOutcome {
 impl Tool for PythonTool {
     fn name(&self) -> &str {
         "python_exec"
+    }
+
+    /// A gated call asks before it runs.
+    ///
+    /// `python_exec` takes a program, not a command or a path, so the security
+    /// analyzer has nothing to inspect and the tier would otherwise be MEDIUM —
+    /// which `autonomy: auto` approves. The decision context says HIGH so the
+    /// worker's approval ladder puts the card in front of a person, who is the
+    /// only one who can read the program before it runs.
+    fn preflight(&self, _args: &serde_json::Value) -> aish_llm::PreflightResult {
+        if !self.gate {
+            return aish_llm::PreflightResult::Allow;
+        }
+        let message = "worker wants to run a python program".to_string();
+        aish_llm::PreflightResult::Confirm {
+            message: message.clone(),
+            security: Some(aish_llm::PreflightSecurityContext {
+                tool_name: "python_exec".to_string(),
+                target: None,
+                message,
+                mode: aish_llm::SecurityPanelMode::Confirm,
+                decision: Some(aish_security::SecurityDecision::confirm(
+                    aish_security::RiskLevel::High,
+                    aish_security::SecurityAnalysis::default(),
+                )),
+            }),
+        }
     }
 
     fn description(&self) -> &str {

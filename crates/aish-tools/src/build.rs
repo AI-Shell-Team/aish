@@ -153,7 +153,14 @@ pub fn build_tools(
     ))));
     tools.push(Box::new(crate::fs::UndoEditTool::new(snapshots)));
 
-    tools.push(Box::new(crate::python::PythonTool::new()));
+    // A worker has no terminal: the gated form turns every program into a
+    // question the approval ladder can put in front of a person. The shell
+    // keeps the un-gated tool, where the person typing is the confirmation.
+    if profile == ToolProfile::Worker {
+        tools.push(Box::new(crate::python::PythonTool::gated()));
+    } else {
+        tools.push(Box::new(crate::python::PythonTool::new()));
+    }
     tools.push(Box::new(crate::glob_tool::GlobTool::new()));
     tools.push(Box::new(crate::grep_tool::GrepTool::new()));
     tools.push(Box::new(crate::web_fetch::WebFetchTool::new(
@@ -236,6 +243,28 @@ mod tests {
         for expected in ["bash", "read_file", "write_file", "edit_file", "grep"] {
             assert!(names.iter().any(|name| name == expected), "{expected}");
         }
+    }
+
+    #[test]
+    fn a_worker_must_confirm_python_but_the_shell_does_not() {
+        use aish_llm::PreflightResult;
+        let preflight = |profile| {
+            let tools = build_tools(&config(), &ToolSlots::default(), profile);
+            tools
+                .iter()
+                .find(|tool| tool.name() == "python_exec")
+                .expect("python is registered")
+                .preflight(&serde_json::json!({ "code": "open('x','w')" }))
+        };
+        assert!(matches!(
+            preflight(ToolProfile::Worker),
+            PreflightResult::Confirm { .. }
+        ));
+        assert_eq!(
+            preflight(ToolProfile::Shell),
+            PreflightResult::Allow,
+            "the interactive shell keeps its behaviour"
+        );
     }
 
     #[test]

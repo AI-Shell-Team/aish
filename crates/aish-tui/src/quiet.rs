@@ -85,6 +85,29 @@ impl Quiet {
                 let mut file = read_end;
                 let mut buf = [0u8; 8192];
                 while !stop.load(Ordering::Relaxed) {
+                    // Blocking `read` would make `Drop` hang whenever another
+                    // process still holds a copy of the write end: a child
+                    // started while the panel was up inherits the diverted
+                    // descriptor and may outlive the panel, so EOF never
+                    // arrives. Polling bounds the wait for a stopped reader to
+                    // one interval, and the join in `Drop` returns.
+                    let mut polled = PollFd {
+                        fd: file.as_raw_fd(),
+                        events: POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: one valid `pollfd` for the lifetime of the call.
+                    let ready = unsafe { c_poll(&mut polled, 1, POLL_INTERVAL_MS) };
+                    if ready < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    if ready == 0 {
+                        continue;
+                    }
                     match file.read(&mut buf) {
                         // 0 is EOF: every write end is closed, so stop rather
                         // than spin on a closed pipe for the whole session.
@@ -162,9 +185,25 @@ fn pipe() -> std::io::Result<(File, RawFd)> {
     Ok((read_end, fds[1]))
 }
 
-// The crate has no `libc` dependency; these five calls are all it needs, and
+/// How long the drain thread waits for output before re-checking `stop`.
+const POLL_INTERVAL_MS: i32 = 250;
+
+/// `poll(2)` readiness flag: data (or EOF) available.
+const POLLIN: i16 = 0x001;
+
+/// `struct pollfd`, layout-compatible with glibc on Linux.
+#[repr(C)]
+struct PollFd {
+    fd: RawFd,
+    events: i16,
+    revents: i16,
+}
+
+// The crate has no `libc` dependency; these calls are all it needs, and
 // declaring them directly keeps the dependency graph unchanged.
 extern "C" {
+    #[link_name = "poll"]
+    fn c_poll(fds: *mut PollFd, nfds: std::os::raw::c_ulong, timeout: i32) -> i32;
     #[link_name = "dup"]
     fn dup(fd: RawFd) -> RawFd;
     #[link_name = "dup2"]
