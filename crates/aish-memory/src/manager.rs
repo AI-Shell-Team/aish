@@ -721,14 +721,30 @@ fn parse_file(path: &Path) -> aish_core::Result<Vec<MemoryEntry>> {
 
     for line in content.lines() {
         if let Some(rest) = line.strip_prefix("## [") {
-            // Flush previous entry
-            if let Some(meta) = current_meta.take() {
-                let body = current_body.join("\n").trim().to_string();
-                entries.push(build_entry(meta, body));
-                current_body.clear();
+            match parse_header(rest) {
+                Some(meta) => {
+                    // Flush previous entry
+                    if let Some(previous) = current_meta.take() {
+                        let body = current_body.join("\n").trim().to_string();
+                        entries.push(build_entry(previous, body));
+                        current_body.clear();
+                    }
+                    current_meta = Some(meta);
+                    in_content = false;
+                }
+                // A `## [` line that is not one of our headers is the entry's
+                // own markdown (a fact quoting a document heading, say). It
+                // belongs to the body it appears in; treating it as a boundary
+                // would clear the active entry and drop everything after it on
+                // the next write. Before the first entry there is nothing to
+                // attach it to, and it stays ignored as before.
+                None => {
+                    if current_meta.is_some() {
+                        in_content = true;
+                        current_body.push(line.to_string());
+                    }
+                }
             }
-            current_meta = parse_header(rest);
-            in_content = false;
         } else if !in_content && line.starts_with("> ") {
             // v2 metadata line — attach to current meta if present
             if let Some(meta) = current_meta.as_mut() {
@@ -1751,6 +1767,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_fact_that_quotes_a_document_heading_survives_the_next_write() {
+        // `## [Setup]` is not one of our entry headers ([id] [category]), so it
+        // must travel as body text. Treating it as a boundary cleared the
+        // active entry and the following write persisted the truncated body.
+        let dir = fresh_dir("heading-body");
+        let path = dir.join("MEMORY.md");
+        let mut mgr = MemoryManager::new(path.clone()).unwrap();
+        let body = "Build notes\n## [Setup]\nRun cargo check";
+        mgr.store(body, MemoryCategory::Other, "test", 1.0).unwrap();
+        mgr.store("second fact", MemoryCategory::Other, "test", 1.0)
+            .unwrap();
+
+        let reloaded = MemoryManager::new(path).unwrap();
+        let contents: Vec<&str> = reloaded.list().iter().map(|e| e.content.as_str()).collect();
+        assert!(
+            contents.contains(&body),
+            "the heading-bearing fact lost its tail: {contents:?}"
+        );
+        assert!(
+            contents.contains(&"second fact"),
+            "the later write is present: {contents:?}"
+        );
+        assert_eq!(contents.len(), 2);
     }
 
     #[test]
