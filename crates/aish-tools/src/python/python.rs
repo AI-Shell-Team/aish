@@ -133,16 +133,30 @@ impl Tool for PythonTool {
     /// which `autonomy: auto` approves. The decision context says HIGH so the
     /// worker's approval ladder puts the card in front of a person, who is the
     /// only one who can read the program before it runs.
-    fn preflight(&self, _args: &serde_json::Value) -> aish_llm::PreflightResult {
+    ///
+    /// The program itself travels as the panel's target, so the card names what
+    /// is about to run instead of every call looking identical. The row shows
+    /// the first line of it (the card is one row by design); the full text is
+    /// in the worker transcript behind the same card.
+    fn preflight(&self, args: &serde_json::Value) -> aish_llm::PreflightResult {
         if !self.gate {
             return aish_llm::PreflightResult::Allow;
         }
-        let message = "worker wants to run a python program".to_string();
+        let program = args
+            .get("code")
+            .and_then(|code| code.as_str())
+            .unwrap_or_default();
+        let message = match program.lines().next() {
+            Some(first) if !first.trim().is_empty() => {
+                format!("worker wants to run a python program: {}", first.trim())
+            }
+            _ => "worker wants to run a python program".to_string(),
+        };
         aish_llm::PreflightResult::Confirm {
             message: message.clone(),
             security: Some(aish_llm::PreflightSecurityContext {
                 tool_name: "python_exec".to_string(),
-                target: None,
+                target: (!program.is_empty()).then(|| program.to_string()),
                 message,
                 mode: aish_llm::SecurityPanelMode::Confirm,
                 decision: Some(aish_security::SecurityDecision::confirm(

@@ -256,10 +256,19 @@ mod tests {
                 .expect("python is registered")
                 .preflight(&serde_json::json!({ "code": "open('x','w')" }))
         };
-        assert!(matches!(
-            preflight(ToolProfile::Worker),
-            PreflightResult::Confirm { .. }
-        ));
+        let program = "open('x','w')";
+        let confirm = preflight(ToolProfile::Worker);
+        match &confirm {
+            PreflightResult::Confirm { security, .. } => {
+                let security = security.as_ref().expect("the card carries the decision");
+                assert_eq!(
+                    security.target.as_deref(),
+                    Some(program),
+                    "the card names the program it is asking about"
+                );
+            }
+            other => panic!("worker python must ask: {other:?}"),
+        }
         assert_eq!(
             preflight(ToolProfile::Shell),
             PreflightResult::Allow,

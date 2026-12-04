@@ -288,6 +288,18 @@ pub(crate) struct State {
     timers: Vec<crate::store::TimerSpec>,
     /// Approval questions and their answers, oldest first.
     decisions: Vec<DecisionRecord>,
+    /// When each pending question's live wait ends, in epoch seconds.
+    ///
+    /// A worker parked on an approval is not producing output, and the stall
+    /// clock must not count that wait as silence — but only while somebody is
+    /// actually waiting. The entry expires with the wait, so a question that
+    /// timed out stops shielding the ticket from stall recovery.
+    awaited_until: std::collections::HashMap<String, u64>,
+    /// How many questions have ever been raised for each content-addressed
+    /// subject. Kept apart from `decisions` on purpose: the history is trimmed,
+    /// so a counter derived from the remaining rows would hand an id out a
+    /// second time while a pending undo question still carries it.
+    decision_epochs: std::collections::HashMap<String, u32>,
     /// Monitored values the daemon samples.
     watch: Vec<WatchItem>,
     /// The last few shell command outcomes, for the `cmdfail` watch. The shell
@@ -611,6 +623,8 @@ impl Supervisor {
                 running: Vec::new(),
                 timers: Vec::new(),
                 decisions: Vec::new(),
+                decision_epochs: std::collections::HashMap::new(),
+                awaited_until: std::collections::HashMap::new(),
                 watch: Vec::new(),
                 command_window: crate::watch::CommandWindow::new(),
                 notices: Vec::new(),
@@ -2226,16 +2240,15 @@ impl Supervisor {
         // again on a later turn, and would make a denial permanent for the
         // ticket — neither is what "ask before this call" means. A closed
         // record therefore gets a fresh, sequenced id.
-        if state
-            .decisions
-            .iter()
-            .any(|decision| decision.id == base && decision.state == DecisionState::Pending)
-        {
-            // The same question is still open: a retrying turn joins it rather
-            // than stacking a second card.
-            return base;
+        if let Some(open) = state.decisions.iter().find(|decision| {
+            decision.state == DecisionState::Pending && same_subject(&decision.id, &base)
+        }) {
+            // The same question is still open — at `base` or at one of its
+            // occurrences: a retrying turn joins it rather than stacking a
+            // second card.
+            return open.id.clone();
         }
-        let id = fresh_decision_id(&state.decisions, &base);
+        let id = next_decision_id(&mut state, &base);
         let at = now_secs();
         state.decisions.push(DecisionRecord {
             id: id.clone(),
@@ -2268,6 +2281,7 @@ impl Supervisor {
         if !decision.state.is_pending() {
             return Err(format!("decision {id} was already answered"));
         }
+        let subject_ticket = decision.ticket.clone();
         decision.state = if approve {
             DecisionState::Approved
         } else {
@@ -2292,6 +2306,16 @@ impl Supervisor {
                     entry.state = DecisionState::Pending;
                 }
                 return Err(err);
+            }
+        }
+        // An approval ends a wait, so the stall clock starts again here. Without
+        // this the next watchdog pass compares the timeout against the moment
+        // the question was raised and reaps the turn — which just received
+        // permission to run a command — before that command produces output.
+        if approve {
+            let at = now_secs();
+            if let Some(ticket) = state.tickets.iter_mut().find(|t| t.id == subject_ticket) {
+                ticket.last_progress_at = at;
             }
         }
         // A denial is an answer for good, so the exploration plugin has to hear
@@ -2356,8 +2380,8 @@ impl Supervisor {
         // Deduplicating by content hid repeat approvals and made a fresh one
         // look already expired.
         let mut state = self.state.lock();
-        let id = fresh_decision_id(
-            &state.decisions,
+        let id = next_decision_id(
+            &mut state,
             &format!("{AUTO_ID_PREFIX}{}", new_decision_id(&new)),
         );
         state.decisions.push(DecisionRecord {
@@ -2805,11 +2829,16 @@ impl Supervisor {
     pub fn await_decision(&self, id: &str, timeout: Duration) -> DecisionState {
         let deadline = Instant::now() + timeout;
         let mut state = self.state.lock();
-        loop {
+        // Announce that somebody is waiting, so the watchdog reads the wait as
+        // work rather than as a silent worker. The entry lives exactly as long
+        // as this call: the state is removed below, whichever branch returns, so
+        // a finished wait stops shielding the ticket immediately.
+        state.awaited_until.insert(id.to_string(), 0);
+        let outcome = loop {
             let ticket = match state.decisions.iter().find(|decision| decision.id == id) {
-                Some(decision) if !decision.state.is_pending() => return decision.state,
+                Some(decision) if !decision.state.is_pending() => break decision.state,
                 Some(decision) => decision.ticket.clone(),
-                None => return DecisionState::Denied,
+                None => break DecisionState::Denied,
             };
             // A stop that landed before this waiter woke is not lost: the
             // token is checked on every pass, so a turn that was cancelled
@@ -2819,11 +2848,15 @@ impl Supervisor {
                 .get(&ticket)
                 .is_some_and(crate::runtime::CancelToken::is_cancelled)
             {
-                return DecisionState::Denied;
+                break DecisionState::Denied;
             }
             let now = Instant::now();
             if now >= deadline {
-                return DecisionState::Denied;
+                // The wait is over. The record stays `Pending` — a timeout
+                // answers the worker, it does not fabricate a person's answer —
+                // and the liveness marker is dropped on the way out, so the
+                // ticket becomes eligible for stall recovery again.
+                break DecisionState::Denied;
             }
             if self
                 .decide_cv
@@ -2834,7 +2867,9 @@ impl Supervisor {
                 // because an answer may have landed in the same instant.
                 continue;
             }
-        }
+        };
+        state.awaited_until.remove(id);
+        outcome
     }
 
     /// Record an approval question that arrived already answered, for callers
@@ -3277,20 +3312,42 @@ fn new_decision_id(new: &NewDecision) -> String {
     format!("d-{}", &digest.to_hex()[..12])
 }
 
-/// A decision id not yet used by `decisions`, derived from `base`.
+/// Whether `id` names a question about `base`'s subject, at any occurrence.
 ///
-/// The first question about a subject keeps the content-addressed id so a
-/// retrying turn joins it; a question asked again after it was answered gets
-/// `base-1`, `base-2`, … . Ids stay stable once written, because the store and
-/// the board address decisions by id.
-fn fresh_decision_id(decisions: &[DecisionRecord], base: &str) -> String {
-    if !decisions.iter().any(|decision| decision.id == base) {
+/// `base` is the content-addressed id (`d-…` or `au-d-…`); a repeat question is
+/// `base-<n>`. Nothing else may start with `base-`, so the check is exact.
+fn same_subject(id: &str, base: &str) -> bool {
+    id == base
+        || id
+            .strip_prefix(base)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A decision id for a new occurrence of `base`'s subject.
+///
+/// The first question keeps the content-addressed id so a retrying turn joins
+/// it; every later question gets `base-1`, `base-2`, … from a counter that
+/// outlives the decision history. Deriving the number from the rows instead
+/// would recycle an id once the answered ones were trimmed, and a pending undo
+/// question still names the old id.
+fn next_decision_id(state: &mut State, base: &str) -> String {
+    let epoch = {
+        let entry = state.decision_epochs.entry(base.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    };
+    if epoch == 1 && !state.decisions.iter().any(|decision| decision.id == base) {
         return base.to_string();
     }
-    let mut seq = 1u32;
+    let mut seq = epoch;
     loop {
         let candidate = format!("{base}-{seq}");
-        if !decisions.iter().any(|decision| decision.id == candidate) {
+        if !state
+            .decisions
+            .iter()
+            .any(|decision| decision.id == candidate)
+        {
             return candidate;
         }
         seq = seq.saturating_add(1);
@@ -5679,6 +5736,59 @@ mod tests {
             "the second call asks again instead of replaying the approval"
         );
         assert_eq!(supervisor.pending_decisions().len(), 1);
+    }
+
+    #[test]
+    fn a_pending_occurrence_is_joined_not_multipled() {
+        let supervisor = Supervisor::new();
+        let first = supervisor.request_decision(high_risk("tk-1"));
+        supervisor.decide(&first, false).expect("deny");
+        let second = supervisor.request_decision(high_risk("tk-1"));
+        assert_ne!(first, second, "a answered id is not reused");
+        // The second question is still open: a third identical request joins
+        // it instead of stacking `-2`.
+        let third = supervisor.request_decision(high_risk("tk-1"));
+        assert_eq!(second, third);
+        assert_eq!(supervisor.pending_decisions().len(), 1);
+    }
+
+    #[test]
+    fn approving_a_question_restarts_the_stall_clock() {
+        let supervisor = Supervisor::new();
+        supervisor.receive(&crate::domain::Trigger {
+            id: "h-1".to_string(),
+            kind: crate::domain::TriggerKind::UserAsk,
+            actor: crate::domain::Actor::User,
+            text: "rotate the token".to_string(),
+            thread: crate::domain::ThreadKey("th-1".to_string()),
+            acceptance: Vec::new(),
+            at: 0,
+        });
+        let ticket = supervisor.view().rows()[0].id.clone();
+        assert!(supervisor.assignment_started(&ticket, false));
+        let before = supervisor
+            .state
+            .lock()
+            .tickets
+            .iter()
+            .find(|t| t.id == ticket)
+            .map(|t| t.last_progress_at)
+            .expect("ticket");
+        let id = supervisor.request_decision(high_risk(&ticket));
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        supervisor.decide(&id, true).expect("approve");
+        let after = supervisor
+            .state
+            .lock()
+            .tickets
+            .iter()
+            .find(|t| t.id == ticket)
+            .map(|t| t.last_progress_at)
+            .expect("ticket");
+        assert!(
+            after > before,
+            "the wait ends where the stall clock must restart: {before} -> {after}"
+        );
     }
 
     #[test]

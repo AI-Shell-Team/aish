@@ -220,6 +220,7 @@ impl Supervisor {
         let stalled: Vec<String> = {
             let tickets = &state.tickets;
             let open_questions = &state.decisions;
+            let live_waits = &state.awaited_until;
             tickets
                 .iter()
                 .filter(|ticket| !ticket.ended)
@@ -230,8 +231,14 @@ impl Supervisor {
                 // timeout (`SupervisorApprovals::timeout`), so the stall clock
                 // has nothing to add.
                 .filter(|ticket| {
+                    // Only a wait somebody is actually serving shields the
+                    // ticket: the marker expires with `await_decision`, so a
+                    // question that timed out (or was never waited on) stops
+                    // hiding a worker that has genuinely gone quiet.
                     !open_questions.iter().any(|decision| {
-                        decision.ticket == ticket.id && decision.state == DecisionState::Pending
+                        decision.ticket == ticket.id
+                            && decision.state == DecisionState::Pending
+                            && live_waits.contains_key(&decision.id)
                     })
                 })
                 .filter(|ticket| {
@@ -450,6 +457,19 @@ impl BlockFingerprint {
 mod tests {
     use super::*;
     use crate::domain::{Actor, ThreadKey, Trigger, TriggerKind};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    fn wait_for(mut check: impl FnMut() -> bool, budget: Duration) -> bool {
+        let deadline = Instant::now() + budget;
+        while Instant::now() < deadline {
+            if check() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        check()
+    }
     use crate::engine::QueuedEffect;
 
     fn ask(text: &str, thread: &str) -> Trigger {
@@ -488,6 +508,7 @@ mod tests {
     #[test]
     fn a_ticket_waiting_for_an_approval_is_not_reaped_as_stalled() {
         let (supervisor, id) = working("rotate the staging token");
+        let supervisor = Arc::new(supervisor);
         let progress_at = supervisor.state.lock().tickets[0].last_progress_at;
         let decision = supervisor.request_decision(
             crate::decision::NewDecision::tool(&id, "bash", crate::decision::RiskTier::High)
@@ -495,20 +516,61 @@ mod tests {
                 .why("destructive"),
         );
         assert_eq!(supervisor.pending_decisions().len(), 1, "{decision}");
+        // Somebody is waiting for the answer, exactly as the daemon's approval
+        // sink is: that wait is what the stall clock must not count as silence.
+        let waiter = {
+            let supervisor = Arc::clone(&supervisor);
+            let decision = decision.clone();
+            std::thread::spawn(move || supervisor.await_decision(&decision, Duration::from_secs(5)))
+        };
+        assert!(
+            wait_for(
+                || supervisor
+                    .state
+                    .lock()
+                    .awaited_until
+                    .contains_key(&decision),
+                Duration::from_secs(2)
+            ),
+            "the wait is registered"
+        );
         let mut state = supervisor.state.lock();
         state.queue = crate::engine::EffectQueue::new();
         drop(state);
 
         let reaped = supervisor.reap_stalled(progress_at + 301, Duration::from_secs(300), 2);
+        eprintln!("DEBUG reaped={reaped:?}");
         assert!(
             reaped.is_empty(),
             "a worker parked on a person is waiting, not silent"
         );
-        assert_eq!(
-            supervisor.pending_decisions().len(),
-            1,
-            "the question survives the pass"
+        // The answer still reaches the waiter.
+        supervisor.decide(&decision, false).expect("deny");
+        assert_eq!(waiter.join().expect("waiter"), DecisionState::Denied);
+    }
+
+    #[test]
+    fn a_question_nobody_waits_on_stops_shielding_the_ticket() {
+        // The wait timed out: the record is still `Pending` (a timeout is not a
+        // person's answer), but the ticket must become reapable again or a
+        // worker that went quiet after the refusal is never recovered.
+        let (supervisor, id) = working("rotate the staging token");
+        let progress_at = supervisor.state.lock().tickets[0].last_progress_at;
+        let decision = supervisor.request_decision(
+            crate::decision::NewDecision::tool(&id, "bash", crate::decision::RiskTier::High)
+                .with_args("kubectl delete secret api-key")
+                .why("destructive"),
         );
+        assert_eq!(
+            supervisor.await_decision(&decision, Duration::from_millis(30)),
+            DecisionState::Denied
+        );
+        let mut state = supervisor.state.lock();
+        state.queue = crate::engine::EffectQueue::new();
+        drop(state);
+
+        let reaped = supervisor.reap_stalled(progress_at + 301, Duration::from_secs(300), 2);
+        assert_eq!(reaped, vec![id], "an expired wait is silence again");
     }
 
     #[test]

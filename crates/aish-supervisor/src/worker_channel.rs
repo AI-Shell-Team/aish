@@ -38,7 +38,7 @@
 //!    still burns tokens.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -64,9 +64,83 @@ pub const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 /// The interval alone would let a fast model produce a multi-kilobyte line that
 /// the host parses in one go; 240 bytes keeps a flush roughly one panel line
 /// worth of text.
-/// Upper bound on one channel line. A peer that never sends a newline must not
+/// Upper bound on one channel frame. A peer that never sends a newline must not
 /// grow the reader's buffer without limit.
 pub const MAX_CHANNEL_LINE_BYTES: usize = 1 << 20;
+
+/// One bounded read from a channel.
+#[derive(Debug)]
+enum Frame {
+    /// A complete frame, without its trailing newline.
+    Complete(Vec<u8>),
+    /// Bytes are buffered but no newline has arrived yet (a read that timed
+    /// out mid-frame). The buffer is kept for the next call.
+    Partial,
+    /// The peer sent more than [`MAX_CHANNEL_LINE_BYTES`] before a newline. The
+    /// oversized frame was consumed through its newline and dropped.
+    Oversized,
+    /// The peer closed the connection.
+    Eof,
+}
+
+/// Read one newline-terminated frame without ever holding more than `max`
+/// bytes.
+///
+/// `read_line` cannot be used here: it grows the buffer until a newline (or the
+/// peer stops), so one malformed frame would size the daemon's memory. `buf`
+/// keeps a partial frame across calls, so a read timeout in the middle of a
+/// frame does not lose it, and `oversized` remembers that the current frame is
+/// being discarded so the rest of it is skipped rather than parsed.
+fn read_frame(
+    reader: &mut impl std::io::BufRead,
+    buf: &mut Vec<u8>,
+    oversized: &mut bool,
+    max: usize,
+) -> std::io::Result<Frame> {
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if chunk.is_empty() {
+            buf.clear();
+            return Ok(Frame::Eof);
+        }
+        match chunk.iter().position(|byte| *byte == b'\n') {
+            Some(newline) => {
+                if !*oversized {
+                    if buf.len() + newline > max {
+                        *oversized = true;
+                        buf.clear();
+                    } else {
+                        buf.extend_from_slice(&chunk[..newline]);
+                    }
+                }
+                reader.consume(newline + 1);
+                if std::mem::replace(oversized, false) {
+                    return Ok(Frame::Oversized);
+                }
+                return Ok(Frame::Complete(std::mem::take(buf)));
+            }
+            None => {
+                if !*oversized {
+                    if buf.len() + chunk.len() > max {
+                        *oversized = true;
+                        buf.clear();
+                    } else {
+                        buf.extend_from_slice(chunk);
+                    }
+                }
+                let len = chunk.len();
+                reader.consume(len);
+                // No newline yet: give the caller a chance to check its stop
+                // flag (and to notice the timeout) before reading more.
+                return Ok(Frame::Partial);
+            }
+        }
+    }
+}
 
 pub const DELTA_FLUSH_BYTES: usize = 240;
 
@@ -413,19 +487,21 @@ impl WorkerChannel {
         *self.writer.lock() = Some(writer);
 
         let mut reader = BufReader::new(stream);
-        let mut line = String::new();
+        let mut frame_buf: Vec<u8> = Vec::new();
+        let mut frame_oversized = false;
         let mut cancel_sent = false;
         loop {
             if self.stop.load(Ordering::SeqCst) && !cancel_sent {
                 cancel_sent = true;
                 self.send(&HostCommand::Cancel);
             }
-            // `read_line` appends and leaves a partial line behind when the
-            // read times out; clearing first would drop those bytes and the
-            // frame they belong to (an approval or `finished` frame split on a
-            // poll boundary). Only a complete line is consumed below.
-            match reader.read_line(&mut line) {
-                Ok(0) => {
+            let bytes = match read_frame(
+                &mut reader,
+                &mut frame_buf,
+                &mut frame_oversized,
+                MAX_CHANNEL_LINE_BYTES,
+            ) {
+                Ok(Frame::Eof) => {
                     // EOF before `finished`: the child died. Which end state
                     // this is depends on whether the host asked it to stop.
                     let ended = if self.stop.load(Ordering::SeqCst) {
@@ -436,17 +512,28 @@ impl WorkerChannel {
                     self.record_end(ended);
                     return;
                 }
-                Ok(_) => {}
+                Ok(Frame::Partial) => {
+                    // A stop must retire the reader even when the peer keeps
+                    // the socket open. `close()` used to rely on dropping the
+                    // writer to wake the read, but `try_clone` gives an
+                    // independent descriptor: closing one does not close the
+                    // other, and a silent-but-connected child therefore left
+                    // the serve thread polling forever and `close()` joining it.
+                    if self.stop.load(Ordering::SeqCst) {
+                        self.record_end(ChannelEnd::Cancelled);
+                        return;
+                    }
+                    continue;
+                }
+                Ok(Frame::Oversized) => {
+                    tracing::warn!("worker channel: dropped an oversized frame");
+                    continue;
+                }
+                Ok(Frame::Complete(bytes)) => bytes,
                 Err(err)
                     if err.kind() == std::io::ErrorKind::WouldBlock
                         || err.kind() == std::io::ErrorKind::TimedOut =>
                 {
-                    // A stop must retire the reader even when the peer keeps
-                    // the socket open. `close()` used to rely on dropping the
-                    // writer to wake this `read_line`, but `try_clone` gives an
-                    // independent descriptor: closing one does not close the
-                    // other, and a silent-but-connected child therefore left
-                    // the serve thread polling forever and `close()` joining it.
                     if self.stop.load(Ordering::SeqCst) {
                         self.record_end(ChannelEnd::Cancelled);
                         return;
@@ -462,17 +549,10 @@ impl WorkerChannel {
                     self.record_end(ended);
                     return;
                 }
-            }
-            if !line.ends_with('\n') {
-                if line.len() > MAX_CHANNEL_LINE_BYTES {
-                    tracing::warn!("worker channel: dropping an oversized line");
-                    line.clear();
-                }
-                continue;
-            }
+            };
+            let line = String::from_utf8_lossy(&bytes);
             let trimmed = line.trim();
             if trimmed.is_empty() {
-                line.clear();
                 continue;
             }
             let parsed = serde_json::from_str::<WorkerEvent>(trimmed);
@@ -480,10 +560,8 @@ impl WorkerChannel {
                 // A malformed line is not a reason to drop the channel: the
                 // next one may be the approval the worker is blocked on.
                 tracing::warn!(line = %trimmed, "worker channel: unparseable event");
-                line.clear();
                 continue;
             }
-            line.clear();
             let Ok(event) = parsed else { continue };
             match event {
                 WorkerEvent::Ready { ticket, pid } => {
@@ -686,11 +764,24 @@ impl WorkerClient {
         let thread_stop = Arc::clone(&stop);
         let reader = std::thread::spawn(move || {
             let mut reader = BufReader::new(reader_stream);
-            let mut line = String::new();
+            let mut frame_buf: Vec<u8> = Vec::new();
+            let mut frame_oversized = false;
             loop {
-                match reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {}
+                let bytes = match read_frame(
+                    &mut reader,
+                    &mut frame_buf,
+                    &mut frame_oversized,
+                    MAX_CHANNEL_LINE_BYTES,
+                ) {
+                    Ok(Frame::Eof) => break,
+                    Ok(Frame::Partial) => {
+                        if thread_stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Ok(Frame::Oversized) => continue,
+                    Ok(Frame::Complete(bytes)) => bytes,
                     Err(err)
                         if err.kind() == std::io::ErrorKind::WouldBlock
                             || err.kind() == std::io::ErrorKind::TimedOut =>
@@ -701,21 +792,13 @@ impl WorkerClient {
                         continue;
                     }
                     Err(_) => break,
-                }
-                if !line.ends_with('\n') {
-                    if line.len() > MAX_CHANNEL_LINE_BYTES {
-                        line.clear();
-                    }
-                    continue;
-                }
+                };
+                let line = String::from_utf8_lossy(&bytes);
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
-                    line.clear();
                     continue;
                 }
-                let parsed = serde_json::from_str::<HostCommand>(trimmed);
-                line.clear();
-                match parsed {
+                match serde_json::from_str::<HostCommand>(trimmed) {
                     Ok(HostCommand::Approval { id, approve }) => {
                         if let Some(sender) = thread_pending.lock().remove(&id) {
                             let _ = sender.send(approve);
@@ -1319,5 +1402,74 @@ mod tests {
         assert!(host.blocks.lock().is_empty());
         drop(stream);
         channel.close();
+    }
+
+    #[cfg(test)]
+    mod frame_tests {
+        use super::*;
+        use std::io::{BufReader, Cursor};
+
+        fn read(
+            reader: &mut BufReader<Cursor<Vec<u8>>>,
+            buf: &mut Vec<u8>,
+            big: &mut bool,
+        ) -> Frame {
+            read_frame(reader, buf, big, 8).expect("no io error")
+        }
+
+        #[test]
+        fn a_frame_within_the_cap_arrives_whole() {
+            let mut reader = BufReader::new(Cursor::new(b"abc\n".to_vec()));
+            let (mut buf, mut big) = (Vec::new(), false);
+            assert!(
+                matches!(read(&mut reader, &mut buf, &mut big), Frame::Complete(bytes) if bytes == b"abc")
+            );
+        }
+
+        #[test]
+        fn an_oversized_frame_is_dropped_through_its_newline() {
+            // 12 bytes before the newline, cap 8: the frame is discarded, and the
+            // frame after it is still parsed. `read_line` would have grown the
+            // buffer to 12 first.
+            let mut reader = BufReader::new(Cursor::new(b"012345678901\nok\n".to_vec()));
+            let (mut buf, mut big) = (Vec::new(), false);
+            assert!(matches!(
+                read(&mut reader, &mut buf, &mut big),
+                Frame::Oversized
+            ));
+            assert!(
+                matches!(read(&mut reader, &mut buf, &mut big), Frame::Complete(bytes) if bytes == b"ok")
+            );
+        }
+
+        #[test]
+        fn a_partial_frame_is_kept_for_the_next_read() {
+            // The reader hands out one byte per buffer, as a socket does.
+            struct Trickle(Vec<u8>);
+            impl std::io::Read for Trickle {
+                fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                    if self.0.is_empty() {
+                        return Ok(0);
+                    }
+                    out[0] = self.0.remove(0);
+                    Ok(1)
+                }
+            }
+            let mut reader = std::io::BufReader::with_capacity(1, Trickle(b"hi\n".to_vec()));
+            let (mut buf, mut big) = (Vec::new(), false);
+            // Two `Partial` results (the bytes arrive one at a time) and then
+            // the complete frame: nothing buffered is lost between calls.
+            let mut frame = read_frame(&mut reader, &mut buf, &mut big, 8).unwrap();
+            for _ in 0..8 {
+                if matches!(frame, Frame::Complete(_)) {
+                    break;
+                }
+                frame = read_frame(&mut reader, &mut buf, &mut big, 8).unwrap();
+            }
+            assert!(
+                matches!(frame, Frame::Complete(ref bytes) if bytes == b"hi"),
+                "{frame:?}"
+            );
+        }
     }
 }
