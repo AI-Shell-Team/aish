@@ -131,7 +131,11 @@ fn reminders(
         labels.assign(&row.id);
     }
     for decision in decisions.iter().filter(|decision| decision.is_pending()) {
-        labels.assign(&decision.ticket);
+        // A watch proposal carries no ticket: it is board-level, so it must
+        // not take a session label and shift the numbers of real sessions.
+        if !decision.ticket.is_empty() {
+            labels.assign(&decision.ticket);
+        }
     }
     let mut out = Vec::new();
     for row in view.rows() {
@@ -482,6 +486,39 @@ mod tests {
         // A decided card is not a request any more.
         supervisor.decide(&id, true).expect("approved");
         assert!(reminders(&supervisor.view(), &supervisor.decisions(), &mut labels()).is_empty());
+    }
+
+    /// A watch proposal is board-level, so it has no session label to take:
+    /// minting one for its empty ticket shifted every real session after it.
+    #[test]
+    fn a_watch_proposal_takes_no_session_label() {
+        aish_i18n::set_locale("en-US");
+        let (supervisor, _client) = client();
+        supervisor.receive(&trigger("1", "rotate tokens"));
+        supervisor.request_decision(NewDecision::watch(
+            aish_supervisor::watch::WatchSpec::new(
+                "disk",
+                "disk usage",
+                aish_supervisor::watch::WatchKind::Disk,
+                "%",
+                90.0,
+                true,
+            ),
+            "the disk is filling up",
+        ));
+
+        let mut labels = labels();
+        let pending = reminders(&supervisor.view(), &supervisor.decisions(), &mut labels);
+        assert!(
+            pending
+                .iter()
+                .any(|reminder| reminder.kind == Kind::Approval),
+            "the watch proposal is still announced: {pending:?}"
+        );
+        // The first real ticket keeps `s1`; the next one must be `s2`, not
+        // `s3` shifted by a label the proposal never deserved.
+        assert_eq!(labels.assign("tk-1"), "s1");
+        assert_eq!(labels.assign("tk-2"), "s2");
     }
 
     #[test]

@@ -324,6 +324,19 @@ pub(crate) struct State {
     cancels: std::collections::HashMap<String, crate::runtime::CancelToken>,
 }
 
+/// Serialises [`Supervisor::save`] across every writer in the process.
+///
+/// A save is a snapshot followed by a write, and those two steps are not
+/// atomic between threads: two callers can take their snapshots at different
+/// times and land the writes in the opposite order, leaving an older snapshot
+/// on disk. Both the daemon's request threads and its periodic pass loop save,
+/// so the choke point is here, at the single funnel, rather than in a caller.
+///
+/// The lock is the outermost one: it is taken before the supervisor's state
+/// lock (inside `export`) and before the store's connection lock (inside
+/// `Store::save`), and nothing that already holds either one takes it.
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The supervisor.
 #[derive(Debug)]
 pub struct Supervisor {
@@ -3053,7 +3066,16 @@ impl Supervisor {
     }
 
     /// Persist the current state, if a store is configured.
+    ///
+    /// Snapshot and write happen under a process-wide save lock so concurrent
+    /// savers cannot reorder them: with the snapshot taken inside the lock, the
+    /// writes land in snapshot order and the store always ends on the newest
+    /// state. The state lock is still only held by `export` itself, never
+    /// across the store I/O.
     pub fn save(&self, store: &Store) -> Result<(), String> {
+        let _save = SAVE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         store.save(&self.export())
     }
 
@@ -3789,6 +3811,52 @@ mod tests {
         store.save(&supervisor.export()).expect("saved");
         let restored = Supervisor::from_persisted(store.load());
         assert_eq!(restored.open_prereqs(ids[1]), vec![ids[0].to_string()]);
+    }
+
+    /// A save is snapshot-then-write, so two threads saving at once could land
+    /// the writes in the opposite order and leave the older snapshot on disk.
+    /// [`Supervisor::save`] serialises the pair: a save cannot finish while the
+    /// choke point is held, so snapshots land in the order they were taken.
+    #[test]
+    fn a_save_cannot_overtake_the_snapshot_writer_ahead_of_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::store::Location::File(dir.path().join("t.db"))
+            .open()
+            .expect("store");
+        let supervisor = Arc::new(Supervisor::new());
+        supervisor.receive(&ask("persist me", "t1"));
+
+        // Stand in for a save that already took its snapshot and is writing.
+        let held = SAVE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let saver = Arc::clone(&supervisor);
+        let thread_store = store.clone();
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).expect("signal");
+            let result = saver.save(&thread_store);
+            done_tx.send(()).expect("signal");
+            result
+        });
+        started_rx.recv().expect("thread started");
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "a save must not overtake the one holding the choke point"
+        );
+
+        drop(held);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("save finished once the lock was released");
+        handle.join().expect("thread").expect("saved");
+        let restored = Supervisor::from_persisted(store.load());
+        assert_eq!(
+            restored.view().rows().len(),
+            1,
+            "the write landed after the snapshot was taken"
+        );
     }
 
     /// F7.12: a ticket keeps the second it was created across a store round

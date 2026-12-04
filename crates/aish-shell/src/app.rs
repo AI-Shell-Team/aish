@@ -514,17 +514,20 @@ fn parse_schedule_args(
         return None;
     }
     let id = schedule_id(session, kind, seconds, &task);
+    // A period so large that the next fire overflows the clock is not a
+    // schedule: refuse it here instead of panicking on the addition.
+    let next_due = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .checked_add(seconds)?;
     let timer = aish_supervisor::TimerSpec {
         id,
         task: task.clone(),
         every_seconds: seconds,
         thread: session.to_string(),
         // First fire one period from now; the daemon's scheduler takes over.
-        next_due: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            + seconds,
+        next_due,
         kind,
     };
     Some((timer, format!("every {period}: {task}")))
@@ -561,6 +564,10 @@ fn schedule_id(
 
 /// `30s` / `5m` / `2h` → seconds.
 ///
+/// A zero period is refused: it is not a schedule, it is a loop that would
+/// fire on every tick. A period whose conversion overflows `u64` is refused
+/// too, rather than wrapping to a much shorter timer.
+///
 /// The unit is peeled off by char boundary, not by byte offset: a caller can
 /// hand over a CJK period like `30分`, and slicing at `len - 1` would panic on
 /// a multi-byte character.
@@ -570,6 +577,9 @@ fn parse_period(text: &str) -> Option<u64> {
         _ => (text, ""),
     };
     let count: u64 = digits.trim().parse().ok()?;
+    if count == 0 {
+        return None;
+    }
     match unit {
         "" | "s" => Some(count),
         "m" => count.checked_mul(60),
@@ -926,6 +936,125 @@ pub fn deliverable_on_exhaustion(
 /// reading every card above it.
 pub fn delivered_summary_line(delivered: usize) -> String {
     format!("✓ 已交付 {delivered} 项（未复核），卡片已收尾")
+}
+
+/// A one-shot report latch for the spent review allowance.
+///
+/// The first sweep that settles cards says so in CHAT; later ticks still run
+/// the actions (a transient failure recovers on its own) but stay silent, so a
+/// lasting failure cannot post the same line twice a second.
+#[derive(Debug, Default)]
+struct ReportOnce(bool);
+
+impl ReportOnce {
+    /// `true` for the first caller, `false` for every caller after it.
+    fn claim(&mut self) -> bool {
+        let first = !self.0;
+        self.0 = true;
+        first
+    }
+}
+
+/// The side effects one spent-allowance sweep performs.
+///
+/// A trait rather than closures so a test can drive the sweep with a fake and
+/// see the one thing that matters to the board: whether a ticket changed and
+/// the save ran exactly once.
+trait DeliverySink {
+    fn stop(&mut self, ticket: &str) -> Result<(), String>;
+    fn accept(&mut self, ticket: &str) -> Result<(), String>;
+    fn note(&mut self, line: String);
+    /// Save the state the sweep just changed.
+    fn persist(&mut self);
+}
+
+/// Settle the cards a spent allowance left behind.
+///
+/// `report` is false once the sweep has already said its piece: the actions
+/// still run, but the CHAT lines are not repeated. A pass that changed a
+/// ticket persists once, after the whole sweep, so a multi-card pass rewrites
+/// the store once instead of once per card.
+fn settle_deliverables(
+    pending: &[crate::board_review::ReviewEvent],
+    artifacts: &std::collections::HashMap<String, Vec<String>>,
+    report: bool,
+    sink: &mut dyn DeliverySink,
+) {
+    let mut delivered = 0usize;
+    let mut changed = false;
+    for event in pending {
+        if event.card_is_budget_notice() {
+            match sink.stop(&event.ticket) {
+                Ok(()) => {
+                    delivered += 1;
+                    changed = true;
+                    if report {
+                        sink.note(format!(
+                            "✗ {} 在轮次预算内两次未达成验收标准，已自动结束（卡片仍在，可复核后重开）",
+                            event.title
+                        ));
+                    }
+                }
+                Err(error) => {
+                    if report {
+                        sink.note(format!("▲ {} 自动结束失败：{}", event.title, error));
+                    }
+                }
+            }
+            continue;
+        }
+        // A real result: accept it. A card that is not in the review stage (a
+        // failure handed to a person) cannot be accepted, so it is stopped
+        // instead — either way the board stops asking and the line carries the
+        // content.
+        let outcome = match sink.accept(&event.ticket) {
+            Ok(()) => Ok(()),
+            Err(_) => sink.stop(&event.ticket),
+        };
+        match outcome {
+            Ok(()) => {
+                delivered += 1;
+                changed = true;
+                if report {
+                    let paths = artifacts.get(&event.ticket).cloned().unwrap_or_default();
+                    sink.note(delivered_line(&event.title, &event.card, &paths));
+                }
+            }
+            Err(error) => {
+                if report {
+                    sink.note(format!("▲ {} 自动收尾失败：{}", event.title, error));
+                }
+            }
+        }
+    }
+    if report && delivered > 0 {
+        sink.note(delivered_summary_line(delivered));
+    }
+    if changed {
+        sink.persist();
+    }
+}
+
+/// One scheduled task, as the AUTO column shows it.
+///
+/// A timer's thread is a thread key, not a board session: minting a label for
+/// it would be pruned by the next snapshot (no session row keeps it alive) and
+/// handed out again under a new number, so the row would renumber on every
+/// frame. Timers therefore show no session at all.
+fn schedule_row(timer: &crate::supervisor_client::ScheduledRow) -> aish_tui::ScheduleRow {
+    aish_tui::ScheduleRow {
+        id: timer.id.clone(),
+        // The task text is the person's own words; the row truncates it for
+        // width, never rewrites it.
+        task: timer.task.clone(),
+        kind: match timer.kind {
+            aish_supervisor::TimerKind::Command => aish_tui::ScheduleKind::Command,
+            aish_supervisor::TimerKind::Goal => aish_tui::ScheduleKind::Goal,
+        },
+        period: timer.period.clone(),
+        due_in: timer.due_in,
+        session: String::new(),
+    }
 }
 
 /// One review round's CHAT lines, with the card's artifact paths added to the
@@ -2808,7 +2937,7 @@ impl AishShell {
             reviews_here: bool,
             /// Whether the session's review allowance has been reported as
             /// spent, so the 2 Hz tick says it once instead of every frame.
-            budget_reported: bool,
+            budget_reported: ReportOnce,
             /// The autonomous review round on the reactor: the event it is
             /// about, so a broken channel still names the ticket, and its answer.
             reviewing: Option<(
@@ -3787,56 +3916,11 @@ impl AishShell {
                     return;
                 }
                 let artifacts = self.artifacts_by_ticket();
-                let mut delivered = 0usize;
-                let mut settled = true;
-                for event in pending {
-                    if event.card_is_budget_notice() {
-                        match self.client_command_ok(|client| client.stop(&event.ticket)) {
-                            Ok(()) => {
-                                delivered += 1;
-                                self.note(format!(
-                                    "✗ {} 在轮次预算内两次未达成验收标准，已自动结束（卡片仍在，可复核后重开）",
-                                    event.title
-                                ));
-                            }
-                            Err(error) => {
-                                settled = false;
-                                self.note(format!("▲ {} 自动结束失败：{}", event.title, error));
-                            }
-                        }
-                        continue;
-                    }
-                    // A real result: accept it. A card that is not in the
-                    // review stage (a failure handed to a person) cannot be
-                    // accepted, so it is stopped instead — either way the
-                    // board stops asking and the line carries the content.
-                    let accepted = self.client_command_ok(|client| client.accept(&event.ticket));
-                    let outcome = match accepted {
-                        Ok(()) => Ok(()),
-                        Err(_) => self.client_command_ok(|client| client.stop(&event.ticket)),
-                    };
-                    match outcome {
-                        Ok(()) => {
-                            delivered += 1;
-                            let paths = artifacts.get(&event.ticket).cloned().unwrap_or_default();
-                            self.note(crate::app::delivered_line(
-                                &event.title,
-                                &event.card,
-                                &paths,
-                            ));
-                        }
-                        Err(error) => {
-                            settled = false;
-                            self.note(format!("▲ {} 自动收尾失败：{}", event.title, error));
-                        }
-                    }
-                }
-                if delivered > 0 {
-                    self.note(crate::app::delivered_summary_line(delivered));
-                }
-                // Report once the board is actually settled; a transient
-                // failure retries on the next tick instead of going silent.
-                self.budget_reported = settled;
+                // The first non-empty sweep reports; later ticks keep retrying
+                // the actions silently, so a lasting failure is told once
+                // instead of on every frame.
+                let report = self.budget_reported.claim();
+                settle_deliverables(&pending, &artifacts, report, self);
             }
 
             /// The artifact paths each ticket's card named, by ticket id.
@@ -3884,6 +3968,26 @@ impl AishShell {
                 } else {
                     self.label(ticket)
                 }
+            }
+        }
+
+        /// The sweep's side effects, through the same client seam every other
+        /// panel action uses.
+        impl DeliverySink for Hooks<'_> {
+            fn stop(&mut self, ticket: &str) -> Result<(), String> {
+                self.client_command_ok(|client| client.stop(ticket))
+            }
+
+            fn accept(&mut self, ticket: &str) -> Result<(), String> {
+                self.client_command_ok(|client| client.accept(ticket))
+            }
+
+            fn note(&mut self, line: String) {
+                Hooks::note(self, line);
+            }
+
+            fn persist(&mut self) {
+                Hooks::persist(self);
             }
         }
 
@@ -4436,7 +4540,9 @@ impl AishShell {
                     ));
                 }
                 if let Some(timer) = console.schedule.iter().find(|timer| timer.id == id) {
-                    return Some(schedule_detail(timer, &self.session_name(&timer.thread)));
+                    // A timer's thread is not a board session; labeling it
+                    // here would mint a number nothing keeps alive.
+                    return Some(schedule_detail(timer, ""));
                 }
                 if let Some(entry) = console.auto.iter().find(|entry| entry.id == id) {
                     let undoable = console.undoable.iter().any(|undo| undo == id);
@@ -4681,7 +4787,7 @@ impl AishShell {
                         console
                             .schedule
                             .iter()
-                            .map(|timer| AutoRow::Schedule(self.schedule_row(timer))),
+                            .map(|timer| AutoRow::Schedule(schedule_row(timer))),
                     );
                 }
                 if !console.auto.is_empty() {
@@ -4697,30 +4803,6 @@ impl AishShell {
                     );
                 }
                 rows
-            }
-
-            /// One scheduled task, as AUTO shows it.
-            fn schedule_row(
-                &self,
-                timer: &crate::supervisor_client::ScheduledRow,
-            ) -> aish_tui::ScheduleRow {
-                aish_tui::ScheduleRow {
-                    id: timer.id.clone(),
-                    // The task text is the person's own words; the row
-                    // truncates it for width, never rewrites it.
-                    task: timer.task.clone(),
-                    kind: match timer.kind {
-                        aish_supervisor::TimerKind::Command => aish_tui::ScheduleKind::Command,
-                        aish_supervisor::TimerKind::Goal => aish_tui::ScheduleKind::Goal,
-                    },
-                    period: timer.period.clone(),
-                    due_in: timer.due_in,
-                    session: if timer.thread.is_empty() {
-                        String::new()
-                    } else {
-                        self.label(&timer.thread)
-                    },
-                }
             }
 
             /// One AUTO row: a verdict the risk policy reached by itself.
@@ -5446,7 +5528,7 @@ impl AishShell {
             // panel must not also spend a review per card. Local mode has no
             // daemon and is the one place the panel reviews.
             reviews_here: !daemon_mode,
-            budget_reported: false,
+            budget_reported: ReportOnce::default(),
             reviewing: None,
             goal: String::new(),
             reactor: handle,
@@ -20727,6 +20809,24 @@ mod schedule_tests {
     }
 
     #[test]
+    fn a_zero_or_overflowing_period_is_refused() {
+        // A zero period is a loop that would fire on every tick, not a
+        // schedule; a conversion that overflows must not wrap to a shorter
+        // timer.
+        assert_eq!(parse_period("0"), None);
+        assert_eq!(parse_period("0s"), None);
+        assert_eq!(parse_period("0m"), None);
+        assert_eq!(parse_period("0h"), None);
+        assert_eq!(parse_period("18446744073709551615m"), None);
+        assert_eq!(parse_period("18446744073709551615h"), None);
+        assert!(parse_schedule_args(&["every", "0s", "task"], "s").is_none());
+        assert!(
+            parse_schedule_args(&["every", "18446744073709551615s", "task"], "s").is_none(),
+            "the next fire would overflow the clock"
+        );
+    }
+
+    #[test]
     fn a_full_schedule_line_yields_a_content_addressed_timer() {
         let (timer, display) =
             parse_schedule_args(&["every", "30s", "check", "the", "CI"], "sess-1").expect("parses");
@@ -20787,6 +20887,30 @@ mod schedule_tests {
         // a worker that paraphrased it would be running something else.
         assert!(text.contains("rm -rf /tmp/x"), "{text}");
         assert!(text.contains("exactly"), "{text}");
+    }
+
+    #[test]
+    fn a_timer_row_carries_no_session_label() {
+        // A timer's thread is a thread key, not a board session. Labeling it
+        // would mint a fresh `sN` on every frame (the snapshot prunes labels
+        // no session row refers to), so the row shows no session at all.
+        let timer = crate::supervisor_client::ScheduledRow {
+            id: "timer-1".into(),
+            task: "check the CI".into(),
+            kind: aish_supervisor::TimerKind::Goal,
+            period: "30m".into(),
+            due_in: 12,
+            thread: "sess-1".into(),
+        };
+        let row = super::schedule_row(&timer);
+        assert!(
+            row.session.is_empty(),
+            "a timer thread must not be labeled: {:?}",
+            row.session
+        );
+        assert_eq!(row.task, "check the CI");
+        assert_eq!(row.period, "30m");
+        assert_eq!(row.due_in, 12);
     }
 }
 
@@ -21129,6 +21253,127 @@ mod delivered_line_tests {
         assert!(
             super::deliverable_on_exhaustion(&ledger, &board).is_empty(),
             "with budget left the round runs instead of settling the card"
+        );
+    }
+}
+
+#[cfg(test)]
+mod delivery_sweep_tests {
+    use super::{settle_deliverables, DeliverySink, ReportOnce};
+    use crate::board_review::{ReviewEvent, ReviewKind};
+    use std::collections::HashMap;
+
+    fn event(ticket: &str, card: &str) -> ReviewEvent {
+        ReviewEvent {
+            key: format!("{ticket}:{card}"),
+            kind: ReviewKind::Completed,
+            ticket: ticket.to_string(),
+            title: format!("task {ticket}"),
+            goal: String::new(),
+            thread: "t-1".to_string(),
+            card: card.to_string(),
+            card_truncated: false,
+            acceptance: Vec::new(),
+            generation: 0,
+            round: 1,
+            max_rounds: 1,
+            at: 0,
+        }
+    }
+
+    struct FakeSink {
+        stop_ok: bool,
+        accept_ok: bool,
+        notes: Vec<String>,
+        persisted: usize,
+    }
+
+    impl FakeSink {
+        fn ok() -> Self {
+            Self {
+                stop_ok: true,
+                accept_ok: true,
+                notes: Vec::new(),
+                persisted: 0,
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                stop_ok: false,
+                accept_ok: false,
+                ..Self::ok()
+            }
+        }
+    }
+
+    impl DeliverySink for FakeSink {
+        fn stop(&mut self, _ticket: &str) -> Result<(), String> {
+            if self.stop_ok {
+                Ok(())
+            } else {
+                Err("refused".into())
+            }
+        }
+
+        fn accept(&mut self, _ticket: &str) -> Result<(), String> {
+            if self.accept_ok {
+                Ok(())
+            } else {
+                Err("refused".into())
+            }
+        }
+
+        fn note(&mut self, line: String) {
+            self.notes.push(line);
+        }
+
+        fn persist(&mut self) {
+            self.persisted += 1;
+        }
+    }
+
+    #[test]
+    fn a_delivered_card_persists_once_and_reports() {
+        let cards = [event("tk-done", "rotated the token; 38/38 checks pass")];
+        let mut sink = FakeSink::ok();
+        settle_deliverables(&cards, &HashMap::new(), true, &mut sink);
+        assert_eq!(sink.persisted, 1, "accepted state must reach disk");
+        assert_eq!(
+            sink.notes.len(),
+            2,
+            "the delivery and its summary: {:?}",
+            sink.notes
+        );
+    }
+
+    #[test]
+    fn a_refused_settle_persists_nothing() {
+        let cards = [event("tk-stuck", "rotated the token")];
+        let mut sink = FakeSink::failing();
+        settle_deliverables(&cards, &HashMap::new(), true, &mut sink);
+        assert_eq!(sink.persisted, 0, "a refused settle changed nothing");
+        assert_eq!(
+            sink.notes.len(),
+            1,
+            "the failure is still reported: {:?}",
+            sink.notes
+        );
+    }
+
+    #[test]
+    fn a_spent_allowance_reports_once_but_keeps_retrying() {
+        let cards = [event("tk-done", "rotated the token")];
+        let mut reported = ReportOnce::default();
+        let mut sink = FakeSink::ok();
+        settle_deliverables(&cards, &HashMap::new(), reported.claim(), &mut sink);
+        settle_deliverables(&cards, &HashMap::new(), reported.claim(), &mut sink);
+        assert_eq!(sink.persisted, 2, "the action still runs on a later tick");
+        assert_eq!(
+            sink.notes.len(),
+            2,
+            "only the first pass reports: {:?}",
+            sink.notes
         );
     }
 }

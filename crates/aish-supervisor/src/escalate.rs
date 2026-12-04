@@ -47,7 +47,7 @@ const HARD_MARKERS: [&str; 18] = [
     "migrate",
     "migration",
     "rewrite",
-    "port ",
+    "port",
     "upgrade",
     "architect",
     "redesign",
@@ -72,7 +72,25 @@ pub fn is_hard(task: &str) -> bool {
     if lower.split_whitespace().count() < 4 {
         return false;
     }
-    HARD_MARKERS.iter().any(|marker| lower.contains(marker))
+    HARD_MARKERS
+        .iter()
+        .any(|marker| contains_marker(&lower, marker))
+}
+
+/// Whether `marker` appears in `haystack` as a whole word or phrase.
+///
+/// Substring matching read `port` out of `support` and `import`, so an ordinary
+/// ticket that merely mentioned support was escalated to a coding agent. A
+/// boundary on both sides is the rule the markers always meant, including the
+/// multi-word ones: `implement the` is not a phrase inside `implement these`.
+fn contains_marker(haystack: &str, marker: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    haystack.match_indices(marker).any(|(start, _)| {
+        let before = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let end = start + marker.len();
+        let after = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        before && after
+    })
 }
 
 /// Verbs that turn "omp" from a mention into an instruction.
@@ -398,8 +416,10 @@ pub fn eligible(installed: &[Availability], consent: Consent) -> Option<&Availab
 ///
 /// Escalation moves one rung down the ladder and never repeats a rung this
 /// ticket already used: `aish --exec` hands over to an installed coding agent,
-/// a coding agent hands over to the next one, and the in-process loop is the
-/// last thing tried because it shares the supervisor's fate.
+/// a coding agent hands over to the next one and then to an untried
+/// `aish --exec` (the child process is skipped when the ticket is hard), and the
+/// in-process loop is the last thing tried because it shares the supervisor's
+/// fate.
 pub fn escalate(failed: Agent, already: &[Agent], installed: &[Availability]) -> Option<Choice> {
     escalate_consenting(failed, already, installed, Consent::Workspace)
 }
@@ -418,6 +438,10 @@ pub fn escalate_consenting(
         .iter()
         .filter(|one| one.usable() && one.agent.support(consent))
         .map(|one| one.agent)
+        // `aish --exec` needs no probe, so it is not in `installed`, but it is
+        // a rung: a hard ticket starts on a coding agent and never tried the
+        // child process, which must be offered before the in-process loop.
+        .chain(std::iter::once(Agent::AishExec))
         // The in-process loop is the final rung, after every process has been
         // tried: it is the least isolated, so it is the last choice.
         .chain(std::iter::once(Agent::Aish))
@@ -941,6 +965,33 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_inside_another_word_is_not_a_hard_ticket() {
+        // The substring bug: "port " matched inside "support " and "import ",
+        // so an ordinary ticket was escalated to a coding agent for a word it
+        // only contained. "port" as a word is still a marker.
+        assert!(!is_hard("support the legacy flag in the parser"));
+        assert!(!is_hard("import the parser module from the crate"));
+        assert!(is_hard("port the parser to the new tokenizer"));
+        assert!(is_hard("please port the loader across the whole module"));
+    }
+
+    #[test]
+    fn a_failed_coding_agent_reaches_aish_exec_before_the_built_in_loop() {
+        // A hard ticket starts on a coding agent, so the child process was
+        // never tried; the documented ladder puts `aish --exec` before the
+        // in-process loop, and escalation must follow it rather than jumping
+        // straight to a worker that shares the supervisor's fate.
+        let found = installed(&[Agent::Omp]);
+        let next = escalate(Agent::Omp, &[Agent::Omp], &found).expect("a rung");
+        assert_eq!(next.agent, Agent::AishExec);
+        assert!(next.reason.contains("aish-exec"), "{}", next.reason);
+        // Once that failed too, the in-process loop is the last rung.
+        let next =
+            escalate(Agent::AishExec, &[Agent::Omp, Agent::AishExec], &found).expect("a rung");
+        assert_eq!(next.agent, Agent::Aish);
+    }
+
+    #[test]
     fn escalation_moves_one_rung_and_remembers_who_failed() {
         let found = installed(&[Agent::Claude, Agent::Omp]);
         // The child process goes first, so its failure hands over to the first
@@ -1136,7 +1187,8 @@ mod tests {
             .agent,
             Agent::AishExec
         );
-        // And the refusal is escalated past instead of repeated.
+        // And the refusal is escalated past instead of repeated: opencode made
+        // unusable by the policy is not retried, the child process is next.
         let next = escalate_consenting(
             Agent::Opencode,
             &[Agent::Opencode],
@@ -1144,7 +1196,7 @@ mod tests {
             Consent::Workspace,
         )
         .unwrap();
-        assert_eq!(next.agent, Agent::Aish);
+        assert_eq!(next.agent, Agent::AishExec);
     }
 
     #[test]

@@ -43,8 +43,12 @@ const SHOW_CURSOR: &str = "\x1b[?25h";
 const SYNC_BEGIN: &str = "\x1b[?2026h";
 const SYNC_END: &str = "\x1b[?2026l";
 
-/// How long a stop confirmation stays armed.
-const STOP_CONFIRM: Duration = Duration::from_secs(3);
+/// How long a second-press confirmation stays armed.
+///
+/// Stop, unschedule and delete all ask the same "did you mean that?" question,
+/// so they share one window: a confirmation that outlives it turns a stray
+/// second press minutes later into a delete or an unschedule.
+const CONFIRM_TTL: Duration = Duration::from_secs(3);
 
 /// How long a panel hint stays on screen.
 ///
@@ -373,6 +377,52 @@ pub enum PanelEvent {
     Changed,
 }
 
+/// Whether any second-press confirmation is armed.
+fn confirm_armed(panel: &Panel) -> bool {
+    panel.confirm_stop.is_some()
+        || panel.confirm_unschedule.is_some()
+        || panel.confirm_delete.is_some()
+}
+
+/// The shared clock behind every second-press confirmation.
+///
+/// It opens when the first of them arms and never extends itself: a second
+/// destructive key while one is armed either confirms it or disarms it, and
+/// neither event buys the next one a fresh window.
+#[derive(Default)]
+struct ConfirmWindow {
+    armed_at: Option<Instant>,
+}
+
+impl ConfirmWindow {
+    /// Track the confirmations after one key press.
+    fn observe(&mut self, panel: &Panel, now: Instant) {
+        if !confirm_armed(panel) {
+            self.armed_at = None;
+        } else if self.armed_at.is_none() {
+            self.armed_at = Some(now);
+        }
+    }
+
+    /// Disarm every confirmation that outlived [`CONFIRM_TTL`].
+    ///
+    /// Returns whether anything changed, so the loop only repaints when a
+    /// confirmation actually expired.
+    fn expire(&mut self, panel: &mut Panel, now: Instant) -> bool {
+        if self
+            .armed_at
+            .is_none_or(|at| now.saturating_duration_since(at) <= CONFIRM_TTL)
+        {
+            return false;
+        }
+        self.armed_at = None;
+        panel.confirm_stop = None;
+        panel.confirm_unschedule = None;
+        panel.confirm_delete = None;
+        true
+    }
+}
+
 /// Run the fullscreen mode on the real terminal until the user leaves.
 pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
     let palette = Palette::default();
@@ -421,7 +471,7 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
 
         let mut last_tick = Instant::now();
         let mut last_output_tick = Instant::now();
-        let mut stop_armed_at: Option<Instant> = None;
+        let mut confirms = ConfirmWindow::default();
 
         'panel: loop {
             let now = started.elapsed();
@@ -457,16 +507,11 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
                                 continue;
                             }
                             let key = Key::from_key_event(key_event);
-                            let was_armed = panel.confirm_stop.is_some();
                             match apply_key(key, &mut panel, &mut hooks, width, height) {
                                 Outcome::Continue => {
-                                    // The confirmation window opens when the
-                                    // stop is armed and never extends itself.
-                                    if !was_armed && panel.confirm_stop.is_some() {
-                                        stop_armed_at = Some(Instant::now());
-                                    } else if panel.confirm_stop.is_none() {
-                                        stop_armed_at = None;
-                                    }
+                                    // One clock serves every confirmation, and
+                                    // it never extends itself.
+                                    confirms.observe(&panel, Instant::now());
                                     dirty = true;
                                 }
                                 Outcome::Close => break 'panel,
@@ -499,10 +544,8 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
                 }
             }
 
-            // An armed stop confirmation expires on its own.
-            if stop_armed_at.is_some_and(|at| at.elapsed() > STOP_CONFIRM) {
-                stop_armed_at = None;
-                panel.confirm_stop = None;
+            // An armed confirmation expires on its own, whichever it is.
+            if confirms.expire(&mut panel, Instant::now()) {
                 dirty = true;
             }
 
@@ -2611,6 +2654,45 @@ mod tests {
         press(Key::Remove, &mut panel, &mut hooks);
         press(Key::Next, &mut panel, &mut hooks);
         assert!(panel.confirm_delete.is_none());
+    }
+
+    /// Every second-press confirmation shares one window. An armed delete or
+    /// unschedule that never expired would make a stray second press minutes
+    /// later confirm a destructive key the person has long forgotten.
+    #[test]
+    fn every_confirmation_expires_on_the_shared_window() {
+        let armed = Instant::now();
+        for case in 0..3 {
+            let mut panel = Panel::default();
+            match case {
+                0 => panel.confirm_stop = Some("s1".to_string()),
+                1 => panel.confirm_unschedule = Some("tm-1".to_string()),
+                _ => panel.confirm_delete = Some("s1".to_string()),
+            }
+            let mut window = ConfirmWindow::default();
+            window.observe(&panel, armed);
+            // A later key does not buy the confirmation a fresh window.
+            window.observe(&panel, armed + CONFIRM_TTL / 2);
+            assert!(
+                !window.expire(&mut panel, armed + CONFIRM_TTL),
+                "case {case} is still inside the window"
+            );
+            assert!(
+                confirm_armed(&panel),
+                "case {case} must stay armed inside the window"
+            );
+            assert!(
+                window.expire(&mut panel, armed + CONFIRM_TTL + Duration::from_millis(1)),
+                "case {case} must expire past the window"
+            );
+            assert!(!confirm_armed(&panel), "case {case} left something armed");
+            assert!(
+                panel.confirm_stop.is_none()
+                    && panel.confirm_unschedule.is_none()
+                    && panel.confirm_delete.is_none(),
+                "case {case} expired only the field it knew about"
+            );
+        }
     }
 
     /// The hint row keeps offering `d` only while SIDE holds the keyboard, and

@@ -535,7 +535,10 @@ impl DaemonState {
     }
 
     /// Single-writer persistence: every state change lands immediately, so a
-    /// crash never loses more than the in-flight effects.
+    /// crash never loses more than the in-flight effects. Serialised against
+    /// the periodic pass-loop save and every other request thread inside
+    /// [`Supervisor::save`], so a concurrent saver cannot land an older
+    /// snapshot last.
     fn persist(&self) -> Result<(), String> {
         let store = self
             .store

@@ -536,6 +536,12 @@ struct DaemonCacheState {
     demand: Option<std::time::Instant>,
     /// Set when a write happened and the next sample must not be skipped.
     forced: bool,
+    /// Bumped by every write that demands a post-write sample.
+    ///
+    /// A sample that was already in flight when the write landed describes the
+    /// board from before it, so it must not clear the new `forced` flag — that
+    /// would leave the write's own result one refresh interval late.
+    generation: u64,
     /// The refresher checks this between samples and exits when set.
     stop: bool,
 }
@@ -546,9 +552,26 @@ impl DaemonCacheState {
         self.forced || self.demand.is_some_and(|at| at.elapsed() <= DEMAND_WINDOW)
     }
 
+    /// Demand a sample that starts after this call.
+    fn force(&mut self) {
+        self.forced = true;
+        self.generation += 1;
+        self.demand = Some(std::time::Instant::now());
+    }
+
     /// Fold one sample into the cache.
-    fn store(&mut self, result: Result<ViewWire, aish_supervisor::daemon::ClientError>) {
-        self.forced = false;
+    ///
+    /// `generation` is the cache's generation when the sample began. Only the
+    /// sample a write asked for clears `forced`; one that started before the
+    /// write is older than the board it would show.
+    fn store(
+        &mut self,
+        generation: u64,
+        result: Result<ViewWire, aish_supervisor::daemon::ClientError>,
+    ) {
+        if generation == self.generation {
+            self.forced = false;
+        }
         match result {
             Ok(wire) => {
                 self.wire = Some(wire);
@@ -597,8 +620,7 @@ impl DaemonClientHost {
     /// person just pressed instead of the state from before it.
     fn refresh_now(&self) {
         let mut guard = self.cache.state.lock();
-        guard.forced = true;
-        guard.demand = Some(std::time::Instant::now());
+        guard.force();
         self.cache.signal.notify_all();
     }
 
@@ -636,7 +658,7 @@ fn spawn_refresher(ipc: IpcClient, cache: std::sync::Arc<DaemonCache>) {
     let spawned = std::thread::Builder::new()
         .name("aish-supervisor-view".into())
         .spawn(move || loop {
-            {
+            let generation = {
                 let mut guard = cache.state.lock();
                 if guard.stop {
                     return;
@@ -647,13 +669,14 @@ fn spawn_refresher(ipc: IpcClient, cache: std::sync::Arc<DaemonCache>) {
                     cache.signal.wait_for(&mut guard, REFRESH_INTERVAL);
                     continue;
                 }
-            }
+                guard.generation
+            };
             let result = ipc.view();
             let mut guard = cache.state.lock();
             if guard.stop {
                 return;
             }
-            guard.store(result);
+            guard.store(generation, result);
             cache.signal.wait_for(&mut guard, REFRESH_INTERVAL);
         });
     if let Err(err) = spawned {
@@ -1508,6 +1531,27 @@ mod tests {
         assert!(host.view().is_err());
         assert!(started.elapsed() < std::time::Duration::from_millis(100));
         assert!(host.console_state().is_err());
+    }
+
+    /// A sample that was already in flight when a write landed must not clear
+    /// the forced resample: the board it carries predates the write.
+    #[test]
+    fn an_in_flight_sample_does_not_clear_a_forced_resample() {
+        let mut state = DaemonCacheState::default();
+        state.store(0, Ok(ViewWire::default()));
+        assert!(!state.forced);
+
+        state.force();
+        assert!(state.forced);
+        // The refresher was already waiting on a sample that began before the
+        // write, so its result is the old board.
+        state.store(0, Ok(ViewWire::default()));
+        assert!(state.forced, "an old sample cleared the new demand");
+
+        // Only the sample that started after the write settles it.
+        let generation = state.generation;
+        state.store(generation, Ok(ViewWire::default()));
+        assert!(!state.forced);
     }
 
     #[test]

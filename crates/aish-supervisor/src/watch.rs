@@ -489,7 +489,12 @@ impl WatchItem {
         self.history.is_empty()
     }
 
-    /// Whether the latest sample is past the threshold.
+    /// Whether the latest sample has reached the threshold.
+    ///
+    /// The high direction is inclusive because the approval card writes `≥`
+    /// (`disk ≥ 90%`): a reading on the line is the breach the person agreed
+    /// to watch, not a near miss. The low direction stays strict, matching its
+    /// own `<` wording.
     ///
     /// A watch with no reading is not out of range: there is nothing to compare.
     pub fn is_bad(&self) -> bool {
@@ -497,7 +502,7 @@ impl WatchItem {
             return false;
         }
         if self.above_is_bad {
-            self.value > self.limit
+            self.value >= self.limit
         } else {
             self.value < self.limit
         }
@@ -577,6 +582,15 @@ pub fn merge_samples(existing: Vec<WatchItem>, samples: Vec<WatchItem>) -> Vec<W
                 let mut merged = sample;
                 merged.history = old.history.clone();
                 merged.push_sample(merged.value);
+                // The reaction note belongs to the standing breach, not to one
+                // reading: a re-sampling pass must not erase it while the
+                // watch is still out of range. Leaving the breach clears it, so
+                // a recovered row never shows the reaction to an old alarm.
+                merged.note = if old.is_bad() && merged.is_bad() {
+                    old.note.clone()
+                } else {
+                    String::new()
+                };
                 out.push(merged);
             }
             None => out.push(sample),
@@ -781,12 +795,46 @@ mod tests {
     }
 
     #[test]
-    fn the_threshold_itself_is_not_bad() {
+    fn the_high_threshold_itself_is_bad_like_its_card() {
         let mut disk = item();
         disk.push_sample(90.0);
+        assert!(
+            disk.is_bad(),
+            "the approval card says `≥ 90%`, so 90% is already a breach"
+        );
+        disk.push_sample(89.9);
         assert!(!disk.is_bad());
-        disk.push_sample(90.1);
-        assert!(disk.is_bad());
+
+        // The low direction keeps the strict `<` relation its card spells out.
+        let memory_spec = WatchSpec::new("mem", "free mem", WatchKind::Memory, "%", 10.0, false);
+        let memory = WatchItem::sample(&memory_spec, 10.0, 10);
+        assert!(!memory.is_bad());
+    }
+
+    #[test]
+    fn a_repeated_sample_keeps_the_standing_breach_note() {
+        let mut bad = WatchItem::sample(&spec("disk"), 95.0, 1);
+        bad.note = "→已排入议程".to_string();
+
+        let merged = merge_samples(vec![bad], vec![WatchItem::sample(&spec("disk"), 96.0, 2)]);
+        assert!(merged[0].is_bad());
+        assert_eq!(
+            merged[0].note, "→已排入议程",
+            "the next sampling pass must not erase a standing breach note"
+        );
+    }
+
+    #[test]
+    fn recovering_from_a_breach_clears_the_note() {
+        let mut bad = WatchItem::sample(&spec("disk"), 95.0, 1);
+        bad.note = "→已排入议程".to_string();
+
+        let merged = merge_samples(vec![bad], vec![WatchItem::sample(&spec("disk"), 40.0, 2)]);
+        assert!(!merged[0].is_bad());
+        assert_eq!(
+            merged[0].note, "",
+            "a recovered row has no standing reaction"
+        );
     }
 
     #[test]

@@ -1378,6 +1378,27 @@ enum SavedReport {
     None,
 }
 
+/// Byte offset of `needle` in `haystack`, compared after lowercasing, without
+/// ever indexing the original with an offset taken from a lowered copy.
+///
+/// `to_lowercase` can change a character's UTF-8 length (U+212A KELVIN SIGN is
+/// three bytes and lowercases to a one-byte `k`), so a byte offset found in the
+/// lowered string is not a valid boundary in the original and slicing there
+/// panics. This walks the original by characters instead and folds only a
+/// needle-length window at a time; the returned offset is always a char
+/// boundary of `haystack`.
+fn find_folded(haystack: &str, needle: &str) -> Option<usize> {
+    let width = needle.chars().count();
+    haystack.char_indices().find_map(|(index, _)| {
+        haystack[index..]
+            .chars()
+            .take(width)
+            .flat_map(char::to_lowercase)
+            .eq(needle.chars())
+            .then_some(index)
+    })
+}
+
 /// Read the saved-report evidence out of a card.
 ///
 /// The convention is `report.md` / `report.txt` under the ticket's own work
@@ -1393,10 +1414,9 @@ enum SavedReport {
 /// but the card still does not say what it proves.
 fn saved_report_evidence(card: &str) -> SavedReport {
     const NAMES: [&str; 2] = ["report.md", "report.txt"];
-    let lowered = card.to_lowercase();
     let Some((start, name)) = NAMES
         .iter()
-        .filter_map(|name| lowered.find(name).map(|at| (at, *name)))
+        .filter_map(|name| find_folded(card, name).map(|at| (at, *name)))
         .min_by_key(|(at, _)| *at)
     else {
         return SavedReport::None;
@@ -2348,6 +2368,27 @@ mod tests {
             check.gaps[0].contains("关键行"),
             "the gap asks for the decisive lines: {:?}",
             check.gaps
+        );
+    }
+
+    /// U+212A KELVIN SIGN is three bytes and lowercases to a one-byte `k`, so a
+    /// byte offset found in a lowered copy of the card is not a boundary in the
+    /// original: slicing there panicked. The saved-report scan must locate the
+    /// name by characters in the original text.
+    #[test]
+    fn a_kelvin_sign_before_the_saved_report_name_does_not_break_the_scan() {
+        let kelvins = "\u{212A}".repeat(7);
+        let with_lines = format!("{kelvins}report.md: 38 passed; 0 failed");
+        assert_eq!(
+            saved_report_evidence(&with_lines),
+            SavedReport::PathAndLines,
+            "the decisive line after the name must still be found"
+        );
+        let bare = format!("{kelvins}\nreport.txt");
+        assert_eq!(
+            saved_report_evidence(&bare),
+            SavedReport::PathOnly,
+            "nothing follows the name, so there is no evidence"
         );
     }
 

@@ -826,6 +826,40 @@ mod tests {
     }
 
     #[test]
+    fn a_three_ticket_cycle_never_reads_as_queued() {
+        // a waits on b waits on c waits on a: every wait is unsatisfiable, so
+        // none of the three may sit in `Queued` forever.
+        let mut a = named("a");
+        let mut b = named("b");
+        let mut c = named("c");
+        a.prereqs = vec!["b".to_string()];
+        b.prereqs = vec!["c".to_string()];
+        c.prereqs = vec!["a".to_string()];
+        let tickets = vec![a.clone(), b.clone(), c.clone()];
+
+        for ticket in [&a, &b, &c] {
+            assert!(
+                dependency_cycle(ticket, &tickets).is_some(),
+                "{} is on the cycle",
+                ticket.id
+            );
+            let stage = ticket_stage_in(ticket, &tickets);
+            assert_eq!(
+                stage,
+                Stage::Person(PersonAction::Blocked),
+                "{} must be held, not queued",
+                ticket.id
+            );
+            assert_ne!(stage.label(), "Queued");
+            assert!(
+                !pending_prereqs(ticket, &tickets).is_empty(),
+                "the cycle really does leave prerequisites pending"
+            );
+            assert!(dependency_detail(ticket, &tickets).is_some());
+        }
+    }
+
+    #[test]
     fn a_self_dependency_is_a_cycle() {
         let mut a = named("a");
         a.prereqs = vec!["a".to_string()];

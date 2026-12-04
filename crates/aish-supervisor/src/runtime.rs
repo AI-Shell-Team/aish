@@ -339,14 +339,14 @@ impl Runtime {
                     );
                     return Dispatch::Settled;
                 }
-                let live = self
-                    .workers
-                    .lock()
-                    .get(ticket_id)
-                    .is_some_and(|w| w.running);
-                if live {
-                    self.spawn_worker(ticket_id, executor);
-                    return Dispatch::Done { took_slot: false };
+                // Same guard as `pass_detached`: a deliver for a ticket whose
+                // worker is already running must wait. Starting a second turn
+                // here races the first on the same sandbox and session row,
+                // and the slower turn's report overwrites the faster one's.
+                // Deferring keeps the person's message queued (unread) until
+                // the next pass after the live turn ends.
+                if self.is_running(ticket_id) {
+                    return Dispatch::Deferred(effect);
                 }
                 // Nobody is running, so the message would sit unread forever.
                 // A person's message is a wake-up: start a turn for it, exactly
@@ -1275,6 +1275,71 @@ mod tests {
             2,
             "the follow-up turn runs once the first worker is gone"
         );
+    }
+
+    #[test]
+    fn the_synchronous_pass_defers_a_deliver_for_a_live_worker() {
+        // The detached loop learned this guard first; `pass` used to start a
+        // second turn synchronously for a deliver naming a live ticket,
+        // overwriting the running slot and racing it on the same sandbox and
+        // session row. The same guard must hold here.
+        struct Gate {
+            release: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Executor for Gate {
+            fn run(&self, _: &str, _: &str, _cancel: &CancelToken) -> Result<Delivery, String> {
+                while !self.release.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(ready())
+            }
+        }
+        let supervisor = Arc::new(Supervisor::new());
+        let runtime = Runtime::new(Arc::clone(&supervisor));
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let live: Arc<dyn Executor> = Arc::new(Gate {
+            release: Arc::clone(&release),
+        });
+
+        supervisor.receive(&ask("slow job", "th1"));
+        runtime.pass_detached(Arc::clone(&live));
+        let id = supervisor.view().rows()[0].id.clone();
+        assert!(
+            runtime.is_running(&id),
+            "the first turn must be live for the race to be reachable"
+        );
+
+        supervisor.say(&id, "add a note").expect("say");
+        let recorder = RecordingExecutor::new(ready());
+        let outcome = runtime.pass(&recorder);
+        assert_eq!(
+            outcome.dispatched, 0,
+            "a deliver for a live worker must not start a second worker: {outcome:?}"
+        );
+        assert_eq!(
+            recorder.launched(),
+            0,
+            "the synchronous executor must not run while the ticket is live"
+        );
+        assert_eq!(
+            supervisor.export().tickets[0].assignments.len(),
+            1,
+            "no second assignment row for a turn nobody started"
+        );
+
+        // Once the live turn ends, the queued deliver gets its own turn.
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while runtime.is_running(&id) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!runtime.is_running(&id), "the first turn ends");
+        let outcome = runtime.pass(&recorder);
+        assert_eq!(
+            outcome.dispatched, 1,
+            "the deferred deliver runs once the worker is gone: {outcome:?}"
+        );
+        assert_eq!(recorder.launched(), 1);
     }
 
     #[test]

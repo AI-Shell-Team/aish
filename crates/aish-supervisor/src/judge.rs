@@ -187,9 +187,11 @@ pub fn parse_judgement(answer: &str) -> Option<Judgement> {
         .map(str::trim)
         .filter(|line| !line.is_empty());
     let first = lines.next()?;
-    let first = first.trim_matches(|c: char| !c.is_ascii_alphabetic());
-    let upper = first.to_ascii_uppercase();
-    if upper.starts_with(DENY_WORD) {
+    // The whole first line is the verdict, not merely a prefix of it: a refusal
+    // that opens with the word ("approve? I cannot approve this") must not be
+    // read as one. A trailing sentence period is the only decoration allowed.
+    let verdict = first.trim_end_matches('.').trim();
+    if verdict.eq_ignore_ascii_case(DENY_WORD) {
         let rest = lines.collect::<Vec<_>>().join(" ");
         let reason = if rest.is_empty() {
             "the supervisor judged this outside the task".to_string()
@@ -198,16 +200,8 @@ pub fn parse_judgement(answer: &str) -> Option<Judgement> {
         };
         return Some(Judgement::Deny { reason });
     }
-    if upper.starts_with(APPROVE_WORD) {
-        // A word after `APPROVE` (e.g. "APPROVED later") would be a different
-        // first token; only the exact word approves.
-        let token = first
-            .split(|c: char| !c.is_ascii_alphabetic())
-            .next()
-            .unwrap_or("");
-        if token.eq_ignore_ascii_case(APPROVE_WORD) {
-            return Some(Judgement::Approve);
-        }
+    if verdict.eq_ignore_ascii_case(APPROVE_WORD) {
+        return Some(Judgement::Approve);
     }
     None
 }
@@ -220,10 +214,12 @@ pub fn parse_judgement(answer: &str) -> Option<Judgement> {
 /// The rule is deliberately **conservative**, because the two failure modes are
 /// not symmetric: over-redacting costs the judge a little context, while
 /// under-redacting leaks a credential. So once a secret-looking key is found,
-/// everything after its separator goes — up to the closing quote of the argument
-/// it sits in, or to the end of that argument when it is unquoted. That keeps the
-/// auth scheme word (`Bearer`) inside the redacted region, which a per-token
-/// replacement got wrong: it kept the scheme and leaked the key beside it.
+/// everything after its separator goes — through the closing quote of the quoted
+/// argument (the quotes themselves go with it), or to the end of the token when
+/// it is unquoted. A quoted value with no closing quote is redacted to the end
+/// of the summary. That keeps the auth scheme word (`Bearer`) inside the redacted
+/// region, which a per-token replacement got wrong: it kept the scheme and leaked
+/// the key beside it.
 ///
 /// The scan copies from the *original* text with a forward-only cursor. Editing
 /// the string in place and rescanning it from the start does not terminate: a
@@ -325,18 +321,15 @@ pub fn redact_action(action: &str) -> String {
             break;
         }
 
-        // Where the value ends.
-        let opening_quote = source[..at].rfind(['\'', '"']);
-        let value_end = match opening_quote {
-            // Quoted argument: redact the whole argument value, including spaces.
-            Some(quote_at) => {
-                let quote = source.as_bytes()[quote_at] as char;
-                source[value_start..]
-                    .find(quote)
-                    .map(|offset| value_start + offset)
-                    .unwrap_or_else(|| token_end(&source, value_start))
-            }
-            None => token_end(&source, value_start),
+        // Where the value ends. A value that opens with a quote runs through
+        // its matching closing quote, so spaces and punctuation inside it are
+        // redacted too (the quotes go with it). Without a closing quote the
+        // secret is assumed to run to the end of the summary.
+        let value_end = match source[value_start..].chars().next() {
+            Some(quote @ ('\'' | '"')) => source[value_start + 1..]
+                .find(quote)
+                .map_or(source.len(), |offset| value_start + 1 + offset + 1),
+            _ => token_end(&source, value_start),
         };
         let end = if SCHEMES
             .iter()
@@ -390,6 +383,24 @@ mod tests {
         assert_eq!(parse_judgement("I cannot decide whether to APPROVE"), None);
         assert_eq!(parse_judgement("APPROVED-ish"), None);
         assert_eq!(parse_judgement(""), None);
+    }
+
+    #[test]
+    fn only_a_bare_verdict_word_decides() {
+        // A refusal that merely contains or opens with the approve word must
+        // not approve: this is the single automatic path to running a tool.
+        assert_eq!(
+            parse_judgement("i cannot approve this: it deletes prod"),
+            None
+        );
+        assert_eq!(parse_judgement("approve? I cannot approve this"), None);
+        assert_eq!(parse_judgement("APPROVE the plan"), None);
+        // The bare word still decides, case and a sentence period aside.
+        assert_eq!(parse_judgement("Approve."), Some(Judgement::Approve));
+        assert!(matches!(
+            parse_judgement("  deny.  "),
+            Some(Judgement::Deny { .. })
+        ));
     }
 
     #[test]
@@ -476,6 +487,32 @@ mod tests {
         assert_eq!(
             redact_action("kubectl delete secret api-key -n stg"),
             "kubectl delete secret api-key -n stg"
+        );
+    }
+
+    #[test]
+    fn a_quoted_credential_value_is_redacted_whole() {
+        // The span starts at the quote after the key name and runs through the
+        // matching closing quote: spaces and punctuation inside it go too.
+        assert_eq!(
+            redact_action("deploy TOKEN=\"abc 123 !@#\""),
+            "deploy TOKEN=[REDACTED]"
+        );
+        // A quote earlier in the command must not be mistaken for the opening
+        // quote of this value (that leaked everything after the key).
+        assert_eq!(
+            redact_action("echo \"hi\" api_key=\"a b\""),
+            "echo \"hi\" api_key=[REDACTED]"
+        );
+        // No closing quote: redact to the end rather than leak the tail.
+        assert_eq!(
+            redact_action("export SECRET='abc def"),
+            "export SECRET=[REDACTED]"
+        );
+        // Ordinary quoting names no credential and is left alone.
+        assert_eq!(
+            redact_action("echo \"hello world\""),
+            "echo \"hello world\""
         );
     }
 

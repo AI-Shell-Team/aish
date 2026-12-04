@@ -316,6 +316,22 @@ impl SupervisorMemory {
             writable: true,
         };
         store.ensure_dir(&dir)?;
+        // Both branches below write the file — the redaction rewrite and the
+        // initial create — and both are read-modify-write of the same path a
+        // mutation writes, so the open takes the same sidecar lock: without it
+        // it can persist a stale read over a fact another process just stored.
+        let lock = match FileLock::acquire(&lock_path(&store.path)) {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                // A config directory this process cannot create the lock in is
+                // a reason to run without memory, not a reason to refuse to
+                // start a shell. The file is still read: a read-only store
+                // answers prompts.
+                tracing::debug!(%error, "supervisor memory is not writable");
+                store.writable = false;
+                None
+            }
+        };
         if store.path.exists() {
             // A file an older build (or another tool) left world-readable holds
             // what the person asked for and what the board decided, so the mode
@@ -324,7 +340,7 @@ impl SupervisorMemory {
             restrict_file(&store.path);
             let (entries, redacted) = store.load()?;
             store.entries = entries;
-            if redacted {
+            if redacted && lock.is_some() {
                 // A secret found on the way in is removed from the file too: a
                 // prompt is not the only reader, and leaving it on disk is the
                 // defect the redaction exists to prevent. The write is atomic,
@@ -333,12 +349,13 @@ impl SupervisorMemory {
                     tracing::debug!(%error, "cannot rewrite redacted supervisor memory");
                 }
             }
-        } else if let Err(error) = store.create_empty() {
-            // A read-only config directory is a reason to run without memory,
-            // not a reason to refuse to start a shell.
-            tracing::debug!(%error, "supervisor memory is not writable");
-            store.writable = false;
+        } else if lock.is_some() {
+            if let Err(error) = store.create_empty() {
+                tracing::debug!(%error, "supervisor memory is not writable");
+                store.writable = false;
+            }
         }
+        drop(lock);
         // Trim on read as well as on write: the file is user-editable, and a
         // hand-appended entry must not be able to blow the prompt budget.
         store.trim(now_secs());
@@ -1215,6 +1232,98 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+
+    #[test]
+    fn the_open_rewrite_waits_for_the_lock_so_it_cannot_drop_a_concurrent_fact() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SUPERVISOR_MEMORY_FILE);
+        // A secret forces the open-time rewrite, which re-serialises the whole
+        // parsed file: from a stale read it would erase what another process
+        // appended between the read and the rename.
+        std::fs::write(
+            &path,
+            "# Supervisor memory\n\n## [environment]\n> source: person\n> at: 1\n\nprod key is sk-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        )
+        .expect("seed");
+
+        // Another process holds the lock and is mid-write.
+        let lock = FileLock::acquire(&lock_path(&path)).expect("hold the sidecar");
+        let (opened, opened_rx) = std::sync::mpsc::channel();
+        let open_path = path.clone();
+        let opener = std::thread::spawn(move || {
+            let memory = SupervisorMemory::at(&open_path, scanner()).expect("open");
+            let _ = opened.send(());
+            memory
+        });
+        assert!(
+            opened_rx.recv_timeout(Duration::from_millis(250)).is_err(),
+            "the open must take the sidecar lock before reading the file"
+        );
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("append open");
+        file.write_all(b"\n## [preference]\n> source: person\n> at: 2\n\nprefers short diffs\n")
+            .expect("append");
+        drop(file);
+        drop(lock);
+
+        let memory = opener.join().expect("opener thread");
+        let texts: Vec<&str> = memory
+            .entries()
+            .iter()
+            .map(|one| one.text.as_str())
+            .collect();
+        assert!(
+            texts.contains(&"prefers short diffs"),
+            "the open's rewrite dropped the concurrent fact: {texts:?}"
+        );
+        let on_disk = std::fs::read_to_string(&path).expect("read");
+        assert!(on_disk.contains("prefers short diffs"), "{on_disk}");
+        assert!(!on_disk.contains("sk-aaaa"), "{on_disk}");
+    }
+
+    #[test]
+    fn the_open_create_waits_for_the_lock_so_it_cannot_erase_a_new_file() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SUPERVISOR_MEMORY_FILE);
+
+        // Another process holds the lock and is about to create the file.
+        let lock = FileLock::acquire(&lock_path(&path)).expect("hold the sidecar");
+        let (opened, opened_rx) = std::sync::mpsc::channel();
+        let open_path = path.clone();
+        let opener = std::thread::spawn(move || {
+            let memory = SupervisorMemory::at(&open_path, scanner()).expect("open");
+            let _ = opened.send(());
+            memory
+        });
+        assert!(
+            opened_rx.recv_timeout(Duration::from_millis(250)).is_err(),
+            "the open must take the sidecar lock before creating the file"
+        );
+
+        std::fs::write(
+            &path,
+            "# Supervisor memory\n\n## [preference]\n> source: person\n> at: 2\n\nprefers short diffs\n",
+        )
+        .expect("create under the lock");
+        drop(lock);
+
+        let memory = opener.join().expect("opener thread");
+        let texts: Vec<&str> = memory
+            .entries()
+            .iter()
+            .map(|one| one.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["prefers short diffs"],
+            "the open created an empty file over another process's first fact"
+        );
     }
 
     #[test]
