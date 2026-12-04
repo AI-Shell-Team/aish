@@ -1240,8 +1240,15 @@ fn a_launcher_left_over_after_the_report_is_killed() {
         wait_gone(launcher, Duration::from_secs(20)),
         "the launcher {launcher} must be stopped once the turn has reported"
     );
+    // The launcher dying is the turn's cleanup, not the moment the report
+    // lands: the row moves to a person just after it, and the order is not
+    // guaranteed on a loaded runner. Wait for the stage the way the launcher
+    // was waited for, so a genuine regression still times out.
     assert!(
-        matches!(row_stage(&supervisor, "tk-leak-1"), Some(Stage::Person(_))),
+        wait_for(
+            || matches!(row_stage(&supervisor, "tk-leak-1"), Some(Stage::Person(_))),
+            Duration::from_secs(20)
+        ),
         "the reported turn must reach a person: {:?}",
         supervisor
             .view()
