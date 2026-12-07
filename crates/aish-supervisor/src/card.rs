@@ -122,7 +122,11 @@ exactly those, and stop as soon as they are satisfied: do not add self-verificat
 the ticket did not ask for.
 
 When a criterion asks for evidence that would not fit the card, save that evidence \
-to the report file and quote the decisive lines beside its path in your reply.";
+to the report file and quote the decisive lines beside its path in your reply.
+
+Create the files the ticket asks for with the file tools (write_file, edit_file) \
+rather than a shell heredoc. The card's artifact list is built from those calls, so \
+a file written through bash is invisible to the person reading the result.";
 
 /// The system prompt one worker turn runs under.
 ///
@@ -431,20 +435,142 @@ pub fn card_for_turn(
     summary: &str,
     question: Option<&str>,
 ) -> ResultCard {
-    let artifacts = row
-        .map(|row| {
-            row.tools
-                .iter()
-                .filter(|call| TOUCHES_A_FILE.contains(&call.name.as_str()))
-                .map(|call| call.target.clone())
-                .collect()
-        })
-        .unwrap_or_default();
+    let artifacts = match row {
+        // The deliverables the row recorded as they happened. Reading the tool
+        // ring instead lost every write past its three entries, so a ticket that
+        // created three files reported only `report.md`.
+        Some(row) if !row.artifacts.is_empty() => row.artifacts.clone(),
+        // Nothing was produced: show what the turn looked at, which is the only
+        // path-like fact there is. A read-only ticket's card should still name
+        // the file it read.
+        Some(row) => inspected_paths(row),
+        None => Vec::new(),
+    };
     ResultCard::from_turn(summary, artifacts, question)
+}
+
+/// Paths from the display ring, for a turn that produced nothing.
+fn inspected_paths(row: &crate::session::SessionRow) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for call in &row.tools {
+        if !TOUCHES_A_FILE.contains(&call.name.as_str()) {
+            continue;
+        }
+        let target = call.target.trim();
+        if target.is_empty() || is_internal_path(target) {
+            continue;
+        }
+        if !out.iter().any(|seen| seen == target) {
+            out.push(target.to_string());
+        }
+    }
+    out
+}
+
+/// Paths one tool call created or changed.
+///
+/// The session row calls this as each tool finishes, so the record survives the
+/// three-entry display ring rotating. Two shapes write a file: a file tool, and a
+/// shell command with a redirect or `tee` — a heredoc (`cat > stats.py <<'EOF'`)
+/// is how a model often writes a file, and it produces a deliverable just as
+/// surely as `write_file` does.
+pub fn written_paths(name: &str, target: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if WRITES_A_FILE.contains(&name) {
+        let path = target.trim();
+        if !path.is_empty() && !is_internal_path(path) {
+            out.push(path.to_string());
+        }
+        return out;
+    }
+    if name != "bash" {
+        return out;
+    }
+    for path in shell_write_targets(target) {
+        if !out.iter().any(|seen| seen == &path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Paths a shell command writes to, in order, from `>`/`>>` and `tee`.
+///
+/// Deliberately narrow: only destinations that look like file paths (`/…`, `./…`,
+/// `~/…`) and never the null or stream pseudo-files, which are redirects that
+/// write nothing a person would open.
+fn shell_write_targets(command: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut rest = command;
+    while let Some(at) = rest.find('>') {
+        let after = rest[at..].trim_start_matches('>').trim_start();
+        rest = after;
+        let token: String = after
+            .chars()
+            .take_while(|ch| !ch.is_whitespace() && !";|&)".contains(*ch))
+            .collect();
+        let token = token.trim_matches(['\'', '"', '`']).to_string();
+        if is_file_destination(&token) && !found.contains(&token) {
+            found.push(token);
+        }
+    }
+    // `tee` writes its arguments, and a heredoc through `tee` is a common shape.
+    for word in command.split_whitespace() {
+        let stripped = word.trim_matches(['\'', '"', '`']);
+        if is_file_destination(stripped)
+            && command.contains("tee")
+            && !found.iter().any(|seen| seen == stripped)
+        {
+            found.push(stripped.to_string());
+        }
+    }
+    found.retain(|path| !is_internal_path(path));
+    found
+}
+
+/// Whether a redirect destination is a real file someone would want to open.
+fn is_file_destination(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let absolute = token.starts_with('/')
+        || token.starts_with("./")
+        || token.starts_with("~/")
+        || token.starts_with("../");
+    absolute && !token.starts_with("/dev/") && !token.starts_with("/proc/")
+}
+
+/// Whether a path belongs to aish's own machinery rather than to the work.
+///
+/// Narrow on purpose: only the directories and file names this program creates
+/// for itself. A ticket whose real task *is* to inspect one of them is served by
+/// the report, not by the artifact list.
+fn is_internal_path(path: &str) -> bool {
+    // Pseudo-filesystems are never deliverables: a worker that redirected to
+    // `/dev/null` or read `/proc/self/status` produced nothing a person opens.
+    // Live, a card listed `/dev/null` among its five artifacts.
+    const PREFIXES: [&str; 8] = [
+        "/tmp/aish-offload/",
+        "/tmp/aish-command-",
+        "/tmp/aish-rc-",
+        "/dev/",
+        "/proc/",
+        "/sys/",
+        "/run/user/",
+        "/run/aish/",
+    ];
+    const NAMES: [&str; 3] = [".aish-omp.log", "supervisor.db", "sessions.db"];
+    PREFIXES.iter().any(|prefix| path.starts_with(prefix))
+        || NAMES.iter().any(|name| path.ends_with(name))
 }
 
 /// Tools whose argument names something a successor should look at.
 pub const TOUCHES_A_FILE: [&str; 5] = ["write_file", "edit_file", "read_file", "undo_edit", "grep"];
+
+/// The subset of [`TOUCHES_A_FILE`] that creates or changes a file.
+///
+/// Their targets are the turn's deliverables, so the card lists them first.
+const WRITES_A_FILE: [&str; 3] = ["write_file", "edit_file", "undo_edit"];
 
 /// Whether a `did` line says nothing a reviewer can judge.
 ///
@@ -1023,5 +1149,142 @@ mod tests {
         let card = card_for_turn(None, "checked the claim", None);
         assert_eq!(card.did, vec!["checked the claim".to_string()]);
         assert!(card.artifacts.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod artifact_tier_tests {
+    use super::*;
+
+    /// A row built the way a real turn builds one: through `record_tool`, so the
+    /// durable artifact list is filled exactly as in production.
+    fn row_with(calls: Vec<(&str, &str)>) -> crate::session::SessionRow {
+        let mut row = crate::session::SessionRow::new("tk-1", "aish", "do it");
+        for (name, target) in calls {
+            row.record_tool(name, target, Some(true), 1);
+        }
+        row
+    }
+
+    /// A read of aish's own offloaded output is not a deliverable.
+    ///
+    /// Live: the card listed `/tmp/aish-offload/<uuid>/stdout.txt` as the
+    /// artifact of a ticket that had written two Python files.
+    #[test]
+    fn an_offloaded_output_file_is_not_an_artifact() {
+        let row = row_with(vec![
+            ("write_file", "/work/stats.py"),
+            ("read_file", "/tmp/aish-offload/abc/stdout.txt"),
+        ]);
+        let card = card_for_turn(Some(&row), "wrote stats.py", None);
+        assert_eq!(card.artifacts, vec!["/work/stats.py".to_string()]);
+    }
+
+    /// The reason the list moved off the tool ring: the ring keeps three rows.
+    ///
+    /// Live: a ticket created three files, the last calls were a test run and the
+    /// report, and the card named only `report.md`.
+    #[test]
+    fn every_write_survives_the_tool_ring_rotating() {
+        let row = row_with(vec![
+            ("write_file", "/w/wordfreq.py"),
+            ("write_file", "/w/test_wordfreq.py"),
+            ("write_file", "/w/README.md"),
+            ("bash", "python3 -m unittest"),
+            ("bash", "python3 wordfreq.py sample.txt"),
+            ("write_file", "/w/report.md"),
+        ]);
+        let card = card_for_turn(Some(&row), "done", None);
+        assert_eq!(
+            card.artifacts,
+            vec![
+                "/w/wordfreq.py".to_string(),
+                "/w/test_wordfreq.py".to_string(),
+                "/w/README.md".to_string(),
+                "/w/report.md".to_string(),
+            ]
+        );
+    }
+
+    /// A heredoc is how a model often writes a file; the card must see it.
+    #[test]
+    fn a_shell_heredoc_counts_as_a_deliverable() {
+        let row = row_with(vec![
+            (
+                "bash",
+                "mkdir -p /w && cat > /w/stats.py <<'EOF'\nprint(1)\nEOF",
+            ),
+            ("bash", "cat > /w/test_stats.py <<'EOF'\nimport stats\nEOF"),
+            ("write_file", "/w/README.md"),
+        ]);
+        let card = card_for_turn(Some(&row), "wrote them", None);
+        assert_eq!(
+            card.artifacts,
+            vec![
+                "/w/stats.py".to_string(),
+                "/w/test_stats.py".to_string(),
+                "/w/README.md".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_redirect_to_a_stream_is_not_an_artifact() {
+        let row = row_with(vec![("bash", "python3 x.py > /dev/null 2>&1")]);
+        let card = card_for_turn(Some(&row), "ran it", None);
+        assert!(card.artifacts.is_empty(), "{:?}", card.artifacts);
+    }
+
+    #[test]
+    fn an_offload_write_is_still_filtered_out() {
+        let row = row_with(vec![("bash", "echo hi > /tmp/aish-offload/abc/stdout.txt")]);
+        let card = card_for_turn(Some(&row), "ran it", None);
+        assert!(card.artifacts.is_empty(), "{:?}", card.artifacts);
+    }
+
+    /// A read-only turn produced nothing, so the card names what it inspected.
+    #[test]
+    fn a_read_only_turn_still_names_the_file_it_read() {
+        let row = row_with(vec![("read_file", "/home/xzx/.config/aish/config.yaml")]);
+        let card = card_for_turn(Some(&row), "read it", None);
+        assert_eq!(
+            card.artifacts,
+            vec!["/home/xzx/.config/aish/config.yaml".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_real_temp_deliverable_is_kept() {
+        // Only aish's own machinery is skipped: a ticket that writes into /tmp
+        // on purpose still reports what it made.
+        let row = row_with(vec![("write_file", "/tmp/report-for-the-person.md")]);
+        let card = card_for_turn(Some(&row), "wrote it", None);
+        assert_eq!(
+            card.artifacts,
+            vec!["/tmp/report-for-the-person.md".to_string()]
+        );
+    }
+}
+
+#[cfg(test)]
+mod pseudo_filesystem_tests {
+    use super::written_paths;
+
+    /// Live, a card listed `/dev/null` among its artifacts: a redirect target
+    /// is not a deliverable.
+    #[test]
+    fn a_device_or_proc_path_is_never_an_artifact() {
+        assert!(written_paths("write_file", "/dev/null").is_empty());
+        assert!(written_paths("bash", "echo hi > /dev/null").is_empty());
+        assert!(written_paths("write_file", "/proc/self/status").is_empty());
+        assert!(written_paths("bash", "cat x > /sys/kernel/notes").is_empty());
+    }
+
+    #[test]
+    fn a_real_file_next_to_a_device_still_counts() {
+        assert_eq!(
+            written_paths("write_file", "/home/xzx/report.md"),
+            vec!["/home/xzx/report.md".to_string()]
+        );
     }
 }

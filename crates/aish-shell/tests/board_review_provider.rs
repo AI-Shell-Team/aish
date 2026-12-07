@@ -545,6 +545,7 @@ async fn a_plain_text_planner_answer_over_http_plans_nothing() {
         &view,
         &watches,
         &sessions,
+        &[],
         "aish",
         "",
     )
@@ -571,6 +572,7 @@ async fn a_plain_text_planner_answer_over_http_plans_nothing() {
         &view,
         &watches,
         &sessions,
+        &[],
         "aish",
         "",
     )
@@ -586,6 +588,7 @@ async fn a_plain_text_planner_answer_over_http_plans_nothing() {
         &view,
         &watches,
         &sessions,
+        &[],
         "aish",
         "",
     )
@@ -600,6 +603,7 @@ async fn a_plain_text_planner_answer_over_http_plans_nothing() {
         &view,
         &watches,
         &sessions,
+        &[],
         "aish",
         "",
     )
@@ -648,6 +652,7 @@ async fn a_planner_reply_may_depend_on_an_agenda_ticket_over_http() {
         &view,
         &watches,
         &sessions,
+        &[],
         "aish",
         "",
     )
@@ -715,6 +720,7 @@ fn a_verdict_runs_accept_before_plan_and_reports_each_failure() {
             watch: None,
             sessions: Default::default(),
             schedule: None,
+            unschedule: Vec::new(),
             refused: Vec::new(),
             ignored_deps: Vec::new(),
         },

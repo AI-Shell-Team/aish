@@ -683,7 +683,7 @@ impl ReviewReply {
 
     /// The supervisor's line for CHAT, with the verdict in front.
     pub fn verdict_line(&self, event: &ReviewEvent, accepted: bool) -> String {
-        let title = bounded(&event.title, MAX_TITLE_IN_LINE);
+        let title = bounded_display(&event.title, MAX_TITLE_IN_LINE);
         let verdict = if accepted {
             format!("✓ 复盘通过：{title}")
         } else {
@@ -698,7 +698,10 @@ impl ReviewReply {
             // wrapped rows of CHAT and pushed the rest of the round off screen.
             // The reasoning that matters is already in the card and the gaps; a
             // person reading CHAT needs the conclusion plus the first sentence.
-            format!("{verdict} — {}", bounded(message, MAX_VERDICT_MESSAGE))
+            format!(
+                "{verdict} — {}",
+                bounded_display(message, MAX_VERDICT_MESSAGE)
+            )
         }
     }
 }
@@ -790,7 +793,7 @@ pub fn apply(
                 // into four. The summary keeps its room, the title is cut.
                 outcome.lines.push(format!(
                     "✓ {} 完成：{}",
-                    bounded(&event.title, MAX_TITLE_IN_LINE),
+                    bounded_display(&event.title, MAX_TITLE_IN_LINE),
                     first_line(&event.card)
                 ));
             }
@@ -1695,6 +1698,24 @@ fn bounded(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
+/// [`bounded`] with an ellipsis, for text a person reads.
+///
+/// A hard cut reads as corruption rather than as a choice: a live board showed
+/// `…创建一个 Python 脚本 sta` where the ticket said `stats.py`, and the missing
+/// letters looked like a rendering fault. `bounded` stays for fields whose
+/// length nobody sees (a card body fed to a model); anything painted in CHAT or
+/// on the board uses this one.
+fn bounded_display(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max.saturating_sub('…'.len_utf8());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2066,6 +2087,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -2161,6 +2183,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -2207,6 +2230,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -2231,6 +2255,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -2268,6 +2293,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -2307,6 +2333,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -2353,6 +2380,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -2412,6 +2440,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -2461,6 +2490,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -2855,6 +2885,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -2961,6 +2992,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -3401,6 +3433,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -3492,6 +3525,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -3617,6 +3651,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -3693,6 +3728,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -3765,6 +3801,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -3911,6 +3948,7 @@ mod tests {
                 watch: None,
                 sessions: Default::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -4031,6 +4069,7 @@ mod verdict_length_tests {
                 watch: None,
                 sessions: aish_supervisor::hub::SessionBatch::default(),
                 schedule: None,
+                unschedule: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },

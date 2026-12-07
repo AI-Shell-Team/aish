@@ -37,6 +37,8 @@ use aish_llm::LlmSession;
 use aish_supervisor::{watch::WatchItem, PlanStep, View};
 use serde::Deserialize;
 
+use crate::supervisor_client::ScheduledRow;
+
 /// The planner's system prompt.
 ///
 /// The watch example is inlined rather than referenced: `concat!` only folds
@@ -93,6 +95,9 @@ const SYSTEM: &str = concat!(
     "Only when the person explicitly asks for something to happen periodically, add ",
     r#"schedule: {"every":"30m","kind":"command|goal","task":"..."}"#,
     ". Never schedule on your own initiative: a recurring job bills forever, so it must be the person's own words. ",
+    "Only when the person explicitly asks to cancel or delete a periodic task, add ",
+    r#"unschedule: ["<timer id>"]"#,
+    " using only the ids listed under Scheduled tasks. Never cancel a timer on your own initiative, and never put the task text where the id belongs: an id that is not on the board is refused and reported. ",
     "Never claim work has started or a watch is enabled. ",
     "Do not include tool output or hidden reasoning.",
 );
@@ -165,6 +170,12 @@ const MAX_BACKENDS: usize = 400;
 const MAX_SESSIONS: usize = 2_400;
 /// Most sessions the planner is shown.
 const MAX_SESSION_ROWS: usize = 24;
+/// Bytes of scheduled-task list the planner is shown.
+///
+/// One line per timer carries the id the model must name to cancel it and the
+/// person's own task words, so this is a guard against a task text long enough
+/// to crowd out the request rather than a real budget.
+const MAX_SCHEDULE: usize = 2_400;
 /// Hard limit on the assembled prompt, above which the round is refused
 /// rather than sent.
 ///
@@ -173,10 +184,10 @@ const MAX_SESSION_ROWS: usize = 24;
 /// with headroom for the labels, so the per-section caps are what actually
 /// bound a prompt — this one only catches a section that forgot its own.
 /// The section caps add up to 16 000 + 4 000 (dialogue) + 4 000 (agenda) +
-/// 2 400 (sessions) + 2 000 (monitors) + 400 (dispatch ladder) +
-/// 1 500 (durable memory) + 8 000 (request) = 38 300, so there is 1 700 of
-/// headroom for the fixed labels and separators.
-const MAX_CONTEXT: usize = 40_000;
+/// 2 400 (sessions) + 2 400 (scheduled tasks) + 2 000 (monitors) + 400
+/// (dispatch ladder) + 1 500 (durable memory) + 8 000 (request) = 40 700, so
+/// there is 1 300 of headroom for the fixed labels and separators.
+const MAX_CONTEXT: usize = 42_000;
 
 /// The supervisor conversation's budget, in bytes.
 ///
@@ -258,6 +269,17 @@ pub struct Reply {
     /// sentence, and the person would have no way to predict it. See
     /// [`parse_schedule_request`] for the guard.
     pub schedule: Option<ScheduleRequest>,
+    /// Timer ids this turn asked to cancel, already filtered to live timers.
+    ///
+    /// An id is the only safe handle: the task text is unbounded and two
+    /// timers can carry the same words, so a reply that named the text would
+    /// either cancel the wrong job or none. Ids that match nothing are
+    /// reported through [`Self::refused`] and never fail the whole turn — the
+    /// plan and message beside them are still the person's answer.
+    ///
+    /// Only the planner path can fill this: a review has no board to read the
+    /// live timers from, and a worker has no access to it at all.
+    pub unschedule: Vec<String>,
     /// Lines for CHAT about something this turn asked for and did not get.
     ///
     /// The turn still runs: these are never actions, so a field the guard
@@ -308,6 +330,9 @@ struct ModelReply {
     /// A recurring task. Defaulted for the same reason.
     #[serde(default)]
     schedule: Option<ModelSchedule>,
+    /// Timer ids to cancel. Defaulted so an older prompt's reply still parses.
+    #[serde(default)]
+    unschedule: Vec<String>,
 }
 
 /// The wire shape of a schedule request.
@@ -681,7 +706,8 @@ impl Conversation {
 /// [`planner_context`], so the model never reads the same sentence twice.
 /// `backends` is the dispatch ladder as the host knows it — the daemon's own
 /// chain in daemon mode, the local probe otherwise — so a step prompt names an
-/// agent that can actually be launched.
+/// agent that can actually be launched. `timers` is the live schedule: the
+/// model can only cancel a task whose id it can read.
 pub async fn respond(
     base: &LlmSession,
     text: &str,
@@ -689,10 +715,13 @@ pub async fn respond(
     view: &View,
     watches: &[WatchItem],
     sessions: &[aish_supervisor::hub::HubSession],
+    timers: &[ScheduledRow],
     backends: &str,
     memory: &str,
 ) -> Result<Reply, String> {
-    let context = planner_context(text, recent, view, watches, sessions, backends, memory)?;
+    let context = planner_context(
+        text, recent, view, watches, sessions, timers, backends, memory,
+    )?;
     let session = base.create_subsession();
     if !session.tool_specs().is_empty() {
         return Err("supervisor session unexpectedly has tools".into());
@@ -701,10 +730,10 @@ pub async fn respond(
         .completion(&context, Some(SYSTEM), false)
         .await
         .map_err(|error| error.to_string())?;
-    // The planner holds the view, so it is the one caller that can tell an
-    // Agenda ticket id from a hallucinated one: parse with that id space so a
-    // step may legitimately wait on already-planned work.
-    parse_reply_with_agenda(&raw, view)
+    // The planner holds the view and the schedule, so it is the one caller
+    // that can tell an Agenda ticket id or a timer id from a hallucinated one:
+    // parse with both live id spaces.
+    parse_reply_with_board(&raw, view, timers)
 }
 
 /// Accept bare JSON or one explicitly labelled JSON block with optional prose.
@@ -759,8 +788,8 @@ pub(crate) fn response_json_body(raw: &str) -> Result<Option<&str>, String> {
 /// never to do. Only action keys count, so a sentence that quotes unrelated
 /// JSON — or a `yaml` fence — stays prose.
 pub(crate) fn embeds_action(text: &str) -> bool {
-    const ACTION_KEYS: [&str; 4] = ["steps", "sessions", "watch", "schedule"];
-    // Cheap reject first: a sentence that never names one of the four keys
+    const ACTION_KEYS: [&str; 5] = ["steps", "sessions", "watch", "schedule", "unschedule"];
+    // Cheap reject first: a sentence that never names one of the five keys
     // cannot wrap an action, so the parser below never runs on ordinary prose
     // that happens to contain braces.
     if !ACTION_KEYS.iter().any(|key| text.contains(*key)) {
@@ -801,8 +830,9 @@ pub(crate) fn embeds_action(text: &str) -> bool {
 /// parsed and validated strictly; a malformed object is an error, never
 /// silently demoted to prose. A sentence that quotes *unrelated* JSON keeps its
 /// words, while a sentence — or a JSON array — that wraps an action object (one
-/// with `steps` / `sessions` / `watch` / `schedule`) is refused rather than
-/// shown as chat prose the board never acted on: see [`embeds_action`].
+/// with `steps` / `sessions` / `watch` / `schedule` / `unschedule`) is refused
+/// rather than shown as chat prose the board never acted on: see
+/// [`embeds_action`].
 ///
 /// `extra_structure` says the caller's own field carries what this turn does.
 ///
@@ -810,13 +840,13 @@ pub(crate) fn embeds_action(text: &str) -> bool {
 /// narration and no plan; that is how the review check reaches the message
 /// check without this module having to know about reviews.
 pub(crate) fn parse_reply_allowing(raw: &str, extra_structure: bool) -> Result<Reply, String> {
-    parse_reply_core(raw, extra_structure, None)
+    parse_reply_core(raw, extra_structure, None, None)
 }
 
 /// The strict parser with no extra structure and no Agenda ids.
 ///
 /// Only the tests use this shape: the planner path goes through
-/// [`parse_reply_with_agenda`], and a review goes through
+/// [`parse_reply_with_board`], and a review goes through
 /// [`parse_reply_allowing`] with its own `accept` bit.
 #[cfg(test)]
 pub(crate) fn parse_reply(raw: &str) -> Result<Reply, String> {
@@ -824,7 +854,7 @@ pub(crate) fn parse_reply(raw: &str) -> Result<Reply, String> {
 }
 
 /// The planner path's parser: a plan may also wait on tickets already on the
-/// Agenda.
+/// Agenda, and may cancel a timer that is actually on the board.
 ///
 /// `depends_on` has two legal id spaces — the steps of this same reply and the
 /// tickets listed under Agenda. The parser in `aish-supervisor` sees only the
@@ -838,9 +868,17 @@ pub(crate) fn parse_reply(raw: &str) -> Result<Reply, String> {
 /// edges (or becomes a root) and reaches the person again through
 /// [`Reply::ignored_deps`]. Everything else — a duplicated id, a cycle, a
 /// missing id — is still refused whole.
-pub(crate) fn parse_reply_with_agenda(raw: &str, view: &View) -> Result<Reply, String> {
+///
+/// `timers` is the same rule for `unschedule`: an id on this list is applied,
+/// an id that is not is reported through [`Reply::refused`] and the rest of the
+/// turn still runs.
+pub(crate) fn parse_reply_with_board(
+    raw: &str,
+    view: &View,
+    timers: &[ScheduledRow],
+) -> Result<Reply, String> {
     let known = agenda_ids(view);
-    parse_reply_core(raw, false, Some(&known))
+    parse_reply_core(raw, false, Some(&known), Some(timers))
 }
 
 /// The ids a `depends_on` entry may name besides this reply's own steps.
@@ -903,15 +941,18 @@ fn filter_unknown_deps(steps: &mut [serde_json::Value], agenda: &[String]) -> Ve
     ignored
 }
 
-/// The one reply parser; `agenda` decides how unknown edges are treated.
+/// The one reply parser; `agenda` decides how unknown edges are treated and
+/// `timers` how unknown cancellations are.
 ///
 /// `None` is the strict path (a review, or a caller with no board): an edge to
-/// an id outside the reply is a refusal. `Some` is the planner path: the ids
-/// are legal targets, anything else is filtered and reported.
+/// an id outside the reply is a refusal, and no timer may be cancelled. `Some`
+/// is the planner path: the ids are legal targets, anything else is filtered
+/// and reported.
 fn parse_reply_core(
     raw: &str,
     extra_structure: bool,
     agenda: Option<&[String]>,
+    timers: Option<&[ScheduledRow]>,
 ) -> Result<Reply, String> {
     let Some(body) = response_json_body(raw)? else {
         // No object at all: the reply is prose. It answers the turn as a
@@ -936,6 +977,7 @@ fn parse_reply_core(
             watch: None,
             sessions: aish_supervisor::hub::SessionBatch::default(),
             schedule: None,
+            unschedule: Vec::new(),
             refused: Vec::new(),
             ignored_deps: Vec::new(),
         });
@@ -1002,11 +1044,22 @@ fn parse_reply_core(
     // unusable batch comes back *refused* rather than as an error, so the plan
     // and the message of the same turn are not thrown away with it.
     let sessions = aish_supervisor::hub::parse_session_actions(&parsed.sessions);
+    let mut refused = Vec::new();
+    // A cancellation is filtered against the live schedule for the same reason
+    // an edge is filtered against the Agenda: the model can only know an id it
+    // was shown, and one it invented must be reported instead of failing the
+    // plan or silently pretending the job is gone. Only the planner path has a
+    // schedule to check, so the strict path fills nothing here.
+    let unschedule = match timers {
+        Some(timers) => filter_unschedule(parsed.unschedule, timers, &mut refused),
+        None => Vec::new(),
+    };
     let structured = extra_structure
         || !steps.is_empty()
         || !sessions.is_empty()
         || parsed.watch.is_some()
-        || parsed.schedule.is_some();
+        || parsed.schedule.is_some()
+        || !unschedule.is_empty();
     let message = reply_message(parsed.message.trim(), structured)?;
     // A schedule is the one reply field that outlives the turn, so it is
     // validated against the person's own words rather than trusted: a model
@@ -1019,7 +1072,6 @@ fn parse_reply_core(
     // stops a reply that said "check the CI hourly" from being read as though
     // the timer exists. The message and plan beside it are unaffected, because
     // neither of them is the recurring job the guard just refused.
-    let mut refused = Vec::new();
     let schedule = match parsed.schedule {
         Some(schedule) => match parse_schedule_request(&schedule, parsed.message.trim()) {
             Ok(request) => Some(request),
@@ -1036,9 +1088,61 @@ fn parse_reply_core(
         watch: parsed.watch,
         sessions,
         schedule,
+        unschedule,
         refused,
         ignored_deps,
     })
+}
+
+/// Keep the timer ids this reply may cancel, reporting the rest.
+///
+/// Order and dedup are part of the promise: two ids that name the same timer
+/// must produce one cancellation and one CHAT line, not two. A refused id is
+/// reported once as well, so a model that repeats a hallucinated id does not
+/// flood CHAT.
+fn filter_unschedule(
+    ids: Vec<String>,
+    timers: &[ScheduledRow],
+    refused: &mut Vec<String>,
+) -> Vec<String> {
+    let known: std::collections::HashSet<&str> =
+        timers.iter().map(|timer| timer.id.as_str()).collect();
+    let mut accepted = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in ids {
+        let id = raw.trim();
+        if id.is_empty() || !seen.insert(id.to_string()) {
+            continue;
+        }
+        if !known.contains(id) {
+            refused.push(format!(
+                "· 没有 {id} 这个定时任务（现有 {} 个）",
+                timers.len()
+            ));
+            continue;
+        }
+        accepted.push(id.to_string());
+    }
+    accepted
+}
+
+/// The CHAT line for a cancelled timer: its id, then the start of its task.
+///
+/// The id is what the panel's row and `/schedule unschedule` name, so it leads;
+/// the task is what the person recognizes, so it follows. Forty characters is
+/// one row's worth beside the id; the full text stays in the AUTO column and
+/// its overlay.
+pub fn unschedule_line(id: &str, task: &str) -> String {
+    let task = task.trim();
+    if task.is_empty() {
+        return format!("◷ 已取消 {id}");
+    }
+    let head: String = task.chars().take(40).collect();
+    if task.chars().count() > 40 {
+        format!("◷ 已取消 {id} {head}…")
+    } else {
+        format!("◷ 已取消 {id} {task}")
+    }
 }
 
 /// The reply line, or a refusal when the reply says nothing at all.
@@ -1260,14 +1364,15 @@ pub async fn compress(base: &LlmSession, previous: &str, turns: &str) -> Result<
 
 /// The context one planner round reads, assembled under every budget.
 ///
-/// Split out so the assembly — request once, agenda and monitors capped
-/// independently — is testable without a model.
+/// Split out so the assembly — request once, agenda, sessions, scheduled tasks
+/// and monitors capped independently — is testable without a model.
 fn planner_context(
     text: &str,
     recent: &str,
     view: &View,
     watches: &[WatchItem],
     sessions: &[aish_supervisor::hub::HubSession],
+    timers: &[ScheduledRow],
     backends: &str,
     memory: &str,
 ) -> Result<String, String> {
@@ -1280,8 +1385,13 @@ fn planner_context(
     // byte-identical to one from a build without this section.
     let memory = memory_section(memory);
     let backends = backends_section(backends);
+    // The schedule section is omitted whole when empty for the same reason: a
+    // heading over nothing reads as a failed load, and a board with no timers
+    // must leave the prompt byte-identical to one from before the section
+    // existed.
+    let schedule = schedule_section(timers);
     let context = format!(
-        "Recent supervisor conversation (may be empty):\n{recent}\n{memory}Agenda and result summaries:\n{}\nSessions (id, lifecycle, result card):\n{}\nActive monitors:\n{}\n{backends}\nUser request:\n{text}",
+        "Recent supervisor conversation (may be empty):\n{recent}\n{memory}Agenda and result summaries:\n{}\nSessions (id, lifecycle, result card):\n{}\n{schedule}Active monitors:\n{}\n{backends}\nUser request:\n{text}",
         agenda(view),
         session_list(sessions),
         monitor_list(watches),
@@ -1290,6 +1400,26 @@ fn planner_context(
         return Err("supervisor context exceeds its safety limit".into());
     }
     Ok(context)
+}
+
+/// The scheduled tasks the planner reads: id, period and the person's words.
+///
+/// The id leads because it is the only thing an `unschedule` may name; the
+/// task follows verbatim because it is what the person recognizes. Empty when
+/// there are no timers, so the section disappears rather than naming nothing.
+fn schedule_section(timers: &[ScheduledRow]) -> String {
+    if timers.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("Scheduled tasks (id · every period · task):\n");
+    for timer in timers {
+        let line = format!("{} · every {} · {}\n", timer.id, timer.period, timer.task);
+        if out.len() + line.len() > MAX_SCHEDULE {
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
 }
 
 /// The dispatch-ladder section, always present.
@@ -1782,6 +1912,7 @@ mod tests {
             &view,
             &[],
             &[],
+            &[],
             "aish",
             &block,
         )
@@ -1806,8 +1937,17 @@ mod tests {
     #[test]
     fn an_empty_memory_block_leaves_the_prompt_unchanged() {
         let view = View::from_parts(Vec::new(), 0);
-        let with_empty = planner_context("keep going", "you: older\n", &view, &[], &[], "aish", "")
-            .expect("context");
+        let with_empty = planner_context(
+            "keep going",
+            "you: older\n",
+            &view,
+            &[],
+            &[],
+            &[],
+            "aish",
+            "",
+        )
+        .expect("context");
         assert!(
             !with_empty.contains(aish_supervisor::memory::SECTION_HEADER),
             "{with_empty}"
@@ -1847,15 +1987,25 @@ mod tests {
         history.record("you", "rotate the token");
         let recent = history.recent();
         let view = View::from_parts(Vec::new(), 0);
-        let context =
-            planner_context("rotate the token", &recent, &view, &[], &[], "aish", "").unwrap();
+        let context = planner_context(
+            "rotate the token",
+            &recent,
+            &view,
+            &[],
+            &[],
+            &[],
+            "aish",
+            "",
+        )
+        .unwrap();
         assert_eq!(context.matches("rotate the token").count(), 1);
         assert!(context.contains("older question"));
 
         // The documented order (read, then record) needs no stripping.
         let mut history = Conversation::default();
         history.record("you", "rotate the token");
-        let without = planner_context("rotate the token", "", &view, &[], &[], "aish", "").unwrap();
+        let without =
+            planner_context("rotate the token", "", &view, &[], &[], &[], "aish", "").unwrap();
         assert_eq!(without.matches("rotate the token").count(), 1);
         assert_eq!(history.turn_count(), 1);
     }
@@ -2125,7 +2275,7 @@ mod tests {
         let view = View::from_parts(vec![existing], 0);
         let raw = r#"{"message":"then","steps":[
             {"id":"b","title":"t","prompt":"p","depends_on":["tk-plan-abc"],"priority":0,"acceptance":[]}]}"#;
-        let reply = parse_reply_with_agenda(raw, &view).expect("an Agenda edge is legal");
+        let reply = parse_reply_with_board(raw, &view, &[]).expect("an Agenda edge is legal");
         assert_eq!(reply.steps[0].depends_on, vec!["tk-plan-abc"]);
         assert!(reply.ignored_deps.is_empty());
 
@@ -2145,7 +2295,7 @@ mod tests {
         let raw = r#"{"message":"then","steps":[
             {"id":"a","title":"t","prompt":"p","depends_on":[],"priority":0,"acceptance":[]},
             {"id":"b","title":"u","prompt":"q","depends_on":["a","ghost"],"priority":0,"acceptance":[]}]}"#;
-        let reply = parse_reply_with_agenda(raw, &view).expect("the good part runs");
+        let reply = parse_reply_with_board(raw, &view, &[]).expect("the good part runs");
         assert_eq!(reply.steps.len(), 2);
         assert_eq!(reply.steps[1].depends_on, vec!["a"]);
         assert_eq!(reply.ignored_deps, vec!["step \"b\" → \"ghost\""]);
@@ -2153,7 +2303,7 @@ mod tests {
         // The `prereqs` alias is the same edge under another name.
         let alias = r#"{"message":"then","steps":[
             {"id":"a","title":"t","prompt":"p","prereqs":["ghost"],"priority":0,"acceptance":[]}]}"#;
-        let reply = parse_reply_with_agenda(alias, &view).expect("parsed");
+        let reply = parse_reply_with_board(alias, &view, &[]).expect("parsed");
         assert!(reply.steps[0].depends_on.is_empty());
         assert_eq!(reply.ignored_deps, vec!["step \"a\" → \"ghost\""]);
     }
@@ -2172,7 +2322,7 @@ mod tests {
         );
         let raw = r#"{"message":"then","steps":[
             {"id":"b","title":"t","prompt":"p","depends_on":["tk-plan-abc","tk-s-0123456789ab"],"priority":0,"acceptance":[]}]}"#;
-        let reply = parse_reply_with_agenda(raw, &view).expect("parsed");
+        let reply = parse_reply_with_board(raw, &view, &[]).expect("parsed");
         assert_eq!(reply.steps[0].depends_on, vec!["tk-plan-abc"]);
         assert_eq!(
             reply.ignored_deps,
@@ -2316,6 +2466,116 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_that_names_a_live_timer_cancels_it() {
+        use crate::supervisor_client::SupervisorClient as _;
+
+        // The id list is the only safe handle: a live id survives to the
+        // client call, and the reply line names both the id and the task so
+        // the person can tell which row is gone. The call itself is the same
+        // `unschedule` the panel's `x` reaches.
+        let supervisor = std::sync::Arc::new(aish_supervisor::Supervisor::new());
+        supervisor.schedule(aish_supervisor::TimerSpec {
+            id: "tm-1".to_string(),
+            task: "check the CI".to_string(),
+            every_seconds: 600,
+            thread: "s3".to_string(),
+            next_due: 0,
+            kind: aish_supervisor::TimerKind::Goal,
+        });
+        let client = crate::supervisor_client::InProcessClient::new(
+            std::sync::Arc::clone(&supervisor),
+            std::sync::Arc::new(parking_lot::Mutex::new(Default::default())),
+        );
+        let timers = vec![timer_row("tm-1", "check the CI")];
+        let view = View::from_parts(Vec::new(), 0);
+        let raw = r#"{"message":"已经取消","unschedule":["tm-1","tm-1"]}"#;
+        let reply = parse_reply_with_board(raw, &view, &timers).expect("parsed");
+        assert_eq!(reply.unschedule, vec!["tm-1".to_string()], "deduped");
+        assert!(reply.refused.is_empty(), "{:?}", reply.refused);
+        let mut lines = Vec::new();
+        for id in &reply.unschedule {
+            assert!(client.unschedule(id).unwrap(), "the timer was there");
+            lines.push(unschedule_line(id, "check the CI"));
+        }
+        assert!(supervisor.timers().is_empty(), "the timer is gone");
+        assert_eq!(lines, vec!["◷ 已取消 tm-1 check the CI".to_string()]);
+    }
+
+    #[test]
+    fn an_unknown_timer_id_is_reported_and_leaves_the_schedule_intact() {
+        // A hallucinated id must not fail the turn, cancel anything, or pass
+        // silently: the live timers stay as they were and CHAT says which id
+        // was unknown.
+        let view = View::from_parts(Vec::new(), 0);
+        let timers = vec![
+            timer_row("tm-1", "check the CI"),
+            timer_row("tm-2", "rotate the token"),
+        ];
+        let raw = r#"{"message":"取消","unschedule":["tm-ghost","tm-1","tm-ghost"]}"#;
+        let reply = parse_reply_with_board(raw, &view, &timers).expect("parsed");
+        assert_eq!(reply.unschedule, vec!["tm-1".to_string()]);
+        assert_eq!(
+            reply.refused,
+            vec!["· 没有 tm-ghost 这个定时任务（现有 2 个）".to_string()]
+        );
+        assert_eq!(timers.len(), 2, "the live schedule is untouched");
+    }
+
+    #[test]
+    fn planner_context_lists_every_scheduled_task() {
+        // The model can only cancel an id it was shown, so both ids and the
+        // person's words have to be in the prompt, between the sessions and
+        // the monitors.
+        let timers = vec![
+            timer_row("tm-1", "check the CI"),
+            timer_row("tm-2", "rotate the token"),
+        ];
+        let view = View::from_parts(Vec::new(), 0);
+        let context = planner_context(
+            "取消这两个定时任务",
+            "",
+            &view,
+            &[],
+            &[],
+            &timers,
+            "aish",
+            "",
+        )
+        .expect("context");
+        assert!(
+            context.contains("Scheduled tasks (id · every period · task):"),
+            "{context}"
+        );
+        assert!(
+            context.contains("tm-1 · every 10m · check the CI"),
+            "{context}"
+        );
+        assert!(
+            context.contains("tm-2 · every 10m · rotate the token"),
+            "{context}"
+        );
+        let sessions = context
+            .find("Sessions (id, lifecycle, result card):")
+            .unwrap();
+        let schedule = context.find("Scheduled tasks").unwrap();
+        let monitors = context.find("Active monitors:").unwrap();
+        let request = context.find("User request:").unwrap();
+        assert!(sessions < schedule && schedule < monitors, "{context}");
+        assert!(monitors < request, "{context}");
+    }
+
+    #[test]
+    fn an_empty_schedule_leaves_the_prompt_without_a_section() {
+        // A heading over no rows reads as a failed load, and a board with no
+        // timers must not spend a line on an empty list.
+        let view = View::from_parts(Vec::new(), 0);
+        let context =
+            planner_context("hello", "", &view, &[], &[], &[], "aish", "").expect("context");
+        assert!(!context.contains("Scheduled tasks"), "{context}");
+        assert!(context.ends_with("User request:\nhello"), "{context}");
+    }
+
+    #[test]
     fn a_session_created_with_a_chinese_goal_passes_the_character_budget() {
         // Three bytes per character: a byte budget would refuse a goal the
         // person could legitimately write.
@@ -2364,6 +2624,7 @@ mod tests {
             &view,
             &[],
             &[],
+            &[],
             "claude, omp, aish-exec",
             "",
         )
@@ -2388,7 +2649,8 @@ mod tests {
     #[test]
     fn an_empty_dispatch_ladder_says_none_explicitly() {
         let view = View::from_parts(Vec::new(), 0);
-        let context = planner_context("just fix it", "", &view, &[], &[], "", "").expect("context");
+        let context =
+            planner_context("just fix it", "", &view, &[], &[], &[], "", "").expect("context");
         // A blank list would read as "anything goes"; the empty case names the
         // only worker that exists.
         assert!(
@@ -2397,7 +2659,7 @@ mod tests {
         );
         // Whitespace-only is the same case.
         let padded =
-            planner_context("just fix it", "", &view, &[], &[], "   ", "").expect("context");
+            planner_context("just fix it", "", &view, &[], &[], &[], "   ", "").expect("context");
         assert!(
             padded.contains("(none — use the built-in worker)"),
             "{padded}"
@@ -2510,6 +2772,7 @@ mod tests {
                 ctx_percent: 0,
                 updated_at: 0,
             }],
+            &[],
             "aish",
             "",
         )
@@ -2546,6 +2809,17 @@ mod tests {
             every: every.to_string(),
             kind: kind.map(str::to_string),
             task: task.to_string(),
+        }
+    }
+
+    fn timer_row(id: &str, task: &str) -> ScheduledRow {
+        ScheduledRow {
+            id: id.to_string(),
+            task: task.to_string(),
+            kind: aish_supervisor::TimerKind::Goal,
+            period: "10m".to_string(),
+            due_in: 42,
+            thread: "s3".to_string(),
         }
     }
 

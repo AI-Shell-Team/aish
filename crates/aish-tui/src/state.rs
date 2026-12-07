@@ -150,29 +150,6 @@ pub enum TimelineItem {
     Card(DecisionCard),
 }
 
-/// One automatic approval the supervisor made on its own.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AutoEntry {
-    /// Stable id, for `undo_auto` and selection.
-    pub id: String,
-    /// Approved (`true`) or denied.
-    pub ok: bool,
-    /// The session it happened in.
-    pub session: String,
-    /// The tool name.
-    pub tool: String,
-    /// One-line argument summary.
-    pub arg: String,
-    /// `LOW` / `MED` / `HIGH`.
-    pub risk: String,
-    /// The denial reason, empty when approved.
-    pub why: String,
-    /// `HH:MM`.
-    pub at: String,
-    /// Whether `u` can still take it back (the shell computes the window).
-    pub undoable: bool,
-}
-
 /// One scheduled task: future work the supervisor will start on its own.
 ///
 /// The AUTO column's first half. A timer is not a verdict — nothing has run
@@ -248,21 +225,20 @@ impl ScheduleKind {
     }
 }
 
-/// One row of the AUTO column.
+/// One row of the AUTO column: scheduled future work.
 ///
-/// The column answers two different questions, so it has two kinds of row and
-/// a heading between them: *what will run next* (scheduled work) and *what the
-/// supervisor already decided* (automatic verdicts). Keeping them in one
-/// `Vec` is what lets the keyboard walk the column with one index; keeping
-/// them distinct types is what stops a timer being rendered as a verdict.
+/// The column used to carry a second half — the supervisor's automatic
+/// verdicts — and a heading between them. It is gone: those rows were the
+/// decisions the person had already delegated (LOW and MEDIUM are approved
+/// without anyone being asked), so the half could never say anything the
+/// policy had not been told to do, and the undo window it offered had always
+/// expired by the time a row was on screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoRow {
     /// A sub-heading, drawn as a rule with its own label.
     Heading(AutoHeading),
     /// A scheduled task.
     Schedule(ScheduleRow),
-    /// An automatic verdict.
-    Verdict(AutoEntry),
 }
 
 impl AutoRow {
@@ -274,18 +250,15 @@ impl AutoRow {
         match self {
             AutoRow::Heading(_) => None,
             AutoRow::Schedule(row) => Some(&row.id),
-            AutoRow::Verdict(entry) => Some(&entry.id),
         }
     }
 }
 
-/// The two sub-headings the AUTO column can print.
+/// The AUTO column's sub-headings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoHeading {
     /// Future work: the timers a person registered.
     Schedule,
-    /// Past verdicts: automatic approvals and denials.
-    Verdicts,
 }
 
 impl AutoHeading {
@@ -293,7 +266,6 @@ impl AutoHeading {
     pub fn label(self) -> &'static str {
         match self {
             AutoHeading::Schedule => "SCHEDULE",
-            AutoHeading::Verdicts => "VERDICTS",
         }
     }
 }
@@ -654,9 +626,8 @@ pub struct Snapshot {
     pub timeline: Vec<TimelineItem>,
     /// AUTO: scheduled future work, then the recent automatic verdicts.
     ///
-    /// Newest last in each half, with a heading between them. One vector so
-    /// the keyboard walks the column with one index; two row types so a timer
-    /// can never be painted as a verdict.
+    /// Newest last. One vector so the keyboard walks the column with one
+    /// index; a heading row keeps the label out of the selection.
     pub auto: Vec<AutoRow>,
     /// AGENDA: open items plus the last two finished ones.
     pub agenda: Vec<AgendaItem>,

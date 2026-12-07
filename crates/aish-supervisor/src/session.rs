@@ -22,6 +22,16 @@ use std::sync::Arc;
 /// of tools a turn happens to call.
 pub const SESSION_TOOL_HISTORY: usize = 3;
 
+/// How many deliverables a session row remembers.
+///
+/// Separate from [`SESSION_TOOL_HISTORY`] on purpose: that ring is what the
+/// board *draws*, so it keeps three rows, while this is the record a finished
+/// ticket is judged and reported by. Deriving the card's artifacts from the
+/// three-row ring lost every file a longer turn wrote — a live ticket asked for
+/// three files, created all three, and its result card named only `report.md`,
+/// because the last calls were the test run and the report.
+pub const SESSION_ARTIFACTS: usize = 16;
+
 /// One tool call a worker made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCall {
@@ -111,6 +121,12 @@ pub struct SessionRow {
     pub relays: u8,
     /// Its most recent tool calls, oldest first.
     pub tools: Vec<ToolCall>,
+
+    /// Paths this session created or changed, in order, oldest first.
+    ///
+    /// The durable half of the record: it survives the tool ring rotating, so a
+    /// finished ticket can still say what it produced.
+    pub artifacts: Vec<String>,
 }
 
 impl SessionRow {
@@ -130,6 +146,7 @@ impl SessionRow {
             handoff: None,
             relays: 0,
             tools: Vec::new(),
+            artifacts: Vec::new(),
         }
     }
 
@@ -141,9 +158,22 @@ impl SessionRow {
         ok: Option<bool>,
         at: u64,
     ) {
+        let name = name.into();
+        let target = target.into();
+        // Recorded before the display ring can rotate: a file this turn wrote
+        // must still be reportable after ten more calls.
+        for path in crate::card::written_paths(&name, &target) {
+            if !self.artifacts.iter().any(|seen| seen == &path) {
+                self.artifacts.push(path);
+            }
+        }
+        let excess = self.artifacts.len().saturating_sub(SESSION_ARTIFACTS);
+        if excess > 0 {
+            self.artifacts.drain(..excess);
+        }
         self.tools.push(ToolCall {
-            name: name.into(),
-            target: target.into(),
+            name,
+            target,
             ok,
             at,
         });

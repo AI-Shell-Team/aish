@@ -95,6 +95,15 @@ pub fn delete_only_sessions() -> String {
     aish_i18n::t("shell.board.delete_only_sessions")
 }
 
+/// `d` on a scheduled task: the key that cancels a timer is `x`.
+///
+/// `d` deletes a session, which is permanent; a timer is cancelled and can be
+/// registered again, so the two are different promises and the panel says which
+/// one this row has.
+pub fn delete_only_timer() -> String {
+    aish_i18n::t("shell.board.delete_only_timer")
+}
+
 /// `x` on a row that is neither a session nor a timer.
 pub fn stop_only_schedule_or_session() -> String {
     aish_i18n::t("shell.board.stop_only_schedule_or_session")
@@ -149,21 +158,6 @@ pub fn no_card_selected() -> String {
 /// so the second press decides instead of appearing to do nothing.
 pub fn card_out_of_view() -> String {
     aish_i18n::t("shell.board.card_out_of_view")
-}
-
-/// `u` on an AUTO entry whose undo window has closed.
-pub fn undo_expired() -> String {
-    aish_i18n::t("shell.board.undo_expired")
-}
-
-/// `u` on a row that is not an AUTO entry.
-pub fn undo_only_auto() -> String {
-    aish_i18n::t("shell.board.undo_only_auto")
-}
-
-/// `u` outside SIDE.
-pub fn undo_only_side() -> String {
-    aish_i18n::t("shell.board.undo_only_side")
 }
 
 /// `x` outside SIDE.
@@ -221,70 +215,9 @@ pub fn schedule_detail(row: &crate::state::ScheduleRow) -> crate::state::Detail 
     )
 }
 
-/// `⏎` on an AUTO verdict row: what was decided and when.
-///
-/// The row is one line, and a denial's reason is truncated to it; the overlay
-/// is where the decision the supervisor reached on its own can be read in
-/// full — including whether the 60 s `u` window is still open.
-pub fn verdict_detail(entry: &crate::state::AutoEntry) -> crate::state::Detail {
-    let mut lines = vec![
-        (
-            aish_i18n::t("shell.board.field_session"),
-            if entry.session.is_empty() {
-                aish_i18n::t("shell.board.no_session")
-            } else {
-                entry.session.clone()
-            },
-            false,
-        ),
-        (
-            aish_i18n::t("shell.board.field_tool"),
-            entry.tool.clone(),
-            false,
-        ),
-        (
-            aish_i18n::t("shell.board.field_arg"),
-            entry.arg.clone(),
-            false,
-        ),
-        (
-            aish_i18n::t("shell.board.field_risk"),
-            entry.risk.clone(),
-            false,
-        ),
-        (
-            aish_i18n::t("shell.board.field_verdict"),
-            aish_i18n::t(if entry.ok {
-                "shell.board.verdict_approved"
-            } else {
-                "shell.board.verdict_denied"
-            }),
-            false,
-        ),
-        (aish_i18n::t("shell.board.field_at"), entry.at.clone(), true),
-    ];
-    if !entry.why.is_empty() {
-        lines.push((
-            aish_i18n::t("shell.board.field_why"),
-            entry.why.clone(),
-            true,
-        ));
-    }
-    lines.push((
-        aish_i18n::t("shell.board.field_undo"),
-        aish_i18n::t(if entry.undoable {
-            "shell.board.undo_then"
-        } else {
-            "shell.board.undo_not"
-        }),
-        !entry.undoable,
-    ));
-    crate::state::Detail::new(aish_i18n::t("shell.board.detail_verdict"), lines)
-}
-
-/// `r` on a row that is not an AUTO verdict.
-pub fn clear_only_verdicts() -> String {
-    aish_i18n::t("shell.board.clear_only_verdicts")
+/// The line `a` writes when the host could not report a criterion count.
+pub fn accept_criteria_unknown(work: &str) -> String {
+    line("shell.board.accept_criteria_unknown", &[("work", work)])
 }
 
 /// The line `a` writes before accepting `work`, naming the criterion count.
@@ -293,16 +226,6 @@ pub fn accept_criteria(work: &str, count: usize) -> String {
         "shell.board.accept_criteria",
         &[("work", work), ("count", &count.to_string())],
     )
-}
-
-/// The line `a` writes when the host could not report a criterion count.
-pub fn accept_criteria_unknown(work: &str) -> String {
-    line("shell.board.accept_criteria_unknown", &[("work", work)])
-}
-
-/// Why a verdict row could not be cleared: the supervisor has no such request.
-pub fn cannot_clear_verdict(id: &str) -> String {
-    line("shell.board.cannot_clear_verdict", &[("id", id)])
 }
 
 #[cfg(test)]
@@ -329,14 +252,12 @@ mod tests {
             "shell.board.no_agent",
             "shell.board.not_in_side",
             "shell.board.delete_only_sessions",
+            "shell.board.delete_only_timer",
             "shell.board.stop_only_sessions",
             "shell.board.stop_only_schedule_or_session",
             "shell.board.remove_only_side",
             "shell.board.approve_in_chat",
             "shell.board.no_card",
-            "shell.board.undo_expired",
-            "shell.board.undo_only_auto",
-            "shell.board.undo_only_side",
             "shell.board.stop_only_side",
             "shell.board.idle_no_stop",
             "shell.board.unschedule_confirm",

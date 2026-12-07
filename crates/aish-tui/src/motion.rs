@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use crate::render::{visible_width, Palette, Tone};
 use crate::screen::{CellStyle, Screen};
-use crate::state::{AgendaState, AutoRow, Focus, Panel, SessionState, Snapshot};
+use crate::state::{AgendaState, Focus, Panel, SessionState, Snapshot};
 use crate::view::{self, Layout, SURFACE, SURFACE_WARN};
 
 /// Braille spinner frames, 80 ms each: one turn per 640 ms.
@@ -235,7 +235,6 @@ impl Motion {
         self.chat_cards(&mut frame, &mut ask);
         self.type_message(&mut frame, &mut ask);
         self.agenda(&mut frame, &mut ask);
-        self.auto_decisions(&mut frame, &mut ask);
         self.sessions(&mut frame, &mut ask);
         self.watch(&mut frame, &mut ask);
 
@@ -491,34 +490,6 @@ impl Motion {
         }
     }
 
-    /// Effect 8: a new automatic decision keeps a short afterglow on its glyph.
-    ///
-    /// Only verdicts glow: a scheduled task has not decided anything, so it
-    /// gets no afterglow — the countdown is its own progress signal.
-    fn auto_decisions(&mut self, frame: &mut Frame<'_>, ask: &mut impl FnMut(u64)) {
-        let side = &frame.layout.side;
-        let palette = frame.palette;
-        let rows: Vec<(u16, String, bool)> = side
-            .auto
-            .slots
-            .iter()
-            .filter_map(|slot| match frame.snapshot.auto.get(slot.index)? {
-                AutoRow::Verdict(entry) => Some((slot.row, entry.id.clone(), entry.ok)),
-                _ => None,
-            })
-            .collect();
-        for (row, id, ok) in rows {
-            let age = self.age(&format!("auto:{id}"), frame.now);
-            if age >= SETTLE {
-                continue;
-            }
-            ask(FRAME_SLIDE * 2);
-            let tone = if ok { palette.ok } else { palette.error };
-            let colour = mix(palette.accent_bright, tone, age as f32 / SETTLE as f32);
-            frame.recolour(side.x0 + 2, row, colour);
-        }
-    }
-
     /// Effects 2, 4 and 9 on SESSIONS: the spinner, the tool calls, the context
     /// meter easing and the handoff clear.
     fn sessions(&mut self, frame: &mut Frame<'_>, ask: &mut impl FnMut(u64)) {
@@ -726,8 +697,8 @@ pub fn progress_cursor(now_ms: u64, phase: f32, cells: usize) -> String {
 mod tests {
     use super::*;
     use crate::state::{
-        AgendaItem, AutoEntry, AutoRow, CardKind, CardState, DecisionCard, Header, SessionRow,
-        TimelineItem, ToolCallRow, WatchRow, Who,
+        AgendaItem, CardKind, CardState, DecisionCard, Header, SessionRow, TimelineItem,
+        ToolCallRow, WatchRow, Who,
     };
 
     fn panel() -> Panel {
@@ -759,17 +730,7 @@ mod tests {
                     at: "12:01".to_string(),
                 }),
             ],
-            auto: vec![AutoRow::Verdict(AutoEntry {
-                id: "a1".to_string(),
-                ok: true,
-                session: "s1".to_string(),
-                tool: "read".to_string(),
-                arg: "~/.kube/config".to_string(),
-                risk: "LOW".to_string(),
-                why: String::new(),
-                at: "12:01".to_string(),
-                undoable: true,
-            })],
+            auto: Vec::new(),
             agenda: vec![AgendaItem {
                 id: "g1".to_string(),
                 n: "①".to_string(),

@@ -267,7 +267,7 @@ pub fn apply_event(
                 .unwrap_or("");
             out.push(BlockAction::Block(OutputBlock {
                 kind: BlockKind::ToolResult,
-                text: preview_head(preview, 3),
+                text: aish_core::clean_tool_output(preview, aish_core::TOOL_RESULT_LINES),
                 tool: name.to_string(),
                 ok: Some(ok),
                 at: event.timestamp as u64,
@@ -278,16 +278,6 @@ pub fn apply_event(
     out
 }
 
-/// The first `lines` lines of a tool's output, for its result card.
-pub fn preview_head(text: &str, lines: usize) -> String {
-    text.lines()
-        .take(lines)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim_end()
-        .to_string()
-}
-
 /// The arguments line for a tool call, from its raw argument object.
 ///
 /// Mirrors the in-process worker's `tool_target` (a command, a path or a
@@ -295,14 +285,8 @@ pub fn preview_head(text: &str, lines: usize) -> String {
 /// transport produced it.
 fn tool_target(args: Option<&serde_json::Value>) -> String {
     use serde_json::Value;
-    let summarize = |text: &str| -> String {
-        let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut summary: String = one_line.chars().take(120).collect();
-        if one_line.chars().count() > 120 {
-            summary.push('…');
-        }
-        summary
-    };
+    let summarize =
+        |text: &str| -> String { aish_core::one_line(text, aish_core::TOOL_TARGET_CHARS) };
     let Some(args) = args else {
         return String::new();
     };

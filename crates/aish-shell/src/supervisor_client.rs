@@ -1024,6 +1024,7 @@ fn console_from_wire(wire: &ViewWire) -> ConsoleData {
                         at: call.at,
                     })
                     .collect(),
+                artifacts: session.artifacts.clone(),
             })
         })
         .collect();
@@ -1372,6 +1373,7 @@ mod tests {
                     ok: None,
                     at: 22,
                 }],
+                artifacts: vec!["/work/report.md".into()],
             }],
             watch: vec![aish_supervisor::daemon::WatchWire {
                 id: "disk".into(),

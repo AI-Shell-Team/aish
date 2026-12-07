@@ -1079,6 +1079,13 @@ pub fn review_lines(mut lines: Vec<String>, accepted: bool, artifacts: &[String]
 
 /// The artifact clause a CHAT line appends, empty when the card named none.
 fn artifact_clause(artifacts: &[String]) -> String {
+    /// Full paths a line shows before it counts the rest.
+    ///
+    /// Three is one wrapped row at a normal terminal width. A turn that writes
+    /// eight files would otherwise push the verdict off screen — the failure
+    /// this whole line exists to avoid — while the count still tells the person
+    /// there is more to open.
+    const SHOWN: usize = 3;
     let mut seen: Vec<&str> = Vec::new();
     for path in artifacts {
         let path = path.trim();
@@ -1088,10 +1095,14 @@ fn artifact_clause(artifacts: &[String]) -> String {
         seen.push(path);
     }
     if seen.is_empty() {
-        String::new()
-    } else {
-        format!(" · 产物: {}", seen.join(", "))
+        return String::new();
     }
+    let shown = seen.len().min(SHOWN);
+    let mut clause = format!(" · 产物: {}", seen[..shown].join(", "));
+    if seen.len() > shown {
+        clause.push_str(&format!(" 等 {} 项", seen.len()));
+    }
+    clause
 }
 
 /// One line of a card for a CHAT summary, preferring the result over narration.
@@ -3409,6 +3420,53 @@ impl AishShell {
                 }
             }
 
+            /// Cancel the timers a planner turn asked to remove.
+            ///
+            /// Every id was already checked against the live schedule by the
+            /// parser, so the only way one is missing here is a command-level
+            /// refusal; that is still reported instead of being folded into
+            /// the success of the ids before it. The call goes through the same
+            /// `client.unschedule` the panel's `x` and `/schedule unschedule`
+            /// use, so the three paths cannot disagree about which timers
+            /// exist.
+            ///
+            /// The task text is read from the same console projection the
+            /// planner saw: the id is the handle, but the person recognizes
+            /// the entry by its words, and a success line that only said an id
+            /// would make them check the column to believe it.
+            fn apply_unschedule(&mut self, ids: &[String]) {
+                let tasks: std::collections::HashMap<String, String> = self
+                    .console_state()
+                    .1
+                    .schedule
+                    .into_iter()
+                    .map(|timer| (timer.id, timer.task))
+                    .collect();
+                let mut removed = false;
+                let mut seen = std::collections::HashSet::new();
+                for id in ids {
+                    if !seen.insert(id.as_str()) {
+                        continue;
+                    }
+                    let task = tasks.get(id).map(String::as_str).unwrap_or("");
+                    match self.client_command_ok(|client| client.unschedule(id)) {
+                        Ok(true) => {
+                            removed = true;
+                            self.note(crate::board_brain::unschedule_line(id, task));
+                        }
+                        // The parser saw this id on the board, so a miss now
+                        // means it vanished between the round and this line.
+                        // Saying "cancelled" would make the person believe a
+                        // line they can still see is gone.
+                        Ok(false) => self.note(format!("▲ 没有 {id} 这个定时任务")),
+                        Err(error) => self.note(format!("▲ {id} 无法取消：{error}")),
+                    }
+                }
+                if removed {
+                    self.persist();
+                }
+            }
+
             /// Append one line to CHAT and drop the oldest past the ring's cap.
             fn push_notice(&mut self, who: aish_tui::Who, text: impl Into<String>) {
                 let text = text.into();
@@ -3573,6 +3631,7 @@ impl AishShell {
                         &view,
                         &console.watch,
                         &console.hub,
+                        &console.schedule,
                         &backends,
                         &memory,
                     )
@@ -4040,9 +4099,9 @@ impl AishShell {
                         sessions_live: live,
                         sessions_max: aish_supervisor::MAX_WORKERS,
                         needs_you,
-                        // Both hosts cap the auto list at `AUTO_KEEP`, so this is
-                        // the count the columns can actually show.
-                        auto_total: console.auto.len(),
+                        // Scheduled work only: the verdict half is gone, so
+                        // the count and the rows cannot disagree.
+                        auto_total: console.schedule.len(),
                         ctx_percent: self.conversation.percent(),
                         // In daemon mode the daemon is the process that
                         // dispatches, so its ladder is the only one that can
@@ -4250,6 +4309,13 @@ impl AishShell {
                             if let Some(schedule) = reply.schedule {
                                 self.apply_schedule(schedule);
                             }
+                            // Cancellations run after registrations, so a turn
+                            // that replaces one timer with another reports the
+                            // final board rather than an order that only makes
+                            // sense mid-turn.
+                            if !reply.unschedule.is_empty() {
+                                self.apply_unschedule(&reply.unschedule);
+                            }
                         }
                     }
                 }
@@ -4310,18 +4376,6 @@ impl AishShell {
                 }
                 // Everything user-visible goes to CHAT through the shell's own
                 // ring: a returned line is dropped by the next snapshot.
-                String::new()
-            }
-
-            fn undo_auto(&mut self, id: &str) -> String {
-                match self.client_command(|client| client.undo(id)) {
-                    Ok(()) => {
-                        self.note(format!("↶ 已撤销 {id}，重新交给你决定"));
-                        self.persist();
-                        self.run_pass();
-                    }
-                    Err(refusal) => self.note(format!("▲ {id} 无法撤销：{refusal}")),
-                }
                 String::new()
             }
 
@@ -4544,14 +4598,6 @@ impl AishShell {
                     // here would mint a number nothing keeps alive.
                     return Some(schedule_detail(timer, ""));
                 }
-                if let Some(entry) = console.auto.iter().find(|entry| entry.id == id) {
-                    let undoable = console.undoable.iter().any(|undo| undo == id);
-                    return Some(auto_detail(
-                        entry,
-                        &self.session_name(&entry.ticket),
-                        undoable,
-                    ));
-                }
                 // SESSIONS rows are named by their minted label, so the id
                 // arrives as `s1` and has to be resolved to the ticket behind
                 // it before the table can be searched.
@@ -4763,76 +4809,30 @@ impl AishShell {
                 }
             }
 
-            /// The AUTO column: scheduled future work, then the recent
-            /// automatic verdicts.
+            /// The AUTO column: the timers a person registered, soonest first.
             ///
-            /// Two questions, one column. The schedule half answers "what will
-            /// run next" — the timers a person registered, soonest first — and
-            /// the verdicts half answers "what did the supervisor already
-            /// decide". They are separated by a heading so neither can be
-            /// mistaken for the other: a timer has not run yet, and a verdict
-            /// will not run again.
-            ///
-            /// A half with nothing in it contributes no heading: an empty
-            /// section with a label reads as a section that failed to load.
+            /// It used to carry a second half — the supervisor's automatic
+            /// verdicts — and both are gone: those rows were the decisions the
+            /// person had already delegated (LOW and MEDIUM are approved
+            /// without anyone being asked), so the half could only repeat what
+            /// the policy was told to do.
             fn auto_rows(
                 &self,
                 console: &crate::supervisor_client::ConsoleData,
             ) -> Vec<aish_tui::AutoRow> {
                 use aish_tui::{AutoHeading, AutoRow};
-                let mut rows = Vec::with_capacity(console.schedule.len() + console.auto.len() + 2);
-                if !console.schedule.is_empty() {
-                    rows.push(AutoRow::Heading(AutoHeading::Schedule));
-                    rows.extend(
-                        console
-                            .schedule
-                            .iter()
-                            .map(|timer| AutoRow::Schedule(schedule_row(timer))),
-                    );
+                if console.schedule.is_empty() {
+                    return Vec::new();
                 }
-                if !console.auto.is_empty() {
-                    rows.push(AutoRow::Heading(AutoHeading::Verdicts));
-                    // Newest first: the column's top is the most recent thing
-                    // that happened, which is what a person glances at.
-                    rows.extend(
-                        console
-                            .auto
-                            .iter()
-                            .rev()
-                            .map(|decision| AutoRow::Verdict(self.auto_entry(console, decision))),
-                    );
-                }
+                let mut rows = Vec::with_capacity(console.schedule.len() + 1);
+                rows.push(AutoRow::Heading(AutoHeading::Schedule));
+                rows.extend(
+                    console
+                        .schedule
+                        .iter()
+                        .map(|timer| AutoRow::Schedule(schedule_row(timer))),
+                );
                 rows
-            }
-
-            /// One AUTO row: a verdict the risk policy reached by itself.
-            fn auto_entry(
-                &self,
-                console: &crate::supervisor_client::ConsoleData,
-                decision: &DecisionRecord,
-            ) -> aish_tui::AutoEntry {
-                let approved = decision.state == DecisionState::Approved;
-                aish_tui::AutoEntry {
-                    id: decision.id.clone(),
-                    ok: approved,
-                    session: if decision.ticket.is_empty() {
-                        String::new()
-                    } else {
-                        self.label(&decision.ticket)
-                    },
-                    tool: decision.tool.clone(),
-                    arg: decision.args_summary.clone(),
-                    risk: risk_label(decision.risk).to_string(),
-                    // The reason belongs on the row that has no verdict: a
-                    // denial is the one line a person needs to understand.
-                    why: if approved {
-                        String::new()
-                    } else {
-                        decision.why.clone()
-                    },
-                    at: clock_at(decision.at),
-                    undoable: console.undoable.iter().any(|id| id == &decision.id),
-                }
             }
 
             /// SESSIONS: the durable session list, with live-turn data joined
@@ -5060,131 +5060,6 @@ impl AishShell {
             }
         }
 
-        /// The detail overlay for one approval card.
-        fn decision_detail(decision: &DecisionRecord, session: &str) -> aish_tui::Detail {
-            // A monitor proposal is not a tool call, so it has no risk tier and
-            // no command: what a person is agreeing to is the condition and the
-            // threshold, both of which are on the spec.
-            let is_watch = decision.kind == DecisionKind::ProposedWatch;
-            let mut lines = vec![(
-                if is_watch { "监视" } else { "会话" }.to_string(),
-                if is_watch {
-                    decision
-                        .spec
-                        .as_ref()
-                        .map(|spec| spec.describe())
-                        .unwrap_or_else(|| decision.tool.clone())
-                } else {
-                    session.to_string()
-                },
-                false,
-            )];
-            if !is_watch {
-                lines.push((
-                    "动作".to_string(),
-                    if decision.args_summary.is_empty() {
-                        decision.tool.clone()
-                    } else {
-                        format!("{} {}", decision.tool, decision.args_summary)
-                    },
-                    false,
-                ));
-                lines.push((
-                    "风险".to_string(),
-                    risk_label(decision.risk).to_string(),
-                    false,
-                ));
-            } else {
-                if let Some(spec) = &decision.spec {
-                    lines.push(("监视项".to_string(), spec.name.clone(), false));
-                    lines.push(("阈值".to_string(), spec.describe_limit(), false));
-                    // The kind is a closed set of read-only readings, so its name explains what will be sampled.
-                    lines.push((
-                        "读取".to_string(),
-                        match spec.kind {
-                            aish_supervisor::watch::WatchKind::Disk => "根文件系统使用率",
-                            aish_supervisor::watch::WatchKind::Load => "1 分钟负载",
-                            aish_supervisor::watch::WatchKind::Memory => "可用内存",
-                            aish_supervisor::watch::WatchKind::FailedUnits => {
-                                "失败的 systemd unit 数"
-                            }
-                            aish_supervisor::watch::WatchKind::CommandFailures => {
-                                "近期 shell 命令失败率"
-                            }
-                            aish_supervisor::watch::WatchKind::WorkDisk => {
-                                "工作目录所在文件系统使用率"
-                            }
-                        }
-                        .to_string(),
-                        false,
-                    ));
-                }
-                lines.push(("答复".to_string(), "y 启用监视   n 忽略".to_string(), false));
-            }
-            if !decision.why.is_empty() {
-                lines.push(("理由".to_string(), decision.why.clone(), true));
-            }
-            lines.push((
-                "状态".to_string(),
-                // A watch's verdict reads 已启用/已忽略, not 已批准: approving a
-                // monitor switches it on, which is what the card already says.
-                match (is_watch, decision.state) {
-                    (false, DecisionState::Pending) => "待审批",
-                    (false, DecisionState::Approved) => "已批准",
-                    (false, DecisionState::Denied) => "已拒绝",
-                    (true, DecisionState::Pending) => "等你的答复",
-                    (true, DecisionState::Approved) => "已启用",
-                    (true, DecisionState::Denied) => "已忽略",
-                }
-                .to_string(),
-                false,
-            ));
-            lines.push(("时间".to_string(), clock_at(decision.at), true));
-            aish_tui::Detail::new(
-                if is_watch {
-                    "监视详情"
-                } else {
-                    "审批详情"
-                },
-                lines,
-            )
-        }
-
-        /// The detail overlay for one automatic decision.
-        fn auto_detail(entry: &DecisionRecord, session: &str, undoable: bool) -> aish_tui::Detail {
-            let approved = entry.state == DecisionState::Approved;
-            let mut lines = vec![
-                ("会话".to_string(), session.to_string(), false),
-                ("工具".to_string(), entry.tool.clone(), false),
-                ("参数".to_string(), entry.args_summary.clone(), false),
-                (
-                    "风险".to_string(),
-                    risk_label(entry.risk).to_string(),
-                    false,
-                ),
-                (
-                    "结果".to_string(),
-                    if approved {
-                        "自动批准"
-                    } else {
-                        "自动拒绝"
-                    }
-                    .to_string(),
-                    false,
-                ),
-            ];
-            if !entry.why.is_empty() {
-                lines.push(("理由".to_string(), entry.why.clone(), true));
-            }
-            lines.push((
-                "可撤销".to_string(),
-                if undoable { "是（按 u）" } else { "否" }.to_string(),
-                !undoable,
-            ));
-            lines.push(("时间".to_string(), clock_at(entry.at), true));
-            aish_tui::Detail::new("自动决策", lines)
-        }
-
         /// The detail overlay for one scheduled task.
         ///
         /// The row is one line, so the overlay is where the full task text
@@ -5283,6 +5158,96 @@ impl AishShell {
                 true,
             ));
             aish_tui::Detail::new(format!("会话 {label}"), lines)
+        }
+
+        /// The detail overlay for one approval card.
+        fn decision_detail(decision: &DecisionRecord, session: &str) -> aish_tui::Detail {
+            // A monitor proposal is not a tool call, so it has no risk tier and
+            // no command: what a person is agreeing to is the condition and the
+            // threshold, both of which are on the spec.
+            let is_watch = decision.kind == DecisionKind::ProposedWatch;
+            let mut lines = vec![(
+                if is_watch { "监视" } else { "会话" }.to_string(),
+                if is_watch {
+                    decision
+                        .spec
+                        .as_ref()
+                        .map(|spec| spec.describe())
+                        .unwrap_or_else(|| decision.tool.clone())
+                } else {
+                    session.to_string()
+                },
+                false,
+            )];
+            if !is_watch {
+                lines.push((
+                    "动作".to_string(),
+                    if decision.args_summary.is_empty() {
+                        decision.tool.clone()
+                    } else {
+                        format!("{} {}", decision.tool, decision.args_summary)
+                    },
+                    false,
+                ));
+                lines.push((
+                    "风险".to_string(),
+                    risk_label(decision.risk).to_string(),
+                    false,
+                ));
+            } else {
+                if let Some(spec) = &decision.spec {
+                    lines.push(("监视项".to_string(), spec.name.clone(), false));
+                    lines.push(("阈值".to_string(), spec.describe_limit(), false));
+                    // The kind is a closed set of read-only readings, so its name explains what will be sampled.
+                    lines.push((
+                        "读取".to_string(),
+                        match spec.kind {
+                            aish_supervisor::watch::WatchKind::Disk => "根文件系统使用率",
+                            aish_supervisor::watch::WatchKind::Load => "1 分钟负载",
+                            aish_supervisor::watch::WatchKind::Memory => "可用内存",
+                            aish_supervisor::watch::WatchKind::FailedUnits => {
+                                "失败的 systemd unit 数"
+                            }
+                            aish_supervisor::watch::WatchKind::CommandFailures => {
+                                "近期 shell 命令失败率"
+                            }
+                            aish_supervisor::watch::WatchKind::WorkDisk => {
+                                "工作目录所在文件系统使用率"
+                            }
+                        }
+                        .to_string(),
+                        false,
+                    ));
+                }
+                lines.push(("答复".to_string(), "y 启用监视   n 忽略".to_string(), false));
+            }
+            if !decision.why.is_empty() {
+                lines.push(("理由".to_string(), decision.why.clone(), true));
+            }
+            lines.push((
+                "状态".to_string(),
+                // A watch's verdict reads 已启用/已忽略, not 已批准: approving a
+                // monitor switches it on, which is what the card already says.
+                match (is_watch, decision.state) {
+                    (false, DecisionState::Pending) => "待审批",
+                    (false, DecisionState::Approved) => "已批准",
+                    (false, DecisionState::Denied) => "已拒绝",
+                    (true, DecisionState::Pending) => "等你的答复",
+                    (true, DecisionState::Approved) => "已启用",
+                    (true, DecisionState::Denied) => "已忽略",
+                }
+                .to_string(),
+                false,
+            ));
+            lines.push(("时间".to_string(), clock_at(decision.at), true));
+            aish_tui::Detail::new(
+                if is_watch {
+                    "监视详情"
+                } else {
+                    "审批详情"
+                },
+                lines,
+            )
         }
 
         /// The detail overlay for a session with no live worker.
@@ -22682,6 +22647,49 @@ mod supervisor_store_tests {
         assert_eq!(
             guard.last_probe.load(std::sync::atomic::Ordering::Relaxed),
             7
+        );
+    }
+}
+
+#[cfg(test)]
+mod artifact_clause_tests {
+    use super::{artifact_clause, review_lines};
+
+    /// A turn that writes many files must not turn its verdict into a wall.
+    #[test]
+    fn a_long_artifact_list_is_counted_not_pasted() {
+        let artifacts: Vec<String> = (0..6)
+            .map(|n| format!("/home/xzx/app/test/tool/w{n}.py"))
+            .collect();
+        let clause = artifact_clause(&artifacts);
+        assert!(clause.contains("w0.py"), "{clause}");
+        assert!(clause.contains("w2.py"), "{clause}");
+        assert!(!clause.contains("w3.py"), "only three paths: {clause}");
+        assert!(clause.contains("等 6 项"), "the rest are counted: {clause}");
+    }
+
+    #[test]
+    fn a_short_artifact_list_is_unchanged() {
+        let artifacts = vec!["/w/a.py".to_string(), "/w/b.py".to_string()];
+        let clause = artifact_clause(&artifacts);
+        assert_eq!(clause, " · 产物: /w/a.py, /w/b.py");
+    }
+
+    /// The clause rides the verdict line and never overruns its budget.
+    #[test]
+    fn an_accepted_line_stays_within_its_budget() {
+        let artifacts: Vec<String> = (0..16)
+            .map(|n| format!("/home/xzx/app/test/a-rather-long-directory-name/file{n}.py"))
+            .collect();
+        let lines = review_lines(
+            vec!["✓ do the thing 完成：done".to_string()],
+            true,
+            &artifacts,
+        );
+        assert!(
+            lines[0].len() <= super::DELIVERED_LINE_MAX_BYTES,
+            "{} bytes",
+            lines[0].len()
         );
     }
 }

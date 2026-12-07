@@ -350,7 +350,21 @@ impl BlockTap {
     }
 
     fn block(&mut self, kind: BlockKind, tool: &str, text: &str, ok: Option<bool>) {
-        let text = text.trim_end();
+        // The store is what the panel later paints, so the card's rules are
+        // applied here rather than at draw time: a result keeps its first few
+        // informative lines, while a call opener and a status line are one
+        // line by construction. An unbounded preview would also sit in the ring
+        // at whatever size the tool returned.
+        let cleaned = match kind {
+            BlockKind::ToolResult => {
+                aish_core::clean_tool_output(text, aish_core::TOOL_RESULT_LINES)
+            }
+            BlockKind::ToolCall | BlockKind::Status => {
+                aish_core::one_line(text, aish_core::TOOL_TARGET_CHARS)
+            }
+            _ => text.trim_end().to_string(),
+        };
+        let text = cleaned.as_str();
         if text.trim().is_empty() && kind != BlockKind::Status {
             return;
         }
@@ -825,6 +839,43 @@ mod tests {
             final_text(Agent::Omp, &events).as_deref(),
             Some("target.txt has 2 lines. `echo done` output: done")
         );
+    }
+
+    /// What the ring stores is what the panel paints, so the card's rules are
+    /// applied at record time.
+    ///
+    /// Live, a three-line preview spent one line on `<stdout>` and two on
+    /// `bash: warning: setlocale: …`, and the card showed no result at all.
+    #[test]
+    fn a_result_is_stored_without_framing_and_at_card_size() {
+        let blocks = std::sync::Arc::new(parking_lot::Mutex::new(Default::default()));
+        let mut tap = BlockTap::new(Some(std::sync::Arc::clone(&blocks)), "tk");
+        tap.push(&AgentEvent::ToolEnd {
+            name: "bash".to_string(),
+            ok: true,
+            preview: "<stdout>\nbash: warning: setlocale: LC_ALL: cannot change locale\n\
+                      httpd.service\ndisabled\n</stdout>\n<return_code>0</return_code>"
+                .to_string(),
+        });
+        tap.finish();
+        let guard = blocks.lock();
+        let ring = guard.get("tk").expect("a transcript");
+        assert_eq!(ring[0].text, "httpd.service\ndisabled");
+
+        // A long command is one line, so the panel's head never wraps into a
+        // paragraph of its own.
+        let long = std::sync::Arc::new(parking_lot::Mutex::new(Default::default()));
+        let mut tap = BlockTap::new(Some(std::sync::Arc::clone(&long)), "tk");
+        tap.push(&AgentEvent::ToolStart {
+            name: "bash".to_string(),
+            target: "ssh root@host 'x'\n".repeat(40),
+            intent: String::new(),
+        });
+        tap.finish();
+        let guard = long.lock();
+        let ring = guard.get("tk").expect("a transcript");
+        assert!(!ring[0].text.contains('\n'), "{:?}", ring[0].text);
+        assert!(ring[0].text.ends_with('…'), "{:?}", ring[0].text);
     }
 
     #[test]

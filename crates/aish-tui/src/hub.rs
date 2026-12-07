@@ -593,7 +593,24 @@ pub fn inspector(
 
     rows.push(InspectorRow::blank());
     rows.push(InspectorRow::heading(aish_i18n::t("shell.board.sec_tools")));
-    if row.tools.is_empty() {
+    // A session restored from the store has no live tool ring, but its
+    // transcript still names every call: an empty `Tools` directly above a full
+    // `Output` reads as a bug. The calls come from the same blocks the section
+    // below paints, so the two can never disagree.
+    let restored: Vec<&OutputBlock> = blocks
+        .iter()
+        .filter(|block| block.kind == BlockKind::ToolCall)
+        .collect();
+    if row.tools.is_empty() && !restored.is_empty() {
+        let start = restored.len().saturating_sub(TOOL_TAIL);
+        for call in &restored[start..] {
+            rows.push(InspectorRow::body(format!(
+                "• {} {}",
+                call.tool,
+                crate::view::clock_at_secs(call.at)
+            )));
+        }
+    } else if row.tools.is_empty() {
         rows.push(InspectorRow::dim("—"));
     } else {
         let recent: Vec<&ToolCallRow> = row.tools.iter().rev().take(TOOL_TAIL).rev().collect();
@@ -638,6 +655,10 @@ fn t_count(key: &str, value: usize) -> String {
 const THINKING_KEEP: usize = 6;
 /// How many result lines a tool card shows before its own `… N more lines`.
 const RESULT_KEEP: usize = 3;
+/// Most recent tool cards the transcript paints in full.
+const TOOL_KEEP: usize = 8;
+/// Wrapped rows a status line may take: it is a note, not a paragraph.
+const STATUS_ROWS: usize = 1;
 /// Indent of a tool card's result lines, and of rendered prose.
 const OUTPUT_INDENT: u16 = 2;
 
@@ -672,7 +693,67 @@ fn output_rows(blocks: &[OutputBlock], text_width: u16) -> Vec<InspectorRow> {
         }
         thinking.clear();
     };
-    for block in blocks {
+
+    // Older tool cards collapse into one counted row. A thirteen-call turn
+    // costs about eighty rows painted, which is a page and a half for a panel
+    // a person watches while the worker runs; what they read is the last few
+    // steps. The count keeps the rest traceable, and the LOG page still holds
+    // one line per event for the full history.
+    let calls: Vec<usize> = blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| block.kind == BlockKind::ToolCall)
+        .map(|(index, _)| index)
+        .collect();
+    let collapsed_upto = if calls.len() > TOOL_KEEP {
+        calls[calls.len() - TOOL_KEEP]
+    } else {
+        0
+    };
+    let mut summary: Option<InspectorRow> = None;
+    if collapsed_upto > 0 {
+        let mut names: Vec<(&str, usize)> = Vec::new();
+        for block in blocks.iter().take(collapsed_upto) {
+            if block.kind != BlockKind::ToolCall {
+                continue;
+            }
+            match names.iter_mut().find(|(name, _)| *name == block.tool) {
+                Some((_, count)) => *count += 1,
+                None => names.push((block.tool.as_str(), 1)),
+            }
+        }
+        let tools = names
+            .iter()
+            .map(|(name, count)| format!("{name} ×{count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let hidden: usize = names.iter().map(|(_, count)| count).sum();
+        let mut args = std::collections::HashMap::new();
+        args.insert("n".to_string(), hidden.to_string());
+        args.insert("tools".to_string(), tools);
+        summary = Some(InspectorRow::styled(
+            vec![MdSpan::plain(aish_i18n::t_with_args(
+                "shell.board.output_steps_hidden",
+                &args,
+            ))],
+            RowKind::Dim,
+            OUTPUT_INDENT,
+        ));
+    }
+    let mut summarised = false;
+
+    for (index, block) in blocks.iter().enumerate() {
+        if index < collapsed_upto
+            && matches!(block.kind, BlockKind::ToolCall | BlockKind::ToolResult)
+        {
+            if !summarised {
+                if let Some(row) = summary.take() {
+                    rows.push(row);
+                }
+                summarised = true;
+            }
+            continue;
+        }
         if block.kind != BlockKind::Thinking {
             flush_thinking(&mut rows, &mut thinking);
         }
@@ -691,7 +772,7 @@ fn output_rows(blocks: &[OutputBlock], text_width: u16) -> Vec<InspectorRow> {
                     format!("→ {} · {}", block.tool, block.text)
                 };
                 rows.push(InspectorRow::styled(
-                    vec![MdSpan::plain(head)],
+                    vec![MdSpan::plain(elide_middle(&head, width))],
                     RowKind::Tool,
                     OUTPUT_INDENT,
                 ));
@@ -701,7 +782,7 @@ fn output_rows(blocks: &[OutputBlock], text_width: u16) -> Vec<InspectorRow> {
                 let shown = lines.len().min(RESULT_KEEP);
                 for line in &lines[..shown] {
                     rows.push(InspectorRow::styled(
-                        vec![MdSpan::plain(line.to_string())],
+                        vec![MdSpan::plain(elide_cells(line, width, 1))],
                         RowKind::ToolResult { ok: block.ok },
                         OUTPUT_INDENT,
                     ));
@@ -734,12 +815,87 @@ fn output_rows(blocks: &[OutputBlock], text_width: u16) -> Vec<InspectorRow> {
                 }
             }
             BlockKind::Status => {
-                rows.push(InspectorRow::dim(block.text.clone()));
+                rows.push(InspectorRow::dim(elide_cells(
+                    &block.text,
+                    width,
+                    STATUS_ROWS,
+                )));
             }
         }
     }
     flush_thinking(&mut rows, &mut thinking);
     rows
+}
+
+/// `text` cut to at most `rows` wrapped rows of `budget` cells.
+///
+/// A status line is a note the panel carries, not a paragraph: the full text is
+/// in the LOG page and the offload file.
+fn elide_cells(text: &str, budget: usize, rows: usize) -> String {
+    let allow = budget.saturating_mul(rows.max(1));
+    if text.chars().count() <= allow && display_width(text) <= allow {
+        return text.to_string();
+    }
+    let mut out = take_cells(text, allow.saturating_sub(1));
+    out.push('…');
+    out
+}
+
+/// `text` fitted onto one row of `budget` cells, keeping both ends.
+///
+/// A command's meaning is split: `ssh -o BatchMode=yes … root@host` names the
+/// shape, and the quoted `| grep -iE "^httpd"` at the end names the actual
+/// question. Cutting the tail would drop exactly the part that differs between
+/// two calls, so the middle goes instead.
+fn elide_middle(text: &str, budget: usize) -> String {
+    if display_width(text) <= budget {
+        return text.to_string();
+    }
+    let usable = budget.saturating_sub(1);
+    let head_budget = usable * 3 / 5;
+    let tail_budget = usable - head_budget;
+    format!(
+        "{}…{}",
+        take_cells(text, head_budget),
+        take_cells_tail(text, tail_budget)
+    )
+}
+
+/// The longest prefix of `text` that fits in `budget` cells.
+fn take_cells(text: &str, budget: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let advance = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + advance > budget {
+            break;
+        }
+        used += advance;
+        out.push(ch);
+    }
+    out
+}
+
+/// The longest suffix of `text` that fits in `budget` cells.
+fn take_cells_tail(text: &str, budget: usize) -> String {
+    let mut picked: Vec<char> = Vec::new();
+    let mut used = 0usize;
+    for ch in text.chars().rev() {
+        let advance = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + advance > budget {
+            break;
+        }
+        used += advance;
+        picked.push(ch);
+    }
+    picked.into_iter().rev().collect()
+}
+
+/// How many display cells `text` occupies on one row.
+fn display_width(text: &str) -> usize {
+    text.chars()
+        .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+        .sum()
 }
 
 /// The row kind for a rendered markdown line: a code line is coral, a heading
@@ -1049,6 +1205,173 @@ mod tests {
             sessions: rows,
             ..Snapshot::default()
         }
+    }
+
+    /// A turn shaped like the live ones: thirteen shell calls, each with a
+    /// 120-character command, whose results arrive the way the producer sends
+    /// them — framing and locale noise already stripped.
+    fn a_thirteen_call_turn() -> Vec<OutputBlock> {
+        let command = "ssh -o BatchMode=yes -o ConnectTimeout=10 root@10.10.17.130 'systemctl list-unit-files | grep -iE \"^httpd|^apache2\"' 2>&1";
+        let raw = "<stdout>\nbash: warning: setlocale: LC_ALL: cannot change locale\nunit.service\ndisabled\n</stdout>\n<return_code>0</return_code>";
+        let mut blocks = vec![OutputBlock {
+            kind: BlockKind::Status,
+            text: "[worker] dispatch: aish-exec (runs in its own aish --exec process)".to_string(),
+            tool: String::new(),
+            ok: None,
+            at: 0,
+        }];
+        for n in 0..13 {
+            blocks.push(OutputBlock {
+                kind: BlockKind::ToolCall,
+                text: aish_core::one_line(
+                    &command.replace("httpd", &format!("unit{n}")),
+                    aish_core::TOOL_TARGET_CHARS,
+                ),
+                tool: "bash".to_string(),
+                ok: None,
+                at: n,
+            });
+            blocks.push(OutputBlock {
+                kind: BlockKind::ToolResult,
+                text: aish_core::clean_tool_output(
+                    &raw.replace("unit.service", &format!("unit{n}.service")),
+                    aish_core::TOOL_RESULT_LINES,
+                ),
+                tool: "bash".to_string(),
+                ok: Some(true),
+                at: n,
+            });
+        }
+        blocks
+    }
+
+    /// How many terminal lines this turn costs in the panel.
+    fn painted_lines(blocks: &[OutputBlock], width: u16) -> usize {
+        lay_out(&output_rows(blocks, width), width).len()
+    }
+
+    /// The reason the OUTPUT section is readable: a turn's cost is bounded by
+    /// the window, not by how many tools the worker called.
+    ///
+    /// Live, this turn painted 79 rows at 97 columns — a page and a half for a
+    /// panel a person watches while the worker runs. The three costs were the
+    /// `<stdout>` tag taking a result line, every command wrapping to two or
+    /// three rows, and every step being kept however old.
+    #[test]
+    fn a_thirteen_call_turn_costs_a_panel_not_a_page() {
+        let blocks = a_thirteen_call_turn();
+        assert!(
+            painted_lines(&blocks, 97) <= 30,
+            "{} rows at width 97",
+            painted_lines(&blocks, 97)
+        );
+        assert!(
+            painted_lines(&blocks, 60) <= 38,
+            "{} rows at width 60",
+            painted_lines(&blocks, 60)
+        );
+    }
+
+    /// Live, a finished session's inspector said `Tools —` directly above an
+    /// Output section listing twelve calls: the row came back from the store
+    /// with no live tool ring, so the section denied what the one below showed.
+    #[test]
+    fn a_restored_session_names_its_tools_from_the_transcript() {
+        let mut session = row("s1", SessionState::Idle, 0);
+        session.tools.clear();
+        let blocks = vec![
+            OutputBlock {
+                kind: BlockKind::ToolCall,
+                text: "ls -la".to_string(),
+                tool: "bash".to_string(),
+                ok: None,
+                at: 0,
+            },
+            OutputBlock {
+                kind: BlockKind::ToolResult,
+                text: "total 8".to_string(),
+                tool: "bash".to_string(),
+                ok: Some(true),
+                at: 0,
+            },
+        ];
+        let rows = inspector(Some(&session), &blocks, &[], 80);
+        let painted: Vec<String> = rows
+            .iter()
+            .flat_map(|row| row.spans.iter().map(|span| span.text.clone()))
+            .collect();
+        assert!(
+            painted.iter().any(|line| line.starts_with("• bash")),
+            "{painted:?}"
+        );
+        assert!(!painted.iter().any(|line| line == "—"), "{painted:?}");
+    }
+
+    /// Collapsing is visible: the skipped steps are counted and named by tool.
+    #[test]
+    fn the_collapsed_steps_are_counted_and_named() {
+        let blocks = a_thirteen_call_turn();
+        let rows = output_rows(&blocks, 97);
+        let summary = rows
+            .iter()
+            .find(|row| row.kind == RowKind::Dim && row.spans.iter().any(|s| s.text.contains('×')))
+            .expect("a counted row for the steps that were collapsed");
+        let text: String = summary
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+        // Locale-independent: the rendered line is the template with both
+        // arguments filled, so a locale switch cannot silently drop the count.
+        let mut args = std::collections::HashMap::new();
+        args.insert("n".to_string(), "5".to_string());
+        args.insert("tools".to_string(), "bash ×5".to_string());
+        assert_eq!(
+            text,
+            aish_i18n::t_with_args("shell.board.output_steps_hidden", &args)
+        );
+    }
+
+    /// The agent's prose is the answer, and an answer is never collapsed.
+    #[test]
+    fn the_answer_before_the_window_still_renders() {
+        let mut blocks = a_thirteen_call_turn();
+        blocks.insert(
+            3,
+            OutputBlock {
+                kind: BlockKind::Text,
+                text: "the httpd unit is disabled".to_string(),
+                tool: String::new(),
+                ok: None,
+                at: 0,
+            },
+        );
+        let painted: String = lay_out(&output_rows(&blocks, 97), 97)
+            .iter()
+            .flat_map(|row| row.spans.iter().map(|span| span.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(painted.contains("the httpd unit is disabled"), "{painted}");
+    }
+
+    /// A status line is a note: one row, however long the note is.
+    #[test]
+    fn a_status_line_stays_one_row() {
+        let blocks = vec![OutputBlock {
+            kind: BlockKind::Status,
+            text: format!("[worker] {}", "detail ".repeat(60)),
+            tool: String::new(),
+            ok: None,
+            at: 0,
+        }];
+        let rows = output_rows(&blocks, 97);
+        let text: String = rows[0]
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+        assert!(text.ends_with('…'), "{text}");
+        assert!(text.chars().count() <= 96, "{} chars", text.chars().count());
     }
 
     #[test]

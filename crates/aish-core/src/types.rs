@@ -74,6 +74,92 @@ pub struct OutputBlock {
     pub at: u64,
 }
 
+/// Result lines a tool card shows.
+///
+/// Three is the card's share of a row: enough to see what a command answered
+/// without turning the transcript into a log viewer.
+pub const TOOL_RESULT_LINES: usize = 3;
+
+/// How long a tool call's argument summary may be.
+///
+/// The transcript is a panel, not a page: a 200-character command is already
+/// two wrapped rows, and an `ssh …` invocation is rarely shorter.
+pub const TOOL_TARGET_CHARS: usize = 200;
+
+/// `text` collapsed onto one line of at most `max_chars` characters.
+///
+/// Whitespace runs become single spaces because a command's newlines would
+/// otherwise break the card's one-line shape; an elided tail ends in `…` so a
+/// clipped command never reads as a complete one.
+pub fn one_line(text: &str, max_chars: usize) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = joined.chars().take(max_chars).collect();
+    if joined.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+/// Whether a line is only the framing a tool layer wraps a result in.
+///
+/// Live, a three-line preview spent its first line on `<stdout>` and its next
+/// two on `bash: warning: setlocale: …`, so the card showed no result at all.
+fn framing_only(line: &str) -> bool {
+    const TAGS: [&str; 12] = [
+        "<stdout>",
+        "</stdout>",
+        "<stderr>",
+        "</stderr>",
+        "<error>",
+        "</error>",
+        "<output>",
+        "</output>",
+        "<result>",
+        "</result>",
+        "<return_code>",
+        "</return_code>",
+    ];
+    let trimmed = line.trim();
+    if TAGS.contains(&trimmed) {
+        return true;
+    }
+    // The same tag with its value on one line: `<return_code>0</return_code>`.
+    let Some(rest) = trimmed.strip_prefix("<return_code>") else {
+        return false;
+    };
+    let Some(value) = rest.strip_suffix("</return_code>") else {
+        return false;
+    };
+    value.trim().chars().all(|ch| ch.is_ascii_digit())
+}
+
+/// Whether a line reports the container's environment rather than the result.
+///
+/// A shell started under a mismatched `LC_ALL` says so on every command. It is
+/// true, it is not what the command found, and it repeats verbatim forever.
+fn environment_noise(line: &str) -> bool {
+    line.contains("cannot change locale") || line.contains("warning: setlocale")
+}
+
+/// A tool's output as a card shows it.
+///
+/// Strips the framing tags and the locale warnings, then keeps the first
+/// `max_lines` lines that carry the result. Returns an empty string when
+/// nothing informative is left, which the caller renders as "no output" rather
+/// than as a blank card.
+pub fn clean_tool_output(text: &str, max_lines: usize) -> String {
+    let mut kept: Vec<&str> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !framing_only(line) && !environment_noise(line))
+        .take(max_lines)
+        .collect();
+    while kept.first().is_some_and(|line| line.trim().is_empty()) {
+        kept.remove(0);
+    }
+    kept.join("\n").trim_end().to_string()
+}
+
 /// Recent worker blocks per ticket, newest last.
 ///
 /// The structured twin of [`WorkerOutput`]: same lifecycle, same sharing, a
@@ -477,5 +563,60 @@ mod block_ring_tests {
             r#"{"kind":"tool_result","text":"out","tool":"bash","ok":true,"at":3}"#
         );
         assert_eq!(serde_json::from_str::<OutputBlock>(&line).unwrap(), block);
+    }
+}
+
+#[cfg(test)]
+mod tool_output_tests {
+    use super::*;
+
+    /// Live, a three-line preview spent one line on `<stdout>` and two on
+    /// `bash: warning: setlocale: …`: the card showed no result at all.
+    #[test]
+    fn framing_and_locale_noise_do_not_cost_result_lines() {
+        let raw = "<stdout>\nbash: warning: setlocale: LC_ALL: cannot change locale (C.UTF-8)\n\
+                   httpd.service\ndisabled\n</stdout>\n<return_code>0</return_code>";
+        assert_eq!(
+            clean_tool_output(raw, TOOL_RESULT_LINES),
+            "httpd.service\ndisabled"
+        );
+    }
+
+    #[test]
+    fn a_tag_with_its_value_on_one_line_is_framing_too() {
+        let raw = "<return_code>1</return_code>\nreal output";
+        assert_eq!(clean_tool_output(raw, TOOL_RESULT_LINES), "real output");
+    }
+
+    /// Only the known tags: a result that is itself XML must survive.
+    #[test]
+    fn a_result_that_looks_like_xml_is_not_stripped() {
+        let raw = "<config>\n<name>aish</name>\n</config>";
+        assert_eq!(clean_tool_output(raw, TOOL_RESULT_LINES), raw);
+    }
+
+    #[test]
+    fn nothing_informative_left_is_an_empty_card_not_a_blank_one() {
+        let raw = "<stdout>\n</stdout>\n<return_code>0</return_code>";
+        assert_eq!(clean_tool_output(raw, TOOL_RESULT_LINES), "");
+    }
+
+    #[test]
+    fn leading_blank_lines_after_the_tags_are_dropped() {
+        let raw = "<stdout>\n\n\nthe answer";
+        assert_eq!(clean_tool_output(raw, TOOL_RESULT_LINES), "the answer");
+    }
+
+    #[test]
+    fn the_line_budget_applies_to_informative_lines_only() {
+        let raw = "<stdout>\n1\n2\n3\n4\n</stdout>";
+        assert_eq!(clean_tool_output(raw, 2), "1\n2");
+    }
+
+    #[test]
+    fn one_line_collapses_whitespace_and_marks_an_elided_tail() {
+        assert_eq!(one_line("a\n  b\tc", 40), "a b c");
+        assert_eq!(one_line("abcdef", 3), "abc…");
+        assert_eq!(one_line("abc", 3), "abc");
     }
 }

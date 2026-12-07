@@ -793,6 +793,12 @@ pub struct SessionWire {
     #[serde(default)]
     pub relays: u8,
     pub tools: Vec<ToolCallWire>,
+    /// The files this session created or changed, in order.
+    ///
+    /// Defaulted so a client older than the field still parses, and so a daemon
+    /// older than it simply sends none.
+    #[serde(default)]
+    pub artifacts: Vec<String>,
 }
 
 /// One tool call a session made.
@@ -833,6 +839,7 @@ impl From<&crate::session::SessionRow> for SessionWire {
                     at: call.at,
                 })
                 .collect(),
+            artifacts: row.artifacts.clone(),
         }
     }
 }
@@ -1080,6 +1087,9 @@ impl ViewWire {
                 approval: None,
                 relays: session.relays,
                 tools: Vec::new(),
+                // A session with no live row still produced what it produced:
+                // the hub keeps the card, and the artifacts belong with it.
+                artifacts: Vec::new(),
             });
         }
         self.sessions = rows;
