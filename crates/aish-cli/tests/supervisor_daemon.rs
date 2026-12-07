@@ -2206,9 +2206,12 @@ fn a_spent_review_allowance_delivers_the_waiting_card_instead_of_nagging() {
         .iter()
         .filter_map(|notice| notice["text"].as_str().map(str::to_string))
         .collect();
+    // Filter on the delivery marker, not on the card's text: the scripted
+    // worker echoes the next task's name, so ticket 8's completion line can
+    // quote "task 9 finished" too (observed on the arm64 runner).
     let delivered: Vec<&String> = texts
         .iter()
-        .filter(|text| text.contains("task 9 finished"))
+        .filter(|text| text.contains("已交付（未复核）"))
         .collect();
     assert_eq!(
         delivered.len(),
@@ -2216,8 +2219,8 @@ fn a_spent_review_allowance_delivers_the_waiting_card_instead_of_nagging() {
         "the delivered card is reported exactly once: {texts:?}"
     );
     assert!(
-        delivered[0].contains("已交付（未复核）"),
-        "the line says the work was delivered unreviewed: {delivered:?}"
+        delivered[0].contains("task number 9"),
+        "the line names the ticket whose allowance ran out: {delivered:?}"
     );
     let summaries: Vec<&String> = texts
         .iter()
