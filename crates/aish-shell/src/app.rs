@@ -2900,6 +2900,8 @@ impl AishShell {
             /// The seam; `Some` exactly when `daemon_mode`.
             client: Option<Arc<dyn crate::supervisor_client::SupervisorClient>>,
             conversation: &'a mut crate::board_brain::Conversation,
+            /// Lines typed while a round was in flight, oldest first.
+            pending: crate::board_brain::PendingInputs,
             planning: Option<std::sync::mpsc::Receiver<Result<crate::board_brain::Reply, String>>>,
             /// A compression round running on the reactor: the turns it folds
             /// in and, once it returns, the summary that replaces them. The
@@ -3024,6 +3026,16 @@ impl AishShell {
         }
 
         impl Hooks<'_> {
+            /// Whether a model round owns the conversation right now.
+            ///
+            /// All three read the same dialogue, so a second round started
+            /// beside one of them would answer a question the first has not
+            /// finished asking. A line sent while this is true waits in
+            /// `pending` instead of being refused.
+            fn busy(&self) -> bool {
+                self.planning.is_some() || self.compressing.is_some() || self.reviewing.is_some()
+            }
+
             /// Say one line in CHAT, as the supervisor.
             fn note(&mut self, text: impl Into<String>) {
                 self.push_notice(aish_tui::Who::Sup, text);
@@ -4133,14 +4145,22 @@ impl AishShell {
                 // reactor makes the second answer a question the first has not
                 // finished asking (§1.4 of the board spec). The refusal is the
                 // same "one round at a time" rule the planner enforces.
-                if self.planning.is_some() || self.compressing.is_some() || self.reviewing.is_some()
-                {
-                    // Refused, not sent: the panel keeps the draft, and the
-                    // explanation goes into CHAT through the shell's own ring
-                    // so the next snapshot carries it. An empty notice means
-                    // there is nothing extra to say under the timeline.
-                    self.note("请等待当前回合完成");
-                    return Submission::Rejected(String::new());
+                if self.busy() {
+                    // Queued, not refused: the panel consumes the draft
+                    // because the words now belong to the shell, and the turn
+                    // goes out on the first idle tick after the current round.
+                    // The line is in CHAT so the person can see it was taken.
+                    return match self.pending.push(text) {
+                        Ok(waiting) => {
+                            self.note(format!("⏳ 已排队第 {waiting} 条，本轮结束后自动发送"));
+                            self.acted = true;
+                            Submission::Accepted(String::new())
+                        }
+                        Err(cap) => {
+                            self.note(format!("▲ 排队已满（{cap} 条），本条未发送"));
+                            Submission::Rejected(String::new())
+                        }
+                    };
                 }
                 let text = text.trim();
                 if text.is_empty() {
@@ -4325,7 +4345,17 @@ impl AishShell {
                 // thing to look at, and the ledger's reservation is what keeps
                 // the 2 Hz tick from starting two rounds for one card.
                 self.maybe_review(&after);
-                let changed = before != after || self.acted;
+                // A line typed during the last round goes out now, one per
+                // tick: the review above may have just taken the conversation
+                // again, and the guard stays the one place that decides.
+                let mut sent = false;
+                if !self.busy() && !self.pending.is_empty() {
+                    if let Some(text) = self.pending.pop() {
+                        self.submit(&text);
+                        sent = true;
+                    }
+                }
+                let changed = before != after || self.acted || sent;
                 self.acted = false;
                 changed
             }
@@ -5477,6 +5507,7 @@ impl AishShell {
             daemon_mode,
             client: self.supervisor_client.clone(),
             conversation: &mut self.board_conversation,
+            pending: crate::board_brain::PendingInputs::default(),
             planning: None,
             compressing: None,
             pending_request: None,

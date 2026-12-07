@@ -390,6 +390,52 @@ impl Compression {
     }
 }
 
+/// Lines a person sent while a model round was still running.
+///
+/// The board used to refuse them: "wait for this round to finish" made the
+/// person hold the thought until the supervisor answered, which for a planner
+/// round is a model call plus a pass. The words are the one thing this program
+/// must never drop, so they wait here instead and go out one per turn, in the
+/// order they were typed.
+#[derive(Default)]
+pub struct PendingInputs {
+    queue: std::collections::VecDeque<String>,
+}
+
+impl PendingInputs {
+    /// How many lines may wait. Beyond this the person is typing into a void,
+    /// and saying so is better than growing without bound.
+    pub const CAP: usize = 20;
+
+    /// Queue `text`, returning how many lines are waiting.
+    ///
+    /// An empty line is not queued: it is not something the person said.
+    pub fn push(&mut self, text: &str) -> Result<usize, usize> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(self.queue.len());
+        }
+        if self.queue.len() >= Self::CAP {
+            return Err(Self::CAP);
+        }
+        self.queue.push_back(text.to_string());
+        Ok(self.queue.len())
+    }
+
+    /// The oldest waiting line, if any.
+    pub fn pop(&mut self) -> Option<String> {
+        self.queue.pop_front()
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
 /// The supervisor's dialogue: a rolling summary plus the turns since.
 ///
 /// Only `record`, compression, and the percent getter mutate or read state;
@@ -3078,5 +3124,46 @@ mod redaction_tests {
         let (mut conversation, _sink) = with_redactor();
         conversation.record("worker", "SECRET-VALUE");
         assert_eq!(conversation.turn_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod pending_input_tests {
+    use super::PendingInputs;
+
+    /// The lines go out in the order they were typed: a person who sent three
+    /// thoughts while the supervisor was thinking expects to be answered about
+    /// the first one first.
+    #[test]
+    fn queued_lines_leave_in_the_order_they_arrived() {
+        let mut pending = PendingInputs::default();
+        assert_eq!(pending.push("先备份"), Ok(1));
+        assert_eq!(pending.push("再轮换"), Ok(2));
+        assert_eq!(pending.push("最后验证"), Ok(3));
+        assert_eq!(pending.pop().as_deref(), Some("先备份"));
+        assert_eq!(pending.pop().as_deref(), Some("再轮换"));
+        assert_eq!(pending.pop().as_deref(), Some("最后验证"));
+        assert_eq!(pending.pop(), None);
+        assert!(pending.is_empty());
+    }
+
+    /// A queue that grows without bound is a leak the person cannot see; the
+    /// cap is reported so the line can say why it was not taken.
+    #[test]
+    fn the_queue_refuses_past_its_cap() {
+        let mut pending = PendingInputs::default();
+        for n in 0..PendingInputs::CAP {
+            assert_eq!(pending.push(&format!("line {n}")), Ok(n + 1));
+        }
+        assert_eq!(pending.push("one too many"), Err(PendingInputs::CAP));
+        assert_eq!(pending.len(), PendingInputs::CAP, "nothing was dropped");
+    }
+
+    /// Blank input is not a queued thought, and it must not consume a slot.
+    #[test]
+    fn a_blank_line_is_not_queued() {
+        let mut pending = PendingInputs::default();
+        assert_eq!(pending.push("   \n\t "), Ok(0));
+        assert!(pending.is_empty());
     }
 }
