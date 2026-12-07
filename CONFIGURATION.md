@@ -158,23 +158,6 @@ Bash 工具输出 offload 行为配置：
 | `base_dir` | string/null | `null` | offload 文件的基础目录，默认使用 XDG 数据路径 | 可选 |
 | `write_meta` | boolean | `true` | 是否写入元数据文件 | true/false |
 
-#### supervisor
-
-supervisor 进程托管方式（`supervisor:` 段）：
-
-| 字段 | 类型 | 默认值 | 描述 | 验证规则 |
-|------|------|--------|------|----------|
-| `mode` | string | `auto` | supervisor 进程模式 | `auto` / `daemon` / `local` |
-
-- `auto`：优先连接常驻 supervisor daemon（`aish --supervisor-daemon`，按需自动拉起），
-  连不上则回退到进程内 supervisor（旧行为）。
-- `daemon`：要求 daemon 可用；不可用时保持本地模式并告警。
-- `local`：从不拉起 daemon，supervisor 一直活在本 shell 进程内。
-
-daemon 模式下 ticket 状态（`~/.local/share/aish/supervisor.db`）由 daemon 独占写入，
-shell 关闭后已派发的任务继续运行，重开 shell 或 Shift+Tab 面板即可重新观察。
-定时任务（`/schedule`）需要 daemon 模式。
-
 #### tool_arg_preview
 
 工具参数显示的预览/截断规则：
