@@ -40,6 +40,8 @@ pub struct ScheduledRow {
     pub due_in: u64,
     /// The session the fired ticket belongs to, as a display label.
     pub thread: String,
+    /// Whether the row fires once at `due_in` and is then gone.
+    pub once: bool,
 }
 
 /// Everything the console needs from the supervisor besides the ticket
@@ -441,6 +443,7 @@ impl SupervisorClient for InProcessClient {
                     // panel share one.
                     due_in: timer.next_due.saturating_sub(aish_supervisor::now_secs()),
                     thread: timer.thread.clone(),
+                    once: timer.once,
                 })
                 .collect(),
             sessions: self.supervisor.session_rows(),
@@ -1059,6 +1062,7 @@ fn console_from_wire(wire: &ViewWire) -> ConsoleData {
                 period: entry.period.clone(),
                 due_in: entry.due_in,
                 thread: entry.thread.clone(),
+                once: entry.once,
             })
         })
         .collect::<Vec<_>>();
@@ -1149,6 +1153,7 @@ mod tests {
             thread: "s".into(),
             next_due: 0,
             kind: aish_supervisor::TimerKind::Goal,
+            once: false,
         };
         let error = client.schedule(&timer).expect_err("local mode must refuse");
         let text = error.to_string();

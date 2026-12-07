@@ -757,6 +757,10 @@ pub struct ScheduleWire {
     pub due_in: u64,
     /// The session the fired ticket belongs to, as a display label.
     pub thread: String,
+    /// Whether this fires once and is then gone. Defaulted so a client older
+    /// than the field reads every row as the periodic timer it was.
+    #[serde(default)]
+    pub once: bool,
 }
 
 /// One live session row.
@@ -1108,6 +1112,7 @@ impl ViewWire {
                 period: timer.period_label(),
                 due_in: timer.next_due.saturating_sub(now),
                 thread: timer.thread.clone(),
+                once: timer.once,
             })
             .collect();
         self.hub = supervisor.sessions_overview();
@@ -2546,6 +2551,7 @@ mod tests {
             thread: "sess".to_string(),
             next_due: due,
             kind: crate::TimerKind::Goal,
+            once: false,
         }
     }
 

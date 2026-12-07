@@ -95,6 +95,9 @@ const SYSTEM: &str = concat!(
     "Only when the person explicitly asks for something to happen periodically, add ",
     r#"schedule: {"every":"30m","kind":"command|goal","task":"..."}"#,
     ". Never schedule on your own initiative: a recurring job bills forever, so it must be the person's own words. ",
+    "When the person names a clock time for one run instead, add ",
+    r#"schedule: {"at":"17:00","kind":"command|goal","task":"..."}"#,
+    " — 24-hour local time, and the job fires once. Never put both `every` and `at` in one reply, and never invent a clock the person did not say. ",
     "Only when the person explicitly asks to cancel or delete a periodic task, add ",
     r#"unschedule: ["<timer id>"]"#,
     " using only the ids listed under Scheduled tasks. Never cancel a timer on your own initiative, and never put the task text where the id belongs: an id that is not on the board is refused and reported. ",
@@ -304,12 +307,27 @@ pub struct Reply {
 /// A recurring task the planner asked for, already validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleRequest {
-    /// The period, in seconds.
-    pub every_seconds: u64,
+    /// When it fires.
+    pub cadence: Cadence,
     /// What fires: a command line or a goal.
     pub kind: aish_supervisor::TimerKind,
     /// The task text.
     pub task: String,
+}
+
+/// When a scheduled task fires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cadence {
+    /// Every N seconds, starting one period from now.
+    Every { seconds: u64 },
+    /// Once, at an absolute instant.
+    At {
+        unix: u64,
+        /// The clock as a person reads it (`17:00`), for the CHAT line.
+        label: String,
+        /// Whether that instant is later today.
+        today: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -341,6 +359,10 @@ struct ModelSchedule {
     /// `every 30m` / `30m` / `1800`.
     #[serde(default)]
     every: String,
+    /// An absolute local clock time for a one-shot (`17:00`). Exactly one of
+    /// this and `every` may be set; both is a refusal, not a preference.
+    #[serde(default)]
+    at: String,
     /// `command` or `goal`; omitted means `goal`.
     #[serde(default)]
     kind: Option<String>,
@@ -434,6 +456,44 @@ impl PendingInputs {
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
+}
+
+/// The next local occurrence of `HH:MM`, as unix seconds.
+///
+/// A clock time already past today means tomorrow: a person asking at 17:05
+/// for "17 点" means the next five o'clock, and scheduling into the past would
+/// fire the moment it is registered. The flag says which day it landed on, so
+/// the CHAT line can say 今天 or 明天.
+///
+/// Accepts `17:00`, `17：00` (full-width colon), `17点`, `17点整`, `17时`. A bare
+/// hour is unambiguous here — the field exists only for clock times — so `17`
+/// is 17:00 rather than a refusal.
+pub fn next_local_at(clock: &str, now: chrono::DateTime<chrono::Local>) -> Option<(u64, bool)> {
+    let text = clock.trim().replace('：', ":");
+    let (hour, minute) = if let Some((h, m)) = text.split_once(':') {
+        (h.trim().parse::<u32>().ok()?, m.trim().parse::<u32>().ok()?)
+    } else {
+        let stripped = text
+            .trim_end_matches('整')
+            .trim_end_matches('点')
+            .trim_end_matches('时')
+            .trim();
+        (stripped.parse::<u32>().ok()?, 0)
+    };
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    use chrono::TimeZone;
+    let today = now.date_naive();
+    let at = today.and_hms_opt(hour, minute, 0)?;
+    let candidate = chrono::Local.from_local_datetime(&at).single()?;
+    if candidate > now {
+        return Some((candidate.timestamp() as u64, true));
+    }
+    let tomorrow = today.succ_opt()?;
+    let at = tomorrow.and_hms_opt(hour, minute, 0)?;
+    let next = chrono::Local.from_local_datetime(&at).single()?;
+    Some((next.timestamp() as u64, false))
 }
 
 /// The supervisor's dialogue: a rolling summary plus the turns since.
@@ -1312,6 +1372,18 @@ pub fn schedule_intent_clear(message: &str) -> bool {
     SCHEDULE_INTENT.iter().any(|word| lowered.contains(word))
 }
 
+/// Whether the person's own words ask for a clock time rather than a period.
+///
+/// "今天 17 点" and "at 17:00" are one-shots; "every 30m" is not. The check is
+/// deliberately separate from [`schedule_intent_clear`]: a request that says
+/// "每天 17 点" contains both a recurring word and a clock, and it is the
+/// recurring word that decides — the caller checks that one first.
+pub fn one_shot_intent_clear(message: &str) -> bool {
+    const ONCE: [&str; 6] = ["点", "时", ":", "：", "at ", "一次"];
+    let lowered = message.to_lowercase();
+    ONCE.iter().any(|word| lowered.contains(word))
+}
+
 /// Validate one schedule request against the person's own message.
 ///
 /// Three checks, all of which must pass:
@@ -1326,13 +1398,55 @@ fn parse_schedule_request(
     schedule: &ModelSchedule,
     message: &str,
 ) -> Result<ScheduleRequest, String> {
+    // The two shapes are gated by their own words: a one-shot needs a clock in
+    // the request, a periodic timer needs a recurring word. Checking the
+    // recurring one first refused every "今天 17 点" line before the clock was
+    // ever read.
+    let at = schedule.at.trim();
+    let every = schedule.every.trim();
+    if !at.is_empty() && !every.is_empty() {
+        return Err("schedule has both a period and a clock time: pick one".to_string());
+    }
+    if !at.is_empty() {
+        if !one_shot_intent_clear(message) {
+            return Err(
+                "schedule refused: the request names no clock time to run once at".to_string(),
+            );
+        }
+        let (unix, today) = next_local_at(at, chrono::Local::now())
+            .ok_or_else(|| format!("invalid schedule clock: {at}"))?;
+        let task = schedule.task.trim();
+        if task.is_empty() {
+            return Err("schedule needs a task".to_string());
+        }
+        if task.chars().count() > MAX_SCHEDULE_TASK {
+            return Err(format!(
+                "schedule task is too long (max {MAX_SCHEDULE_TASK} characters)"
+            ));
+        }
+        let kind = match schedule.kind.as_deref().map(str::trim) {
+            None | Some("") => aish_supervisor::TimerKind::Goal,
+            Some(raw) => raw
+                .parse()
+                .map_err(|error: String| format!("invalid schedule kind: {error}"))?,
+        };
+        return Ok(ScheduleRequest {
+            cadence: Cadence::At {
+                unix,
+                label: at.to_string(),
+                today,
+            },
+            kind,
+            task: task.to_string(),
+        });
+    }
     if !schedule_intent_clear(message) {
         return Err(
             "schedule refused: the request does not ask for anything recurring".to_string(),
         );
     }
-    let every_seconds = parse_schedule_period(schedule.every.trim())
-        .ok_or_else(|| format!("invalid schedule period: {}", schedule.every.trim()))?;
+    let every_seconds =
+        parse_schedule_period(every).ok_or_else(|| format!("invalid schedule period: {every}"))?;
     if !(MIN_SCHEDULE_SECONDS..=MAX_SCHEDULE_SECONDS).contains(&every_seconds) {
         return Err(format!(
             "schedule period out of range: {every_seconds}s (allowed {MIN_SCHEDULE_SECONDS}..={MAX_SCHEDULE_SECONDS})"
@@ -1354,7 +1468,9 @@ fn parse_schedule_request(
             .map_err(|error: String| format!("invalid schedule kind: {error}"))?,
     };
     Ok(ScheduleRequest {
-        every_seconds,
+        cadence: Cadence::Every {
+            seconds: every_seconds,
+        },
         kind,
         task: task.to_string(),
     })
@@ -2527,6 +2643,7 @@ mod tests {
             thread: "s3".to_string(),
             next_due: 0,
             kind: aish_supervisor::TimerKind::Goal,
+            once: false,
         });
         let client = crate::supervisor_client::InProcessClient::new(
             std::sync::Arc::clone(&supervisor),
@@ -2853,6 +2970,7 @@ mod tests {
     fn schedule(every: &str, kind: Option<&str>, task: &str) -> ModelSchedule {
         ModelSchedule {
             every: every.to_string(),
+            at: String::new(),
             kind: kind.map(str::to_string),
             task: task.to_string(),
         }
@@ -2866,6 +2984,7 @@ mod tests {
             period: "10m".to_string(),
             due_in: 42,
             thread: "s3".to_string(),
+            once: false,
         }
     }
 
@@ -2886,7 +3005,7 @@ mod tests {
             "every 30 minutes check the CI",
         )
         .expect("explicit intent");
-        assert_eq!(request.every_seconds, 1_800);
+        assert_eq!(request.cadence, Cadence::Every { seconds: 1_800 });
         assert_eq!(request.kind, aish_supervisor::TimerKind::Goal);
         assert_eq!(request.task, "check the CI");
     }
@@ -3165,5 +3284,95 @@ mod pending_input_tests {
         let mut pending = PendingInputs::default();
         assert_eq!(pending.push("   \n\t "), Ok(0));
         assert!(pending.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod one_shot_schedule_tests {
+    use super::*;
+
+    fn at(clock: &str, task: &str) -> ModelSchedule {
+        ModelSchedule {
+            every: String::new(),
+            at: clock.to_string(),
+            kind: None,
+            task: task.to_string(),
+        }
+    }
+
+    /// A clock time is a one-shot: the request carries the instant and the
+    /// label, not a period.
+    #[test]
+    fn a_clock_time_becomes_a_one_shot() {
+        let request = parse_schedule_request(
+            &at("17:00", "在 /home/xzx/app/test 让 omp 分析有多少文件"),
+            "创建定时任务，今天 17 点整，在 /home/xzx/app/test 让 omp 分析有多少文件",
+        )
+        .expect("a clock is an explicit one-shot");
+        match request.cadence {
+            Cadence::At { unix, label, .. } => {
+                assert_eq!(label, "17:00");
+                let at = chrono::DateTime::from_timestamp(unix as i64, 0)
+                    .expect("instant")
+                    .with_timezone(&chrono::Local);
+                assert_eq!(at.format("%H:%M").to_string(), "17:00");
+            }
+            other => panic!("expected a one-shot: {other:?}"),
+        }
+    }
+
+    /// Both shapes in one reply is ambiguous, and a model that sends both is
+    /// guessing: refuse rather than pick.
+    #[test]
+    fn a_period_and_a_clock_together_are_refused() {
+        let both = ModelSchedule {
+            every: "30m".to_string(),
+            at: "17:00".to_string(),
+            kind: None,
+            task: "check".to_string(),
+        };
+        let error = parse_schedule_request(&both, "今天 17 点每 30 分钟检查一次")
+            .expect_err("both is ambiguous");
+        assert!(error.contains("both"), "{error}");
+    }
+
+    /// A clock without the person asking for one is the model inventing work.
+    #[test]
+    fn a_clock_the_person_did_not_name_is_refused() {
+        let error = parse_schedule_request(&at("17:00", "check"), "check the CI")
+            .expect_err("no clock in the request");
+        assert!(error.contains("clock"), "{error}");
+    }
+
+    /// A time already past today means tomorrow: scheduling into the past
+    /// would fire the moment it is registered.
+    #[test]
+    fn a_clock_already_past_today_lands_tomorrow() {
+        use chrono::TimeZone;
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 7, 18, 30, 0)
+            .single()
+            .expect("a local noon");
+        let (unix, today) = next_local_at("17:00", now).expect("resolves");
+        assert!(!today, "17:00 is behind 18:30");
+        let at = chrono::DateTime::from_timestamp(unix as i64, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        assert_eq!(at.format("%Y-%m-%d %H:%M").to_string(), "2026-12-08 17:00");
+    }
+
+    #[test]
+    fn a_clock_still_ahead_today_stays_today() {
+        use chrono::TimeZone;
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 7, 9, 0, 0)
+            .single()
+            .expect("a local morning");
+        let (unix, today) = next_local_at("17:00", now).expect("resolves");
+        assert!(today);
+        let at = chrono::DateTime::from_timestamp(unix as i64, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        assert_eq!(at.format("%Y-%m-%d %H:%M").to_string(), "2026-12-07 17:00");
     }
 }

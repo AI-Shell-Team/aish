@@ -144,6 +144,13 @@ pub struct TimerSpec {
     /// every timer written then actually was.
     #[serde(default)]
     pub kind: TimerKind,
+    /// Whether this fires once at `next_due` and is then gone.
+    ///
+    /// A periodic timer is the shape the first scheduler had, and a person
+    /// asking for "今天 17 点" has no period at all: `every_seconds` is zero
+    /// and ignored here. Defaulted so every stored row keeps its meaning.
+    #[serde(default)]
+    pub once: bool,
 }
 
 impl TimerSpec {
@@ -360,7 +367,8 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
              every_seconds INTEGER NOT NULL,
              thread TEXT NOT NULL,
              next_due INTEGER NOT NULL,
-             kind TEXT NOT NULL DEFAULT 'goal'
+             kind TEXT NOT NULL DEFAULT 'goal',
+             once INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS decision (
              id TEXT PRIMARY KEY,
@@ -455,6 +463,12 @@ fn migrate_schema(conn: &Connection) -> Result<(), String> {
     if !timer_columns.is_empty() && !timer_columns.iter().any(|column| column == "kind") {
         conn.execute_batch("ALTER TABLE timer ADD COLUMN kind TEXT NOT NULL DEFAULT 'goal';")
             .map_err(|e| format!("add timer.kind column: {e}"))?;
+    }
+    // A periodic timer is what every row written before this column was, so
+    // the default is the whole migration.
+    if !timer_columns.is_empty() && !timer_columns.iter().any(|column| column == "once") {
+        conn.execute_batch("ALTER TABLE timer ADD COLUMN once INTEGER NOT NULL DEFAULT 0;")
+            .map_err(|e| format!("add timer.once column: {e}"))?;
     }
     purge_tombstones(conn)?;
     Ok(())
@@ -690,8 +704,8 @@ impl Store {
             .map_err(|e| format!("clear timers: {e}"))?;
         for timer in &state.timers {
             tx.execute(
-                "INSERT INTO timer (id, task, every_seconds, thread, next_due, kind)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO timer (id, task, every_seconds, thread, next_due, kind, once)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     timer.id,
                     timer.task,
@@ -699,6 +713,7 @@ impl Store {
                     timer.thread,
                     timer.next_due as i64,
                     timer.kind.as_str(),
+                    i64::from(timer.once),
                 ],
             )
             .map_err(|e| format!("insert timer: {e}"))?;
@@ -932,13 +947,15 @@ impl Store {
 
         match read_rows(
             &conn,
-            "SELECT id, task, every_seconds, thread, next_due, kind FROM timer ORDER BY rowid",
+            "SELECT id, task, every_seconds, thread, next_due, kind, once FROM timer ORDER BY rowid",
             (),
             |row| {
                 Ok(TimerSpec {
                     id: row.get(0)?,
                     task: row.get(1)?,
-                    every_seconds: row.get::<_, i64>(2)?.max(1) as u64,
+                    // Zero is the honest reading for a one-shot: it has no
+                    // period, and every use of the field guards the division.
+                    every_seconds: row.get::<_, i64>(2)?.max(0) as u64,
                     thread: row.get(3)?,
                     next_due: row.get::<_, i64>(4)?.max(0) as u64,
                     // An unreadable kind is a goal: the safe reading is "an
@@ -948,6 +965,7 @@ impl Store {
                         .ok()
                         .and_then(|raw| raw.parse().ok())
                         .unwrap_or_default(),
+                    once: row.get::<_, i64>(6).unwrap_or(0) != 0,
                 })
             },
         ) {
@@ -1887,6 +1905,7 @@ mod tests {
             thread: "th1".to_string(),
             next_due: 600,
             kind: TimerKind::Goal,
+            once: false,
         }];
         store.save(&persisted).expect("seeded");
         (store, persisted)

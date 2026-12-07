@@ -502,6 +502,32 @@ fn parse_schedule_args(
     session: &str,
 ) -> Option<(aish_supervisor::TimerSpec, String)> {
     use aish_supervisor::TimerKind;
+    // `at <HH:MM> <task>` is a one-shot: it has no period, and the clock time
+    // is resolved against the local zone here rather than in the supervisor,
+    // which keeps no timezone of its own.
+    if let Some((verb, rest)) = parts.split_first() {
+        if *verb == "at" {
+            let (clock, task_words) = rest.split_first()?;
+            let task = task_words.join(" ");
+            if task.trim().is_empty() {
+                return None;
+            }
+            let (next_due, today) = crate::board_brain::next_local_at(clock, chrono::Local::now())?;
+            let kind = TimerKind::Goal;
+            let id = once_id(session, kind, next_due, &task);
+            let timer = aish_supervisor::TimerSpec {
+                id,
+                task: task.clone(),
+                every_seconds: 0,
+                thread: session.to_string(),
+                next_due,
+                kind,
+                once: true,
+            };
+            let day = if today { "今天" } else { "明天" };
+            return Some((timer, format!("{day} {}: {task}", clock.trim())));
+        }
+    }
     let (kind, rest) = match parts.split_first() {
         Some((verb, rest)) if *verb == "every" => (TimerKind::Goal, rest),
         Some((verb, rest)) if *verb == "run" => (TimerKind::Command, rest),
@@ -529,8 +555,29 @@ fn parse_schedule_args(
         // First fire one period from now; the daemon's scheduler takes over.
         next_due,
         kind,
+        once: false,
     };
     Some((timer, format!("every {period}: {task}")))
+}
+
+/// The id of a one-shot: the same session, kind, task and **due time**.
+///
+/// The due time is part of the identity because a person can register the same
+/// task for two different clocks, and those are two timers. It is hashed as
+/// unix seconds, not as the `17:00` label: two zones read the same clock, and
+/// only the instant is what fires.
+fn once_id(session: &str, kind: aish_supervisor::TimerKind, due: u64, task: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(session.as_bytes());
+    hasher.update(b"\x00");
+    hasher.update(kind.as_str().as_bytes());
+    hasher.update(b"\x00");
+    hasher.update(b"once");
+    hasher.update(b"\x00");
+    hasher.update(due.to_string().as_bytes());
+    hasher.update(b"\x00");
+    hasher.update(task.as_bytes());
+    hasher.finalize().to_hex()[..16].to_string()
 }
 
 /// The content-addressed id of a timer.
@@ -1051,7 +1098,22 @@ fn schedule_row(timer: &crate::supervisor_client::ScheduledRow) -> aish_tui::Sch
             aish_supervisor::TimerKind::Command => aish_tui::ScheduleKind::Command,
             aish_supervisor::TimerKind::Goal => aish_tui::ScheduleKind::Goal,
         },
-        period: timer.period.clone(),
+        // A one-shot's clock is local and the daemon keeps no timezone: the
+        // wire carries "seconds until it fires", and the panel — which knows
+        // the zone the person is reading in — turns that into the clock time
+        // the row shows.
+        period: if timer.once {
+            chrono::DateTime::from_timestamp((aish_supervisor::now_secs() + timer.due_in) as i64, 0)
+                .map(|utc| {
+                    utc.with_timezone(&chrono::Local)
+                        .format("%H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|| timer.period.clone())
+        } else {
+            timer.period.clone()
+        },
+        once: timer.once,
         due_in: timer.due_in,
         session: String::new(),
     }
@@ -3344,6 +3406,63 @@ impl AishShell {
                 }
             }
 
+            /// Register the task a planner turn asked for.
+            ///
+            /// The spec is already validated (`board_brain::parse_schedule_request`
+            /// checked the person's own words, the period or clock, and the task
+            /// length), so this only has to build the id and hand it to the same
+            /// client `/schedule` uses. The id is content-addressed on the
+            /// thread, kind, cadence and task, so re-planning the same sentence
+            /// updates the timer instead of stacking a second one.
+            fn apply_schedule(&mut self, schedule: crate::board_brain::ScheduleRequest) {
+                use crate::board_brain::Cadence;
+                let (id, every_seconds, next_due, once) = match &schedule.cadence {
+                    Cadence::Every { seconds } => (
+                        schedule_id(self.thread, schedule.kind, *seconds, schedule.task.as_str()),
+                        *seconds,
+                        aish_supervisor::now_secs() + seconds,
+                        false,
+                    ),
+                    Cadence::At { unix, .. } => (
+                        once_id(self.thread, schedule.kind, *unix, schedule.task.as_str()),
+                        0,
+                        *unix,
+                        true,
+                    ),
+                };
+                let timer = aish_supervisor::TimerSpec {
+                    id,
+                    task: schedule.task.clone(),
+                    every_seconds,
+                    thread: self.thread.to_string(),
+                    next_due,
+                    kind: schedule.kind,
+                    once,
+                };
+                match self.client_command(|client| client.schedule(&timer)) {
+                    Ok(()) => {
+                        self.persist();
+                        let line = match &schedule.cadence {
+                            Cadence::Every { seconds } => format!(
+                                "◷ 已排入定时任务：每 {} {} — {}",
+                                aish_supervisor::period_label(*seconds),
+                                schedule.kind.label(),
+                                schedule.task
+                            ),
+                            Cadence::At { label, today, .. } => format!(
+                                "◷ 已排入一次性任务：{} {} {} — {}",
+                                if *today { "今天" } else { "明天" },
+                                label,
+                                schedule.kind.label(),
+                                schedule.task
+                            ),
+                        };
+                        self.note(line);
+                    }
+                    Err(error) => self.note(format!("▲ 定时任务未注册：{error}")),
+                }
+            }
+
             /// Register the periodic task a planner turn asked for.
             ///
             /// The spec is already validated (`board_brain::parse_schedule_request`
@@ -3390,45 +3509,6 @@ impl AishShell {
                     Err(client_error) => {
                         self.note(format!("▲ 回退单工单失败：{client_error}"));
                     }
-                }
-            }
-
-            /// Register the periodic task a planner turn asked for.
-            ///
-            /// The spec is already validated (`board_brain::parse_schedule_request`
-            /// checked the person's own words, the period range and the task
-            /// length), so this only has to build the id and hand it to the
-            /// same client `/schedule` uses. The id is content-addressed on
-            /// the thread, kind, period and task, so re-planning the same
-            /// sentence updates the timer instead of stacking a second one.
-            fn apply_schedule(&mut self, schedule: crate::board_brain::ScheduleRequest) {
-                let id = schedule_id(
-                    self.thread,
-                    schedule.kind,
-                    schedule.every_seconds,
-                    schedule.task.as_str(),
-                );
-                let timer = aish_supervisor::TimerSpec {
-                    id,
-                    task: schedule.task.clone(),
-                    every_seconds: schedule.every_seconds,
-                    thread: self.thread.to_string(),
-                    // One period from now: the daemon's scheduler takes over
-                    // from there, exactly as `/schedule` does.
-                    next_due: aish_supervisor::now_secs() + schedule.every_seconds,
-                    kind: schedule.kind,
-                };
-                match self.client_command(|client| client.schedule(&timer)) {
-                    Ok(()) => {
-                        self.persist();
-                        self.note(format!(
-                            "◷ 已排入定时任务：每 {} {} — {}",
-                            aish_supervisor::period_label(schedule.every_seconds),
-                            schedule.kind.label(),
-                            schedule.task
-                        ));
-                    }
-                    Err(error) => self.note(format!("▲ 定时任务未注册：{error}")),
                 }
             }
 
@@ -20897,6 +20977,7 @@ mod schedule_tests {
             period: "30m".into(),
             due_in: 12,
             thread: "sess-1".into(),
+            once: false,
         };
         let row = super::schedule_row(&timer);
         assert!(

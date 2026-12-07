@@ -2036,12 +2036,15 @@ impl Paint<'_> {
         // it never borrows ✓/✗ — those mean "a decision was reached".
         let mut x = self.tone_at(side.x0 + 2, y, "◷", self.on(Tone::Cyan, bg));
         x = self.tone_at(x + 1, y, row.kind.label(), self.on(Tone::Accent, bg));
-        x = self.tone_at(
-            x + 1,
-            y,
-            &format!("every {}", row.period),
-            self.on(Tone::Dim, bg),
-        );
+        // A one-shot names a clock, not a period: `at 17:00` and `every 30m`
+        // are different promises, and a row that said `every 17:00` would
+        // read as a timer that fires at five o'clock every hour.
+        let cadence = if row.once {
+            format!("at {}", row.period)
+        } else {
+            format!("every {}", row.period)
+        };
+        x = self.tone_at(x + 1, y, &cadence, self.on(Tone::Dim, bg));
         // `countdown()` already says `due` for a fire that is imminent, so the
         // prefix is only added when there is a countdown to prefix: "in due"
         // is not a sentence.
@@ -3614,6 +3617,8 @@ mod tests {
                 period: "30m".to_string(),
                 due_in: 90,
                 session: "s2".to_string(),
+
+                once: false,
             }),
             AutoRow::Schedule(ScheduleRow {
                 id: "tm-2".to_string(),
@@ -3622,6 +3627,8 @@ mod tests {
                 period: "2h".to_string(),
                 due_in: 0,
                 session: String::new(),
+
+                once: false,
             }),
         ];
         let rows = render(&panel, 120, 30);

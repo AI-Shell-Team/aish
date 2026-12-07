@@ -165,8 +165,11 @@ pub struct ScheduleRow {
     pub task: String,
     /// `cmd` or `goal`: a literal command line, or an instruction.
     pub kind: ScheduleKind,
-    /// The period as a person reads it (`30m`, `2h`).
+    /// The period as a person reads it (`30m`, `2h`), or the clock time of a
+    /// one-shot (`17:00`).
     pub period: String,
+    /// Whether this fires once at that clock time instead of repeating.
+    pub once: bool,
     /// Seconds until the next fire.
     pub due_in: u64,
     /// The session the fired ticket belongs to (`s2`), empty when unknown.

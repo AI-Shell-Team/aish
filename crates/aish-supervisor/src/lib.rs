@@ -2209,9 +2209,15 @@ impl Supervisor {
         };
         let mut fired = 0;
         for timer in due {
-            // Slot id: how many whole periods have elapsed keeps a fire
-            // content-addressed even if the daemon slept past several slots.
-            let slot = now / timer.every_seconds.max(1);
+            // Slot id: for a periodic timer, how many whole periods have
+            // elapsed keeps a fire content-addressed even if the daemon slept
+            // past several slots. A one-shot has no period, so its own due time
+            // is the slot: the id is then the same however late it fires.
+            let slot = if timer.once {
+                timer.next_due
+            } else {
+                now / timer.every_seconds.max(1)
+            };
             let trigger = Trigger {
                 id: format!("timer-{}-{}", timer.id, slot),
                 kind: crate::domain::TriggerKind::Timer,
@@ -2230,7 +2236,12 @@ impl Supervisor {
             self.receive(&trigger);
             {
                 let mut state = self.state.lock();
-                if let Some(entry) = state.timers.iter_mut().find(|t| t.id == timer.id) {
+                if timer.once {
+                    // A one-shot is spent by firing: leaving the row on the
+                    // board would promise a fire that will never come, and
+                    // `next_due` in the past would re-fire it on every tick.
+                    state.timers.retain(|t| t.id != timer.id);
+                } else if let Some(entry) = state.timers.iter_mut().find(|t| t.id == timer.id) {
                     entry.next_due = (slot + 1) * entry.every_seconds.max(1);
                 }
             }
@@ -5458,6 +5469,89 @@ mod tests {
     /// started found nothing to run and reported "no input". The skip consumes
     /// the slot (the schedule still advances) and says so in CHAT once per
     /// fire.
+    /// A one-shot is spent by firing: it must not stay on the board promising
+    /// a fire that will never come, and its past `next_due` must not make the
+    /// next tick fire it again.
+    #[test]
+    fn a_one_shot_timer_fires_once_and_leaves_the_board() {
+        let supervisor = Supervisor::new();
+        supervisor.schedule(TimerSpec {
+            id: "at-1".to_string(),
+            task: "analyze /home/xzx/app/test".to_string(),
+            every_seconds: 0,
+            thread: "th".to_string(),
+            next_due: 1_000,
+            kind: crate::TimerKind::Goal,
+            once: true,
+        });
+        assert_eq!(supervisor.fire_due_timers(999), 0, "not due yet");
+        assert_eq!(
+            supervisor.fire_due_timers(1_000),
+            1,
+            "fires at its due time"
+        );
+        assert!(
+            supervisor.timers().is_empty(),
+            "the row is gone after firing"
+        );
+        assert_eq!(
+            supervisor.fire_due_timers(1_001),
+            0,
+            "and never fires again"
+        );
+        assert_eq!(
+            supervisor.fire_due_timers(9_999),
+            0,
+            "however late the tick"
+        );
+    }
+
+    /// A tick that slept past the due time still creates exactly one ticket:
+    /// the trigger id is anchored to the due slot, not to the tick.
+    #[test]
+    fn a_late_tick_still_makes_one_ticket_for_a_one_shot() {
+        let supervisor = Supervisor::new();
+        supervisor.schedule(TimerSpec {
+            id: "at-2".to_string(),
+            task: "one look".to_string(),
+            every_seconds: 0,
+            thread: "th".to_string(),
+            next_due: 500,
+            kind: crate::TimerKind::Goal,
+            once: true,
+        });
+        assert_eq!(supervisor.fire_due_timers(9_000), 1);
+        let ids: Vec<String> = supervisor
+            .state
+            .lock()
+            .tickets
+            .iter()
+            .map(|ticket| ticket.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 1, "one ticket, not one per missed slot: {ids:?}");
+        assert!(ids[0].contains("at-2"), "{ids:?}");
+    }
+
+    /// A periodic timer still behaves as it did: it advances instead of going
+    /// away.
+    #[test]
+    fn a_periodic_timer_survives_its_fire() {
+        let supervisor = Supervisor::new();
+        supervisor.schedule(TimerSpec {
+            id: "ev-1".to_string(),
+            task: "check".to_string(),
+            every_seconds: 60,
+            thread: "th".to_string(),
+            next_due: 60,
+            kind: crate::TimerKind::Goal,
+            once: false,
+        });
+        assert_eq!(supervisor.fire_due_timers(60), 1);
+        let timers = supervisor.timers();
+        assert_eq!(timers.len(), 1, "a periodic timer stays");
+        assert_eq!(timers[0].next_due, 120, "and moves to its next slot");
+    }
+
     #[test]
     fn a_timer_skips_a_ticket_that_is_waiting_on_a_person() {
         let supervisor = Supervisor::new();
@@ -5511,6 +5605,7 @@ mod tests {
             thread: "th".to_string(),
             next_due: 100,
             kind: crate::TimerKind::Goal,
+            once: false,
         });
         assert_eq!(supervisor.fire_due_timers(100), 1, "the slot is consumed");
 
@@ -5618,6 +5713,7 @@ mod tests {
             thread: "deploy-th".to_string(),
             next_due: 90,
             kind: crate::TimerKind::Goal,
+            once: false,
         });
         assert_eq!(supervisor.fire_due_timers(90), 1);
         let inputs_after = supervisor

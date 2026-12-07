@@ -2148,6 +2148,8 @@ mod tests {
             period: "30m".to_string(),
             due_in: 90,
             session: "s1".to_string(),
+
+            once: false,
         })];
         let mut panel = start(&mut hooks);
         panel.focus = Focus::Side;
@@ -2176,6 +2178,8 @@ mod tests {
             period: "1h".to_string(),
             due_in: 10,
             session: "s1".to_string(),
+
+            once: false,
         })];
         let mut panel = start(&mut hooks);
         panel.focus = Focus::Side;
@@ -2211,6 +2215,8 @@ mod tests {
                 period: "30m".to_string(),
                 due_in: 90,
                 session: "s1".to_string(),
+
+                once: false,
             }),
         ];
         let mut panel = start(&mut hooks);
@@ -2443,6 +2449,8 @@ mod tests {
             period: "30m".to_string(),
             due_in: 90,
             session: String::new(),
+
+            once: false,
         })];
         let mut panel = start(&mut hooks);
         panel.focus = Focus::Side;
