@@ -4183,7 +4183,7 @@ impl AishShell {
                 self.push_notice(aish_tui::Who::You, text);
                 self.goal = text.to_owned();
                 // Compression first: the planner must read the summary, not
-                // the turns it replaces (`docs/tui-board.md` §1.2). A refused
+                // the turns it replaces (one ticket, one turn). A refused
                 // summary leaves the dialogue untouched, so the only thing an
                 // archive failure costs is the answer's latency.
                 self.compression_rounds = 0;
@@ -4689,7 +4689,7 @@ impl AishShell {
             ///
             /// Cards are not a pane of their own on purpose: who wants what,
             /// and in which context, only reads correctly beside the
-            /// conversation that surrounded it (`docs/tui-board.md` §2.2).
+            /// conversation that surrounded it (the handoff rule).
             ///
             /// Two sources speak as `sup`. [`console.notices`] is the
             /// supervisor's durable log — a monitor breach, a dispatch — and is

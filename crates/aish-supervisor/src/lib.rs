@@ -993,7 +993,7 @@ impl Supervisor {
     ///
     /// Called when a turn ends with its context near the window limit: the
     /// worker left a handoff, and the work continues in a new session instead
-    /// of dying with the old one (`docs/tui-board.md` §1.2). The handoff
+    /// of dying with the old one (one ticket, one turn). The handoff
     /// becomes the next turn's input, prefixed so the successor knows what it
     /// is reading and that finished work must not be repeated.
     ///
@@ -1559,8 +1559,8 @@ impl Supervisor {
         // A dropped effect is not silent: the ticket keeps the unread inputs
         // that effect would have run, and they will never run until the ticket
         // is retried. The purge remembers every ticket it dropped work for so
-        // the note below can name it (`docs/tui-board.md`: nothing the board
-        // does to a person's work is invisible).
+        // the note below can name it: nothing the board
+        // shows or does to a person's work is invisible.
         let mut dropped: Vec<String> = Vec::new();
         state.queue.retain(|queued| match &queued.effect {
             // An effect naming a ticket the board does not have cannot become

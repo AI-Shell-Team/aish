@@ -14,7 +14,7 @@
 //!    files are read, no commands are run, no worker text is consulted: a
 //!    worker's prose never enters supervisor state, and the watch set is closed,
 //!    so there is nothing text could be mapped onto anyway
-//!    (`docs/tui-board.md` §1.3).
+//!    (the board's explore stage).
 //! 2. **A proposal is a card, not an action.** [`crate::Supervisor::explore`]
 //!    raises a `proposed_watch` decision; the monitor exists only after
 //!    `decide(id, true)`. Until then the sampler has never heard of it.

@@ -1,7 +1,7 @@
 //! The supervisor's own durable memory: what was done, what was decided, what
 //! the person prefers, and what this machine's environment is.
 //!
-//! `docs/tui-board.md` §1.2 keeps a worker's execution out of the supervisor's
+//! The board contract keeps a worker's execution out of the supervisor's
 //! context. This module is the other half of that rule: the *conclusions* the
 //! board reaches are worth keeping across turns, restarts and session switches,
 //! but only as bounded one-line facts — never as a worker's transcript.

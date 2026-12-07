@@ -162,7 +162,7 @@ pub struct Delivery {
     /// The handoff text a successor session should start from.
     ///
     /// Present only when the turn ended because its context window was close to
-    /// full (`docs/tui-board.md` §1.2). The supervisor starts one fresh session
+    /// full (one ticket, one turn). The supervisor starts one fresh session
     /// for the same ticket with this text as its input, so the work continues
     /// instead of dying with the window. `None` means the turn ended on its own
     /// terms and nothing follows it.
@@ -1101,7 +1101,7 @@ mod tests {
 
     #[test]
     fn a_relaying_turn_queues_the_handoff_for_a_fresh_session() {
-        // The 70% handoff (`docs/tui-board.md` §1.2): a turn that ends on its
+        // The 70% handoff (one ticket, one turn): a turn that ends on its
         // context limit must not report "done" and must not stop — the work
         // continues in a new session whose input is the worker's handoff.
         struct HandsOff {

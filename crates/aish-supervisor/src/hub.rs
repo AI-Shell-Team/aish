@@ -17,7 +17,7 @@
 //! 2. **Restoring hands over a card, never a transcript.** A resumed session
 //!    starts from the previous result card (≤400 tokens). Execution detail
 //!    never re-enters a worker's prompt, which is the same rule the board's
-//!    context maintenance already follows (`docs/tui-board.md` §1.2).
+//!    context maintenance already follows (one ticket, one turn).
 //!
 //! Stopping and deleting answer different questions, and the difference is the
 //! whole reason both exist:
@@ -229,7 +229,7 @@ impl std::str::FromStr for SessionWait {
 /// watchdog retires a ticket it gave up on by setting `ended`, and its last
 /// report says why. Reading that as `done` told the board a stalled session had
 /// finished, which is the one claim a failed session must never make
-/// (`docs/tui-board.md` §1.5).
+/// (the board's stage rules).
 pub fn lifecycle_of(ticket: &Ticket, tickets: &[Ticket]) -> SessionLifecycle {
     match ticket_stage_in(ticket, tickets) {
         Stage::Ended => match ticket.latest_report().map(|report| report.state) {

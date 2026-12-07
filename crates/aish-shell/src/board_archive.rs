@@ -1,6 +1,6 @@
 //! Durable archive of the supervisor's folded-away dialogue.
 //!
-//! `docs/tui-board.md` §1.2 requires the supervisor's conversation to be
+//! The board contract (one ticket, one turn) requires the supervisor's conversation to be
 //! compressed into a rolling summary at 60% of its budget *while* the
 //! original words stay recoverable. This module is that archive: every turn a
 //! compression removes from the context is appended here first, tagged with

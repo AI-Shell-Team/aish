@@ -1444,7 +1444,7 @@ fn side_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H) {
             }
             // An agent row opens the Agent Hub's full-screen detail: the small
             // overlay cannot show a worker's live output, and the hub is where
-            // the same row is read in full (`docs/agent-hub-reference.md`).
+            // the same row is read in full.
             // A SESSIONS row is already a session label; an AGENDA row is a
             // ticket id whose `session` column names the agent working it.
             // Every other section keeps the overlay.

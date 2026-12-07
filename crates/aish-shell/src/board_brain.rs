@@ -1,7 +1,7 @@
 //! The supervisor's own conversation: one planner round per user turn, and
 //! the rolling summary that keeps it inside budget.
 //!
-//! `docs/tui-board.md` §1.2 is the contract this module implements:
+//! This module implements the board's contract for one ticket:
 //!
 //! - The supervisor's context is the rolling summary, the agenda, the
 //!   monitored values and the person's current request. A worker's execution
@@ -350,7 +350,7 @@ struct ModelSchedule {
 
 /// Durable home for the raw turns a compression removes.
 ///
-/// `docs/tui-board.md` §1.2 promises the original words stay recoverable
+/// The board contract promises the original words stay recoverable
 /// after they leave the context, so a compression only completes once the
 /// archive has accepted them: a sink that fails freezes the conversation
 /// instead of losing it. Implementations must be idempotent per call and
@@ -475,7 +475,7 @@ impl Conversation {
     ///
     /// Only the two supervisors' voices are conversation: anything else is
     /// worker material and must not reach the planner's context
-    /// (`docs/tui-board.md` §1.2).
+    /// (one ticket, one turn).
     pub fn record(&mut self, speaker: &str, text: &str) {
         if !matches!(speaker, "you" | "sup") {
             return;

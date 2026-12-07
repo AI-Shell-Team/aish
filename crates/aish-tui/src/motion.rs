@@ -1,7 +1,7 @@
 //! The motion layer: everything that moves, kept out of the layout.
 //!
 //! [`crate::view::draw`] paints the still frame; this module repaints only the
-//! cells the eleven effects of `docs/tui-board.md` §5 touch. The split is the
+//! cells the eleven effects touch. The split is the
 //! point:
 //!
 //! * the layout stays a pure function of its inputs, so the golden tests assert

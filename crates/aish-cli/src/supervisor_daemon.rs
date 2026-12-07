@@ -2,7 +2,7 @@
 //!
 //! Owns the one [`Supervisor`], the one [`Store`], and the worker factory; a
 //! 500 ms pass loop drives dispatch, and an accept loop serves the IPC
-//! protocol ([`aish_supervisor::daemon`]). See docs/supervisor-daemon.md.
+//! protocol ([`aish_supervisor::daemon`]).
 
 use crate::tty_watchdog;
 use aish_shell::board_review::{self, ReviewEvent, ReviewLedger, ReviewReply, ReviewSink};
@@ -236,7 +236,7 @@ pub fn run_supervisor_daemon_with(
 
     // Build the real executor once per pass, from the config, exactly like the
     // in-process supervisor does. (Scripted/fake factories arrive with the
-    // test harness; see docs/supervisor-daemon.md §8.)
+    // test harness.)
     let pass_runtime = Arc::clone(&runtime);
     let pass_state = Arc::clone(&state);
     let pass_store = store.clone();

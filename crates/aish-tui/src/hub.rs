@@ -1,7 +1,7 @@
 //! The Agent Hub: a full-screen roster of agents, with an inspector and a
 //! full-screen detail screen.
 //!
-//! `docs/agent-hub-reference.md` describes the surface this module implements:
+//! This module implements the agent hub's surface:
 //! one place that answers "who exists, what are they doing, and what did they
 //! leave behind". The console's SIDE stack answers the same questions in a
 //! fixed grid; the hub is the same data with room to read it, so every roster

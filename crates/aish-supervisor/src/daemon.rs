@@ -6,7 +6,7 @@
 //! newline-delimited JSON (one request line → one response line, ids matched),
 //! the same wire shape the sandbox daemon uses.
 //!
-//! Process shape (see docs/supervisor-daemon.md §2):
+//! Process shape:
 //! - same binary, hidden flag `--supervisor-daemon`
 //! - socket at `$XDG_RUNTIME_DIR/aish/supervisor.sock` (0600)
 //! - discovery sidecar `~/.local/share/aish/supervisor-daemon.json`

@@ -1,6 +1,6 @@
 //! `aish-tui` — the fullscreen supervisor console.
 //!
-//! One alternate-screen view (`docs/tui-board.md`): CHAT on the left, the AUTO /
+//! One alternate-screen view: CHAT on the left, the AUTO /
 //! AGENDA / SESSIONS / WATCH stack on the right, an input row and a key-hint row
 //! at the bottom. There are no tabs — the console is the supervisor's whole
 //! surface.

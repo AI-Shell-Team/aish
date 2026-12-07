@@ -1,7 +1,7 @@
 //! End-to-end tests for the resident supervisor daemon: a real `aish
 //! --supervisor-daemon` process, a real socket, the real protocol.
 //!
-//! These are the T2 layer of docs/supervisor-daemon.md §8: they run the
+//! These are the T2 layer of the daemon contract: they run the
 //! shipped binary against a temp sandbox, so everything from socket binding
 //! to store persistence is exercised. What they do not do is call a model —
 //! tasks are dispatched and stopped before any worker turn can make

@@ -1,6 +1,6 @@
 //! Domain types for authorized work.
 //!
-//! The vocabulary is taken from `docs/tui-superagent.md`, which adapts it from
+//! The vocabulary adapts the one from the supervisor design:
 //! dsh-superagent. Only concepts the work needs are here: a business need
 //! becomes an attribute of one of these types rather than a new type.
 //!
@@ -292,7 +292,7 @@ pub struct Ticket {
     /// The raw report summary is prose of arbitrary length; a session people
     /// revisit weeks later must not grow the store with it. The card is the
     /// durable record, and a restored ticket hands it to its worker instead of
-    /// replaying a transcript (`docs/tui-board.md` §1.2).
+    /// replaying a transcript (one ticket, one turn).
     #[serde(default)]
     pub card: Option<crate::card::ResultCard>,
 }
@@ -315,7 +315,7 @@ impl Ticket {
     /// "no report at all", staged as `Interrupted`, and could never be accepted
     /// or reviewed, even though its work was finished and its card was on the
     /// board. Scanning back past that row is what lets the finished work be
-    /// judged (`docs/supervisor-requirements.md` §"a crash is not a verdict").
+    /// judged (a crash is not a verdict).
     pub fn latest_report(&self) -> Option<&Report> {
         let live = self.assignments.last().is_some_and(|assignment| {
             matches!(

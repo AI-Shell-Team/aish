@@ -12,7 +12,7 @@
 //! and it is scripted by *turn order* so each assertion can name the prompt
 //! budget it observed.
 //!
-//! Requirements exercised (`docs/supervisor-requirements.md`):
+//! Requirements exercised:
 //! - F6.1/F6.3 worker progress visible in the view, per-ticket output ring
 //! - F6.4 a worker question becomes a `person/answer` ticket, answerable over IPC
 //! - F6.5 the default (daemon) worker really has tools

@@ -4,7 +4,7 @@
 //! Split from the layout (`view.rs`): the state owns *what is on screen*, the
 //! layout owns *where*. The state never touches a `Screen` and the layout never
 //! mutates the state; the frame loop is the only thing that connects them
-//! (`docs/tui-board.md` §2).
+//! (the board layout).
 //!
 //! Selection is anchored on ids, never row indexes: every snapshot can reorder
 //! the side stack and drop cards out of the timeline, so an index would make a
@@ -582,7 +582,7 @@ impl Phase {
     ///
     /// Deliberately a statement about the *supervisor's* own work and never
     /// about what the model is thinking: the model's reasoning is not part of
-    /// the board's contract (`docs/tui-board.md` §1.2), and a row that quoted
+    /// the board's contract (one ticket, one turn), and a row that quoted
     /// it would be the one place a private chain of thought reached the screen.
     pub fn progress(self) -> &'static str {
         match self {
@@ -935,7 +935,7 @@ pub struct Panel {
     /// The Agent Hub overlay, when open.
     ///
     /// `None` is the console; `Some` takes the whole screen and the keyboard
-    /// (`docs/agent-hub-reference.md`). The roster is a projection of
+    /// (the hub surface). The roster is a projection of
     /// [`Panel::snapshot`], so the same slow tick that refreshes the board also
     /// refreshes the hub — there is no second data source.
     pub hub: Option<crate::hub::Hub>,

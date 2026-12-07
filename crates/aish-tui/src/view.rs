@@ -5,7 +5,7 @@
 //! (`motion.rs`) re-derive the same geometry without a second copy of the
 //! layout rules.
 //!
-//! Structure (`docs/tui-board.md` §2):
+//! Structure (the board layout):
 //!
 //! ```text
 //!  ◆ aish supervisor  ⣾ planning   sessions 3/4  ▲2 needs you  auto 12  ctx ▕██▁▁▁▁▁▏18%   aish›exec  14:05
@@ -2408,7 +2408,7 @@ impl Paint<'_> {
     }
 
     /// The Agent Hub: a roster on the left, the selected agent's inspector on
-    /// the right (`docs/agent-hub-reference.md` §2).
+    /// the right (the hub surface).
     ///
     /// Narrow terminals get one column and `Tab` swaps it: the reference's
     /// "narrow is not a shrunken wide screen" rule. The painter reads the

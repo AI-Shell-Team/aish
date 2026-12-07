@@ -1450,7 +1450,7 @@ impl aish_supervisor::Executor for DetachedExecutor {
                 );
                 // Stream the turn into the ticket's window: reasoning lines,
                 // tool starts and ends. Without this the OUTPUT pane froze
-                // for the whole turn (`docs/tui-v2.md` §0, root cause 1).
+                // for the whole turn (the redesign's first root cause).
                 // The callback replaces whatever the parent session had —
                 // a worker must never write into the main chat's renderer
                 // (root cause 2).
@@ -1593,7 +1593,7 @@ impl aish_supervisor::Executor for DetachedExecutor {
         self.end_episode(ticket_id);
 
         // The result card is what the board keeps from this turn: three bounded
-        // sections instead of a transcript (`docs/tui-board.md` §6). It is
+        // sections instead of a transcript (the card has sections). It is
         // built before the report is returned so the session row and the
         // ticket's one-line detail describe the same result.
         //

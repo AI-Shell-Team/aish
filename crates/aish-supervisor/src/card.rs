@@ -3,7 +3,7 @@
 //! A worker's raw answer is prose of arbitrary length, and the board must not
 //! grow with it. The card is that answer reduced to the three things the next
 //! reader needs — what was done, what was produced, what is still open — under a
-//! token budget (`docs/tui-board.md` §6).
+//! token budget (the card's section budget).
 //!
 //! Two rules shape this module:
 //!
@@ -17,7 +17,7 @@
 
 use std::sync::OnceLock;
 
-/// How many tokens a card may spend, as `docs/tui-board.md` §1 specifies.
+/// How many tokens a card may spend.
 ///
 /// This is the default. The value a process actually renders under is
 /// [`card_token_budget`], which a host may install once at startup.
@@ -776,7 +776,7 @@ pub fn rework_input(card: Option<&ResultCard>, acceptance: &[String]) -> String 
 
 /// The percent at which a session hands off instead of filling its window.
 ///
-/// `docs/tui-board.md` §1.2 fixes it at the `aish-context` warning threshold:
+/// The board contract fixes it at the `aish-context` warning threshold:
 /// past it the turn is one tool result away from compaction, and a handoff at a
 /// clean boundary beats compaction in the middle of an edit.
 pub const RELAY_THRESHOLD_PERCENT: u8 = 70;

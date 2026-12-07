@@ -1,6 +1,6 @@
 //! The supervisor's autonomous round: what it does when nobody types.
 //!
-//! The board's contract (`docs/tui-board.md` §1, §1.2) says the supervisor
+//! The board's contract says the supervisor
 //! plans, dispatches and checks, and that a person's only interface is the
 //! conversation. A ticket that finishes therefore cannot simply sit on
 //! `Person(Review)` until somebody notices: the supervisor reads its result card
