@@ -10,10 +10,11 @@
 //! Three properties shape this module, and each one is enforced by a type or a
 //! test rather than by convention:
 //!
-//! 1. **No tools.** A review round is a plain completion on a sub-session whose
-//!    tool set is asserted empty. A reviewer that could run something would be a
-//!    second, unapproved worker — the exact thing the supervisor exists to
-//!    prevent.
+//! 1. **No executor tools.** A review round runs on a sub-session whose own
+//!    tool set is asserted empty; the only spec allowed is the per-call
+//!    control-plane [`REVIEW_TOOL`], which carries the verdict and executes
+//!    nothing. A reviewer that could run something would be a second,
+//!    unapproved worker — the exact thing the supervisor exists to prevent.
 //! 2. **No execution in the context.** The round is handed an event built from
 //!    the ticket's *report* (its result card), the agenda, the monitored values
 //!    and the rolling dialogue — never a session row, a tool name, a tool
@@ -38,12 +39,14 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use aish_llm::LlmSession;
+use aish_llm::{
+    ChatMessage, ContentBlock, FunctionSpec, LlmSession, MessageContent, ToolCall, ToolSpec,
+};
 use aish_supervisor::stage::{PersonAction, Stage};
 use aish_supervisor::watch::WatchItem;
 use aish_supervisor::{PlanStep, TicketRow, View};
 
-use crate::board_brain::Reply;
+use crate::board_brain::{one_shot, Reply};
 
 /// Rounds one panel session may spend on autonomous review.
 ///
@@ -76,8 +79,6 @@ pub const MAX_GENERATION: u8 = 2;
 pub const SEEN_KEEP: usize = 256;
 /// Bytes of a result body that reach the review prompt.
 const MAX_CARD: usize = 12 * 1024;
-/// Bytes of rolling dialogue the review reads.
-const MAX_RECENT: usize = 6_000;
 /// Bytes of agenda the review reads.
 const MAX_AGENDA: usize = 2_000;
 /// Bytes of monitored values the review reads.
@@ -86,8 +87,8 @@ const MAX_WATCH: usize = 800;
 const MAX_SESSIONS: usize = 1_200;
 /// How many sessions that list shows.
 const MAX_SESSION_ROWS: usize = 16;
-/// Hard limit on the assembled review prompt.
-const MAX_PROMPT: usize = 28_000;
+/// Bytes the per-turn `<state>` block may occupy after section degradation.
+const MAX_STATE: usize = 10_000;
 /// Longest ticket title echoed into the prompt.
 const MAX_TITLE: usize = 200;
 /// Most acceptance criteria one review may report on.
@@ -95,6 +96,8 @@ const MAX_TITLE: usize = 200;
 /// The same cap `board_brain` puts on a plan step's acceptance list, so a review
 /// cannot be asked to check more than a plan would ever be allowed to state.
 pub const MAX_CRITERIA: usize = 16;
+/// Most follow-up steps a review may plan, matching the planner's cap.
+const MAX_STEPS: usize = 16;
 
 /// The review round's system prompt.
 ///
@@ -105,7 +108,9 @@ pub const MAX_CRITERIA: usize = 16;
 const REVIEW_SYSTEM: &str = concat!(
     "You are the user's supervisor in an AI shell, reviewing finished or stuck work while nobody is typing. ",
     "You do not execute tools and you cannot see any worker's tool calls or output; you receive only its bounded final report. ",
-    "Reply in the user's language. Return exactly one JSON object: ",
+    "Reply in the user's language. ",
+    "When the review_reply tool is available, call it exactly once with the decision object; the JSON object below is only the fallback when that tool is unavailable. ",
+    "Return exactly one JSON object: ",
     r#"{"message":"...","accept":true,"acceptance":[{"criterion":"...","met":true,"evidence":"..."}],"steps":[]}"#,
     ". ",
     "Set accept=true only when the report supports the ticket goal and every listed acceptance criterion. ",
@@ -1048,33 +1053,178 @@ impl ReviewSink for aish_supervisor::Supervisor {
     }
 }
 
+/// Name of the control-plane tool the reviewer calls.
+pub(crate) const REVIEW_TOOL: &str = "review_reply";
+
+/// The review control-plane tool: one verdict object, the same fields the JSON
+/// fallback accepts. `sessions` is deliberately absent — an autonomous review
+/// manages no sessions, and the schema is the first place to say so.
+pub(crate) fn review_tool() -> ToolSpec {
+    let step = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "description": "Stable short id, unique in this reply."},
+            "title": {"type": "string", "description": "One line shown on the board."},
+            "prompt": {"type": "string", "description": "Self-contained worker instructions."},
+            "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Step ids in this same reply."},
+            "priority": {"type": "integer", "minimum": 0, "maximum": 255},
+            "acceptance": {"type": "array", "items": {"type": "string"}, "description": "Outcomes the result card can evidence."}
+        },
+        "required": ["id", "title", "prompt"]
+    });
+    let parameters = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "message": {"type": "string", "description": "One or two sentences of verdict; may be empty when accepting."},
+            "accept": {"type": "boolean", "description": "True only when the report evidences the goal and every criterion."},
+            "acceptance": {
+                "type": "array",
+                "maxItems": MAX_CRITERIA,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "criterion": {"type": "string", "description": "The ticket's criterion, quoted verbatim."},
+                        "met": {"type": "boolean"},
+                        "evidence": {"type": "string", "description": "Concrete report evidence for this criterion."}
+                    },
+                    "required": ["criterion", "met"]
+                }
+            },
+            "steps": {"type": "array", "maxItems": MAX_STEPS, "items": step}
+        },
+        "required": ["accept"]
+    });
+    ToolSpec {
+        r#type: "function".into(),
+        function: FunctionSpec {
+            name: REVIEW_TOOL.into(),
+            description: "Submit the single review verdict for this round. Call it once per review; do not also write the decision as prose.".into(),
+            parameters,
+        },
+    }
+}
+
+/// Whether an error means the provider rejected the tool declaration, so the
+/// same conversation can be retried with the JSON fallback.
+///
+/// Local copy of `board_brain::is_tool_rejection`, which is private to that
+/// module. The rule is identical: a 400/422-shaped refusal that names tools.
+fn is_tool_rejection(error: &str) -> bool {
+    let text = error.to_ascii_lowercase();
+    let bad_request = text.contains("400")
+        || text.contains("422")
+        || text.contains("bad request")
+        || text.contains("invalid request");
+    bad_request
+        && (text.contains("tool")
+            || text.contains("function")
+            || text.contains("unknown field")
+            || text.contains("additional properties"))
+}
+
+/// The assistant turn that asked for a tool, replayed before its result.
+fn assistant_tool_message(call: &ToolCall) -> ChatMessage {
+    ChatMessage {
+        role: "assistant".into(),
+        content: None,
+        tool_calls: Some(vec![call.clone()]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        cache_control: None,
+    }
+}
+
+/// A structured tool error the model can repair against in the same round.
+fn tool_error_message(call: &ToolCall, error: &str) -> ChatMessage {
+    ChatMessage::tool_result(
+        call.id.clone(),
+        serde_json::json!({"ok": false, "error": error}).to_string(),
+    )
+}
+
 /// Run one review round.
 ///
-/// `recent` is the dialogue as [`crate::board_brain::Conversation::recent`] reads
-/// it — the rolling summary plus the turns that still fit. The worker's execution
-/// is not part of that text and is not part of this call: the only material about
-/// the ticket is `event.card`, and the only material about other work is the
-/// bounded result card each [`aish_supervisor::hub::HubSession`] carries.
+/// `history` is [`crate::board_brain::Conversation::history_messages`] taken
+/// before the round's own line is recorded, so each turn keeps its speaker and
+/// a compressed summary arrives as a versioned system message. The worker's
+/// execution is not part of that history: the only material about the ticket is
+/// `event.card`, and the only material about other work is the bounded result
+/// card each [`aish_supervisor::hub::HubSession`] carries.
 pub async fn review(
     base: &LlmSession,
     event: &ReviewEvent,
-    recent: &str,
+    history: &[ChatMessage],
     view: &View,
     watches: &[WatchItem],
     sessions: &[aish_supervisor::hub::HubSession],
     memory: &str,
 ) -> Result<ReviewReply, String> {
-    let prompt = review_prompt(event, recent, view, watches, sessions, memory)?;
     let session = base.create_subsession();
-    // A reviewer with tools would be a second worker nobody approved.
+    // A reviewer with tools would be a second worker nobody approved. The only
+    // spec this round passes is the per-call control-plane verdict tool.
     if !session.tool_specs().is_empty() {
         return Err("review session unexpectedly has tools".into());
     }
-    let raw = session
-        .completion(&prompt, Some(REVIEW_SYSTEM), false)
-        .await
-        .map_err(|error| error.to_string())?;
-    parse_review(&raw)
+    let mut messages = review_messages(event, history, view, watches, sessions, memory);
+    let tool = review_tool();
+    let mut with_tools = true;
+    let mut tool_fallback_used = false;
+    let mut repairs = 0usize;
+
+    loop {
+        let tools = if with_tools {
+            Some(std::slice::from_ref(&tool) as &[ToolSpec])
+        } else {
+            None
+        };
+        let turn = match one_shot(&session, &messages, tools).await {
+            Ok(turn) => turn,
+            Err(error) if with_tools && !tool_fallback_used && is_tool_rejection(&error) => {
+                tracing::warn!(%error, "review provider rejected tools; retrying with the JSON fallback");
+                with_tools = false;
+                tool_fallback_used = true;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+
+        let Some(call) = turn
+            .tool_calls
+            .iter()
+            .find(|call| call.name == REVIEW_TOOL)
+            .cloned()
+        else {
+            // No tool call is the legacy protocol: `parse_review` accepts one
+            // JSON object or a `json` fence and refuses prose as a decision.
+            return parse_review(&turn.text.unwrap_or_default());
+        };
+
+        let arguments_are_object = serde_json::from_str::<serde_json::Value>(&call.arguments)
+            .ok()
+            .is_some_and(|value| value.is_object());
+        if !arguments_are_object {
+            let error = "review tool arguments must be one JSON object with the verdict fields";
+            if repairs < 1 {
+                repairs += 1;
+                messages.push(assistant_tool_message(&call));
+                messages.push(tool_error_message(&call, error));
+                continue;
+            }
+            return Err(error.into());
+        }
+
+        match parse_review(&call.arguments) {
+            Ok(reply) => return Ok(reply),
+            Err(error) if repairs < 1 => {
+                tracing::warn!(%error, "review tool reply rejected; asking for a repair");
+                repairs += 1;
+                messages.push(assistant_tool_message(&call));
+                messages.push(tool_error_message(&call, &error));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Validate one review reply.
@@ -1531,19 +1681,143 @@ impl AcceptanceCheck {
     }
 }
 
-/// The context one review round reads.
+/// The conversation one review round sends.
 ///
-/// Assembly only, so the budgets are testable without a model. `recent` is already
-/// bounded by the dialogue's own sections and is not cut again: a second cut would
-/// drop the newest turns, which are the ones a follow-up has to respect.
-fn review_prompt(
+/// Role separation is the point: the system prompt, then the dialogue exactly
+/// as [`crate::board_brain::Conversation::history_messages`] produced it (its
+/// rolling summary is a versioned system message, its turns are `user`/
+/// `assistant`), then one final user turn whose two text blocks keep the
+/// volatile `<state>` snapshot and the immutable `<review>` packet apart.
+fn review_messages(
     event: &ReviewEvent,
-    recent: &str,
+    history: &[ChatMessage],
     view: &View,
     watches: &[WatchItem],
     sessions: &[aish_supervisor::hub::HubSession],
     memory: &str,
-) -> Result<String, String> {
+) -> Vec<ChatMessage> {
+    let mut messages = Vec::with_capacity(history.len() + 2);
+    messages.push(ChatMessage::system(REVIEW_SYSTEM));
+    messages.extend_from_slice(history);
+    let state = review_state(view, watches, sessions, memory);
+    messages.push(ChatMessage {
+        role: "user".into(),
+        content: Some(MessageContent::Blocks(vec![
+            ContentBlock::Text {
+                text: format!("<state>\n{state}\n</state>"),
+            },
+            ContentBlock::Text {
+                text: format!("<review>\n{}\n</review>", review_packet(event)),
+            },
+        ])),
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        cache_control: None,
+    });
+    messages
+}
+
+/// The per-turn live state: durable memory, the Agenda, the sessions and the
+/// monitors, each under its own budget.
+///
+/// Degradation is deliberate and ordered: monitors are read-only context, then
+/// the session list (which a review can only manage through the conversational
+/// path anyway), then the Agenda rows lose their detail. Memory and the review
+/// packet are never dropped — the packet is the question being answered.
+fn review_state(
+    view: &View,
+    watches: &[WatchItem],
+    sessions: &[aish_supervisor::hub::HubSession],
+    memory: &str,
+) -> String {
+    let memory_body = crate::board_brain::memory_section(memory);
+    let agenda_body = format!("Agenda and result summaries:\n{}", agenda(view));
+    let sessions_body = format!(
+        "Sessions (id, lifecycle, result card):\n{}",
+        session_list(sessions)
+    );
+    let monitors_body = format!("Active monitors:\n{}", monitor_list(watches));
+    degrade_review_state(view, memory_body, agenda_body, sessions_body, monitors_body)
+}
+
+/// Assemble the state blocks, dropping the least decision-relevant section
+/// first until the whole block fits [`MAX_STATE`].
+fn degrade_review_state(
+    view: &View,
+    memory_body: String,
+    mut agenda_body: String,
+    mut sessions_body: String,
+    mut monitors_body: String,
+) -> String {
+    let mut total =
+        memory_body.len() + agenda_body.len() + sessions_body.len() + monitors_body.len();
+
+    if total > MAX_STATE {
+        tracing::warn!(
+            section = "monitors",
+            dropped_bytes = monitors_body.len(),
+            "review state section dropped to fit the prompt budget"
+        );
+        total = total.saturating_sub(monitors_body.len());
+        monitors_body.clear();
+    }
+    if total > MAX_STATE {
+        tracing::warn!(
+            section = "sessions",
+            dropped_bytes = sessions_body.len(),
+            "review state section dropped to fit the prompt budget"
+        );
+        total = total.saturating_sub(sessions_body.len());
+        sessions_body.clear();
+    }
+    if total > MAX_STATE {
+        let brief = agenda_brief(view);
+        if brief.len() < agenda_body.len() {
+            tracing::warn!(
+                section = "agenda detail",
+                dropped_bytes = agenda_body.len() - brief.len(),
+                "review state section dropped to fit the prompt budget"
+            );
+            agenda_body = brief;
+        }
+    }
+
+    let mut out = String::new();
+    for body in [&memory_body, &agenda_body, &sessions_body, &monitors_body] {
+        if body.trim().is_empty() {
+            continue;
+        }
+        out.push_str(body);
+        if !body.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The Agenda without result details, used only after the state overflows.
+fn agenda_brief(view: &View) -> String {
+    let mut out = String::from("Agenda and result summaries:\n");
+    for row in view.rows().iter().take(32) {
+        let line = format!(
+            "{} [{}] {}\n",
+            bounded(&row.id, 64),
+            row.stage.label(),
+            bounded(&row.title, 160),
+        );
+        if out.len() + line.len() > MAX_AGENDA {
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
+/// The review packet: the ticket's goal, its numbered criteria, the round and
+/// the bounded result card. This is the one section never degraded.
+fn review_packet(event: &ReviewEvent) -> String {
     let acceptance = event
         .acceptance
         .iter()
@@ -1551,7 +1825,7 @@ fn review_prompt(
         .map(|(index, item)| format!("{}. {}", index + 1, bounded(item, 500)))
         .collect::<Vec<_>>()
         .join("\n");
-    let prompt = format!(
+    format!(
         "Autonomous review of {kind} work (nobody is typing).\n\
          Ticket: {ticket} — {title}\n\
          Goal it was given: {goal}\n\
@@ -1559,11 +1833,6 @@ fn review_prompt(
          Kind: {kind_label}\n\
          Review round: {round}/{max_rounds} for this ticket{last_round}\n\
          Bounded worker final report (not tool output):\n{card}\n\
-         Recent supervisor conversation (may be empty):\n{recent}\n\
-         {memory}\
-         Agenda and result summaries:\n{agenda}\n\
-         Sessions (id, lifecycle, result card):\n{sessions}\n\
-         Active monitors:\n{watch}\n\
          Decide whether the goal and every criterion are evidenced. If any criterion lacks concrete report evidence, reject and state which evidence is absent.{budget}",
         kind = event.kind.as_str(),
         kind_label = event.kind.label(),
@@ -1582,11 +1851,6 @@ fn review_prompt(
             ""
         },
         card = bounded(&event.card, MAX_CARD),
-        recent = bounded(recent, MAX_RECENT),
-        memory = crate::board_brain::memory_section(memory),
-        agenda = agenda(view),
-        sessions = session_list(sessions),
-        watch = monitor_list(watches),
         // A budget-exhausted card is not a failed result: the worker stopped
         // because it had no turns left, so the round is told to judge the
         // partial evidence and narrow the handback instead of demanding a
@@ -1597,11 +1861,7 @@ fn review_prompt(
         } else {
             String::new()
         },
-    );
-    if prompt.len() > MAX_PROMPT {
-        return Err("supervisor review prompt exceeds its safety limit".into());
-    }
-    Ok(prompt)
+    )
 }
 
 /// The agenda section: open rows plus the finished ones, oldest first.
@@ -2561,7 +2821,7 @@ mod tests {
         );
     }
 
-    /// The round numbers the prompt states come from the event, and the last
+    /// The round numbers the packet states come from the event, and the last
     /// round is flagged so the model cannot miss it.
     #[test]
     fn the_review_prompt_carries_the_round_and_flags_the_last_one() {
@@ -2569,7 +2829,7 @@ mod tests {
         let first = ReviewEvent::for_row(&board.rows()[0], 1, 0)
             .expect("event")
             .with_round(1, 2);
-        let prompt = review_prompt(&first, "", &board, &[], &[], "").expect("prompt");
+        let prompt = review_text(&first, &[], &board, &[], &[], "");
         assert!(
             prompt.contains("Review round: 1/2 for this ticket"),
             "{prompt}"
@@ -2578,7 +2838,7 @@ mod tests {
 
         let last = first.clone().with_round(2, 2);
         assert!(last.is_last_round());
-        let prompt = review_prompt(&last, "", &board, &[], &[], "").expect("prompt");
+        let prompt = review_text(&last, &[], &board, &[], &[], "");
         assert!(
             prompt.contains("Review round: 2/2 for this ticket"),
             "{prompt}"
@@ -2666,6 +2926,187 @@ mod tests {
         }
     }
 
+    fn message_text(message: &ChatMessage) -> String {
+        message
+            .content
+            .as_ref()
+            .and_then(|content| content.to_text())
+            .unwrap_or_default()
+    }
+
+    fn review_text(
+        event: &ReviewEvent,
+        history: &[ChatMessage],
+        view: &View,
+        watches: &[WatchItem],
+        sessions: &[HubSession],
+        memory: &str,
+    ) -> String {
+        let messages = review_messages(event, history, view, watches, sessions, memory);
+        let last = messages.last().expect("the final user turn");
+        assert_eq!(last.role, "user");
+        message_text(last)
+    }
+
+    /// The transport form is `[system, ...history..., user]`, with each recorded
+    /// turn keeping its speaker and the summary remaining a system message.
+    #[test]
+    fn review_messages_keep_system_history_and_user_roles_separate() {
+        let board = view(vec![completed("tk-1", "did it")]);
+        let event = ReviewEvent::for_row(&board.rows()[0], 1, 0).expect("event");
+        let history = vec![
+            ChatMessage::system(
+                "<rolling-summary version=\"1\">\nrotated earlier\n</rolling-summary>",
+            ),
+            ChatMessage::user("rotate the token"),
+            ChatMessage::assistant("done"),
+        ];
+        let messages = review_messages(&event, &history, &board, &[], &[], "");
+        assert_eq!(messages.len(), 5, "system + three history turns + user");
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(message_text(&messages[0]), REVIEW_SYSTEM);
+        assert_eq!(messages[1].role, "system");
+        assert!(message_text(&messages[1]).contains("version=\"1\""));
+        assert_eq!(messages[2].role, "user");
+        assert_eq!(message_text(&messages[2]), "rotate the token");
+        assert_eq!(messages[3].role, "assistant");
+        assert_eq!(message_text(&messages[3]), "done");
+        assert_eq!(messages[4].role, "user");
+        let last = message_text(&messages[4]);
+        assert!(last.contains("<state>"), "{last}");
+        assert!(last.contains("<review>"), "{last}");
+        assert!(
+            last.contains("Autonomous review of completed work"),
+            "{last}"
+        );
+    }
+
+    /// The schema, not prose, owns the verdict's field names and caps.
+    #[test]
+    fn the_review_tool_schema_names_the_verdict_and_caps_steps() {
+        let tool = review_tool();
+        assert_eq!(tool.r#type, "function");
+        assert_eq!(tool.function.name, REVIEW_TOOL);
+        assert_eq!(tool.function.name, "review_reply");
+        assert!(tool.function.description.contains("once"));
+        let parameters = &tool.function.parameters;
+        assert_eq!(parameters["required"], serde_json::json!(["accept"]));
+        assert_eq!(parameters["properties"]["accept"]["type"], "boolean");
+        assert!(
+            parameters["properties"].get("sessions").is_none(),
+            "a review manages no sessions"
+        );
+        let acceptance = &parameters["properties"]["acceptance"]["items"]["properties"];
+        assert!(acceptance.get("criterion").is_some());
+        assert!(acceptance.get("met").is_some());
+        assert!(acceptance.get("evidence").is_some());
+        assert_eq!(parameters["properties"]["steps"]["maxItems"], 16);
+        let step = &parameters["properties"]["steps"]["items"];
+        assert_eq!(
+            step["required"],
+            serde_json::json!(["id", "title", "prompt"])
+        );
+        assert!(step["properties"].get("depends_on").is_some());
+        assert!(REVIEW_SYSTEM.contains("call it exactly once"));
+    }
+
+    /// A tool call's arguments go through the same validator as the text
+    /// fallback; the HTTP-level tool round belongs to the provider test.
+    #[test]
+    fn a_review_tool_call_payload_parses_through_the_shared_validator() {
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: REVIEW_TOOL.into(),
+            arguments: serde_json::json!({
+                "message": "done",
+                "accept": true,
+                "acceptance": [{
+                    "criterion": "rotated the token",
+                    "met": true,
+                    "evidence": "token rotated in the report"
+                }],
+                "steps": []
+            })
+            .to_string(),
+            provider_metadata: None,
+        };
+        assert_eq!(call.name, REVIEW_TOOL);
+        let reply = parse_review(&call.arguments).expect("valid verdict");
+        assert!(reply.accept);
+        assert_eq!(reply.reply.message, "done");
+        assert_eq!(reply.criteria.len(), 1);
+        assert!(reply.criteria[0].met);
+
+        let broken = ToolCall {
+            arguments: "{\"accept\":".into(),
+            ..call
+        };
+        assert!(parse_review(&broken.arguments).is_err());
+    }
+
+    /// State degradation happens in a fixed order — monitors, sessions, then
+    /// Agenda detail — and never touches the review packet, which is a
+    /// separate text block.
+    #[test]
+    fn state_degradation_drops_monitors_before_the_review_packet() {
+        let board = view(vec![completed("tk-1", "rotated the token")]);
+        let event = ReviewEvent::for_row(&board.rows()[0], 1, 0).expect("event");
+        let agenda_body = format!("Agenda and result summaries:\n{}", agenda(&board));
+        let sessions_body = format!(
+            "Sessions (id, lifecycle, result card):\n{}\n",
+            "s".repeat(1_000)
+        );
+        let monitors_body = format!("Active monitors:\n{}\n", "w".repeat(1_500));
+
+        let state = degrade_review_state(
+            &board,
+            "m".repeat(8_000),
+            agenda_body.clone(),
+            sessions_body.clone(),
+            monitors_body.clone(),
+        );
+        assert!(state.contains("Agenda and result summaries"), "{state}");
+        assert!(
+            state.contains("Sessions (id, lifecycle, result card)"),
+            "{state}"
+        );
+        assert!(!state.contains("Active monitors"), "{state}");
+
+        let state = degrade_review_state(
+            &board,
+            "m".repeat(9_000),
+            agenda_body,
+            sessions_body.clone(),
+            monitors_body.clone(),
+        );
+        assert!(
+            !state.contains("Sessions (id, lifecycle, result card)"),
+            "{state}"
+        );
+        assert!(state.contains("Agenda and result summaries"), "{state}");
+
+        let mut agenda_detail = String::from("Agenda and result summaries:\n");
+        agenda_detail.push_str(&"d".repeat(2_000));
+        let state = degrade_review_state(
+            &board,
+            "m".repeat(9_500),
+            agenda_detail,
+            sessions_body,
+            monitors_body,
+        );
+        assert!(
+            !state.contains(&"d".repeat(1_000)),
+            "Agenda detail is dropped last: {state}"
+        );
+        assert!(state.contains("Agenda and result summaries"), "{state}");
+
+        // The packet is a sibling block and survives every state cut.
+        let messages = review_messages(&event, &[], &board, &[], &[], "");
+        let packet = message_text(messages.last().expect("user"));
+        assert!(packet.contains("<review>"), "{packet}");
+        assert!(packet.contains("Bounded worker final report"), "{packet}");
+    }
+
     #[test]
     fn the_prompt_carries_the_card_agenda_monitors_and_session_cards() {
         let board = view(vec![
@@ -2683,19 +3124,22 @@ mod tests {
             hub_session("tk-1", "rotate token", SessionLifecycle::Idle),
             hub_session("tk-2", "run tests", SessionLifecycle::Running),
         ];
-        let prompt = review_prompt(
-            &event,
-            "you: rotate the token\nsup: on it\n",
-            &board,
-            &watches,
-            &sessions,
-            "",
-        )
-        .expect("prompt");
+        let history = vec![
+            ChatMessage::user("rotate the token"),
+            ChatMessage::assistant("on it"),
+        ];
+        let messages = review_messages(&event, &history, &board, &watches, &sessions, "");
+        assert_eq!(messages.len(), 4, "system + two history turns + user");
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[1].role, "user");
+        assert_eq!(message_text(&messages[1]), "rotate the token");
+        assert_eq!(messages[2].role, "assistant");
+        assert_eq!(message_text(&messages[2]), "on it");
+
+        let prompt = message_text(messages.last().expect("user"));
         assert!(prompt.contains("edited src/deploy.yaml"), "{prompt}");
         assert!(prompt.contains("tk-2 [Working]"), "agenda: {prompt}");
         assert!(prompt.contains("disk / = 95% (over limit)"), "{prompt}");
-        assert!(prompt.contains("you: rotate the token"), "{prompt}");
         assert!(
             prompt.contains("tk-2 [running] run tests"),
             "sessions: {prompt}"
@@ -2711,7 +3155,7 @@ mod tests {
         ticket.review_body = "summary line\nconclusion-table-marker: checks passed".into();
         ticket.acceptance = vec!["the conclusion table is present".into()];
         let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
-        let prompt = review_prompt(&event, "", &view(vec![ticket]), &[], &[], "").expect("prompt");
+        let prompt = review_text(&event, &[], &view(vec![ticket]), &[], &[], "");
         assert!(prompt.contains("conclusion-table-marker: checks passed"));
         assert!(prompt.contains("1. the conclusion table is present"));
         assert!(REVIEW_SYSTEM.contains("every listed acceptance criterion"));
@@ -2752,7 +3196,7 @@ mod tests {
     fn a_review_prompt_carries_the_memory_section_only_when_it_has_one() {
         let board = view(vec![completed("tk-1", "edited src/deploy.yaml")]);
         let event = ReviewEvent::for_row(&board.rows()[0], 1, 0).expect("event");
-        let without = review_prompt(&event, "", &board, &[], &[], "").expect("prompt");
+        let without = review_text(&event, &[], &board, &[], &[], "");
         assert!(
             !without.contains(aish_supervisor::memory::SECTION_HEADER),
             "{without}"
@@ -2775,12 +3219,26 @@ mod tests {
             )
             .expect("remember");
         let block = memory.context_block(aish_supervisor::memory::CONTEXT_BLOCK_BYTES);
-        let with = review_prompt(&event, "", &board, &[], &[], &block).expect("prompt");
+        let messages = review_messages(&event, &[], &board, &[], &[], &block);
+        let last = messages.last().expect("user turn");
+        let with = message_text(last);
         assert_eq!(with.matches("<supervisor-memory>").count(), 1, "{with}");
-        let recent = with.find("Recent supervisor conversation").unwrap();
         let memory_at = with.find(aish_supervisor::memory::SECTION_HEADER).unwrap();
         let agenda = with.find("Agenda and result summaries").unwrap();
-        assert!(recent < memory_at && memory_at < agenda, "{with}");
+        let review = with.find("<review>").unwrap();
+        assert!(memory_at < agenda && agenda < review, "{with}");
+        let Some(MessageContent::Blocks(blocks)) = &last.content else {
+            panic!("the final turn must carry separate state and review blocks");
+        };
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(
+            &blocks[0],
+            ContentBlock::Text { text } if text.starts_with("<state>")
+        ));
+        assert!(matches!(
+            &blocks[1],
+            ContentBlock::Text { text } if text.starts_with("<review>")
+        ));
     }
 
     #[test]
@@ -2809,21 +3267,26 @@ mod tests {
                 )
             })
             .collect();
-        let prompt = review_prompt(
-            &event,
-            &"x".repeat(MAX_RECENT * 2),
-            &board,
-            &watches,
-            &sessions,
-            "",
-        )
-        .expect("prompt");
-        assert!(prompt.len() <= MAX_PROMPT, "prompt {} bytes", prompt.len());
+        // The dialogue is role-separated and sent as its own turn; its size is
+        // the conversation's own budget, not this round's.
+        let history = vec![ChatMessage::user("x".repeat(20_000))];
+        let messages = review_messages(&event, &history, &board, &watches, &sessions, "");
+        assert_eq!(messages[1].role, "user", "history keeps its role");
+        assert_eq!(message_text(&messages[1]).len(), 20_000);
+
+        let text = message_text(messages.last().expect("user"));
+        let state = text
+            .split_once("<state>\n")
+            .and_then(|(_, rest)| rest.split_once("\n</state>"))
+            .map(|(state, _)| state)
+            .expect("a state block");
+        assert!(state.len() <= MAX_STATE, "state {} bytes", state.len());
         assert!(
-            prompt.contains("Bounded worker final report"),
-            "sections survive the cut"
+            text.contains("Bounded worker final report"),
+            "the packet survives the cut"
         );
-        assert!(prompt.contains("Active monitors"));
+        assert!(text.contains("Active monitors"));
+        assert!(text.contains("<review>"));
     }
 
     #[test]
@@ -3028,7 +3491,7 @@ mod tests {
     fn the_budget_deferral_clause_is_added_only_for_a_budget_notice() {
         let ordinary = view(vec![completed("tk-1", "rotated the token")]);
         let event = ReviewEvent::for_row(&ordinary.rows()[0], 1, 0).expect("event");
-        let prompt = review_prompt(&event, "", &ordinary, &[], &[], "").expect("prompt");
+        let prompt = review_text(&event, &[], &ordinary, &[], &[], "");
         assert!(!prompt.contains(BUDGET_DEFERRAL), "{prompt}");
 
         let spent = view(vec![completed(
@@ -3036,7 +3499,7 @@ mod tests {
             "out of turn budget (the 60-turn budget): the work is incomplete",
         )]);
         let event = ReviewEvent::for_row(&spent.rows()[0], 1, 0).expect("event");
-        let prompt = review_prompt(&event, "", &spent, &[], &[], "").expect("prompt");
+        let prompt = review_text(&event, &[], &spent, &[], &[], "");
         assert!(prompt.contains(BUDGET_DEFERRAL), "{prompt}");
         assert!(prompt.contains("do not demand a rerun"), "{prompt}");
     }

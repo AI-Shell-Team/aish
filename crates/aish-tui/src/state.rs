@@ -57,6 +57,13 @@ pub enum CardState {
     /// Waiting for the person.
     #[default]
     Pending,
+    /// The person answered and the panel is waiting for the shell to report it.
+    ///
+    /// A panel-owned state, never produced by the shell: `y`/`n` adopts the
+    /// decision locally so a second press inside the 500 ms slow tick cannot
+    /// answer the same card twice. The next snapshot replaces the card with its
+    /// `Approved`/`Denied` verdict, and this state disappears with it.
+    Submitted,
     /// Approved (a watch proposal: enabled).
     Approved,
     /// Denied (a watch proposal: ignored).
@@ -69,6 +76,11 @@ impl CardState {
         matches!(self, CardState::Pending)
     }
 
+    /// Whether the person has answered, whatever the shell has reported back.
+    pub fn answered(self) -> bool {
+        !self.pending()
+    }
+
     /// The verb the third row prints once decided.
     pub fn verdict(self, kind: CardKind) -> &'static str {
         match (kind, self) {
@@ -76,7 +88,9 @@ impl CardState {
             (CardKind::DangerousTool, CardState::Denied) => "已拒绝",
             (CardKind::ProposedWatch, CardState::Approved) => "已启用",
             (CardKind::ProposedWatch, CardState::Denied) => "已忽略",
-            (_, CardState::Pending) => "",
+            // `Submitted` is panel-owned: the shell has not reported a verdict
+            // yet, so the row must not claim one.
+            (_, CardState::Pending | CardState::Submitted) => "",
         }
     }
 }
@@ -361,6 +375,13 @@ pub enum SessionState {
     /// review is accepted. Reading a `ready` report as an approval wait is what
     /// labelled every finished card `◆ 等审批` on a busy board.
     Review,
+    /// A worker answered and is still listening for another message.
+    ///
+    /// Separate from `Review` because nothing is waiting for a person to act:
+    /// the work is not finished, so asking someone to accept it would be wrong.
+    /// Separate from `Running` because no turn is running — the next thing that
+    /// happens is the person typing.
+    Listening,
     /// Alive, no work.
     Idle,
     /// Finished and accepted (or ended by a stop); resumable.
@@ -382,6 +403,11 @@ impl SessionState {
                 | SessionState::Waiting
                 | SessionState::Answer
                 | SessionState::Review
+                // A listening worker is alive and must be stoppable: it has a
+                // process behind it, and `x` is how a person ends a
+                // conversation they no longer want. Leaving it out made the
+                // hub refuse with "already ended" for a worker still running.
+                | SessionState::Listening
         )
     }
 
@@ -412,6 +438,9 @@ impl SessionState {
             SessionState::Waiting => "◆ 等审批",
             SessionState::Answer => "◆ 等回答",
             SessionState::Review => "◆ 待验收",
+            // English like the other bare states (`running`, `idle`, `done`):
+            // this one is new and has no established Chinese wording to match.
+            SessionState::Listening => "listening",
             SessionState::Idle => "idle",
             SessionState::Done => "done",
             SessionState::Failed => "failed",
@@ -914,6 +943,27 @@ pub struct Panel {
     /// fields have one — an answer must never land on a session the person did
     /// not select.
     pub answering: Option<String>,
+    /// The conversation draft parked while an answer is being composed.
+    ///
+    /// Empty unless [`Self::answering`] is `Some`. See [`Self::open_answer`].
+    pub answer_draft: String,
+    /// The cursor into [`Self::answer_draft`], parked with it.
+    pub answer_cursor: usize,
+    /// The agent the hub's dialog composer is talking to.
+    ///
+    /// `Some` turns the composer into the dialog box: Enter sends
+    /// [`AppHooks::converse_session`], `Esc` closes it. Its own field rather
+    /// than a reuse of [`Self::answering`] because the two mean different
+    /// things — an answer replies to a question the worker is parked on, a
+    /// follow-up starts another turn in a session that already answered — and a
+    /// host that supports one may not support the other.
+    pub conversing: Option<String>,
+    /// The conversation draft parked while a dialog message is being composed.
+    ///
+    /// Empty unless [`Self::conversing`] is `Some`. See [`Self::open_converse`].
+    pub converse_draft: String,
+    /// The cursor into [`Self::converse_draft`], parked with it.
+    pub converse_cursor: usize,
     /// The help overlay.
     pub help: bool,
     /// The detail overlay, if open.
@@ -980,6 +1030,29 @@ impl Panel {
     pub fn reanchor(&mut self) {
         self.reanchor_cards();
         self.reanchor_side();
+    }
+
+    /// Adopt a decision locally, before the shell reports it.
+    ///
+    /// `y`/`n` call `hooks.decide` and then re-anchor, but the re-anchor reads
+    /// `self.snapshot`, which still lists the card as pending until the next
+    /// slow tick. The selection therefore stayed on the card just answered, and
+    /// a second press inside that window answered it again — two `decide` calls
+    /// for one decision, the second silently overriding the first.
+    ///
+    /// Marking the card `Submitted` drops it out of [`Snapshot::pending`], so
+    /// [`Self::reanchor_cards`] moves the cursor to the next card that still
+    /// needs an answer and [`Self::selected_card`] can never return it again.
+    /// `base` is left alone: it is the shell's own copy and the change detection
+    /// on the slow tick compares against it.
+    pub fn mark_submitted(&mut self, id: &str) {
+        for item in &mut self.snapshot.timeline {
+            if let TimelineItem::Card(card) = item {
+                if card.id == id && card.state.pending() {
+                    card.state = CardState::Submitted;
+                }
+            }
+        }
     }
 
     /// CHAT: a decided or vanished card falls to the oldest pending one, and no
@@ -1211,6 +1284,96 @@ impl Panel {
         let at = self.byte_index(self.cursor);
         self.draft.insert(at, ch);
         self.cursor += 1;
+    }
+
+    /// Open the answer composer for `id`, parking the conversation draft.
+    ///
+    /// The composer used to type straight into [`Self::draft`], which made the
+    /// answer and the conversation share one buffer. Two things followed: `Tab`
+    /// walked the focus away mid-answer and the ordinary INPUT `Esc` then
+    /// cleared the half-typed words, and coming back to SIDE and pressing Enter
+    /// sent whatever had since been typed into INPUT as the answer.
+    ///
+    /// While the composer is open, [`Self::draft`] *is* the answer: every edit
+    /// primitive and the input row keep working unchanged. The conversation's
+    /// words wait in `answer_draft` and come back on [`Self::close_answer`].
+    pub fn open_answer(&mut self, id: &str) {
+        if self.answering.is_some() {
+            return;
+        }
+        self.answering = Some(id.to_string());
+        // Park the conversation's words; the composer starts empty.
+        std::mem::swap(&mut self.draft, &mut self.answer_draft);
+        std::mem::swap(&mut self.cursor, &mut self.answer_cursor);
+    }
+
+    /// Take the answer the composer holds, leaving the composer empty.
+    ///
+    /// `None` for a blank answer: an empty Enter must not reach the worker.
+    pub fn take_answer(&mut self) -> Option<String> {
+        if self.draft.trim().is_empty() {
+            self.draft.clear();
+            self.cursor = 0;
+            return None;
+        }
+        self.cursor = 0;
+        Some(std::mem::take(&mut self.draft))
+    }
+
+    /// Close the answer composer and restore the conversation draft.
+    ///
+    /// The answer words are dropped: the caller has already sent them, or
+    /// abandoned them. What comes back is exactly what was parked, so a
+    /// half-typed conversation line survives an answer round trip.
+    pub fn close_answer(&mut self) {
+        if self.answering.is_none() {
+            return;
+        }
+        self.answering = None;
+        self.draft.clear();
+        self.cursor = 0;
+        std::mem::swap(&mut self.draft, &mut self.answer_draft);
+        std::mem::swap(&mut self.cursor, &mut self.answer_cursor);
+    }
+
+    /// Open the dialog composer for `id`, parking the conversation draft.
+    ///
+    /// The same swap [`Self::open_answer`] uses, so every editing primitive and
+    /// the input row work unchanged while the composer is open. Its own pair of
+    /// parked fields because an answer and a follow-up are different actions on
+    /// different sessions, and one must never satisfy the other.
+    pub fn open_converse(&mut self, id: &str) {
+        if self.conversing.is_some() {
+            return;
+        }
+        self.conversing = Some(id.to_string());
+        std::mem::swap(&mut self.draft, &mut self.converse_draft);
+        std::mem::swap(&mut self.cursor, &mut self.converse_cursor);
+    }
+
+    /// Take the dialog message the composer holds, leaving the composer empty.
+    ///
+    /// `None` for a blank message: an empty Enter must not reach the worker.
+    pub fn take_converse(&mut self) -> Option<String> {
+        if self.draft.trim().is_empty() {
+            self.draft.clear();
+            self.cursor = 0;
+            return None;
+        }
+        self.cursor = 0;
+        Some(std::mem::take(&mut self.draft))
+    }
+
+    /// Close the dialog composer and restore the conversation draft.
+    pub fn close_converse(&mut self) {
+        if self.conversing.is_none() {
+            return;
+        }
+        self.conversing = None;
+        self.draft.clear();
+        self.cursor = 0;
+        std::mem::swap(&mut self.draft, &mut self.converse_draft);
+        std::mem::swap(&mut self.cursor, &mut self.converse_cursor);
     }
 
     /// Delete the character before the cursor.

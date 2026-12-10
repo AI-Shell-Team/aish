@@ -56,6 +56,15 @@ const ROSTER_MIN_WIDTH: u16 = 34;
 const DETAIL_MIN_WIDTH: u16 = 30;
 /// Rows one roster entry may own: identity, then its tool list.
 const ENTRY_ROWS: u16 = 2;
+/// The column a roster row's task starts at, counted from the row's text
+/// origin.
+///
+/// The id and the backend live inside it, so the task lines up down the
+/// roster: both vary in length, and a task that starts wherever the previous
+/// field ended leaves no column to scan. Sized for a minted label (`s12`) plus
+/// a short backend name, which is what a row actually carries; a wider one
+/// keeps its own width and pushes its own task right rather than being cut.
+pub const TASK_COLUMN: u16 = 14;
 /// `PgUp` / `PgDn` step, in entries.
 const PAGE: usize = 10;
 /// How many tool calls the inspector lists.
@@ -76,8 +85,15 @@ pub enum HubScreen {
     /// The roster, with the inspector beside it on a wide terminal.
     #[default]
     Roster,
-    /// One agent, full screen.
+    /// One agent, full screen: its identity, task, tools and transcript.
     Detail,
+    /// One agent's conversation, full screen and nothing else.
+    ///
+    /// The transcript on its own, so a long exchange can be read end to end
+    /// without the metadata sections taking a third of the screen. It is
+    /// read-only: a worker's stdin is closed (`Stdio::null`), so there is
+    /// nothing to type into — this is the conversation, not a session.
+    Dialog,
 }
 
 /// The Agent Hub's own state: the cursor, the filter and the screen mode.
@@ -119,9 +135,76 @@ pub struct Hub {
     pub confirm_delete: Option<String>,
     /// Inspector / detail scroll, in rows.
     pub scroll: u16,
+    /// Whether the transcript follows its newest row.
+    ///
+    /// A conversation grows at the bottom, so a dialog that opened at `scroll =
+    /// 0` would show the top of the transcript while the person watches the
+    /// reply arrive below the frame. While this is set, appended rows keep the
+    /// view at the bottom; scrolling up by hand clears it, so a line being read
+    /// does not slide away under the cursor. `End` sets it again.
+    pub following: bool,
+    /// Tool results the reader has unfolded.
+    ///
+    /// A card shows two lines because the transcript is not a log viewer, but
+    /// the ring keeps more than that and there is nowhere else on screen to
+    /// read a command's real output.
+    ///
+    /// Each entry is the [`BlockKind::ToolResult`] block's `(tool, at, text)`,
+    /// not its index: the ring drops its oldest block once it is full, so every
+    /// index after that shifts by one and an index would unfold a different
+    /// result a moment later. The text is the card's identity — two calls of
+    /// the same tool in the same second that printed different output are
+    /// different results — and a repeat of an identical result unfolds both,
+    /// which is what a reader who asked for that output wants.
+    pub expanded: Vec<(String, u64, String)>,
 }
 
 impl Hub {
+    /// Whether the foldable block `block` is unfolded.
+    pub fn is_expanded(&self, block: &OutputBlock) -> bool {
+        self.expanded.contains(&Self::card_key(block))
+    }
+
+    /// Fold or unfold every tool card and thinking region on screen.
+    ///
+    /// All of them at once rather than one at a time: the cursor is a roster
+    /// position, not a row inside a card, so there is nothing to aim a
+    /// single-card key with.
+    ///
+    /// Thinking regions fold too. A model's reasoning is a long paragraph that
+    /// almost never contains a newline, so a budget counted in source lines
+    /// spends nothing on it and the whole thing lands in the transcript; a
+    /// reader who wants it can unfold it, and one who does not never has to
+    /// scroll past it.
+    ///
+    /// A tool call folds with its result: the command is part of the same card,
+    /// and a result shown without the command that produced it cannot be read.
+    pub fn toggle_expanded(&mut self, blocks: &[OutputBlock]) {
+        let foldable: Vec<&OutputBlock> = blocks
+            .iter()
+            .filter(|block| {
+                matches!(
+                    block.kind,
+                    BlockKind::ToolCall | BlockKind::ToolResult | BlockKind::Thinking
+                )
+            })
+            .collect();
+        if foldable.is_empty() {
+            return;
+        }
+        let all_open = foldable.iter().all(|block| self.is_expanded(block));
+        if all_open {
+            self.expanded.clear();
+        } else {
+            self.expanded = foldable.into_iter().map(Self::card_key).collect();
+        }
+    }
+
+    /// The identity a [`Hub::expanded`] entry matches on.
+    fn card_key(block: &OutputBlock) -> (String, u64, String) {
+        (block.tool.clone(), block.at, block.text.clone())
+    }
+
     /// Open the hub on `selected` (when the caller knows which row it came
     /// from) or on the first agent.
     ///
@@ -272,6 +355,37 @@ impl Hub {
         }
     }
 
+    /// The title bar's right-hand summary, at whatever length fits `budget`.
+    ///
+    /// The long form names each state ("3 agents · ● 1 running · ◆ 1 waiting").
+    /// When the frame is too narrow for it the bar used to lose the whole
+    /// string, so a title said nothing at all about a roster that is entirely
+    /// on the same screen. This drops the labels and the filter note instead,
+    /// keeping the counts a person glancing at the bar is looking for.
+    pub fn summary_fitting(&self, snapshot: &Snapshot, budget: u16) -> String {
+        let full = self.summary(snapshot);
+        if display_width(&full) <= usize::from(budget) {
+            return full;
+        }
+        let entries = self.entries(snapshot);
+        let running = entries
+            .iter()
+            .filter(|row| row.state == SessionState::Running)
+            .count();
+        let waiting = entries
+            .iter()
+            .filter(|row| row.state.needs_person())
+            .count();
+        let mut parts = vec![entries.len().to_string()];
+        if running > 0 {
+            parts.push(format!("●{running}"));
+        }
+        if waiting > 0 {
+            parts.push(format!("◆{waiting}"));
+        }
+        parts.join(" ")
+    }
+
     /// The header's summary: how many agents, and how many are working.
     pub fn summary(&self, snapshot: &Snapshot) -> String {
         let entries = self.entries(snapshot);
@@ -397,6 +511,9 @@ pub fn state_glyph(state: SessionState) -> char {
         // column is about who to look at, and the label beside it says which
         // act each one wants.
         SessionState::Waiting | SessionState::Answer | SessionState::Review => '◆',
+        // Alive and reachable, so it reads as live rather than parked: nothing
+        // is owed, and the next move is the person's own.
+        SessionState::Listening => '▶',
         SessionState::Idle => '○',
         SessionState::Done => '✓',
         SessionState::Failed => '✗',
@@ -481,10 +598,23 @@ pub enum RowKind {
     Blank,
     /// The model's reasoning, drawn dim.
     Thinking,
+    /// What the person asked for, drawn as its own speaker.
+    ///
+    /// The request half of the conversation. It gets a speaker label rather
+    /// than a tone of its own so the transcript reads as a dialog: the accent
+    /// would put it in the same visual class as a tool call, which is a
+    /// different kind of thing.
+    User,
     /// A tool call opener, drawn in the accent colour.
     Tool,
     /// A tool result; `Ok`/`Error` by the call's outcome, `Dim` when unknown.
     ToolResult { ok: Option<bool> },
+    /// The row that closes a tool card (`╰─ ✔ bash done`).
+    ///
+    /// Its own kind because it is the only row that is both a tool row and a
+    /// status: drawing it as `Tool` would put the completion in the accent
+    /// colour, which is the colour of a call that is *starting*.
+    ToolEnd { ok: Option<bool> },
     /// A code line from a fenced block, drawn coral.
     Code,
 }
@@ -557,6 +687,7 @@ pub fn inspector(
     blocks: &[OutputBlock],
     output: &[String],
     text_width: u16,
+    expanded: &[(String, u64, String)],
 ) -> Vec<InspectorRow> {
     let Some(row) = row else {
         return vec![
@@ -623,16 +754,7 @@ pub fn inspector(
     rows.push(InspectorRow::heading(aish_i18n::t(
         "shell.board.sec_output",
     )));
-    if blocks.is_empty() && output.is_empty() {
-        rows.push(InspectorRow::dim("—"));
-    } else if blocks.is_empty() {
-        // Pre-block worker: the old rendering, one dim line each.
-        for line in output {
-            rows.push(InspectorRow::dim(line.clone()));
-        }
-    } else {
-        rows.extend(output_rows(blocks, text_width));
-    }
+    rows.extend(transcript_rows(blocks, output, text_width, expanded));
 
     rows.push(InspectorRow::blank());
     rows.push(InspectorRow::heading(aish_i18n::t(
@@ -643,6 +765,95 @@ pub fn inspector(
     rows
 }
 
+/// The dialog screen's rows: the conversation and nothing else.
+///
+/// [`inspector`] spends its first sections on metadata (task, current work,
+/// tool list, actions), which is what the roster's side column is for. This
+/// keeps only the identity line a reader needs to know whose conversation it
+/// is, then the transcript — so a long exchange gets the whole screen.
+pub fn dialog(
+    row: Option<&SessionRow>,
+    blocks: &[OutputBlock],
+    output: &[String],
+    text_width: u16,
+    expanded: &[(String, u64, String)],
+) -> Vec<InspectorRow> {
+    let Some(row) = row else {
+        return vec![
+            InspectorRow::heading(aish_i18n::t("shell.board.no_agent_selected")),
+            InspectorRow::dim(aish_i18n::t("shell.board.pick_agent")),
+        ];
+    };
+    // One header row instead of three: a dialog is read top to bottom, and the
+    // frame title already names the agent — repeating it, its state and a blank
+    // line spent a fifth of a short terminal on nothing. What stays is what the
+    // title cannot say: the state, the context depth, and how long it has been
+    // quiet.
+    let mut rows = vec![InspectorRow::body(format!(
+        "{} · {}{}",
+        row.state_label(),
+        ctx_text(row),
+        idle_text(row)
+    ))];
+    rows.push(InspectorRow::blank());
+    let transcript = transcript_rows(blocks, output, text_width, expanded);
+    // An empty conversation says what to do about it. A bare `—` reads as a
+    // rendering failure, and the one thing a person in a dialog wants to know
+    // is how to start one.
+    if transcript.len() == 1 && transcript[0].text() == "—" {
+        rows.push(InspectorRow::dim(aish_i18n::t("shell.board.dialog_empty")));
+    } else {
+        rows.extend(transcript);
+    }
+    rows
+}
+
+/// The transcript rows, shared by [`inspector`] and [`dialog`].
+///
+/// One function so the two screens cannot drift: a dialog that rendered a
+/// tool card differently from the inspector beside it would be the same
+/// conversation shown two ways.
+fn transcript_rows(
+    blocks: &[OutputBlock],
+    output: &[String],
+    text_width: u16,
+    expanded: &[(String, u64, String)],
+) -> Vec<InspectorRow> {
+    if blocks.is_empty() && output.is_empty() {
+        vec![InspectorRow::dim("—")]
+    } else if blocks.is_empty() {
+        // Pre-block worker: the old rendering, one dim line each.
+        output
+            .iter()
+            .map(|line| InspectorRow::dim(line.clone()))
+            .collect()
+    } else {
+        output_rows(blocks, text_width, expanded)
+    }
+}
+
+/// A card head with its clock in the fixed gutter to its left.
+///
+/// The gutter is padded, not trimmed, so every card in a run has its content on
+/// the same column whether or not it has a clock to show: a worker whose blocks
+/// predate `at` gets blank cells where a newer one gets `HH:MM`, and the two
+/// still align. An unknown time (`at == 0`, or a clock the platform refuses to
+/// format) draws nothing rather than `00:00`.
+fn stamped(head: &str, at: u64) -> Vec<MdSpan> {
+    let clock = if at == 0 {
+        String::new()
+    } else {
+        crate::view::clock_at_secs(at)
+    };
+    let pad = STAMP_GUTTER.saturating_sub(display_width(&clock) + 1);
+    let mut spans = vec![MdSpan::styled(
+        format!("{}{clock} ", " ".repeat(pad)),
+        aish_md_render::MdStyle::Dim,
+    )];
+    spans.push(MdSpan::plain(head.to_string()));
+    spans
+}
+
 /// A translated line with its `{n}` count substituted.
 fn t_count(key: &str, value: usize) -> String {
     let mut args = std::collections::HashMap::new();
@@ -650,48 +861,115 @@ fn t_count(key: &str, value: usize) -> String {
     aish_i18n::t_with_args(key, &args)
 }
 
-/// How many trailing thinking lines survive before the rest collapse into a
-/// `… N earlier` marker.
-const THINKING_KEEP: usize = 6;
-/// How many result lines a tool card shows before its own `… N more lines`.
-const RESULT_KEEP: usize = 3;
+/// How many result lines a tool card shows before its own fold line.
+///
+/// The PTY card's height, from the shared constant, so the same output is
+/// folded to the same height in both places. The ring still keeps
+/// [`aish_core::TOOL_RESULT_LINES`], which is what an unfolded card has to
+/// show.
+const RESULT_KEEP: usize = aish_core::TOOL_RESULT_LINES_SHOWN;
 /// Most recent tool cards the transcript paints in full.
-const TOOL_KEEP: usize = 8;
+///
+/// Five, not eight: a card is now a head, two result lines, a fold line and a
+/// close row — the PTY card's five rows — so eight of them is forty rows in a
+/// panel that holds thirty. Five keeps the turn inside the same bound it has
+/// always had, and every card in it reads as its own step; the rest stay
+/// counted in the `… N earlier steps` row and on the LOG page.
+const TOOL_KEEP: usize = 5;
 /// Wrapped rows a status line may take: it is a note, not a paragraph.
 const STATUS_ROWS: usize = 1;
 /// Indent of a tool card's result lines, and of rendered prose.
 const OUTPUT_INDENT: u16 = 2;
+/// Cells a card's timestamp gutter occupies before its content.
+///
+/// The gutter is what keeps a tool call and its result on one vertical axis:
+/// with the clock right-aligned in a fixed column, a `→ bash` head and the
+/// lines it produced line up on the same left edge, and a run of cards reads
+/// as a sequence of steps rather than a wall of text. `HH:MM` is five cells;
+/// the sixth is the gap that stops the clock touching the tool name.
+const STAMP_GUTTER: usize = 6;
+/// Cells the mid rail occupies before content: `│` plus three spaces.
+///
+/// The PTY card writes `│   output`, so the content starts four cells in.
+const RAIL_WIDTH: usize = 4;
+/// The rail a tool card's content hangs off, as the PTY card draws it.
+///
+/// `aish-shell` boxes a tool call as `╭─ ❯ bash (args)` / `│   output` /
+/// `╰─ ✔ bash done`. The hub drew the same transcript with a bare `→` and no
+/// rail, so the same person read two different card grammars in one program.
+/// These are the shell's glyphs verbatim (`theme::TOOL_BOX_*`, `TOOL_PREFIX`,
+/// `ICON_SUCCESS`/`ICON_ERROR`) rather than lookalikes: a copy that differs by
+/// one character is a second convention, not a shared one.
+const RAIL_TOP: &str = "╭─";
+const RAIL_MID: &str = "│";
+const RAIL_BOT: &str = "╰─";
+/// The prompt glyph that opens a card, and the two that close it.
+const CARD_OPEN: &str = "❯";
+const ICON_OK: &str = "✔";
+const ICON_BAD: &str = "✘";
+
+/// The speaker label a request is drawn under.
+///
+/// Lower case like the CHAT pane's `you` (`crate::state::Who::label`), so the
+/// hub's transcript and the console's timeline name the person the same way.
+const USER_LABEL: &str = "you";
 
 /// The OUTPUT section's rows, one per structured block.
 ///
 /// Consecutive thinking blocks are one region, not one block each: the model
 /// streams reasoning in many small deltas, so the "last N lines" budget has to
 /// span the whole run rather than be spent per delta.
-fn output_rows(blocks: &[OutputBlock], text_width: u16) -> Vec<InspectorRow> {
+fn output_rows(
+    blocks: &[OutputBlock],
+    text_width: u16,
+    expanded: &[(String, u64, String)],
+) -> Vec<InspectorRow> {
     let mut rows = Vec::new();
     let width = usize::from(text_width.saturating_sub(OUTPUT_INDENT).max(4));
+    // The thinking blocks of the region being accumulated, so the folded label
+    // can say how much it hides and `e` can unfold exactly these.
     let mut thinking: Vec<String> = Vec::new();
-    let flush_thinking = |rows: &mut Vec<InspectorRow>, thinking: &mut Vec<String>| {
+    let mut thinking_blocks: Vec<&OutputBlock> = Vec::new();
+    let flush_thinking = |rows: &mut Vec<InspectorRow>,
+                          thinking: &mut Vec<String>,
+                          blocks: &mut Vec<&OutputBlock>| {
         if thinking.is_empty() {
             return;
         }
-        let visible = thinking.len();
-        let start = visible.saturating_sub(THINKING_KEEP);
-        if start > 0 {
+        // Folded unless every block of the region was unfolded. A region is
+        // folded as a unit: the model's reasoning is one train of thought, and
+        // unfolding half of it would show a paragraph with no beginning.
+        let open = !blocks.is_empty()
+            && blocks
+                .iter()
+                .all(|block| expanded.contains(&Hub::card_key(block)));
+        if open {
+            for line in thinking.drain(..) {
+                rows.push(InspectorRow::styled(
+                    vec![MdSpan::plain(line)],
+                    RowKind::Thinking,
+                    OUTPUT_INDENT,
+                ));
+            }
+        } else {
+            // One line, named, with the size it hides. The budget used to be
+            // counted in source lines and kept the last six — but reasoning is
+            // a paragraph with almost no newlines, so six source lines cost
+            // nothing and the whole thing was painted, wrapped to three or four
+            // screen rows each.
+            let hidden = thinking.len();
             rows.push(InspectorRow::styled(
-                vec![MdSpan::plain(t_count("shell.board.output_earlier", start))],
+                vec![MdSpan::plain(format!(
+                    "▸ {} {}",
+                    aish_i18n::t("shell.board.output_thinking"),
+                    t_count("shell.board.output_more_lines", hidden)
+                ))],
                 RowKind::Dim,
                 OUTPUT_INDENT,
             ));
+            thinking.clear();
         }
-        for line in thinking.drain(start..) {
-            rows.push(InspectorRow::styled(
-                vec![MdSpan::plain(line)],
-                RowKind::Thinking,
-                OUTPUT_INDENT,
-            ));
-        }
-        thinking.clear();
+        blocks.clear();
     };
 
     // Older tool cards collapse into one counted row. A thirteen-call turn
@@ -755,47 +1033,125 @@ fn output_rows(blocks: &[OutputBlock], text_width: u16) -> Vec<InspectorRow> {
             continue;
         }
         if block.kind != BlockKind::Thinking {
-            flush_thinking(&mut rows, &mut thinking);
+            flush_thinking(&mut rows, &mut thinking, &mut thinking_blocks);
         }
         match block.kind {
             BlockKind::Thinking => {
                 for line in block.text.lines() {
                     thinking.push(line.to_string());
                 }
+                thinking_blocks.push(block);
             }
             BlockKind::ToolCall => {
-                let head = if block.tool.is_empty() {
-                    format!("→ {}", block.text)
-                } else if block.text.is_empty() {
-                    format!("→ {}", block.tool)
+                // Folded, the row names the tool and nothing else; the command
+                // it ran is in the expanded card. `elide_middle` used to squeeze
+                // the whole command onto this one line, which produced a row
+                // like `→ bash · omp --help | sed -n '/CO…"exit=${PIPESTATUS[0]}"`
+                // — unreadable, and with no way to see the rest.
+                let open = expanded.contains(&Hub::card_key(block));
+                // The PTY card's head: `╭─ ❯ bash (command)`. Folded, the
+                // command is elided rather than dropped — a card that says
+                // only `❯ bash` leaves the reader guessing which of four
+                // calls it is, and the full text is one `e` away.
+                let args = if block.text.is_empty() {
+                    String::new()
                 } else {
-                    format!("→ {} · {}", block.tool, block.text)
+                    format!(" ({})", block.text)
+                };
+                let head = if block.tool.is_empty() {
+                    format!("{CARD_OPEN} {}{args}", block.text)
+                } else {
+                    format!("{CARD_OPEN} {}{args}", block.tool)
+                };
+                // Unfolded rows are wrapped by `lay_out` rather than cut: a
+                // command broken across rows still reads as one command.
+                let head = if open {
+                    head
+                } else {
+                    elide_cells(&head, width.saturating_sub(STAMP_GUTTER), 1)
                 };
                 rows.push(InspectorRow::styled(
-                    vec![MdSpan::plain(elide_middle(&head, width))],
+                    stamped(&format!("{RAIL_TOP} {head}"), block.at),
                     RowKind::Tool,
                     OUTPUT_INDENT,
                 ));
             }
             BlockKind::ToolResult => {
                 let lines: Vec<&str> = block.text.lines().collect();
-                let shown = lines.len().min(RESULT_KEEP);
+                let open = expanded.contains(&Hub::card_key(block));
+                let shown = if open {
+                    lines.len()
+                } else {
+                    lines.len().min(RESULT_KEEP)
+                };
+                // The rail indents the content, so the result lines sit at the
+                // same column the head's text starts on: the card is one shape,
+                // not a head with a paragraph under it.
+                let rail_indent = OUTPUT_INDENT + STAMP_GUTTER as u16;
+                let body = width
+                    .saturating_sub(STAMP_GUTTER)
+                    .saturating_sub(RAIL_WIDTH);
                 for line in &lines[..shown] {
                     rows.push(InspectorRow::styled(
-                        vec![MdSpan::plain(elide_cells(line, width, 1))],
+                        vec![MdSpan::plain(format!(
+                            "{RAIL_MID}   {}",
+                            elide_cells(line, body, 1)
+                        ))],
                         RowKind::ToolResult { ok: block.ok },
-                        OUTPUT_INDENT,
+                        rail_indent,
                     ));
                 }
                 let hidden = lines.len().saturating_sub(shown);
                 if hidden > 0 {
+                    // The PTY card's fold line, with the same wording and the
+                    // same `───` rule before the key.
                     rows.push(InspectorRow::styled(
-                        vec![MdSpan::plain(t_count(
-                            "shell.board.output_more_lines",
-                            hidden,
+                        vec![MdSpan::plain(format!(
+                            "{RAIL_MID}   {} {hidden} {} ─── {}",
+                            aish_i18n::t("shell.board.output_hidden_prefix"),
+                            aish_i18n::t("shell.board.output_hidden_lines"),
+                            aish_i18n::t("shell.board.output_expand_hint")
                         ))],
                         RowKind::Dim,
-                        OUTPUT_INDENT,
+                        rail_indent,
+                    ));
+                }
+                // Close the card with the PTY card's completion row, so a run
+                // of calls reads as a sequence of finished steps. `ok` is the
+                // call's own outcome; `None` (an old worker that never reported
+                // one) closes with the tool name and no claim about success.
+                let (icon, status) = match block.ok {
+                    Some(true) => (ICON_OK, aish_i18n::t("shell.board.tool_done")),
+                    Some(false) => (ICON_BAD, aish_i18n::t("shell.board.tool_failed")),
+                    None => ("·", aish_i18n::t("shell.board.tool_ended")),
+                };
+                let name = if block.tool.is_empty() {
+                    aish_i18n::t("shell.board.tool_unknown")
+                } else {
+                    block.tool.clone()
+                };
+                rows.push(InspectorRow::styled(
+                    vec![MdSpan::plain(format!("{RAIL_BOT} {icon} {name} {status}"))],
+                    RowKind::ToolEnd { ok: block.ok },
+                    rail_indent,
+                ));
+            }
+            BlockKind::User => {
+                // The request, as the person wrote it: plain text on its own
+                // lines, under a speaker label. Markdown is not applied — a
+                // prompt that happens to contain `*` or a backtick is not
+                // asking to be typeset, and rendering it would let a prompt
+                // forge emphasis in the transcript.
+                rows.push(InspectorRow::styled(
+                    vec![MdSpan::plain(format!("{USER_LABEL} "))],
+                    RowKind::User,
+                    OUTPUT_INDENT,
+                ));
+                for line in block.text.lines() {
+                    rows.push(InspectorRow::styled(
+                        vec![MdSpan::plain(line.to_string())],
+                        RowKind::User,
+                        OUTPUT_INDENT.saturating_add(2),
                     ));
                 }
             }
@@ -823,7 +1179,7 @@ fn output_rows(blocks: &[OutputBlock], text_width: u16) -> Vec<InspectorRow> {
             }
         }
     }
-    flush_thinking(&mut rows, &mut thinking);
+    flush_thinking(&mut rows, &mut thinking, &mut thinking_blocks);
     rows
 }
 
@@ -841,26 +1197,6 @@ fn elide_cells(text: &str, budget: usize, rows: usize) -> String {
     out
 }
 
-/// `text` fitted onto one row of `budget` cells, keeping both ends.
-///
-/// A command's meaning is split: `ssh -o BatchMode=yes … root@host` names the
-/// shape, and the quoted `| grep -iE "^httpd"` at the end names the actual
-/// question. Cutting the tail would drop exactly the part that differs between
-/// two calls, so the middle goes instead.
-fn elide_middle(text: &str, budget: usize) -> String {
-    if display_width(text) <= budget {
-        return text.to_string();
-    }
-    let usable = budget.saturating_sub(1);
-    let head_budget = usable * 3 / 5;
-    let tail_budget = usable - head_budget;
-    format!(
-        "{}…{}",
-        take_cells(text, head_budget),
-        take_cells_tail(text, tail_budget)
-    )
-}
-
 /// The longest prefix of `text` that fits in `budget` cells.
 fn take_cells(text: &str, budget: usize) -> String {
     let mut out = String::new();
@@ -874,21 +1210,6 @@ fn take_cells(text: &str, budget: usize) -> String {
         out.push(ch);
     }
     out
-}
-
-/// The longest suffix of `text` that fits in `budget` cells.
-fn take_cells_tail(text: &str, budget: usize) -> String {
-    let mut picked: Vec<char> = Vec::new();
-    let mut used = 0usize;
-    for ch in text.chars().rev() {
-        let advance = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + advance > budget {
-            break;
-        }
-        used += advance;
-        picked.push(ch);
-    }
-    picked.into_iter().rev().collect()
 }
 
 /// How many display cells `text` occupies on one row.
@@ -960,6 +1281,7 @@ fn current_text(row: &SessionRow) -> String {
         // inspector and the SESSIONS column cannot disagree about what a wait
         // is about — including the ticket a review row is waiting on.
         SessionState::Waiting | SessionState::Answer | SessionState::Review => row.state_label(),
+        SessionState::Listening => row.state_label(),
         SessionState::Idle => "idle".to_string(),
         SessionState::Done => "✓ done".to_string(),
         SessionState::Failed => "✗ failed".to_string(),
@@ -1129,12 +1451,25 @@ pub fn max_scroll(rows: &[InspectorRow], width: u16, body_rows: u16) -> u16 {
 /// The key-hint row, which changes with the screen mode.
 pub fn hints(split: bool, screen: HubScreen, narrow_detail: bool) -> String {
     let key = match (screen, split, narrow_detail) {
+        (HubScreen::Dialog, _, _) => "shell.board.hub_hint_dialog",
         (HubScreen::Detail, _, _) => "shell.board.hub_hint_detail",
         (HubScreen::Roster, true, _) => "shell.board.hub_hint_roster_split",
         (HubScreen::Roster, false, true) => "shell.board.hub_hint_narrow_detail",
         (HubScreen::Roster, false, false) => "shell.board.hub_hint_narrow_roster",
     };
     aish_i18n::t(key)
+}
+
+/// The dialog's hint for an agent in `state`.
+///
+/// A live session can take another message, so the hint names the key. A finished
+/// one cannot, so naming `i` there would be a key that does nothing — and a person
+/// who pressed it would be told only that the worker is gone.
+pub fn dialog_hints(state: SessionState) -> String {
+    match state {
+        SessionState::Listening => aish_i18n::t("shell.board.hub_hint_dialog_live"),
+        _ => aish_i18n::t("shell.board.hub_hint_dialog"),
+    }
 }
 
 /// Whether the hub is drawn as two columns at `width`.
@@ -1171,6 +1506,16 @@ pub fn inspector_text_width(width: u16) -> u16 {
     text_end.saturating_sub(text_x).max(4)
 }
 
+/// The dialog's text column width for a terminal `width`.
+///
+/// The dialog has no roster beside it, so it gets the whole screen: measuring
+/// it with [`inspector_text_width`] would reserve a column that is not drawn
+/// and wrap the conversation a third narrower than it needs.
+pub fn dialog_text_width(width: u16) -> u16 {
+    // `text_x = 2` from the frame's left border, one cell clear of the right.
+    width.saturating_sub(4).max(4)
+}
+
 /// `PgUp` / `PgDn` step in entries.
 pub fn page_step() -> isize {
     PAGE as isize
@@ -1178,6 +1523,25 @@ pub fn page_step() -> isize {
 
 #[cfg(test)]
 mod tests {
+    /// A live dialog's hint names the reply key; a finished one does not.
+    ///
+    /// Naming `i` on a session that cannot take a message would be a key that
+    /// does nothing, and the only feedback would be "the worker is gone".
+    #[test]
+    fn a_live_dialog_names_the_reply_key_and_a_finished_one_does_not() {
+        let live = dialog_hints(SessionState::Listening);
+        assert!(
+            live.contains('i'),
+            "a listening agent can take a reply: {live}"
+        );
+        let done = dialog_hints(SessionState::Idle);
+        assert_ne!(live, done, "the two hints say different things");
+        assert!(
+            !done.contains(" i "),
+            "a finished agent cannot, so the key is not named: {done}"
+        );
+    }
+
     use super::*;
     use crate::state::{SessionRow, Snapshot, ToolCallRow};
 
@@ -1247,7 +1611,7 @@ mod tests {
 
     /// How many terminal lines this turn costs in the panel.
     fn painted_lines(blocks: &[OutputBlock], width: u16) -> usize {
-        lay_out(&output_rows(blocks, width), width).len()
+        lay_out(&output_rows(blocks, width, &[]), width).len()
     }
 
     /// The reason the OUTPUT section is readable: a turn's cost is bounded by
@@ -1295,7 +1659,7 @@ mod tests {
                 at: 0,
             },
         ];
-        let rows = inspector(Some(&session), &blocks, &[], 80);
+        let rows = inspector(Some(&session), &blocks, &[], 80, &[]);
         let painted: Vec<String> = rows
             .iter()
             .flat_map(|row| row.spans.iter().map(|span| span.text.clone()))
@@ -1311,7 +1675,7 @@ mod tests {
     #[test]
     fn the_collapsed_steps_are_counted_and_named() {
         let blocks = a_thirteen_call_turn();
-        let rows = output_rows(&blocks, 97);
+        let rows = output_rows(&blocks, 97, &[]);
         let summary = rows
             .iter()
             .find(|row| row.kind == RowKind::Dim && row.spans.iter().any(|s| s.text.contains('×')))
@@ -1323,12 +1687,144 @@ mod tests {
             .collect();
         // Locale-independent: the rendered line is the template with both
         // arguments filled, so a locale switch cannot silently drop the count.
+        // Derived from `TOOL_KEEP` rather than a literal: the count of hidden
+        // steps is 13 minus whatever the window keeps, and a hardcoded 5 would
+        // pin the window instead of the behaviour.
+        let hidden = 13 - TOOL_KEEP;
         let mut args = std::collections::HashMap::new();
-        args.insert("n".to_string(), "5".to_string());
-        args.insert("tools".to_string(), "bash ×5".to_string());
+        args.insert("n".to_string(), hidden.to_string());
+        args.insert("tools".to_string(), format!("bash ×{hidden}"));
         assert_eq!(
             text,
             aish_i18n::t_with_args("shell.board.output_steps_hidden", &args)
+        );
+    }
+
+    /// Every card head carries its clock, and the clock is de-emphasised.
+    ///
+    /// The gutter is fixed, so a card without a time still aligns its content
+    /// on the same column as one with.
+    #[test]
+    fn a_card_head_carries_its_clock_in_a_fixed_gutter() {
+        let blocks = vec![
+            OutputBlock {
+                kind: BlockKind::ToolCall,
+                text: "ls".to_string(),
+                tool: "bash".to_string(),
+                ok: None,
+                at: 1_700_000_000,
+            },
+            OutputBlock {
+                kind: BlockKind::ToolCall,
+                text: "pwd".to_string(),
+                tool: "bash".to_string(),
+                ok: None,
+                at: 0,
+            },
+        ];
+        let rows = output_rows(&blocks, 60, &[]);
+        let heads: Vec<&InspectorRow> = rows
+            .iter()
+            .filter(|row| row.kind == RowKind::Tool)
+            .collect();
+        assert_eq!(heads.len(), 2, "{rows:?}");
+        let clock = crate::view::clock_at_secs(1_700_000_000);
+        assert!(
+            heads[0].spans.iter().any(|span| span.text.contains(&clock)),
+            "the timed card shows its clock: {:?}",
+            heads[0].spans
+        );
+        assert!(
+            heads[0].spans.iter().any(|span| span.style == MdStyle::Dim),
+            "the clock is dim, not the row's accent: {:?}",
+            heads[0].spans
+        );
+        // An unknown time draws nothing rather than `00:00`, and the head text
+        // still starts on the same column the timed card's does.
+        assert!(
+            !heads[1].spans.iter().any(|span| span.text.contains(':')),
+            "at == 0 is unknown, not midnight: {:?}",
+            heads[1].spans
+        );
+        let column = |row: &InspectorRow| -> usize {
+            row.spans
+                .iter()
+                .find(|span| span.style == MdStyle::Plain)
+                .map(|span| {
+                    row.spans
+                        .iter()
+                        .take_while(|s| !std::ptr::eq(*s, span))
+                        .map(|s| display_width(&s.text))
+                        .sum()
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!(
+            column(heads[0]),
+            column(heads[1]),
+            "the gutter is fixed, so both heads start on one column"
+        );
+    }
+
+    /// A card's result lines sit under its head, not beside it.
+    ///
+    /// The clock gutter indents the results to the head's content column: a
+    /// result flush with the gutter would look like a new step rather than the
+    /// output of the one above.
+    #[test]
+    fn a_result_indents_to_its_head_and_a_card_gets_air() {
+        let blocks = vec![
+            OutputBlock {
+                kind: BlockKind::ToolCall,
+                text: "ls".to_string(),
+                tool: "bash".to_string(),
+                ok: None,
+                at: 1_700_000_000,
+            },
+            OutputBlock {
+                kind: BlockKind::ToolResult,
+                text: "a.txt\nb.txt".to_string(),
+                tool: "bash".to_string(),
+                ok: Some(true),
+                at: 1_700_000_000,
+            },
+            OutputBlock {
+                kind: BlockKind::ToolCall,
+                text: "pwd".to_string(),
+                tool: "bash".to_string(),
+                ok: None,
+                at: 1_700_000_000,
+            },
+        ];
+        let rows = output_rows(&blocks, 60, &[]);
+        let head = rows.iter().find(|row| row.kind == RowKind::Tool).unwrap();
+        let result = rows
+            .iter()
+            .find(|row| matches!(row.kind, RowKind::ToolResult { .. }))
+            .unwrap();
+        assert!(
+            result.indent > head.indent,
+            "a result sits inside its card: head {} result {}",
+            head.indent,
+            result.indent
+        );
+        // Two calls in a row are separated by the first card's close row, not
+        // by a blank: the rail's `╰─` is what tells one step from the next, so
+        // a blank row on top of it would be a second separator saying the same
+        // thing and costing a row of a short panel.
+        let second_head = rows
+            .iter()
+            .filter(|row| row.kind == RowKind::Tool)
+            .nth(1)
+            .unwrap();
+        let position = rows
+            .iter()
+            .position(|row| std::ptr::eq(row, second_head))
+            .unwrap();
+        assert!(
+            position > 0 && rows[position - 1].kind == RowKind::ToolEnd { ok: Some(true) },
+            "the close row separates the cards: {:?}",
+            rows.iter().map(|row| row.kind).collect::<Vec<_>>()
         );
     }
 
@@ -1346,7 +1842,7 @@ mod tests {
                 at: 0,
             },
         );
-        let painted: String = lay_out(&output_rows(&blocks, 97), 97)
+        let painted: String = lay_out(&output_rows(&blocks, 97, &[]), 97)
             .iter()
             .flat_map(|row| row.spans.iter().map(|span| span.text.clone()))
             .collect::<Vec<_>>()
@@ -1364,7 +1860,7 @@ mod tests {
             ok: None,
             at: 0,
         }];
-        let rows = output_rows(&blocks, 97);
+        let rows = output_rows(&blocks, 97, &[]);
         let text: String = rows[0]
             .spans
             .iter()
@@ -1525,7 +2021,7 @@ mod tests {
     fn the_inspector_says_usage_dash_without_a_reading() {
         let mut row = row("s1", SessionState::Idle, 0);
         row.ctx_percent = 0.0;
-        let rows = inspector(Some(&row), &[], &[], 40);
+        let rows = inspector(Some(&row), &[], &[], 40, &[]);
         let text: Vec<String> = rows.iter().map(InspectorRow::text).collect();
         assert!(
             text.iter().any(|line| line.contains("usage —")),
@@ -1548,7 +2044,7 @@ mod tests {
     fn the_inspector_names_the_work_a_review_row_is_waiting_on() {
         let mut row = row("s5", SessionState::Review, 0);
         row.task = "deploy staging".to_string();
-        let rows = inspector(Some(&row), &[], &[], 40);
+        let rows = inspector(Some(&row), &[], &[], 40, &[]);
         let text: Vec<String> = rows.iter().map(InspectorRow::text).collect();
         assert!(
             text.iter()
@@ -1560,7 +2056,7 @@ mod tests {
     #[test]
     fn the_inspector_lists_the_output_and_the_actions() {
         let row = row("s1", SessionState::Done, 1);
-        let rows = inspector(Some(&row), &[], &["hello".to_string()], 40);
+        let rows = inspector(Some(&row), &[], &["hello".to_string()], 40, &[]);
         let text: Vec<String> = rows.iter().map(InspectorRow::text).collect();
         assert!(text.iter().any(|line| line.contains("hello")), "{text:?}");
         assert!(
@@ -1577,7 +2073,7 @@ mod tests {
 
     #[test]
     fn a_missing_agent_says_so_instead_of_drawing_nothing() {
-        let rows = inspector(None, &[], &[], 40);
+        let rows = inspector(None, &[], &[], 40, &[]);
         assert_eq!(
             rows[0].spans,
             vec![MdSpan::plain(aish_i18n::t("shell.board.no_agent_selected"))]
@@ -1592,6 +2088,24 @@ mod tests {
         let width = SPLIT_MIN_WIDTH;
         assert!(roster_width(width) >= ROSTER_MIN_WIDTH);
         assert!(width - roster_width(width) >= DETAIL_MIN_WIDTH);
+    }
+
+    /// A listening worker can be stopped.
+    ///
+    /// It has a process behind it and `x` is how a person ends a conversation
+    /// they no longer want. Without `Listening` in `active`, the hub refused
+    /// with "already ended" for a worker that was still running.
+    #[test]
+    fn a_listening_agent_can_be_stopped() {
+        assert!(can_stop(SessionState::Listening));
+        assert_eq!(
+            stop_refusal(SessionState::Listening),
+            "",
+            "no refusal for a state that can be stopped"
+        );
+        // Not resumable: a worker is already there to talk to, so `r` would
+        // start a second one beside it.
+        assert!(!can_revive(SessionState::Listening));
     }
 
     #[test]
@@ -1666,5 +2180,487 @@ mod tests {
         let summary = hub.summary(&snapshot);
         assert!(summary.contains("1 agents"), "{summary}");
         assert!(summary.contains("filter: s2"), "{summary}");
+    }
+
+    /// The request is drawn as a speaker turn, not as assistant prose.
+    #[test]
+    fn a_request_is_drawn_under_a_speaker_label() {
+        let blocks = vec![OutputBlock {
+            kind: BlockKind::User,
+            text: "rotate the staging token".to_string(),
+            tool: String::new(),
+            ok: None,
+            at: 0,
+        }];
+        let rows = output_rows(&blocks, 60, &[]);
+        assert_eq!(rows.len(), 2, "a label row and the request: {rows:?}");
+        assert_eq!(rows[0].kind, RowKind::User);
+        assert_eq!(rows[0].text(), format!("{USER_LABEL} "));
+        assert_eq!(rows[1].kind, RowKind::User);
+        assert_eq!(rows[1].text(), "rotate the staging token");
+    }
+
+    /// A multi-line request keeps its line breaks.
+    #[test]
+    fn a_multi_line_request_keeps_its_breaks() {
+        let blocks = vec![OutputBlock {
+            kind: BlockKind::User,
+            text: "first\nsecond\nthird".to_string(),
+            tool: String::new(),
+            ok: None,
+            at: 0,
+        }];
+        let rows = output_rows(&blocks, 60, &[]);
+        let texts: Vec<String> = rows.iter().map(InspectorRow::text).collect();
+        assert_eq!(
+            texts,
+            vec![
+                format!("{USER_LABEL} "),
+                "first".to_string(),
+                "second".to_string(),
+                "third".to_string()
+            ],
+            "{texts:?}"
+        );
+    }
+
+    /// A request is not typeset as markdown.
+    #[test]
+    fn a_request_is_not_rendered_as_markdown() {
+        let blocks = vec![OutputBlock {
+            kind: BlockKind::User,
+            text: "*not emphasis* and `not code`".to_string(),
+            tool: String::new(),
+            ok: None,
+            at: 0,
+        }];
+        let rows = output_rows(&blocks, 60, &[]);
+        let body = rows.last().expect("the request row");
+        assert_eq!(body.text(), "*not emphasis* and `not code`");
+        assert!(
+            body.spans.iter().all(|span| span.style == MdStyle::Plain),
+            "no span carries markdown emphasis: {:?}",
+            body.spans
+        );
+    }
+
+    /// A request and the answer to it read as opposite sides of a turn.
+    ///
+    /// The reasoning is folded by default, so this unfolds it: the point is
+    /// that the two sides are told apart by kind, and a folded reasoning is
+    /// not the row this test is about.
+    #[test]
+    fn a_request_is_not_drawn_like_the_reasoning() {
+        let thinking = OutputBlock {
+            kind: BlockKind::Thinking,
+            text: "because".to_string(),
+            tool: String::new(),
+            ok: None,
+            at: 0,
+        };
+        let blocks = vec![
+            OutputBlock {
+                kind: BlockKind::User,
+                text: "why".to_string(),
+                tool: String::new(),
+                ok: None,
+                at: 0,
+            },
+            thinking.clone(),
+        ];
+        let rows = output_rows(&blocks, 60, &[Hub::card_key(&thinking)]);
+        let user = rows
+            .iter()
+            .find(|row| row.text().contains("why"))
+            .expect("the request");
+        let reasoning = rows
+            .iter()
+            .find(|row| row.text().contains("because"))
+            .expect("the reasoning");
+        assert_eq!(user.kind, RowKind::User);
+        assert_eq!(reasoning.kind, RowKind::Thinking);
+        assert_ne!(user.kind, reasoning.kind);
+    }
+
+    /// Reasoning folds to one named line that says how much it hides.
+    ///
+    /// It used to keep the last six *source* lines. A model's reasoning is a
+    /// paragraph with almost no newlines, so six source lines cost nothing and
+    /// the whole paragraph was painted — wrapped to three or four screen rows
+    /// each, which is the transcript a reader scrolls past to reach the answer.
+    #[test]
+    fn reasoning_folds_to_one_named_line() {
+        let thinking = OutputBlock {
+            kind: BlockKind::Thinking,
+            text: "a long paragraph of reasoning with no newlines in it at all".to_string(),
+            tool: String::new(),
+            ok: None,
+            at: 0,
+        };
+        let rows = output_rows(std::slice::from_ref(&thinking), 60, &[]);
+        assert_eq!(rows.len(), 1, "one row, not one per source line: {rows:?}");
+        let text = rows[0].text();
+        assert!(
+            text.contains(&aish_i18n::t("shell.board.output_thinking")),
+            "{text}"
+        );
+        assert!(text.contains('1'), "the hidden size is counted: {text}");
+        assert_eq!(
+            rows[0].kind,
+            RowKind::Dim,
+            "a folded region is a label, not prose"
+        );
+
+        // Unfolded, the reasoning itself is back.
+        let open = output_rows(
+            std::slice::from_ref(&thinking),
+            60,
+            &[Hub::card_key(&thinking)],
+        );
+        assert!(
+            open.iter().any(|row| row.text().contains("long paragraph")),
+            "{open:?}"
+        );
+    }
+
+    /// A folded reasoning region costs one screen row however long it is.
+    ///
+    /// The defect this replaces: six source lines of a paragraph wrapped to
+    /// eighteen screen rows in a narrow dialog.
+    #[test]
+    fn a_folded_reasoning_region_costs_one_screen_row() {
+        let long = "Now create file. Also need 2-3 subcommand names -- --help head -20 didn't show commands. Let me check the COMMANDS section separately?";
+        let blocks: Vec<OutputBlock> = (0..6)
+            .map(|n| OutputBlock {
+                kind: BlockKind::Thinking,
+                text: long.to_string(),
+                tool: String::new(),
+                ok: None,
+                at: n,
+            })
+            .collect();
+        let rows = output_rows(&blocks, 60, &[]);
+        let laid = lay_out(&rows, 60);
+        assert_eq!(
+            laid.len(),
+            1,
+            "six long source lines fold to one row, not eighteen: {laid:?}"
+        );
+    }
+
+    /// Consecutive thinking blocks fold as one region.
+    ///
+    /// The model's reasoning is one train of thought; unfolding half of it
+    /// would show a paragraph with no beginning.
+    #[test]
+    fn a_reasoning_region_folds_as_a_unit() {
+        let blocks: Vec<OutputBlock> = (0..3)
+            .map(|n| OutputBlock {
+                kind: BlockKind::Thinking,
+                text: format!("step {n}"),
+                tool: String::new(),
+                ok: None,
+                at: n,
+            })
+            .collect();
+        let rows = output_rows(&blocks, 60, &[]);
+        assert_eq!(rows.len(), 1, "one label for the whole region: {rows:?}");
+
+        // Unfolding only the first block leaves the region folded: the label
+        // says the region is hidden, and half a train of thought is not it.
+        let half = output_rows(&blocks, 60, &[Hub::card_key(&blocks[0])]);
+        assert_eq!(
+            half.len(),
+            1,
+            "a partly unfolded region stays folded: {half:?}"
+        );
+    }
+
+    /// A folded card shows two lines and counts the rest; `e` unfolds it.
+    #[test]
+    fn a_folded_tool_result_counts_its_hidden_lines_and_expands() {
+        let long = (0..10).map(|n| format!("line {n}")).collect::<Vec<_>>();
+        let block = OutputBlock {
+            kind: BlockKind::ToolResult,
+            text: long.join("\n"),
+            tool: "bash".to_string(),
+            ok: Some(true),
+            at: 7,
+        };
+        let blocks = vec![block.clone()];
+        // A result line is now `│   line 0` — the rail the PTY card draws, so
+        // the fold test counts rail rows rather than bare ones.
+        let rail = |line: &str| line.strip_prefix("│   ").is_some();
+        let folded = output_rows(&blocks, 60, &[]);
+        let folded_text: Vec<String> = folded.iter().map(InspectorRow::text).collect();
+        assert_eq!(
+            folded_text
+                .iter()
+                .filter(|line| rail(line) && line.contains("line "))
+                .count(),
+            RESULT_KEEP,
+            "a folded card shows what the PTY card shows: {folded_text:?}"
+        );
+        assert_eq!(RESULT_KEEP, 2, "the PTY card collapses to two lines");
+        // Ten stored lines, of which the card shows `RESULT_KEEP`.
+        let hidden = 10 - RESULT_KEEP;
+        assert!(
+            folded_text
+                .iter()
+                .any(|line| line.contains(&hidden.to_string())
+                    && line.contains(&aish_i18n::t("shell.board.output_expand_hint"))),
+            "the hidden lines are counted and the key is named: {folded_text:?}"
+        );
+        // The fold line is the PTY card's: rail, count, `───`, then the key.
+        assert!(
+            folded_text
+                .iter()
+                .any(|line| line.starts_with("│   ") && line.contains("───")),
+            "the fold line carries the rule before the key: {folded_text:?}"
+        );
+        // Every card closes with the PTY card's completion row.
+        assert!(
+            folded_text
+                .iter()
+                .any(|line| line.starts_with("╰─ ") && line.contains("bash")),
+            "the card closes with its status: {folded_text:?}"
+        );
+        let key = Hub::card_key(&block);
+        let open = output_rows(&blocks, 60, &[key]);
+        let open_text: Vec<String> = open.iter().map(InspectorRow::text).collect();
+        assert_eq!(
+            open_text
+                .iter()
+                .filter(|line| rail(line) && line.contains("line "))
+                .count(),
+            10,
+            "an unfolded card shows every stored line: {open_text:?}"
+        );
+    }
+
+    /// Expansion survives the ring dropping its oldest block.
+    #[test]
+    fn expansion_survives_the_ring_dropping_its_oldest_block() {
+        let first = OutputBlock {
+            kind: BlockKind::ToolResult,
+            text: "first".to_string(),
+            tool: "bash".to_string(),
+            ok: Some(true),
+            at: 1,
+        };
+        let second = OutputBlock {
+            kind: BlockKind::ToolResult,
+            text: "second".to_string(),
+            tool: "bash".to_string(),
+            ok: Some(true),
+            at: 2,
+        };
+        let mut hub = Hub::default();
+        hub.toggle_expanded(&[first.clone(), second.clone()]);
+        assert!(hub.is_expanded(&first) && hub.is_expanded(&second));
+        let after = [second.clone()];
+        assert!(
+            hub.is_expanded(&after[0]),
+            "the surviving card is still unfolded"
+        );
+    }
+
+    /// `e` folds everything again once every card is open.
+    #[test]
+    fn toggling_twice_folds_the_cards_again() {
+        let block = OutputBlock {
+            kind: BlockKind::ToolResult,
+            text: "output".to_string(),
+            tool: "bash".to_string(),
+            ok: Some(true),
+            at: 0,
+        };
+        let blocks = vec![block.clone()];
+        let mut hub = Hub::default();
+        hub.toggle_expanded(&blocks);
+        assert!(hub.is_expanded(&block));
+        hub.toggle_expanded(&blocks);
+        assert!(!hub.is_expanded(&block), "the second press folds it");
+    }
+
+    /// A transcript with no tool result has nothing for `e` to do.
+    #[test]
+    fn toggling_with_no_tool_result_changes_nothing() {
+        let mut hub = Hub::default();
+        hub.toggle_expanded(&[OutputBlock {
+            kind: BlockKind::Text,
+            text: "prose".to_string(),
+            tool: String::new(),
+            ok: None,
+            at: 0,
+        }]);
+        assert!(hub.expanded.is_empty());
+    }
+
+    /// The dialog is the transcript without the metadata sections.
+    #[test]
+    fn the_dialog_keeps_the_transcript_and_drops_the_sections() {
+        let row = row("s1", SessionState::Running, 2);
+        let blocks = vec![OutputBlock {
+            kind: BlockKind::User,
+            text: "rotate the token".to_string(),
+            tool: String::new(),
+            ok: None,
+            at: 0,
+        }];
+        let rows = dialog(Some(&row), &blocks, &[], 60, &[]);
+        let text: Vec<String> = rows.iter().map(InspectorRow::text).collect();
+        assert!(
+            text.iter().any(|line| line.contains("rotate the token")),
+            "{text:?}"
+        );
+        for heading in [
+            aish_i18n::t("shell.board.sec_task"),
+            aish_i18n::t("shell.board.sec_current"),
+            aish_i18n::t("shell.board.sec_tools"),
+            aish_i18n::t("shell.board.sec_actions"),
+        ] {
+            assert!(
+                !text.iter().any(|line| line == &heading),
+                "drops {heading:?}: {text:?}"
+            );
+        }
+    }
+
+    /// The dialog names the agent's *state*, which the frame title cannot.
+    ///
+    /// The id moved to the title: repeating it in the body spent a row on what
+    /// the border already says. What the body must carry is the state and the
+    /// context depth, because those change while the id does not.
+    #[test]
+    fn the_dialog_names_the_state_the_title_cannot() {
+        let row = row("s1", SessionState::Running, 0);
+        let rows = dialog(Some(&row), &[], &[], 60, &[]);
+        let text: Vec<String> = rows.iter().map(InspectorRow::text).collect();
+        assert!(
+            text.iter().any(|line| line.contains(&row.state_label())),
+            "the state is in the body: {text:?}"
+        );
+        assert!(
+            !text.iter().any(|line| line.contains("s1")),
+            "the id is the title's job: {text:?}"
+        );
+    }
+
+    /// An empty conversation says how to start one, not `—`.
+    ///
+    /// A bare dash reads as a rendering failure; a person in a dialog wants to
+    /// know what to do next.
+    #[test]
+    fn an_empty_dialog_says_how_to_start_one() {
+        let row = row("s1", SessionState::Running, 0);
+        let rows = dialog(Some(&row), &[], &[], 60, &[]);
+        let text: Vec<String> = rows.iter().map(InspectorRow::text).collect();
+        assert!(
+            text.iter()
+                .any(|line| line == &aish_i18n::t("shell.board.dialog_empty")),
+            "{text:?}"
+        );
+        assert!(
+            !text.iter().any(|line| line == "—"),
+            "no bare dash: {text:?}"
+        );
+    }
+
+    /// A conversation with content is not replaced by the empty hint.
+    #[test]
+    fn a_dialog_with_content_shows_it() {
+        let row = row("s1", SessionState::Running, 0);
+        let blocks = vec![OutputBlock {
+            kind: BlockKind::User,
+            text: "rotate the token".to_string(),
+            tool: String::new(),
+            ok: None,
+            at: 0,
+        }];
+        let rows = dialog(Some(&row), &blocks, &[], 60, &[]);
+        let text: Vec<String> = rows.iter().map(InspectorRow::text).collect();
+        assert!(
+            text.iter().any(|line| line.contains("rotate the token")),
+            "{text:?}"
+        );
+        assert!(
+            !text
+                .iter()
+                .any(|line| line == &aish_i18n::t("shell.board.dialog_empty")),
+            "the hint is for an empty conversation: {text:?}"
+        );
+    }
+
+    /// A dialog with no agent says so instead of drawing an empty frame.
+    #[test]
+    fn a_dialog_with_no_agent_says_so() {
+        let rows = dialog(None, &[], &[], 60, &[]);
+        assert_eq!(
+            rows[0].text(),
+            aish_i18n::t("shell.board.no_agent_selected")
+        );
+    }
+
+    /// The dialog is wider than the split inspector's column.
+    #[test]
+    fn the_dialog_uses_the_whole_screen_width() {
+        for width in [100u16, 120, 140] {
+            assert!(split(width), "{width} columns is a split layout");
+            assert!(
+                dialog_text_width(width) > inspector_text_width(width),
+                "{width}: dialog {} vs inspector {}",
+                dialog_text_width(width),
+                inspector_text_width(width)
+            );
+        }
+        for width in [60u16, 80] {
+            assert!(!split(width), "{width} columns is a single column");
+            assert_eq!(dialog_text_width(width), inspector_text_width(width));
+        }
+    }
+
+    /// A pre-block worker's plain lines reach the dialog too.
+    #[test]
+    fn the_dialog_falls_back_to_plain_output() {
+        let row = row("s1", SessionState::Done, 0);
+        let rows = dialog(Some(&row), &[], &["plain line".to_string()], 60, &[]);
+        let text: Vec<String> = rows.iter().map(InspectorRow::text).collect();
+        assert!(text.iter().any(|line| line == "plain line"), "{text:?}");
+    }
+
+    /// A summary that does not fit is shortened, never dropped.
+    #[test]
+    fn a_summary_that_does_not_fit_is_shortened_not_dropped() {
+        let snapshot = snapshot(vec![
+            row("s1", SessionState::Running, 0),
+            row("s2", SessionState::Running, 0),
+            row("s3", SessionState::Answer, 0),
+        ]);
+        let hub = Hub::open(&snapshot, None);
+        let full = hub.summary(&snapshot);
+        assert!(display_width(&full) > 10, "{full:?}");
+        let tight = hub.summary_fitting(&snapshot, 10);
+        assert!(!tight.is_empty(), "a narrow frame still gets a summary");
+        assert!(display_width(&tight) <= 10, "{tight:?} must fit the budget");
+        assert!(tight.contains('3'), "{tight:?}");
+        assert!(tight.contains("●2"), "{tight:?}");
+        assert!(tight.contains("◆1"), "{tight:?}");
+    }
+
+    /// A budget that fits the long form returns it unchanged.
+    #[test]
+    fn a_summary_that_fits_is_left_alone() {
+        let snapshot = snapshot(vec![row("s1", SessionState::Running, 0)]);
+        let hub = Hub::open(&snapshot, None);
+        assert_eq!(hub.summary_fitting(&snapshot, 200), hub.summary(&snapshot));
+    }
+
+    /// A zero budget yields the terse form rather than panicking.
+    #[test]
+    fn a_zero_budget_yields_the_terse_form() {
+        let snapshot = snapshot(vec![row("s1", SessionState::Running, 0)]);
+        let hub = Hub::open(&snapshot, None);
+        assert!(!hub.summary_fitting(&snapshot, 0).is_empty());
     }
 }

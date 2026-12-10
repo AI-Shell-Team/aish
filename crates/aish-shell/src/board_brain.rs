@@ -33,7 +33,10 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use aish_llm::LlmSession;
+use aish_llm::{
+    ChatMessage, ContentBlock, FunctionSpec, LlmResponse, LlmSession, MessageContent, StreamParser,
+    ToolCall, ToolSpec,
+};
 use aish_supervisor::{watch::WatchItem, PlanStep, View};
 use serde::Deserialize;
 
@@ -51,7 +54,8 @@ const SYSTEM: &str = concat!(
     "You have no shell, no file access and no way to probe a machine; the only way any work happens is a step you hand to a worker or to an external agent. ",
     "You decide who does the work, in what order it runs, and whether the result that comes back is acceptable. ",
     "Reply in the user's language. ",
-    "When the person only wants an answer — a status question, an explanation — reply in plain text with no JSON. ",
+    "When the supervisor_reply tool is available, call it exactly once with the decision object; the tool schema is authoritative for field names and limits, and the JSON text below repeats them only for the fallback when that tool is unavailable. ",
+    "When the person only wants an answer — a status question, an explanation — reply in plain text with no JSON and call no tool. ",
     "Whenever the turn asks for work or changes the board, return exactly one JSON object: ",
     r#"{"message":"...","steps":[]}"#,
     " for conversation, or ",
@@ -104,6 +108,25 @@ const SYSTEM: &str = concat!(
     "Never claim work has started or a watch is enabled. ",
     "Do not include tool output or hidden reasoning.",
 );
+
+/// Name of the control-plane tool the planner calls.
+pub(crate) const SUPERVISOR_TOOL: &str = "supervisor_reply";
+
+/// Control-plane sampling. The supervisor makes structured decisions, so it
+/// runs colder than the interactive chat default.
+pub(crate) const SUPERVISOR_TEMPERATURE: f64 = 0.2;
+
+/// Output cap for one supervisor decision. A 16-step plan with prompts needs
+/// more than the chat default; this is a cap, not a target.
+pub(crate) const SUPERVISOR_MAX_TOKENS: u32 = 8_192;
+
+/// How many tool-result repair rounds one decision may spend. A malformed or
+/// invalid action is returned to the model as a tool error; two attempts (the
+/// first answer plus one repair) keeps a bad model from looping.
+pub(crate) const MAX_TOOL_REPAIRS: usize = 1;
+
+/// Bytes the per-turn `<state>` block may occupy after section degradation.
+const MAX_STATE: usize = 10_000;
 
 /// The compression round's system prompt.
 ///
@@ -505,10 +528,21 @@ pub fn next_local_at(clock: &str, now: chrono::DateTime<chrono::Local>) -> Optio
 pub struct Conversation {
     /// Everything older than [`Self::turns`], already summarized.
     summary: String,
-    /// Turns since the last compression, oldest first.
+    /// Turns since the last compression, oldest first. Display/compression
+    /// material: the raw words, without any per-turn state snapshot.
     turns: VecDeque<(String, String)>,
-    /// Bytes the summary and the turns occupy; what [`Self::percent`] reads.
+    /// Canonical provider messages, tagged with the display turn they belong
+    /// to. A user turn is the person's request only; the live `<state>`
+    /// observation is never persisted here. Assistant tool calls and their
+    /// `tool` results are appended to the same turn, so the next request
+    /// replays a standard ReAct trace and keeps its historical prefix stable.
+    wire: VecDeque<(usize, ChatMessage)>,
+    /// Bytes the display turns occupy (the raw words plus their labels).
     bytes: usize,
+    /// Bytes the wire messages occupy. Tool results and the current turn's
+    /// state snapshot are invisible to the raw-dialogue meter but fill the
+    /// model's window; [`Self::percent`] and compression read the larger value.
+    wire_bytes: usize,
     /// Durable archive of folded-away turns. `None` for a scratch conversation
     /// (a read-only filesystem, a bare test), which then never compresses:
     /// turns are only folded away once the archive has accepted them.
@@ -520,6 +554,31 @@ pub struct Conversation {
     redactor: Option<Arc<dyn Fn(&str) -> String + Send + Sync>>,
     /// Completed compression rounds, for diagnostics and tests.
     rounds: u32,
+    /// Version of the currently installed summary. It increments only when a
+    /// compression installs a new one, so a replayed prefix carries the same
+    /// version until the context epoch actually changes.
+    summary_version: u32,
+}
+
+/// Bytes of model-visible content in one wire message, excluding JSON
+/// field names and punctuation. Used only for the context budget; the
+/// provider's tokenizer is the real measure.
+fn message_content_bytes(message: &ChatMessage) -> usize {
+    match message.content.as_ref() {
+        Some(MessageContent::Text(text)) => text.len(),
+        Some(MessageContent::Blocks(blocks)) => blocks
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text { text } => text.len(),
+                ContentBlock::ImageUrl { image_url } => image_url.url.len(),
+            })
+            .sum(),
+        None => message
+            .tool_calls
+            .as_ref()
+            .map(|calls| calls.iter().map(|call| call.arguments.len()).sum())
+            .unwrap_or(0),
+    }
 }
 
 impl Conversation {
@@ -595,7 +654,58 @@ impl Conversation {
             return;
         }
         self.bytes = self.bytes.saturating_add(speaker.len() + text.len() + 3);
+        let wire = if speaker == "sup" {
+            ChatMessage::assistant(text.clone())
+        } else {
+            ChatMessage::user(text.clone())
+        };
+        self.wire_bytes = self.wire_bytes.saturating_add(message_content_bytes(&wire));
+        let turn_index = self.turns.len();
         self.turns.push_back((speaker.to_owned(), text));
+        self.wire.push_back((turn_index, wire));
+    }
+
+    /// Append a host-authored line to the panel dialogue without putting it in
+    /// the model's wire history.
+    ///
+    /// Used for the human-facing `message` carried inside a tool call and for
+    /// host refusals: the person sees the line, but the model already has the
+    /// tool call arguments and the tool result, so a second copy would only
+    /// spend tokens and make the trace ambiguous.
+    pub fn record_display(&mut self, speaker: &str, text: &str) {
+        if !matches!(speaker, "you" | "sup") {
+            return;
+        }
+        let text = bounded(text, MAX_INPUT);
+        if text.is_empty() {
+            return;
+        }
+        let text = self.sanitize(text);
+        if text.is_empty() {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(speaker.len() + text.len() + 3);
+        self.turns.push_back((speaker.to_owned(), text));
+    }
+
+    /// Append the canonical tool-call/tool-result messages for the current
+    /// turn.
+    ///
+    /// They belong to the user turn that asked for the work (the last display
+    /// turn), not to a new dialogue line: the panel keeps showing the person's
+    /// words and the assistant's final answer, while the model sees the
+    /// standard ReAct trace.
+    pub fn record_tool_messages(&mut self, messages: Vec<ChatMessage>) {
+        if messages.is_empty() {
+            return;
+        }
+        let turn_index = self.turns.len().saturating_sub(1);
+        for message in messages {
+            self.wire_bytes = self
+                .wire_bytes
+                .saturating_add(message_content_bytes(&message));
+            self.wire.push_back((turn_index, message));
+        }
     }
 
     /// The dialogue as the planner reads it: the rolling summary first, then
@@ -617,9 +727,21 @@ impl Conversation {
             out.push_str(&self.summary);
             out.push('\n');
         }
-        // Newest first while the budget lasts, then flipped back: an old turn
-        // is the one a compression is about to summarize, so it is the one a
-        // tight prompt may leave out.
+        for (speaker, text) in self.kept_turns() {
+            out.push_str(speaker);
+            out.push_str(": ");
+            out.push_str(text);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The turns that fit the prompt budget, oldest first.
+    ///
+    /// Newest first while the budget lasts, then flipped back: an old turn is
+    /// the one a compression is about to summarize, so it is the one a tight
+    /// prompt may leave out.
+    fn kept_turns(&self) -> Vec<&(String, String)> {
         let mut kept: Vec<&(String, String)> = Vec::new();
         let mut used = 0usize;
         for turn in self.turns.iter().rev() {
@@ -630,24 +752,60 @@ impl Conversation {
             used += line;
             kept.push(turn);
         }
-        for (speaker, text) in kept.iter().rev() {
-            out.push_str(speaker);
-            out.push_str(": ");
-            out.push_str(text);
-            out.push('\n');
+        kept.reverse();
+        kept
+    }
+
+    /// The conversation as real chat messages: one versioned summary system
+    /// message (when a compression has installed one), then the turns that fit
+    /// the budget as `user`/`assistant` messages.
+    ///
+    /// This is the transport form. [`Self::recent`] remains the flattened
+    /// projection used by the fallback prompt and by the byte tests.
+    pub fn history_messages(&self) -> Vec<ChatMessage> {
+        let mut messages = Vec::new();
+        if !self.summary.is_empty() {
+            messages.push(ChatMessage::system(format!(
+                "<rolling-summary version=\"{}\">\n{}\n</rolling-summary>",
+                self.summary_version, self.summary
+            )));
         }
-        out
+        // The wire log is parallel to `turns`; both are trimmed to the same
+        // suffix so the summary and the replayed messages describe one
+        // contiguous history.
+        let kept = self.kept_turns();
+        let first = self.turns.len().saturating_sub(kept.len());
+        messages.extend(
+            self.wire
+                .iter()
+                .filter(|(turn, _)| *turn >= first)
+                .map(|(_, message)| message.clone()),
+        );
+        messages
+    }
+
+    /// Version of the installed rolling summary; `0` means no compression has
+    /// happened yet.
+    pub fn summary_version(&self) -> u32 {
+        self.summary_version
     }
 
     /// How full the supervisor's context is, in whole percent.
     pub fn percent(&self) -> u8 {
-        let used = self.bytes.min(CONTEXT_BUDGET);
+        let used = self.used_bytes().min(CONTEXT_BUDGET);
         ((used * 100) / CONTEXT_BUDGET) as u8
+    }
+
+    /// The larger of the display and wire payloads. A state-heavy turn is
+    /// invisible to the raw-dialogue meter, but it is exactly what fills the
+    /// model's window.
+    fn used_bytes(&self) -> usize {
+        self.bytes.max(self.wire_bytes)
     }
 
     /// Whether the next planner round should be preceded by a compression.
     pub fn needs_compression(&self) -> bool {
-        self.bytes * 100 >= CONTEXT_BUDGET * COMPRESS_AT_PERCENT
+        self.used_bytes() * 100 >= CONTEXT_BUDGET * COMPRESS_AT_PERCENT
     }
 
     /// The turns a compression folds in, or `None` when none is due.
@@ -756,7 +914,12 @@ impl Conversation {
         for _ in 0..matched {
             self.turns.pop_front();
         }
+        self.wire.retain(|(turn, _)| *turn >= matched);
+        for (turn, _) in &mut self.wire {
+            *turn = turn.saturating_sub(matched);
+        }
         self.summary = summary.to_string();
+        self.summary_version = self.summary_version.saturating_add(1);
         self.rounds = self.rounds.saturating_add(1);
         self.recount();
         Ok(())
@@ -775,8 +938,11 @@ impl Conversation {
     /// the oldest turns *without* archiving them.
     pub fn reset(&mut self) {
         self.summary.clear();
+        self.summary_version = 0;
         self.turns.clear();
+        self.wire.clear();
         self.bytes = 0;
+        self.wire_bytes = 0;
         self.rounds = 0;
     }
 
@@ -802,14 +968,20 @@ impl Conversation {
                 .iter()
                 .map(|(speaker, text)| speaker.len() + text.len() + 3)
                 .sum::<usize>();
+        self.wire_bytes = self
+            .wire
+            .iter()
+            .map(|(_, message)| message_content_bytes(message))
+            .sum::<usize>();
     }
 }
 
 /// One supervisor planner round.
 ///
-/// `recent` is [`Conversation::recent`] taken *before* the current request
-/// was recorded; a request that was recorded anyway is stripped by
-/// [`planner_context`], so the model never reads the same sentence twice.
+/// `history` is [`Conversation::history_messages`] taken *before* the current
+/// request was recorded, so the model reads each turn once, in its own role.
+/// The per-turn `<state>` snapshot and the request ride together in the last
+/// user turn: state is volatile and must stay after the stable prefix.
 /// `backends` is the dispatch ladder as the host knows it — the daemon's own
 /// chain in daemon mode, the local probe otherwise — so a step prompt names an
 /// agent that can actually be launched. `timers` is the live schedule: the
@@ -817,7 +989,7 @@ impl Conversation {
 pub async fn respond(
     base: &LlmSession,
     text: &str,
-    recent: &str,
+    history: &[ChatMessage],
     view: &View,
     watches: &[WatchItem],
     sessions: &[aish_supervisor::hub::HubSession],
@@ -825,21 +997,457 @@ pub async fn respond(
     backends: &str,
     memory: &str,
 ) -> Result<Reply, String> {
-    let context = planner_context(
-        text, recent, view, watches, sessions, timers, backends, memory,
-    )?;
+    let state = planner_state(view, watches, sessions, timers, backends, memory);
+    let user = planner_user_message(text, &state);
+    respond_messages(base, user, history, view, timers)
+        .await
+        .map(|planned| planned.reply)
+}
+
+/// One planner round: the decision plus the canonical tool-call/result
+/// messages the next turn must replay.
+#[derive(Debug, Clone)]
+pub struct PlannedReply {
+    pub reply: Reply,
+    /// Assistant tool calls and `tool` results, in the order they were sent.
+    /// Empty for a prose answer.
+    pub transcript: Vec<ChatMessage>,
+    /// The successful call, when the answer came from `supervisor_reply`.
+    /// The shell replaces the last generic tool result with the application
+    /// outcome before recording the transcript.
+    pub tool_call: Option<ToolCall>,
+}
+
+/// The planner round over an already-assembled user turn.
+///
+/// The shell records the user request before this call and replays only that
+/// request from history; the live `<state>` observation is part of this turn
+/// alone. The returned transcript is what makes the next turn a standard ReAct
+/// trace: assistant tool calls plus their `tool` results.
+pub async fn respond_messages(
+    base: &LlmSession,
+    user: ChatMessage,
+    history: &[ChatMessage],
+    view: &View,
+    timers: &[ScheduledRow],
+) -> Result<PlannedReply, String> {
+    let messages = planner_messages(history, user);
+    tracing::debug!(
+        messages = messages.len(),
+        history_messages = history.len(),
+        "supervisor planner context built"
+    );
     let session = base.create_subsession();
     if !session.tool_specs().is_empty() {
-        return Err("supervisor session unexpectedly has tools".into());
+        return Err("supervisor session unexpectedly has registered tools".into());
     }
-    let raw = session
-        .completion(&context, Some(SYSTEM), false)
+    ask_planner(&session, messages, view, timers).await
+}
+
+/// The user turn sent for one planner round: the live state and the request as
+/// two text parts of one message.
+pub(crate) fn planner_user_message(text: &str, state: &str) -> ChatMessage {
+    ChatMessage {
+        role: "user".into(),
+        content: Some(MessageContent::Blocks(vec![
+            ContentBlock::Text {
+                text: format!("<state>\n{state}\n</state>"),
+            },
+            ContentBlock::Text {
+                text: format!("<request>\n{}\n</request>", bounded(text, MAX_INPUT)),
+            },
+        ])),
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        cache_control: None,
+    }
+}
+
+/// One model round of the supervisor control plane.
+pub(crate) struct ModelTurn {
+    pub text: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+/// Run one non-streaming completion with optional tools and normalize the
+/// response through [`StreamParser`], so every dialect (OpenAI, Anthropic,
+/// Responses, Gemini) yields the same text/tool/usage shape.
+pub(crate) async fn one_shot(
+    session: &LlmSession,
+    messages: &[ChatMessage],
+    tools: Option<&[ToolSpec]>,
+) -> Result<ModelTurn, String> {
+    // Respect a smaller configured budget; 8192 is the control-plane ceiling,
+    // not a request to exceed the person's own cap.
+    let max_tokens = Some(
+        session
+            .max_tokens()
+            .unwrap_or(SUPERVISOR_MAX_TOKENS)
+            .min(SUPERVISOR_MAX_TOKENS),
+    );
+    let response = session
+        .chat_completion_raw(
+            messages,
+            tools,
+            false,
+            Some(SUPERVISOR_TEMPERATURE),
+            max_tokens,
+        )
         .await
         .map_err(|error| error.to_string())?;
-    // The planner holds the view and the schedule, so it is the one caller
-    // that can tell an Agenda ticket id or a timer id from a hallucinated one:
-    // parse with both live id spaces.
-    parse_reply_with_board(&raw, view, timers)
+    let json = match response {
+        LlmResponse::Json(json) => json,
+        LlmResponse::Stream(_) => {
+            return Err("supervisor model returned a stream for a non-streaming request".into())
+        }
+    };
+    let (text, _reasoning, tool_calls, usage) = StreamParser::parse_response(&json);
+    if let Some(usage) = &usage {
+        session.record_usage_public(usage.clone());
+        tracing::debug!(
+            prompt_tokens = usage.prompt_tokens,
+            cached_tokens = usage.cached_tokens,
+            completion_tokens = usage.completion_tokens,
+            "supervisor model usage"
+        );
+    }
+    Ok(ModelTurn { text, tool_calls })
+}
+
+/// The conversation as chat messages, with the request as the newest turn.
+///
+/// The state block and the request are separate text parts of one user turn:
+/// the model sees a boundary, and a changing state value never moves the
+/// historical prefix.
+pub(crate) fn planner_messages(history: &[ChatMessage], user: ChatMessage) -> Vec<ChatMessage> {
+    let mut messages = Vec::with_capacity(history.len() + 2);
+    messages.push(ChatMessage::system(SYSTEM));
+    messages.extend_from_slice(history);
+    messages.push(user);
+    messages
+}
+
+/// The per-turn live state, with sections dropped lowest-priority first when
+/// the whole block would exceed [`MAX_STATE`].
+///
+/// Priority is deliberate: durable memory and the Agenda drive decisions; the
+/// session list supports explicit operations; timers and monitors are
+/// read-only context; the dispatch ladder is a single line and is never worth
+/// dropping before a monitor.
+pub(crate) fn planner_state(
+    view: &View,
+    watches: &[WatchItem],
+    sessions: &[aish_supervisor::hub::HubSession],
+    timers: &[ScheduledRow],
+    backends: &str,
+    memory: &str,
+) -> String {
+    let sections: [(&str, String, u8); 6] = [
+        ("Supervisor memory", memory_section(memory), 5),
+        (
+            "Agenda and result summaries",
+            format!("Agenda and result summaries:\n{}", agenda(view)),
+            5,
+        ),
+        (
+            "Sessions",
+            format!(
+                "Sessions (id, lifecycle, result card):\n{}",
+                session_list(sessions)
+            ),
+            4,
+        ),
+        ("Scheduled tasks", schedule_section(timers), 3),
+        (
+            "Active monitors",
+            format!("Active monitors:\n{}", monitor_list(watches)),
+            2,
+        ),
+        ("Coding agents", backends_section(backends), 1),
+    ];
+
+    let keep = fit_sections(&sections, MAX_STATE);
+    let mut out = String::new();
+    for (index, (_, body, _)) in sections.iter().enumerate() {
+        if keep[index] && !body.trim().is_empty() {
+            out.push_str(body);
+            if !body.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// Which state sections survive a byte budget, dropping the lowest priority
+/// first. Kept out of [`planner_state`] so the policy is testable without
+/// fabricating a board large enough to trip it.
+fn fit_sections(sections: &[(&str, String, u8)], max: usize) -> Vec<bool> {
+    let mut keep = vec![true; sections.len()];
+    let mut remaining: usize = sections.iter().map(|(_, body, _)| body.len()).sum();
+    let mut order: Vec<usize> = (0..sections.len()).collect();
+    order.sort_by_key(|&index| sections[index].2);
+    for &index in &order {
+        if remaining <= max {
+            break;
+        }
+        if sections[index].1.trim().is_empty() {
+            continue;
+        }
+        remaining = remaining.saturating_sub(sections[index].1.len());
+        keep[index] = false;
+        tracing::warn!(
+            section = sections[index].0,
+            dropped_bytes = sections[index].1.len(),
+            "supervisor state section dropped to fit the prompt budget"
+        );
+    }
+    keep
+}
+
+/// Whether an error means the provider rejected the tool declaration, so the
+/// same conversation can be retried with the JSON fallback.
+fn is_tool_rejection(error: &str) -> bool {
+    let text = error.to_ascii_lowercase();
+    let bad_request = text.contains("400")
+        || text.contains("422")
+        || text.contains("bad request")
+        || text.contains("invalid request");
+    bad_request
+        && (text.contains("tool")
+            || text.contains("function")
+            || text.contains("unknown field")
+            || text.contains("additional properties"))
+}
+
+/// The assistant turn that asked for a tool, replayed before its result.
+fn assistant_tool_message(call: &ToolCall) -> ChatMessage {
+    ChatMessage {
+        role: "assistant".into(),
+        content: None,
+        tool_calls: Some(vec![call.clone()]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        cache_control: None,
+    }
+}
+
+/// A structured tool error the model can repair against in the same round.
+fn tool_error_message(call: &ToolCall, error: &str) -> ChatMessage {
+    ChatMessage::tool_result(
+        call.id.clone(),
+        serde_json::json!({"ok": false, "error": error}).to_string(),
+    )
+}
+
+/// The host's acknowledgement of an accepted decision. Recorded as the `tool`
+/// result beside the assistant's call, so the next turn replays a standard
+/// ReAct trace instead of a prose paraphrase of it.
+fn tool_success_message(call: &ToolCall, reply: &Reply) -> ChatMessage {
+    ChatMessage::tool_result(call.id.clone(), planner_tool_result(reply, &[], &[]))
+}
+
+/// The `tool` result the shell records after applying a planner decision.
+///
+/// `results` are the host's own outcome lines (created tickets, session
+/// operations, registration failures) and `created` is the ids `accept_plan`
+/// returned. The result is built after application, so `ok` describes what
+/// happened rather than what the model asked for.
+pub(crate) fn planner_tool_result(reply: &Reply, results: &[String], created: &[String]) -> String {
+    let ok = !results.iter().any(|line| {
+        line.contains("失败")
+            || line.contains("未注册")
+            || line.contains("无法")
+            || line.contains("没有")
+    });
+    serde_json::json!({
+        "ok": ok,
+        "results": results,
+        "created": created,
+        "steps": reply.steps.len(),
+        "sessions": reply.sessions.actions.len(),
+        "watch": reply.watch.is_some(),
+        "schedule": reply.schedule.is_some(),
+        "unschedule": reply.unschedule.len(),
+        "refused": reply.refused,
+        "ignored_deps": reply.ignored_deps,
+    })
+    .to_string()
+}
+
+/// The control-plane tool: one decision object, the same fields the JSON
+/// fallback accepts. The schema — not a prose paragraph — owns field names,
+/// enumerations and array caps.
+pub(crate) fn supervisor_tool() -> ToolSpec {
+    let step = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "description": "Stable short id, unique in this reply."},
+            "title": {"type": "string", "description": "One line shown on the board."},
+            "prompt": {"type": "string", "description": "Self-contained worker instructions."},
+            "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Step ids in this reply or Agenda ticket ids."},
+            "priority": {"type": "integer", "minimum": 0, "maximum": 255},
+            "acceptance": {"type": "array", "items": {"type": "string"}, "description": "Outcomes the result card can evidence."}
+        },
+        "required": ["id", "title", "prompt"]
+    });
+    let parameters = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "message": {"type": "string", "description": "One or two sentences the person reads in chat; may be empty for an action-only reply."},
+            "steps": {"type": "array", "maxItems": MAX_STEPS, "items": step},
+            "sessions": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["create", "resume", "stop", "delete", "query"]},
+                        "id": {"type": "string", "description": "Required for every action except create."},
+                        "goal": {"type": "string", "description": "Required for create."}
+                    },
+                    "required": ["action"]
+                }
+            },
+            "watch": {
+                "type": "object",
+                "properties": {
+                    "spec": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "name": {"type": "string"},
+                            "kind": {"type": "string", "enum": ["disk", "load", "memory", "failed_units", "command_failures", "work_disk"]},
+                            "unit": {"type": "string"},
+                            "limit": {"type": "number"},
+                            "above_is_bad": {"type": "boolean"}
+                        },
+                        "required": ["id", "name", "kind", "limit"]
+                    },
+                    "why": {"type": "string"}
+                },
+                "required": ["spec", "why"]
+            },
+            "schedule": {
+                "type": "object",
+                "properties": {
+                    "every": {"type": "string", "description": "Period such as 30m; use this or at, never both."},
+                    "at": {"type": "string", "description": "Local clock time such as 17:00 for a one-shot."},
+                    "kind": {"type": "string", "enum": ["command", "goal"]},
+                    "task": {"type": "string"}
+                },
+                "required": ["task"]
+            },
+            "unschedule": {"type": "array", "items": {"type": "string"}}
+        }
+    });
+    ToolSpec {
+        r#type: "function".into(),
+        function: FunctionSpec {
+            name: SUPERVISOR_TOOL.into(),
+            description: "Submit the single supervisor decision for this turn. Call once for any turn that asks for work or changes the board; do not also write the decision as prose.".into(),
+            parameters,
+        },
+    }
+}
+
+/// Ask the planner once, repairing an invalid tool payload through a tool
+/// result instead of failing the whole turn.
+async fn ask_planner(
+    session: &LlmSession,
+    messages: Vec<ChatMessage>,
+    view: &View,
+    timers: &[ScheduledRow],
+) -> Result<PlannedReply, String> {
+    let tool = supervisor_tool();
+    let mut messages = messages;
+    let mut transcript: Vec<ChatMessage> = Vec::new();
+    let mut with_tools = true;
+    let mut tool_fallback_used = false;
+    let mut repairs = 0usize;
+
+    loop {
+        let tools = if with_tools {
+            Some(std::slice::from_ref(&tool) as &[ToolSpec])
+        } else {
+            None
+        };
+        let turn = match one_shot(session, &messages, tools).await {
+            Ok(turn) => turn,
+            Err(error) if with_tools && !tool_fallback_used && is_tool_rejection(&error) => {
+                tracing::warn!(%error, "supervisor provider rejected tools; retrying with the JSON fallback");
+                with_tools = false;
+                tool_fallback_used = true;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+
+        let Some(call) = turn
+            .tool_calls
+            .iter()
+            .find(|call| call.name == SUPERVISOR_TOOL)
+            .cloned()
+        else {
+            let raw = turn.text.unwrap_or_default();
+            if raw.trim().is_empty() {
+                return Err("supervisor returned no answer".into());
+            }
+            // The fallback protocol and a plain conversational answer both
+            // arrive as content; the shared parser decides which it is.
+            return parse_reply_with_board(&raw, view, timers).map(|reply| PlannedReply {
+                reply,
+                transcript,
+                tool_call: None,
+            });
+        };
+
+        let arguments_are_object = serde_json::from_str::<serde_json::Value>(&call.arguments)
+            .ok()
+            .is_some_and(|value| value.is_object());
+        if !arguments_are_object {
+            if repairs < MAX_TOOL_REPAIRS {
+                repairs += 1;
+                let assistant = assistant_tool_message(&call);
+                let error = tool_error_message(
+                    &call,
+                    "arguments must be one JSON object with the decision fields",
+                );
+                messages.push(assistant.clone());
+                messages.push(error.clone());
+                transcript.push(assistant);
+                transcript.push(error);
+                continue;
+            }
+            return Err("supervisor tool arguments are not a JSON object".into());
+        }
+
+        match parse_reply_with_board(&call.arguments, view, timers) {
+            Ok(reply) => {
+                transcript.push(assistant_tool_message(&call));
+                transcript.push(tool_success_message(&call, &reply));
+                return Ok(PlannedReply {
+                    reply,
+                    transcript,
+                    tool_call: Some(call),
+                });
+            }
+            Err(error) if repairs < MAX_TOOL_REPAIRS => {
+                tracing::warn!(%error, "supervisor tool reply rejected; asking for a repair");
+                repairs += 1;
+                let assistant = assistant_tool_message(&call);
+                let error = tool_error_message(&call, &error);
+                messages.push(assistant.clone());
+                messages.push(error.clone());
+                transcript.push(assistant);
+                transcript.push(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Accept bare JSON or one explicitly labelled JSON block with optional prose.
@@ -1528,6 +2136,7 @@ pub async fn compress(base: &LlmSession, previous: &str, turns: &str) -> Result<
 ///
 /// Split out so the assembly — request once, agenda, sessions, scheduled tasks
 /// and monitors capped independently — is testable without a model.
+#[cfg(test)]
 fn planner_context(
     text: &str,
     recent: &str,
@@ -1627,6 +2236,7 @@ pub(crate) fn memory_section(block: &str) -> String {
 /// The planner prompt names the request once, in its own section; a second
 /// copy in the dialogue history reads as two identical asks, which is how a
 /// model ends up planning the same work twice.
+#[cfg(test)]
 fn strip_current_request<'a>(recent: &'a str, text: &str) -> &'a str {
     let mut tail = String::with_capacity(text.len() + 6);
     tail.push_str("you: ");
@@ -2170,6 +2780,313 @@ mod tests {
             planner_context("rotate the token", "", &view, &[], &[], &[], "aish", "").unwrap();
         assert_eq!(without.matches("rotate the token").count(), 1);
         assert_eq!(history.turn_count(), 1);
+    }
+
+    #[test]
+    fn history_messages_keep_real_roles_and_a_versioned_summary() {
+        let archive: Arc<dyn ArchiveSink> = Arc::new(RecordingArchive::default());
+        let mut conversation = Conversation::with_archive(Some(archive));
+        conversation.record("you", "first");
+        conversation.record("sup", "one");
+
+        let before = conversation.history_messages();
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0].role, "user");
+        assert_eq!(before[1].role, "assistant");
+
+        // Install a summary exactly as a completed compression would.
+        let folded = vec![("you".to_string(), "first".to_string())];
+        conversation
+            .commit_compression(
+                &Compression {
+                    previous: String::new(),
+                    turns: folded.clone(),
+                },
+                "the person asked for first",
+            )
+            .expect("archive accepted the fold");
+
+        assert_eq!(conversation.summary_version(), 1);
+        let after = conversation.history_messages();
+        assert_eq!(after[0].role, "system");
+        let summary = after[0]
+            .content
+            .as_ref()
+            .and_then(|content| content.to_text())
+            .expect("summary text");
+        assert!(
+            summary.contains("<rolling-summary version=\"1\">"),
+            "{summary}"
+        );
+        assert!(summary.contains("the person asked for first"), "{summary}");
+        // The folded turn is gone; the surviving assistant turn keeps its role.
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[1].role, "assistant");
+    }
+
+    #[test]
+    fn planner_messages_put_state_and_request_in_separate_parts() {
+        let history = vec![
+            ChatMessage::user("older question"),
+            ChatMessage::assistant("older answer"),
+        ];
+        let user = planner_user_message("rotate the token", "Agenda:\ntk-1 [Idle]");
+        let messages = planner_messages(&history, user);
+        assert_eq!(messages.len(), 4, "system + history + current turn");
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[1].role, "user");
+        assert_eq!(messages[2].role, "assistant");
+        assert_eq!(messages[3].role, "user");
+
+        let parts = match messages[3].content.as_ref().expect("current content") {
+            MessageContent::Blocks(parts) => parts,
+            other => panic!("expected state/request blocks, got {other:?}"),
+        };
+        assert_eq!(parts.len(), 2, "state and request are distinct parts");
+        let state = match &parts[0] {
+            ContentBlock::Text { text } => text,
+            other => panic!("expected text state, got {other:?}"),
+        };
+        let request = match &parts[1] {
+            ContentBlock::Text { text } => text,
+            other => panic!("expected text request, got {other:?}"),
+        };
+        assert!(state.starts_with("<state>"), "{state}");
+        assert!(state.contains("Agenda:"), "{state}");
+        assert!(request.starts_with("<request>"), "{request}");
+        assert!(request.contains("rotate the token"), "{request}");
+        assert!(
+            !request.contains("older question"),
+            "history stays out of the request"
+        );
+    }
+
+    fn text_of(message: &ChatMessage) -> String {
+        message
+            .content
+            .as_ref()
+            .and_then(|content| content.to_text())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn history_keeps_the_canonical_trace_and_not_the_state() {
+        let mut conversation = Conversation::default();
+        conversation.record("you", "first");
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: SUPERVISOR_TOOL.into(),
+            arguments: "{}".into(),
+            provider_metadata: None,
+        };
+        let reply = Reply {
+            message: "one".into(),
+            steps: Vec::new(),
+            watch: None,
+            sessions: Default::default(),
+            schedule: None,
+            unschedule: Vec::new(),
+            refused: Vec::new(),
+            ignored_deps: Vec::new(),
+        };
+        conversation.record_tool_messages(vec![
+            assistant_tool_message(&call),
+            tool_success_message(&call, &reply),
+        ]);
+        conversation.record("sup", "one");
+
+        let history = conversation.history_messages();
+        assert_eq!(
+            history
+                .iter()
+                .map(|message| message.role.as_str())
+                .collect::<Vec<_>>(),
+            vec!["user", "assistant", "tool", "assistant"],
+            "the canonical ReAct trace is replayed"
+        );
+        assert!(
+            history
+                .iter()
+                .all(|message| !text_of(message).contains("<state>")),
+            "the live state is not persisted into history"
+        );
+
+        let user2 = planner_user_message("second", "Agenda:\ntk-2 [Idle]");
+        let turn2 = planner_messages(&history, user2);
+        let current = turn2.last().expect("current turn");
+        assert!(text_of(current).contains("tk-2"));
+        assert!(text_of(current).contains("<request>"));
+        assert!(
+            turn2[..turn2.len() - 1]
+                .iter()
+                .all(|message| !text_of(message).contains("<state>")),
+            "only the current turn carries an observation"
+        );
+    }
+
+    #[test]
+    fn display_only_lines_stay_out_of_the_wire_history() {
+        let mut conversation = Conversation::default();
+        conversation.record("you", "question");
+        conversation.record_display("sup", "human line");
+        assert_eq!(conversation.turn_count(), 2);
+        assert!(conversation.recent().contains("human line"));
+        let history = conversation.history_messages();
+        assert_eq!(
+            history
+                .iter()
+                .map(|message| message.role.as_str())
+                .collect::<Vec<_>>(),
+            vec!["user"],
+            "a host display line is not replayed to the model"
+        );
+    }
+
+    #[test]
+    fn the_applications_outcome_replaces_the_generic_tool_ack() {
+        let mut conversation = Conversation::default();
+        conversation.record("you", "run it");
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: SUPERVISOR_TOOL.into(),
+            arguments: r#"{"message":"on it","steps":[]}"#.into(),
+            provider_metadata: None,
+        };
+        let reply = Reply {
+            message: "on it".into(),
+            steps: Vec::new(),
+            watch: None,
+            sessions: Default::default(),
+            schedule: None,
+            unschedule: Vec::new(),
+            refused: Vec::new(),
+            ignored_deps: Vec::new(),
+        };
+        let mut transcript = vec![
+            assistant_tool_message(&call),
+            tool_success_message(&call, &reply),
+        ];
+        let actual = planner_tool_result(&reply, &["新增 1 项议程".into()], &["tk-1".into()]);
+        transcript.last_mut().expect("tool result").content = Some(MessageContent::Text(actual));
+        conversation.record_tool_messages(transcript);
+        conversation.record_display("sup", &reply.message);
+
+        let history = conversation.history_messages();
+        assert_eq!(
+            history
+                .iter()
+                .map(|message| message.role.as_str())
+                .collect::<Vec<_>>(),
+            vec!["user", "assistant", "tool"],
+            "the human line lives in the tool call, not a second assistant message"
+        );
+        let tool_result = text_of(history.last().expect("tool result"));
+        assert!(tool_result.contains("\"ok\":true"), "{tool_result}");
+        assert!(
+            tool_result.contains("\"created\":[\"tk-1\"]"),
+            "{tool_result}"
+        );
+        assert!(conversation.recent().contains("on it"));
+    }
+
+    #[test]
+    fn planner_tool_result_reports_application_outcome() {
+        let reply = Reply {
+            message: "one".into(),
+            steps: Vec::new(),
+            watch: None,
+            sessions: Default::default(),
+            schedule: None,
+            unschedule: Vec::new(),
+            refused: Vec::new(),
+            ignored_deps: Vec::new(),
+        };
+        let ok = planner_tool_result(&reply, &["新增 1 项议程".into()], &["tk-1".into()]);
+        let value: serde_json::Value = serde_json::from_str(&ok).expect("result JSON");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["created"][0], "tk-1");
+        assert_eq!(value["results"][0], "新增 1 项议程");
+
+        let failed = planner_tool_result(&reply, &["提交失败：x".into()], &[]);
+        let value: serde_json::Value = serde_json::from_str(&failed).expect("result JSON");
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["results"][0], "提交失败：x");
+    }
+
+    #[test]
+    fn large_tool_results_count_toward_the_context_budget() {
+        let mut conversation = Conversation::default();
+        for n in 0..6 {
+            conversation.record("you", &format!("ask {n}"));
+            conversation
+                .record_tool_messages(vec![ChatMessage::tool_result("call-1", "s".repeat(2_000))]);
+            conversation.record("sup", "ok");
+        }
+        // The raw dialogue is a few hundred bytes, but the tool results are
+        // what fill the model window.
+        assert!(
+            conversation.needs_compression(),
+            "wire tool results must count toward the context budget"
+        );
+        assert!(conversation.percent() >= COMPRESS_AT_PERCENT as u8);
+    }
+
+    #[test]
+    fn supervisor_tool_schema_carries_the_decision_contract() {
+        let tool = supervisor_tool();
+        assert_eq!(tool.function.name, SUPERVISOR_TOOL);
+        let properties = &tool.function.parameters["properties"];
+        assert_eq!(properties["steps"]["maxItems"], MAX_STEPS);
+        assert_eq!(properties["sessions"]["maxItems"], 8);
+        let kinds = properties["watch"]["properties"]["spec"]["properties"]["kind"]["enum"]
+            .as_array()
+            .expect("watch kind enum");
+        for kind in [
+            "disk",
+            "load",
+            "memory",
+            "failed_units",
+            "command_failures",
+            "work_disk",
+        ] {
+            assert!(kinds.iter().any(|value| value == kind), "missing {kind}");
+        }
+        let step = &properties["steps"]["items"];
+        assert!(step["required"]
+            .as_array()
+            .is_some_and(|required| required.iter().any(|key| key == "prompt")));
+    }
+
+    #[test]
+    fn only_a_bad_request_that_names_tools_counts_as_a_tool_rejection() {
+        assert!(is_tool_rejection("API error 400: unknown field `tools`"));
+        assert!(is_tool_rejection(
+            "API error 422: tool_choice not permitted"
+        ));
+        assert!(is_tool_rejection(
+            "API error 400: function calling is not supported"
+        ));
+        assert!(!is_tool_rejection("API error 500: server error"));
+        assert!(!is_tool_rejection("API error 400: context length exceeded"));
+    }
+
+    #[test]
+    fn state_budget_drops_low_priority_sections_first() {
+        let sections = vec![
+            ("Agenda", "a".repeat(9_000), 5u8),
+            ("Active monitors", "m".repeat(2_000), 2u8),
+        ];
+        let keep = fit_sections(&sections, MAX_STATE);
+        assert!(keep[0], "the agenda survives");
+        assert!(!keep[1], "monitors are dropped to fit the budget");
+
+        let sections = vec![
+            ("Supervisor memory", String::new(), 5u8),
+            ("Active monitors", "m".repeat(20_000), 2u8),
+        ];
+        let keep = fit_sections(&sections, MAX_STATE);
+        assert!(keep[0], "an empty section costs nothing");
+        assert!(!keep[1], "an oversized monitor block is dropped");
     }
 
     #[test]

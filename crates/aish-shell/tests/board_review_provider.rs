@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+use aish_llm::{ChatMessage, ContentBlock, MessageContent, ToolCall};
 use aish_shell::board_review::{
     apply, review, Budget, ReviewEvent, ReviewKind, ReviewLedger, ReviewReply, ReviewSink,
 };
@@ -142,6 +143,31 @@ fn completion(content: &str) -> String {
     .to_string()
 }
 
+/// One OpenAI-shaped completion whose assistant turn calls `name` with
+/// `arguments` (a JSON object, stringified the way providers send it).
+fn tool_completion(name: &str, arguments: serde_json::Value) -> String {
+    serde_json::json!({
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": arguments.to_string(),
+                    }
+                }],
+            },
+            "finish_reason": "tool_calls",
+        }],
+        "usage": {"prompt_tokens": 40, "completion_tokens": 12, "total_tokens": 52},
+    })
+    .to_string()
+}
+
 fn session(provider: &Provider) -> aish_llm::LlmSession {
     aish_llm::LlmSession::new(&provider.base, "test-key", "mock-model", None, None)
 }
@@ -232,17 +258,13 @@ async fn a_review_round_over_http_parses_a_dependency_plan_and_creates_it_once()
     let watches: Vec<aish_supervisor::watch::WatchItem> = Vec::new();
     let sessions = supervisor.sessions_overview();
     let base = session(&provider);
-    let reply = review(
-        &base,
-        &event,
-        "you: rotate the staging token\nsup: on it\n",
-        &view,
-        &watches,
-        &sessions,
-        "",
-    )
-    .await
-    .expect("the mock provider answered");
+    let history = vec![
+        ChatMessage::user("rotate the staging token"),
+        ChatMessage::assistant("on it"),
+    ];
+    let reply = review(&base, &event, &history, &view, &watches, &sessions, "")
+        .await
+        .expect("the mock provider answered");
 
     // What the model actually received: the card, the goal, the agenda row, the
     // session row — and nothing about the worker's execution.
@@ -261,10 +283,21 @@ async fn a_review_round_over_http_parses_a_dependency_plan_and_creates_it_once()
         "the goal arrives"
     );
     assert!(body.contains(&ticket), "the agenda names the ticket");
-    assert!(body.contains("Recent supervisor conversation"));
+    assert!(
+        body.contains("<state>"),
+        "the live state is a distinct block"
+    );
+    assert!(
+        body.contains("<review>"),
+        "the review packet is a distinct block"
+    );
     assert!(body.contains("Sessions (id, lifecycle, result card)"));
     assert!(
-        !body.contains("tool_calls") && !body.contains("bash_exec"),
+        body.contains("\"tools\"") && body.contains("review_reply"),
+        "the reviewer declares its control-plane tool: {body}"
+    );
+    assert!(
+        !body.contains("bash_exec"),
         "no execution reaches the reviewer: {body}"
     );
 
@@ -312,6 +345,47 @@ async fn a_review_round_over_http_parses_a_dependency_plan_and_creates_it_once()
 }
 
 #[tokio::test]
+async fn a_review_tool_call_is_parsed_over_http() {
+    let provider = Provider::start(vec![tool_completion(
+        "review_reply",
+        serde_json::json!({
+            "message": "the card evidences the goal",
+            "accept": true,
+            "acceptance": [],
+            "steps": [],
+        }),
+    )]);
+    let supervisor = Supervisor::new();
+    supervisor.receive(&trigger("h1", "rotate the staging token", "th-1"));
+    let ticket = supervisor.view().rows()[0].id.clone();
+    finish(&supervisor, &ticket, "rotated the staging token");
+    let event = event_for(&supervisor, &ticket, 0);
+    let view = supervisor.view();
+    let sessions = supervisor.sessions_overview();
+    let base = session(&provider);
+
+    let reply = review(&base, &event, &[], &view, &[], &sessions, "")
+        .await
+        .expect("the review tool call is the verdict");
+
+    assert!(reply.accept, "the tool payload carries the verdict");
+    assert_eq!(reply.reply.message, "the card evidences the goal");
+    assert_eq!(reply.criteria.len(), 0, "the ticket listed no criteria");
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 1, "one review call");
+    assert!(
+        bodies[0].contains("review_reply") && bodies[0].contains("\"tools\""),
+        "the reviewer declared the control-plane tool"
+    );
+    assert!(
+        bodies[0].contains("\"temperature\":0.2")
+            && bodies[0].contains("\"max_completion_tokens\":8192"),
+        "the review round runs cold and bounded: {}",
+        bodies[0]
+    );
+}
+
+#[tokio::test]
 async fn two_rounds_over_http_reject_then_accept_with_a_follow_up() {
     // Round 1: the card does not meet the goal, so the session goes back.
     let rejected = serde_json::json!({
@@ -353,7 +427,7 @@ async fn two_rounds_over_http_reject_then_accept_with_a_follow_up() {
 
     let view = supervisor.view();
     let sessions = supervisor.sessions_overview();
-    let reply = review(&base, &first, "", &view, &watches, &sessions, "")
+    let reply = review(&base, &first, &[], &view, &watches, &sessions, "")
         .await
         .expect("rejection round answered");
     assert!(!reply.accept);
@@ -398,7 +472,7 @@ async fn two_rounds_over_http_reject_then_accept_with_a_follow_up() {
 
     let view = supervisor.view();
     let sessions = supervisor.sessions_overview();
-    let reply = review(&base, &second, "", &view, &watches, &sessions, "")
+    let reply = review(&base, &second, &[], &view, &watches, &sessions, "")
         .await
         .expect("acceptance round answered");
     assert!(reply.accept);
@@ -458,15 +532,18 @@ async fn the_prompt_stays_inside_every_budget_with_a_crowded_board() {
         &"the worker wrote a long report. ".repeat(800),
     );
     let event = event_for(&supervisor, &ticket, 0);
-    // A dialogue well past the supervisor's own context budget: the review
-    // section is capped independently, so this cannot blow the prompt.
-    let recent = "you: something\n".repeat(5_000);
+    // Real history messages: the conversation projection is bounded before it
+    // reaches the reviewer, so this list cannot blow the prompt.
+    let history = vec![
+        ChatMessage::user("something"),
+        ChatMessage::assistant("done"),
+    ];
 
     let view = supervisor.view();
     let sessions = supervisor.sessions_overview();
     let watches: Vec<aish_supervisor::watch::WatchItem> = Vec::new();
     let base = session(&provider);
-    let reply = review(&base, &event, &recent, &view, &watches, &sessions, "")
+    let reply = review(&base, &event, &history, &view, &watches, &sessions, "")
         .await
         .expect("the round still runs under pressure");
     assert!(reply.accept);
@@ -482,10 +559,6 @@ async fn the_prompt_stays_inside_every_budget_with_a_crowded_board() {
         body.len() < 34_000,
         "review prompt is bounded, got {} bytes",
         body.len()
-    );
-    assert!(
-        body.len() < recent.len(),
-        "the prompt is smaller than the dialogue it was built from"
     );
     assert!(
         body.contains("the worker wrote a long report"),
@@ -541,7 +614,7 @@ async fn a_plain_text_planner_answer_over_http_plans_nothing() {
     let reply = aish_shell::board_brain::respond(
         &base,
         "what is running?",
-        "",
+        &[],
         &view,
         &watches,
         &sessions,
@@ -562,13 +635,18 @@ async fn a_plain_text_planner_answer_over_http_plans_nothing() {
     // one the prompt documents — not a second prompt for the prose path.
     let captured = provider.bodies();
     assert_eq!(captured.len(), 1, "one planner call");
-    assert!(captured[0].contains("User request"));
+    assert!(captured[0].contains("<request>"));
+    assert!(captured[0].contains("<state>"));
     assert!(captured[0].contains("what is running?"));
+    assert!(
+        captured[0].contains("\"tools\"") && captured[0].contains("supervisor_reply"),
+        "the planner declares its control-plane tool"
+    );
 
     let quoted_reply = aish_shell::board_brain::respond(
         &base,
         "is the config fine?",
-        "",
+        &[],
         &view,
         &watches,
         &sessions,
@@ -584,7 +662,7 @@ async fn a_plain_text_planner_answer_over_http_plans_nothing() {
     let error = aish_shell::board_brain::respond(
         &base,
         "plan something",
-        "",
+        &[],
         &view,
         &watches,
         &sessions,
@@ -599,7 +677,7 @@ async fn a_plain_text_planner_answer_over_http_plans_nothing() {
     let embedded = aish_shell::board_brain::respond(
         &base,
         "plan something else",
-        "",
+        &[],
         &view,
         &watches,
         &sessions,
@@ -648,7 +726,7 @@ async fn a_planner_reply_may_depend_on_an_agenda_ticket_over_http() {
     let reply = aish_shell::board_brain::respond(
         &base,
         "migrate then clean up",
-        "",
+        &[],
         &view,
         &watches,
         &sessions,
@@ -672,6 +750,212 @@ async fn a_planner_reply_may_depend_on_an_agenda_ticket_over_http() {
         supervisor.open_prereqs(&created[0]),
         vec![existing],
         "the follow-up waits for the Agenda ticket"
+    );
+}
+
+#[tokio::test]
+async fn a_planner_tool_call_is_parsed_and_applied_over_http() {
+    let provider = Provider::start(vec![tool_completion(
+        "supervisor_reply",
+        serde_json::json!({
+            "message": "one step",
+            "steps": [{
+                "id": "s1",
+                "title": "do it",
+                "prompt": "run the check",
+                "depends_on": [],
+                "priority": 1,
+                "acceptance": ["the check exits 0"],
+            }],
+        }),
+    )]);
+    let supervisor = Supervisor::new();
+    supervisor.receive(&trigger("h1", "run the check", "th-1"));
+    let view = supervisor.view();
+    let sessions = supervisor.sessions_overview();
+    let base = session(&provider);
+
+    let reply = aish_shell::board_brain::respond(
+        &base,
+        "run the check",
+        &[],
+        &view,
+        &[],
+        &sessions,
+        &[],
+        "aish",
+        "",
+    )
+    .await
+    .expect("the tool call is the answer");
+
+    assert_eq!(reply.message, "one step");
+    assert_eq!(reply.steps.len(), 1);
+    assert_eq!(reply.steps[0].id, "s1");
+    assert_eq!(reply.steps[0].acceptance, vec!["the check exits 0"]);
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 1, "one planner call");
+    assert!(
+        bodies[0].contains("\"temperature\":0.2")
+            && bodies[0].contains("\"max_completion_tokens\":8192"),
+        "the control plane runs cold and bounded: {}",
+        bodies[0]
+    );
+}
+
+#[tokio::test]
+async fn the_planner_request_is_a_canonical_react_trace() {
+    let provider = Provider::start(vec![tool_completion(
+        "supervisor_reply",
+        serde_json::json!({"message": "ok", "steps": []}),
+    )]);
+    let supervisor = Supervisor::new();
+    supervisor.receive(&trigger("h1", "current", "th-1"));
+    let view = supervisor.view();
+    let base = session(&provider);
+
+    // A previous turn: the person's request, the assistant's tool call, its
+    // tool result, and the assistant's final line.
+    let mut conversation = aish_shell::board_brain::Conversation::default();
+    conversation.record("you", "older request");
+    let call = ToolCall {
+        id: "call-1".into(),
+        name: "supervisor_reply".into(),
+        arguments: "{}".into(),
+        provider_metadata: None,
+    };
+    let mut assistant = ChatMessage::assistant("");
+    assistant.content = None;
+    assistant.tool_calls = Some(vec![call]);
+    conversation.record_tool_messages(vec![
+        assistant,
+        ChatMessage::tool_result("call-1", "{\"ok\":true}"),
+    ]);
+    conversation.record("sup", "older answer");
+    let history = conversation.history_messages();
+    assert_eq!(
+        history
+            .iter()
+            .map(|message| message.role.as_str())
+            .collect::<Vec<_>>(),
+        vec!["user", "assistant", "tool", "assistant"]
+    );
+
+    let user = ChatMessage {
+        role: "user".into(),
+        content: Some(MessageContent::Blocks(vec![
+            ContentBlock::Text {
+                text: "<state>\nAgenda:\ntk-h1\n</state>".into(),
+            },
+            ContentBlock::Text {
+                text: "<request>\ncurrent\n</request>".into(),
+            },
+        ])),
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        cache_control: None,
+    };
+    let planned = aish_shell::board_brain::respond_messages(&base, user, &history, &view, &[])
+        .await
+        .expect("the tool call is the answer");
+    assert_eq!(planned.reply.message, "ok");
+    assert!(
+        planned.tool_call.is_some(),
+        "the successful call is exposed"
+    );
+    assert_eq!(
+        planned
+            .transcript
+            .iter()
+            .map(|message| message.role.as_str())
+            .collect::<Vec<_>>(),
+        vec!["assistant", "tool"],
+        "the host records the call and its acknowledgement"
+    );
+
+    let bodies = provider.bodies();
+    let body: serde_json::Value = serde_json::from_str(&bodies[0]).expect("JSON request body");
+    let roles: Vec<&str> = body["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .map(|message| message["role"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        roles,
+        vec!["system", "user", "assistant", "tool", "assistant", "user"],
+        "system + canonical trace + current observation/request"
+    );
+    assert_eq!(
+        body["messages"][1]["content"], "older request",
+        "historical user turns keep the request only"
+    );
+    assert!(
+        !body["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<state>"),
+        "the live state is not replayed into history"
+    );
+    let current = body["messages"][5]["content"].as_array().expect("parts");
+    assert!(current[0]["text"].as_str().unwrap().contains("<state>"));
+    assert!(current[1]["text"].as_str().unwrap().contains("<request>"));
+}
+
+#[tokio::test]
+async fn an_invalid_planner_tool_call_is_repaired_once_over_http() {
+    let duplicate = serde_json::json!({
+        "message": "bad plan",
+        "steps": [
+            {"id": "a", "title": "first", "prompt": "p", "depends_on": [], "priority": 0, "acceptance": []},
+            {"id": "a", "title": "second", "prompt": "p", "depends_on": [], "priority": 0, "acceptance": []},
+        ],
+    });
+    let valid = serde_json::json!({
+        "message": "repaired",
+        "steps": [{"id": "a", "title": "only", "prompt": "p", "depends_on": [], "priority": 0, "acceptance": []}],
+    });
+    let provider = Provider::start(vec![
+        tool_completion("supervisor_reply", duplicate),
+        tool_completion("supervisor_reply", valid),
+    ]);
+    let supervisor = Supervisor::new();
+    supervisor.receive(&trigger("h1", "plan it", "th-1"));
+    let view = supervisor.view();
+    let sessions = supervisor.sessions_overview();
+    let base = session(&provider);
+
+    let reply = aish_shell::board_brain::respond(
+        &base,
+        "plan it",
+        &[],
+        &view,
+        &[],
+        &sessions,
+        &[],
+        "aish",
+        "",
+    )
+    .await
+    .expect("the repaired call is accepted");
+    assert_eq!(reply.message, "repaired");
+    assert_eq!(reply.steps.len(), 1);
+
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 2, "one repair round");
+    assert!(
+        bodies[1].contains("\"role\":\"tool\"")
+            && bodies[1].contains("\\\"ok\\\":false")
+            && bodies[1].contains("tool_call_id"),
+        "the repair request carries a structured tool error: {}",
+        bodies[1]
+    );
+    assert!(
+        bodies[1].contains("share an id"),
+        "the error names the defect: {}",
+        bodies[1]
     );
 }
 

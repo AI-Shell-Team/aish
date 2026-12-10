@@ -113,6 +113,11 @@ pub enum Key {
     Delete,
     /// `Alt+A` / `Ctrl+S`: open the Agent Hub.
     OpenHub,
+    /// Ctrl+O: unfold or fold the tool card under the hub's cursor.
+    ///
+    /// The chord the PTY card's fold line names. `e` does the same thing for
+    /// the dialog composer, where a chord would be typed as text.
+    Expand,
     /// A key with no meaning here.
     Ignore,
 }
@@ -132,6 +137,11 @@ impl Key {
                 // that shows every agent, so it gets a chord that cannot be
                 // typed by accident.
                 KeyCode::Char('s') => Key::OpenHub,
+                // The PTY card's fold line says `Ctrl+O`; the hub's fold line
+                // is the same line, so the chord has to work here too. `e`
+                // stays, because a chord cannot be typed while the dialog
+                // composer has focus.
+                KeyCode::Char('o') => Key::Expand,
                 _ => Key::Ignore,
             };
         }
@@ -303,6 +313,23 @@ pub trait AppHooks {
         format!("▲ {id} {}", aish_i18n::t("shell.board.cannot_answer"))
     }
 
+    /// Send `text` to a running worker as another turn in the same session.
+    ///
+    /// This is what makes the hub's dialog a conversation rather than a
+    /// transcript: the worker keeps its model history, its tools and its
+    /// approval channel, so a follow-up costs a turn instead of a respawn that
+    /// would forget everything already learned.
+    ///
+    /// The return says whether it reached a worker that can take one. A host
+    /// that cannot converse — a one-shot child, a worker that has exited, a
+    /// backend with no such channel — returns `false`, and the panel says the
+    /// message did not go rather than pretending it did. A follow-up that
+    /// silently vanished reads to the person as a worker ignoring them.
+    fn converse_session(&mut self, id: &str, text: &str) -> bool {
+        let _ = (id, text);
+        false
+    }
+
     /// Accept a `◆ 待验收` session's finished work (`a` in SIDE).
     ///
     /// Accepting ends the ticket and releases its dependents; the default
@@ -371,12 +398,18 @@ fn confirm_armed(panel: &Panel) -> bool {
 
 /// The confirmations that share the expiring window.
 ///
-/// The timer one is deliberately outside it: deciding whether a job registered
-/// days ago should keep firing takes longer than a key tap, and a window that
-/// closed under the person's eyes re-armed on the next press — which looked
-/// identical to confirming, so the timer could not be cancelled at all.
+/// All three. The timer one used to be outside it, on the argument that
+/// deciding whether a job registered days ago should keep firing takes longer
+/// than a key tap. That argument described the *old* hint, which never named
+/// the armed timer at all: with nothing on screen saying what a second `x`
+/// would cancel, an armed unschedule was indistinguishable from an unarmed one,
+/// so a stray `x` minutes later silently removed the job. The hint row now
+/// names the armed timer (see [`crate::view::Paint::hints`]), and the window
+/// closes like the other two.
 fn expiring_armed(panel: &Panel) -> bool {
-    panel.confirm_stop.is_some() || panel.confirm_delete.is_some()
+    panel.confirm_stop.is_some()
+        || panel.confirm_unschedule.is_some()
+        || panel.confirm_delete.is_some()
 }
 
 /// The shared clock behind every second-press confirmation.
@@ -399,16 +432,13 @@ impl ConfirmWindow {
         }
     }
 
-    /// Disarm every confirmation that outlived [`CONFIRM_TTL`], the timer one
-    /// excepted.
+    /// Disarm every confirmation that outlived [`CONFIRM_TTL`].
     ///
-    /// Cancelling a timer is the one confirmation a person can be expected to
-    /// read before answering: the row names a job they registered days ago, and
-    /// deciding whether it is the right one takes longer than a key tap. Live,
-    /// the window was the same three seconds as a session stop, and a second
-    /// press after it *re-armed* instead of confirming — the hint looked
-    /// identical, so the timer could not be cancelled at all. A stale arm is
-    /// harmless here: it dies on the next key that is not `x`, and on Esc.
+    /// A stale arm is not harmless: the second press of a confirmation is a
+    /// plain key, so an arm that outlives its window turns a key pressed for
+    /// something else into a stop, an unschedule or a delete. Every armed
+    /// confirmation therefore expires, and the hint row says which one is
+    /// armed while it is.
     ///
     /// Returns whether anything changed, so the loop only repaints when a
     /// confirmation actually expired.
@@ -420,8 +450,9 @@ impl ConfirmWindow {
         {
             self.armed_at = None;
             let stop = panel.confirm_stop.take().is_some();
+            let unschedule = panel.confirm_unschedule.take().is_some();
             let delete = panel.confirm_delete.take().is_some();
-            changed = stop || delete;
+            changed = stop || unschedule || delete;
         }
         changed
     }
@@ -609,6 +640,7 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
                 // one more read here keeps it in step with a snapshot that
                 // just changed the roster underneath it.
                 if refresh_hub_output(&mut panel, &hooks) {
+                    follow_hub_tail(&mut panel, width, height);
                     dirty = true;
                 }
             }
@@ -619,6 +651,7 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
             if last_output_tick.elapsed() >= OUTPUT_TICK {
                 last_output_tick = Instant::now();
                 if hub_live(&panel) && refresh_hub_output(&mut panel, &hooks) {
+                    follow_hub_tail(&mut panel, width, height);
                     dirty = true;
                 }
             }
@@ -750,10 +783,12 @@ fn apply_key<H: AppHooks>(
     // not a fourth focus, so a person never has to walk to a particular pane
     // first.
     if key == Key::OpenHub {
-        panel.hub = Some(crate::hub::Hub::open(
-            &panel.snapshot,
-            panel.side_sel.as_deref(),
-        ));
+        let mut hub = crate::hub::Hub::open(&panel.snapshot, panel.side_sel.as_deref());
+        // A hub that opens with no transcript shows `Output —` in the column
+        // the split view exists to fill, and nothing in `hub_key` runs for
+        // this key to correct it.
+        sync_hub_output(&mut hub, &panel.snapshot, hooks);
+        panel.hub = Some(hub);
         return Outcome::Continue;
     }
 
@@ -783,13 +818,22 @@ fn apply_key<H: AppHooks>(
     }
 
     match key {
-        Key::Next => {
-            let focus = panel.focus.next();
-            enter_focus(panel, focus, width, height);
-            return Outcome::Continue;
-        }
-        Key::Previous => {
-            let focus = panel.focus.previous();
+        Key::Next | Key::Previous => {
+            // An open answer composer owns the keyboard: `Tab` used to walk the
+            // focus away mid-answer, leaving the half-typed words in a buffer
+            // the INPUT pane then owned — where an `Esc` cleared them and a
+            // later Enter in SIDE sent whatever had been typed since as the
+            // answer. The composer now has its own buffer, and `Tab` says so
+            // instead of silently moving the focus.
+            if panel.answering.is_some() {
+                say(panel, &crate::text::answer_owns_the_keyboard());
+                return Outcome::Continue;
+            }
+            let focus = if key == Key::Next {
+                panel.focus.next()
+            } else {
+                panel.focus.previous()
+            };
             enter_focus(panel, focus, width, height);
             return Outcome::Continue;
         }
@@ -803,14 +847,15 @@ fn apply_key<H: AppHooks>(
             if panel.confirm_delete.take().is_some() {
                 return Outcome::Continue;
             }
-            // An open answer composer is dismissed by Esc before the focus
-            // rule runs: Esc must mean "abandon this answer", never "move the
-            // keyboard" while a question's reply is half-typed — and the
-            // abandoned words are dropped, so a stray answer cannot land in
-            // the ordinary composer later.
-            if panel.answering.take().is_some() {
-                panel.draft.clear();
-                panel.cursor = 0;
+            // An open answer composer is dismissed by Esc before the focus rule
+            // runs: Esc must mean "abandon this answer", never "move the
+            // keyboard" while a question's reply is half-typed. `close_answer`
+            // drops the answer words and restores the parked conversation
+            // draft, so abandoning an answer never costs a half-typed message.
+            if panel.answering.is_some() {
+                let id = panel.answering.clone().unwrap_or_default();
+                panel.close_answer();
+                say(panel, &crate::text::answer_abandoned(&id));
                 return Outcome::Continue;
             }
             panel.focus = Focus::Input;
@@ -865,7 +910,26 @@ fn hub_scroll_max(
     let showing_selected = hub.output_id.as_deref() == hub.selected.as_deref();
     let output: &[String] = if showing_selected { &hub.output } else { &[] };
     let blocks: &[aish_core::OutputBlock] = if showing_selected { &hub.blocks } else { &[] };
-    let rows = crate::hub::inspector(hub.selected(snapshot), blocks, output, text_width);
+    // The dialog drops the metadata sections, so its row count differs from
+    // the inspector's even at the same width: measuring the bound with the
+    // inspector's rows would let `PgDn` bank rows the painter never draws.
+    let rows = if hub.screen == crate::hub::HubScreen::Dialog {
+        crate::hub::dialog(
+            hub.selected(snapshot),
+            blocks,
+            output,
+            text_width,
+            &hub.expanded,
+        )
+    } else {
+        crate::hub::inspector(
+            hub.selected(snapshot),
+            blocks,
+            output,
+            text_width,
+            &hub.expanded,
+        )
+    };
     crate::hub::max_scroll(&rows, text_width, body_rows)
 }
 
@@ -880,8 +944,13 @@ fn hub_live(panel: &Panel) -> bool {
     if hub.output_id.is_none() {
         return false;
     }
+    // `Listening` as well as `Running`: an ACP worker (omp, opencode) stays
+    // resident between turns, and its transcript keeps growing while the person
+    // reads it — a follow-up prompt's tool calls arrive with no state change to
+    // announce them. Gating the fast tick on `Running` alone left an omp dialog
+    // frozen at whatever the last snapshot happened to carry.
     hub.selected(&panel.snapshot)
-        .is_some_and(|row| row.state == SessionState::Running)
+        .is_some_and(|row| matches!(row.state, SessionState::Running | SessionState::Listening))
 }
 
 /// Re-read the selected agent's live transcript on the fast tick.
@@ -907,6 +976,27 @@ fn refresh_hub_output<H: AppHooks>(panel: &mut Panel, hooks: &H) -> bool {
     changed
 }
 
+/// Move a following dialog to its newest row.
+///
+/// Called after the transcript grows: the reply arrives at the bottom, and a
+/// dialog that stays where it was shows the person the top of a conversation
+/// while the answer they are waiting for is painted below the frame. The bound
+/// depends on the terminal, so it is computed here rather than stored: a resize
+/// changes it.
+fn follow_hub_tail(panel: &mut Panel, width: u16, height: u16) {
+    let Some(hub) = panel.hub.as_mut() else {
+        return;
+    };
+    if !hub.following || hub.screen != crate::hub::HubScreen::Dialog {
+        return;
+    }
+    let snapshot = panel.snapshot.clone();
+    let text_width = crate::hub::dialog_text_width(width);
+    // The same body height `hub_key` measures its scroll bound against.
+    let body_rows = height.saturating_sub(3);
+    hub.scroll = hub_scroll_max(hub, &snapshot, text_width, body_rows);
+}
+
 /// The hub's keys. Every key the hub does not name is swallowed: the screen
 /// behind it must never act on a keystroke meant for the roster.
 ///
@@ -918,7 +1008,11 @@ fn hub_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H, width: u16, 
     };
     let snapshot = panel.snapshot.clone();
     let split = crate::hub::split(width);
-    let text_width = crate::hub::inspector_text_width(width);
+    let text_width = if hub.screen == crate::hub::HubScreen::Dialog {
+        crate::hub::dialog_text_width(width)
+    } else {
+        crate::hub::inspector_text_width(width)
+    };
     let body_rows = height.saturating_sub(3);
     // Feedback the hub writes back to CHAT, applied after the hub is restored
     // (the panel owns the hint row, the hub owns the screen).
@@ -936,6 +1030,60 @@ fn hub_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H, width: u16, 
             _ => {}
         }
         panel.hub = Some(hub);
+        return;
+    }
+
+    // A dialog message being composed owns the keyboard: the screen behind it
+    // must never act on a keystroke meant for the worker.
+    if let Some(id) = panel.conversing.clone() {
+        match key {
+            Key::Char(ch) => panel.insert_char(ch),
+            // `from_key_event` turns `y`, `n`, `a`, `x`, `d` and `?` into
+            // commands, so a composer that matched only `Key::Char` could not
+            // type them — the most ordinary letters in a sentence. The INPUT
+            // pane already types them through `text_of`; this is the same rule.
+            other if typed_char(other).is_some() => {
+                if let Some(ch) = typed_char(other) {
+                    panel.insert_char(ch);
+                }
+            }
+            Key::Backspace => panel.backspace(),
+            Key::Delete => panel.delete_forward(),
+            Key::Left => panel.move_cursor(-1),
+            Key::Right => panel.move_cursor(1),
+            Key::Home => panel.jump_cursor(false),
+            Key::End => panel.jump_cursor(true),
+            Key::KillToStart => panel.kill_to_start(),
+            Key::KillWord => panel.kill_word(),
+            Key::Submit => {
+                let Some(text) = panel.take_converse() else {
+                    // An empty Enter must not reach the worker; the composer
+                    // stays open so the person can type something.
+                    panel.hub = Some(hub);
+                    return;
+                };
+                if hooks.converse_session(&id, &text) {
+                    panel.close_converse();
+                    // The answer is about to arrive below; be there when it
+                    // does. Sending is a deliberate act, so following resumes
+                    // even if the person had scrolled back to read something.
+                    hub.following = true;
+                } else {
+                    // The worker cannot take a follow-up. Say so and put the
+                    // words back: reporting a message as sent when it was not
+                    // reads as a worker that ignored the person.
+                    panel.draft = text;
+                    panel.cursor = panel.draft.chars().count();
+                    note = Some(crate::text::cannot_converse(&id));
+                }
+            }
+            Key::Cancel => panel.close_converse(),
+            _ => {}
+        }
+        panel.hub = Some(hub);
+        if let Some(text) = note {
+            say(panel, &text);
+        }
         return;
     }
 
@@ -971,10 +1119,20 @@ fn hub_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H, width: u16, 
 
     // The inspector scrolls; the roster moves the cursor. A narrow screen in
     // inspector mode scrolls, because the roster is not on screen.
-    let scrolling = hub.screen == crate::hub::HubScreen::Detail || (!split && hub.narrow_detail);
+    let scrolling = matches!(
+        hub.screen,
+        crate::hub::HubScreen::Detail | crate::hub::HubScreen::Dialog
+    ) || (!split && hub.narrow_detail);
 
     match key {
         Key::Cancel => match hub.screen {
+            // Back one screen, cursor intact: the dialog returns to the
+            // detail it was opened from, not to the roster, so `Esc` still
+            // means "undo the step I just took".
+            crate::hub::HubScreen::Dialog => {
+                hub.screen = crate::hub::HubScreen::Detail;
+                hub.scroll = 0;
+            }
             crate::hub::HubScreen::Detail => {
                 // Back to the roster, cursor intact.
                 hub.screen = crate::hub::HubScreen::Roster;
@@ -997,6 +1155,10 @@ fn hub_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H, width: u16, 
         Key::Up | Key::Char('k') => {
             if scrolling {
                 hub.scroll = hub.scroll.saturating_sub(1);
+                // Reading back through a transcript is a decision to stop
+                // following it: a line being read must not slide away as the
+                // worker keeps talking.
+                hub.following = false;
             } else {
                 hub.step(&snapshot, -1);
             }
@@ -1005,6 +1167,8 @@ fn hub_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H, width: u16, 
             if scrolling {
                 let max = hub_scroll_max(&hub, &snapshot, text_width, body_rows);
                 hub.scroll = hub.scroll.saturating_add(1).min(max);
+                // Reaching the bottom is the same as asking to follow.
+                hub.following = hub.scroll >= max;
             } else {
                 hub.step(&snapshot, 1);
             }
@@ -1012,6 +1176,7 @@ fn hub_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H, width: u16, 
         Key::PageUp => {
             if scrolling {
                 hub.scroll = hub.scroll.saturating_sub(10);
+                hub.following = false;
             } else {
                 hub.step(&snapshot, -crate::hub::page_step());
             }
@@ -1020,6 +1185,7 @@ fn hub_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H, width: u16, 
             if scrolling {
                 let max = hub_scroll_max(&hub, &snapshot, text_width, body_rows);
                 hub.scroll = hub.scroll.saturating_add(10).min(max);
+                hub.following = hub.scroll >= max;
             } else {
                 hub.step(&snapshot, crate::hub::page_step());
             }
@@ -1027,6 +1193,7 @@ fn hub_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H, width: u16, 
         Key::Home => {
             if scrolling {
                 hub.scroll = 0;
+                hub.following = false;
             } else {
                 hub.jump(&snapshot, false);
             }
@@ -1034,22 +1201,92 @@ fn hub_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H, width: u16, 
         Key::End => {
             if scrolling {
                 hub.scroll = hub_scroll_max(&hub, &snapshot, text_width, body_rows);
+                // Back at the newest row: follow it again, so the reply that
+                // arrives next is on screen without another key.
+                hub.following = true;
             } else {
                 hub.jump(&snapshot, true);
             }
         }
-        Key::Submit => {
+        Key::Submit => match hub.screen {
+            // The dialog is the conversation with nothing else on screen, so
+            // from the detail the same key that opened it goes one step
+            // further in; from the roster it stays the detail.
+            crate::hub::HubScreen::Detail => {
+                hub.screen = crate::hub::HubScreen::Dialog;
+                sync_hub_output(&mut hub, &snapshot, hooks);
+                hub.scroll = hub_scroll_max(&hub, &snapshot, text_width, body_rows);
+                hub.following = true;
+            }
+            // Opening the detail is the hub's own screen change; the transcript
+            // buffers follow the cursor via `sync_hub_output`, so this arm only
+            // has to say which screen is up.
+            crate::hub::HubScreen::Roster if hub.selected(&snapshot).is_some() => {
+                hub.screen = crate::hub::HubScreen::Detail;
+            }
+            // Re-entering the dialog must not rewind: the buffers already hold
+            // this agent and the scroll position is the reader's place.
+            crate::hub::HubScreen::Dialog => {}
+            _ => note = Some(crate::text::no_agent()),
+        },
+        // `t` reaches the conversation in one step from the roster, for a
+        // person who wants to read rather than to inspect.
+        Key::Char('t') if hub.screen == crate::hub::HubScreen::Roster => {
+            if hub.selected(&snapshot).is_some() {
+                hub.screen = crate::hub::HubScreen::Dialog;
+                // Point the transcript buffers at this agent *before* measuring
+                // the bottom: `sync_hub_output` runs again at the end of this
+                // function and resets `scroll`, so a bound computed here would
+                // be measured against whatever the previous selection held.
+                sync_hub_output(&mut hub, &snapshot, hooks);
+                // At the newest row, following it. `scroll = 0` is the *top* of
+                // the transcript, which for a conversation that has been going
+                // for a while is not where the person wants to be.
+                hub.scroll = hub_scroll_max(&hub, &snapshot, text_width, body_rows);
+                hub.following = true;
+            } else {
+                note = Some(crate::text::no_agent());
+            }
+        }
+        // Typing in a live dialog starts the message. `i` used to be the only
+        // way in, which is a mode a person has to already know about — and the
+        // hint line was the only place that said so. The scroll keys keep their
+        // meaning because scrolling a transcript is the other thing a dialog is
+        // for; every other key is a character the composer opens for.
+        other
+            if hub.screen == crate::hub::HubScreen::Dialog
+                && hub
+                    .selected(&snapshot)
+                    .is_some_and(|row| row.state == SessionState::Listening)
+                && typed_char(other).is_some() =>
+        {
+            if let Some(id) = hub.selected(&snapshot).map(|row| row.id.clone()) {
+                let ch = typed_char(other).unwrap_or_default();
+                panel.open_converse(&id);
+                panel.insert_char(ch);
+                panel.hub = Some(hub);
+                return;
+            }
+        }
+        // `e` or `Ctrl+O` unfolds the tool results on screen, or folds them
+        // again.
+        Key::Char('e') | Key::Expand => {
+            let blocks = std::mem::take(&mut hub.blocks);
+            hub.toggle_expanded(&blocks);
+            hub.blocks = blocks;
+        }
+        // `y`/`n` decide a card, and a hub screen has no card to decide. The
+        // keys were swallowed silently, which reads as a broken keyboard rather
+        // than as a screen with nothing to approve.
+        Key::Approve | Key::Deny if hub.screen == crate::hub::HubScreen::Dialog => {
+            note = Some(crate::text::approvals_live_in_chat());
+        }
+        // `i` opens the dialog composer: type another message for this agent.
+        Key::Char('i') if hub.screen == crate::hub::HubScreen::Dialog => {
             match hub.selected(&snapshot) {
                 Some(row) => {
-                    // Opening the detail is the hub's own screen change; the
-                    // output tail is fetched once, so the inspector shows what
-                    // the worker actually wrote instead of an empty `Output`.
                     let id = row.id.clone();
-                    hub.screen = crate::hub::HubScreen::Detail;
-                    hub.scroll = 0;
-                    hub.output = hooks.output_tail(&id);
-                    hub.blocks = hooks.output_blocks(&id);
-                    hub.output_id = Some(id);
+                    panel.open_converse(&id);
                 }
                 None => note = Some(crate::text::no_agent()),
             }
@@ -1066,6 +1303,14 @@ fn hub_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H, width: u16, 
             Some(row) => note = Some(crate::hub::revive_refusal(row.state).to_string()),
             None => note = Some(crate::text::no_agent()),
         },
+        // A dialog is a conversation, not a roster. `d` and `x` armed a delete
+        // and a stop from there too, so a stray letter while reading could
+        // destroy the session being read. They belong to the screens that list
+        // sessions, where the thing to be destroyed is visible. This arm has to
+        // come first: the two below it match every `Key::Stop` / `Key::Remove`.
+        Key::Remove | Key::Stop if hub.screen == crate::hub::HubScreen::Dialog => {
+            note = Some(crate::text::session_actions_live_in_roster());
+        }
         Key::Stop => match hub.selected(&snapshot) {
             Some(row) if crate::hub::can_stop(row.state) => {
                 let id = row.id.clone();
@@ -1090,11 +1335,44 @@ fn hub_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H, width: u16, 
         _ => {}
     }
 
+    // The inspector paints the transcript only for the agent `output_id` names,
+    // so a cursor that moved without this leaves the column reading `Output —`
+    // while the roster is being browsed: the one thing the split view exists to
+    // show would need a trip through the detail screen to appear at all.
     if !close {
+        sync_hub_output(&mut hub, &snapshot, hooks);
         panel.hub = Some(hub);
     }
     if let Some(text) = note {
         say(panel, &text);
+    }
+}
+
+/// Point the hub's transcript buffers at the selected agent.
+///
+/// A no-op when they already belong to it, so a key that does not move the
+/// cursor costs nothing; `refresh_hub_output` keeps the same pair current on
+/// the fast tick for an agent that is still running.
+fn sync_hub_output<H: AppHooks>(hub: &mut crate::hub::Hub, snapshot: &Snapshot, hooks: &H) {
+    let selected = hub.selected(snapshot).map(|row| row.id.clone());
+    if hub.output_id == selected {
+        return;
+    }
+    hub.output_id = selected.clone();
+    hub.scroll = 0;
+    // Indices into the previous agent's blocks mean nothing here: the same
+    // index in a different transcript is a different result, so a card that
+    // was unfolded would unfold an unrelated one.
+    hub.expanded.clear();
+    match selected {
+        Some(id) => {
+            hub.output = hooks.output_tail(&id);
+            hub.blocks = hooks.output_blocks(&id);
+        }
+        None => {
+            hub.output.clear();
+            hub.blocks.clear();
+        }
     }
 }
 
@@ -1195,6 +1473,20 @@ fn input_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H) {
     }
 }
 
+/// The character a key contributes to a draft, if it is one.
+///
+/// `from_key_event` turns `y`, `n`, `a`, `x`, `d`, `?`, `[` and `]` into
+/// commands, so a draft cannot ask "is this a `Key::Char`" — "append" would
+/// arrive as `Char('p')`, `Answer`, `Char('p')`… and the `a` would be lost.
+fn typed_char(key: Key) -> Option<char> {
+    match key {
+        Key::Char(ch) => Some(ch),
+        Key::PrevCard => Some('['),
+        Key::NextCard => Some(']'),
+        other => text_of(other),
+    }
+}
+
 /// The character a bare letter key contributes when the pane has no command
 /// for it.
 fn text_of(key: Key) -> Option<char> {
@@ -1204,6 +1496,9 @@ fn text_of(key: Key) -> Option<char> {
         Key::Stop => 'x',
         Key::Answer => 'a',
         Key::Remove => 'd',
+        // `?` asks for help on a pane with nothing typed; in a draft it is a
+        // question mark, which is what a question to a worker is full of.
+        Key::Help => '?',
         _ => return None,
     })
 }
@@ -1236,6 +1531,15 @@ fn chat_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H) {
             }
             let id = card.id.clone();
             let reply = hooks.decide(&id, key == Key::Approve);
+            // Adopt the decision locally before re-anchoring. `reanchor_cards`
+            // reads `self.snapshot`, which still lists this card as pending
+            // until the next slow tick, so without this the selection stayed on
+            // it and a second `y`/`n` inside 500 ms answered the same card
+            // twice. Marking it `Submitted` drops it out of `pending()`, so the
+            // re-anchor hands the cursor to the next card that still needs an
+            // answer — and the card can never be decided a second time, because
+            // `selected_card` no longer returns it.
+            panel.mark_submitted(&id);
             panel.reanchor();
             // A decision can select an older pending card while the shell
             // appends the result at the timeline's end. Keep that new result
@@ -1282,9 +1586,9 @@ fn side_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H) {
     if let Some(armed) = panel.answering.clone() {
         match key {
             Key::Submit => {
-                let draft = panel.take_draft();
-                panel.answering = None;
-                match draft {
+                let answer = panel.take_answer();
+                panel.close_answer();
+                match answer {
                     Some(text) => {
                         let reply = hooks.answer_session(&armed, &text);
                         say(panel, &reply);
@@ -1294,7 +1598,10 @@ fn side_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H) {
                 return;
             }
             Key::Cancel => {
-                panel.answering = None;
+                // Abandon the answer, not the conversation: `close_answer` drops
+                // the answer words and restores the parked conversation draft.
+                panel.close_answer();
+                say(panel, &crate::text::answer_abandoned(&armed));
                 return;
             }
             Key::Close => return,
@@ -1506,13 +1813,13 @@ fn side_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H) {
                 .map(|row| row.state);
             match state {
                 Some(SessionState::Answer) => {
-                    panel.answering = Some(id.clone());
-                    panel.draft.clear();
-                    panel.cursor = 0;
+                    panel.open_answer(&id);
                     // Focus stays on SIDE: the answering block at the top of
                     // this handler owns every key while the composer is open
                     // and forwards typing to the draft, so Enter can never be
-                    // mistaken for an ordinary conversation submit.
+                    // mistaken for an ordinary conversation submit. The
+                    // conversation's own draft is parked by `open_answer`, so
+                    // neither `Tab` nor an INPUT `Esc` can destroy either one.
                     say(panel, &crate::text::answering_prompt(&id));
                 }
                 Some(SessionState::Review) => {
@@ -1570,6 +1877,221 @@ enum Outcome {
 
 #[cfg(test)]
 mod tests {
+    /// `d` and `x` do not arm a delete or a stop from inside a dialog.
+    ///
+    /// A dialog is where a person reads and types; a stray letter there used to
+    /// arm the destruction of the session being read.
+    #[test]
+    fn a_dialog_does_not_arm_a_delete_or_a_stop() {
+        let mut hooks = roster();
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        press(Key::Remove, &mut panel, &mut hooks);
+        press(Key::Stop, &mut panel, &mut hooks);
+        let hub = panel.hub.as_ref().expect("the dialog is open");
+        assert!(
+            hub.confirm_delete.is_none(),
+            "a dialog must not arm a delete: {:?}",
+            hub.confirm_delete
+        );
+        assert!(
+            hub.confirm_stop.is_none(),
+            "a dialog must not arm a stop: {:?}",
+            hub.confirm_stop
+        );
+        // The roster still arms both, so the guard is scoped to the dialog.
+        press(Key::Cancel, &mut panel, &mut hooks);
+        press(Key::Cancel, &mut panel, &mut hooks);
+        while panel.hub.is_some() {
+            press(Key::Cancel, &mut panel, &mut hooks);
+        }
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        press(Key::Remove, &mut panel, &mut hooks);
+        assert!(
+            panel.hub.as_ref().unwrap().confirm_delete.is_some(),
+            "the roster still arms a delete"
+        );
+    }
+
+    /// A word whose first letter is a command key opens the composer and keeps
+    /// that letter.
+    ///
+    /// `a` arrives as `Key::Answer`, not `Key::Char('a')`, so a branch that
+    /// matched only `Key::Char` opened the composer through another path and
+    /// dropped the first letter — "append" typed as "ppend".
+    #[test]
+    fn typing_a_word_that_starts_with_a_command_key_keeps_its_first_letter() {
+        let mut hooks = roster();
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        for row in &mut panel.snapshot.sessions {
+            row.state = SessionState::Listening;
+        }
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        for key in [
+            Key::Answer,
+            Key::Char('p'),
+            Key::Char('p'),
+            Key::Char('e'),
+            Key::Char('n'),
+            Key::Char('d'),
+        ] {
+            press(key, &mut panel, &mut hooks);
+        }
+        assert!(panel.conversing.is_some(), "the composer is open");
+        assert_eq!(panel.draft, "append", "no letter is lost on the way in");
+    }
+
+    /// `y`, `n`, `a`, `x`, `d`, `?`, `[` and `]` are all characters in a draft.
+    #[test]
+    fn every_command_key_is_a_character_in_a_draft() {
+        for (key, ch) in [
+            (Key::Approve, 'y'),
+            (Key::Deny, 'n'),
+            (Key::Answer, 'a'),
+            (Key::Stop, 'x'),
+            (Key::Remove, 'd'),
+            (Key::Help, '?'),
+            (Key::PrevCard, '['),
+            (Key::NextCard, ']'),
+        ] {
+            assert_eq!(typed_char(key), Some(ch), "{key:?} types {ch:?}");
+        }
+        // And the keys that are not characters stay out of a draft.
+        assert_eq!(typed_char(Key::Submit), None);
+        assert_eq!(typed_char(Key::Cancel), None);
+        assert_eq!(typed_char(Key::Up), None);
+    }
+
+    /// A dialog opens at its newest row, following it.
+    ///
+    /// `scroll = 0` is the *top* of the transcript. A conversation that has been
+    /// going for a while would open on its first lines, with the reply the
+    /// person is waiting for below the frame.
+    #[test]
+    fn a_dialog_opens_at_the_newest_row_and_follows_it() {
+        let mut hooks = roster();
+        hooks.blocks = (0..40)
+            .map(|n| aish_core::OutputBlock {
+                kind: aish_core::BlockKind::Text,
+                text: format!("line {n}"),
+                tool: String::new(),
+                ok: None,
+                at: 0,
+            })
+            .collect();
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        let hub = panel.hub.as_ref().expect("the dialog is open");
+        assert!(hub.following, "a dialog follows its newest row");
+        assert!(
+            hub.scroll > 0,
+            "and opens at the bottom, not the top: {}",
+            hub.scroll
+        );
+    }
+
+    /// Scrolling back stops following; `End` takes it up again.
+    ///
+    /// A line being read must not slide away as the worker keeps talking.
+    #[test]
+    fn scrolling_back_stops_following_and_end_resumes_it() {
+        let mut hooks = roster();
+        hooks.blocks = (0..40)
+            .map(|n| aish_core::OutputBlock {
+                kind: aish_core::BlockKind::Text,
+                text: format!("line {n}"),
+                tool: String::new(),
+                ok: None,
+                at: 0,
+            })
+            .collect();
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        press(Key::Up, &mut panel, &mut hooks);
+        assert!(
+            !panel.hub.as_ref().unwrap().following,
+            "reading back is a decision to stop following"
+        );
+        press(Key::End, &mut panel, &mut hooks);
+        assert!(
+            panel.hub.as_ref().unwrap().following,
+            "End returns to the newest row and follows it"
+        );
+    }
+
+    /// A composer can type the letters the board uses as keys.
+    ///
+    /// `from_key_event` turns `y`, `n`, `a`, `x`, `d` and `?` into commands, so a
+    /// composer that matched only `Key::Char` silently dropped them — the most
+    /// ordinary letters in a sentence.
+    #[test]
+    fn the_composer_types_the_board_s_command_keys() {
+        let mut hooks = roster();
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        press(Key::Char('i'), &mut panel, &mut hooks);
+        for key in [
+            Key::Approve,
+            Key::Deny,
+            Key::Answer,
+            Key::Stop,
+            Key::Remove,
+            Key::Help,
+        ] {
+            press(key, &mut panel, &mut hooks);
+        }
+        assert_eq!(
+            panel.draft, "ynaxd?",
+            "each command key types its own character in the composer"
+        );
+    }
+
+    /// Typing in a live dialog opens the composer, so `i` is not a mode to learn.
+    #[test]
+    fn typing_in_a_live_dialog_opens_the_composer() {
+        let mut hooks = roster();
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        // A listening row is the one that can take a message.
+        for row in &mut panel.snapshot.sessions {
+            row.state = SessionState::Listening;
+        }
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        assert!(
+            panel.conversing.is_none(),
+            "opening the dialog is not typing"
+        );
+        press(Key::Char('h'), &mut panel, &mut hooks);
+        assert!(
+            panel.conversing.is_some(),
+            "the first character opens the composer"
+        );
+        assert_eq!(panel.draft, "h", "and it lands in it");
+    }
+
+    /// The scroll keys keep scrolling a live dialog instead of typing.
+    #[test]
+    fn j_and_k_still_scroll_a_live_dialog() {
+        let mut hooks = roster();
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        for row in &mut panel.snapshot.sessions {
+            row.state = SessionState::Listening;
+        }
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        press(Key::Char('j'), &mut panel, &mut hooks);
+        assert!(
+            panel.conversing.is_none(),
+            "scrolling must not open the composer"
+        );
+        assert!(panel.draft.is_empty(), "and must not type");
+    }
+
     use super::*;
     use crate::state::{
         AgendaItem, AgendaState, AutoHeading, AutoRow, CardKind, CardState, DecisionCard, Header,
@@ -1699,6 +2221,10 @@ mod tests {
         /// When set, `submit`/`new_task` refuse the line, as a planner round
         /// already in flight does.
         refuse: Option<&'static str>,
+        /// Follow-ups the dialog composer sent, and whether the host took them.
+        conversed: Vec<(String, String)>,
+        /// What `converse_session` answers: a worker that cannot take one.
+        can_converse: bool,
     }
 
     impl AppHooks for FakeHooks {
@@ -1762,6 +2288,10 @@ mod tests {
         }
         fn open_detail(&self, _id: &str) -> Option<Detail> {
             self.detail.clone()
+        }
+        fn converse_session(&mut self, id: &str, text: &str) -> bool {
+            self.conversed.push((id.to_string(), text.to_string()));
+            self.can_converse
         }
     }
 
@@ -2066,10 +2596,46 @@ mod tests {
         press(Key::Next, &mut panel, &mut hooks);
         press(Key::Approve, &mut panel, &mut hooks);
         assert_eq!(hooks.decided, vec![("d1".to_string(), true)]);
+        // The decision is adopted locally, so the card leaves the pending set
+        // and the selection moves to the next card that still needs an answer.
+        assert_eq!(panel.card_sel.as_deref(), Some("d2"));
         press(Key::Deny, &mut panel, &mut hooks);
         assert_eq!(
             hooks.decided,
-            vec![("d1".to_string(), true), ("d1".to_string(), false)]
+            vec![("d1".to_string(), true), ("d2".to_string(), false)],
+            "the second press must answer the next card, not d1 again"
+        );
+    }
+
+    /// A second `y`/`n` on the same card inside the slow tick must not reach
+    /// the shell twice.
+    ///
+    /// The card stays pending in `snapshot` until the next slow tick, so before
+    /// the local adoption `reanchor_cards` found it still pending, kept the
+    /// selection on it, and the second press decided the same card again — the
+    /// later answer silently overriding the earlier one.
+    #[test]
+    fn a_card_cannot_be_decided_twice_before_the_snapshot_arrives() {
+        let mut hooks = busy();
+        let mut panel = start(&mut hooks);
+        press(Key::Next, &mut panel, &mut hooks);
+        press(Key::Approve, &mut panel, &mut hooks);
+        press(Key::Approve, &mut panel, &mut hooks);
+        press(Key::Deny, &mut panel, &mut hooks);
+        assert_eq!(
+            hooks.decided.iter().filter(|(id, _)| id == "d1").count(),
+            1,
+            "d1 was decided once: {:?}",
+            hooks.decided
+        );
+        assert_eq!(
+            panel
+                .snapshot
+                .card("d1")
+                .map(|card| card.state)
+                .expect("d1 is still on the board"),
+            CardState::Submitted,
+            "the panel adopts the decision before the shell reports it"
         );
     }
 
@@ -2405,11 +2971,15 @@ mod tests {
         }
     }
 
-    /// Live, the timer's confirmation shared the three-second window, and a
-    /// second `x` after it re-armed instead of confirming: the hint looked the
-    /// same, so the timer could not be cancelled at all.
+    /// An armed unschedule must expire like the other two, and the hint row
+    /// must name it while it is armed.
+    ///
+    /// It used to sit outside the window *and* outside the hint row: nothing on
+    /// screen said an `x` was armed, so an armed timer was indistinguishable
+    /// from an unarmed one and a stray `x` minutes later silently cancelled the
+    /// job. `the_hint_row_names_the_armed_unschedule` covers the hint half.
     #[test]
-    fn a_timer_cancellation_stays_armed_past_the_stop_window() {
+    fn a_timer_cancellation_expires_on_the_shared_window() {
         let armed = Instant::now();
         let mut panel = Panel {
             confirm_unschedule: Some("tm-1".to_string()),
@@ -2418,11 +2988,19 @@ mod tests {
         let mut window = ConfirmWindow::default();
         window.observe(&panel, armed);
         assert!(
-            !window.expire(&mut panel, armed + CONFIRM_TTL * 10),
-            "the timer confirmation must not expire"
+            !window.expire(&mut panel, armed + CONFIRM_TTL),
+            "the timer confirmation is still inside the window"
         );
         assert_eq!(panel.confirm_unschedule.as_deref(), Some("tm-1"));
-        // A session confirmation armed beside it still expires on its own.
+        assert!(
+            window.expire(&mut panel, armed + CONFIRM_TTL + Duration::from_millis(1)),
+            "the timer confirmation must expire past the window"
+        );
+        assert_eq!(
+            panel.confirm_unschedule, None,
+            "a stale arm turns a stray `x` into an unschedule"
+        );
+        // A session confirmation armed beside it expires on the same clock.
         panel.confirm_stop = Some("s1".to_string());
         window.observe(&panel, armed + Duration::from_millis(1));
         assert!(window.expire(
@@ -2430,10 +3008,9 @@ mod tests {
             armed + CONFIRM_TTL * 10 + Duration::from_millis(1)
         ));
         assert!(panel.confirm_stop.is_none(), "the stop expired");
-        assert_eq!(
-            panel.confirm_unschedule.as_deref(),
-            Some("tm-1"),
-            "and the timer did not"
+        assert!(
+            !confirm_armed(&panel),
+            "nothing may stay armed past the window"
         );
     }
 
@@ -3093,6 +3670,86 @@ mod tests {
         assert_eq!(panel.draft, "", "the aborted answer is dropped");
     }
 
+    /// A half-typed conversation line survives a whole answer round trip.
+    ///
+    /// The composer used to type into `panel.draft` itself, so answering
+    /// consumed the conversation's words and abandoning an answer lost them.
+    #[test]
+    fn the_conversation_draft_survives_an_answer_round_trip() {
+        let mut hooks = waiters();
+        let mut panel = start(&mut hooks);
+        panel.focus = Focus::Input;
+        type_str("half a message", &mut panel, &mut hooks);
+
+        panel.focus = Focus::Side;
+        panel.side_sel = Some("s4".to_string());
+        press(Key::Answer, &mut panel, &mut hooks);
+        assert_eq!(panel.draft, "", "the answer composer starts empty");
+        type_str("main branch", &mut panel, &mut hooks);
+        press(Key::Submit, &mut panel, &mut hooks);
+
+        assert_eq!(
+            hooks.answered,
+            vec![("s4".to_string(), "main branch".to_string())],
+            "only the answer reached the worker"
+        );
+        assert_eq!(
+            panel.draft, "half a message",
+            "the conversation draft is still there"
+        );
+    }
+
+    /// `Tab` must not walk the focus away from an open answer composer.
+    ///
+    /// It used to, and the half-typed answer then lived in a buffer the INPUT
+    /// pane owned: an `Esc` there cleared it, and coming back to SIDE and
+    /// pressing Enter sent whatever had been typed since as the answer.
+    #[test]
+    fn tab_does_not_leave_an_open_answer_composer() {
+        let mut hooks = waiters();
+        let mut panel = start(&mut hooks);
+        panel.focus = Focus::Side;
+        panel.side_sel = Some("s4".to_string());
+
+        press(Key::Answer, &mut panel, &mut hooks);
+        type_str("main branch", &mut panel, &mut hooks);
+        press(Key::Next, &mut panel, &mut hooks);
+
+        assert_eq!(panel.focus, Focus::Side, "the composer keeps the keyboard");
+        assert_eq!(panel.answering.as_deref(), Some("s4"));
+        assert_eq!(panel.draft, "main branch", "the answer is intact");
+        let hint = panel.hint.as_deref().expect("Tab says why");
+        assert!(hint.contains("Tab"), "{hint:?}");
+
+        press(Key::Submit, &mut panel, &mut hooks);
+        assert_eq!(
+            hooks.answered,
+            vec![("s4".to_string(), "main branch".to_string())]
+        );
+    }
+
+    /// Abandoning an answer must not cost a half-typed conversation line.
+    #[test]
+    fn abandoning_an_answer_keeps_the_conversation_draft() {
+        let mut hooks = waiters();
+        let mut panel = start(&mut hooks);
+        panel.focus = Focus::Input;
+        type_str("half a message", &mut panel, &mut hooks);
+
+        panel.focus = Focus::Side;
+        panel.side_sel = Some("s4".to_string());
+        press(Key::Answer, &mut panel, &mut hooks);
+        type_str("wrong window", &mut panel, &mut hooks);
+        press(Key::Cancel, &mut panel, &mut hooks);
+
+        assert!(panel.answering.is_none());
+        assert!(hooks.answered.is_empty(), "Esc never sends");
+        assert_eq!(
+            panel.draft, "half a message",
+            "the conversation draft is restored, not cleared"
+        );
+    }
+
     /// Enter on the answer composer with nothing typed says so instead of
     /// sending an empty answer.
     #[test]
@@ -3190,6 +3847,39 @@ mod tests {
             panel.hub.as_ref().and_then(|hub| hub.selected.clone()),
             Some("s1".to_string())
         );
+    }
+
+    /// A listening worker rides the fast tick, so an omp dialog keeps up.
+    ///
+    /// An ACP worker is resident between turns: its transcript grows while the
+    /// person reads it, with no state change to announce the new lines.
+    #[test]
+    fn a_listening_session_is_live_for_the_transcript_tick() {
+        let mut hooks = roster();
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        let hub = panel.hub.as_ref().expect("open");
+        let id = hub.output_id.clone().expect("a transcript is anchored");
+        {
+            let hub_mut = panel.hub.as_mut().unwrap();
+            hub_mut.selected = Some(id.clone());
+        }
+        // Force the row to `Listening` and confirm the tick gate admits it.
+        for row in &mut panel.snapshot.sessions {
+            if row.id == id {
+                row.state = SessionState::Listening;
+            }
+        }
+        assert!(
+            hub_live(&panel),
+            "a listening worker must refresh between snapshots"
+        );
+        for row in &mut panel.snapshot.sessions {
+            if row.id == id {
+                row.state = SessionState::Idle;
+            }
+        }
+        assert!(!hub_live(&panel), "an idle session does not");
     }
 
     #[test]
@@ -3407,6 +4097,367 @@ mod tests {
         assert_eq!(hub.blocks[0].text, "weighing the risk");
     }
 
+    /// The split view shows a transcript without a trip through the detail.
+    ///
+    /// `output_id` used to be set only by `⏎`, and the inspector paints a
+    /// transcript only for the agent it names — so browsing the roster left the
+    /// right-hand column reading `Output —`, which is the one thing the split
+    /// view exists to show.
+    #[test]
+    fn the_inspector_follows_the_cursor_without_opening_the_detail() {
+        let mut hooks = roster();
+        hooks.blocks = vec![aish_core::OutputBlock {
+            kind: aish_core::BlockKind::User,
+            text: "rotate the token".to_string(),
+            tool: String::new(),
+            ok: None,
+            at: 0,
+        }];
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        let hub = panel.hub.as_ref().expect("the hub opened");
+        assert_eq!(
+            hub.screen,
+            crate::hub::HubScreen::Roster,
+            "still on the roster"
+        );
+        assert_eq!(
+            hub.output_id.as_deref(),
+            Some("s1"),
+            "the transcript belongs to the cursor's agent"
+        );
+        assert_eq!(
+            hub.blocks.len(),
+            1,
+            "the inspector has a transcript to paint"
+        );
+
+        // Moving the cursor hands the column to the new agent.
+        press(Key::Down, &mut panel, &mut hooks);
+        let hub = panel.hub.as_ref().unwrap();
+        assert_eq!(hub.selected.as_deref(), Some("s2"));
+        assert_eq!(
+            hub.output_id.as_deref(),
+            Some("s2"),
+            "the transcript follows the cursor"
+        );
+    }
+
+    /// Re-entering the detail keeps the scroll position the person left.
+    ///
+    /// The `⏎` arm used to refetch and rewind, so looking away and back lost
+    /// the place in a long transcript.
+    #[test]
+    fn re_entering_the_detail_keeps_the_scroll_position() {
+        let mut hooks = roster();
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        press(Key::Submit, &mut panel, &mut hooks);
+        assert_eq!(
+            panel.hub.as_ref().unwrap().screen,
+            crate::hub::HubScreen::Detail
+        );
+        press(Key::Cancel, &mut panel, &mut hooks);
+        assert_eq!(
+            panel.hub.as_ref().unwrap().screen,
+            crate::hub::HubScreen::Roster
+        );
+        panel.hub.as_mut().unwrap().scroll = 7;
+        press(Key::Submit, &mut panel, &mut hooks);
+        assert_eq!(
+            panel.hub.as_ref().unwrap().scroll,
+            7,
+            "the place in the transcript survives the round trip"
+        );
+    }
+
+    /// An empty roster has no agent to read a transcript from.
+    #[test]
+    fn an_empty_roster_clears_the_transcript_buffers() {
+        let mut hooks = roster();
+        hooks.blocks = vec![aish_core::OutputBlock {
+            kind: aish_core::BlockKind::Text,
+            text: "stale".to_string(),
+            tool: String::new(),
+            ok: None,
+            at: 0,
+        }];
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        assert_eq!(panel.hub.as_ref().unwrap().blocks.len(), 1);
+        let mut fresh = hooks.snapshot();
+        fresh.sessions.clear();
+        panel.apply_snapshot(fresh);
+        press(Key::Down, &mut panel, &mut hooks);
+        let hub = panel.hub.as_ref().unwrap();
+        assert!(hub.output_id.is_none());
+        assert!(
+            hub.blocks.is_empty(),
+            "a vanished agent must not keep painting its transcript: {:?}",
+            hub.blocks
+        );
+    }
+
+    /// The dialog is one key from the roster and one step past the detail.
+    #[test]
+    fn the_dialog_is_reached_by_t_from_the_roster() {
+        let mut hooks = roster();
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        let hub = panel.hub.as_ref().expect("the hub is open");
+        assert_eq!(hub.screen, crate::hub::HubScreen::Dialog);
+        assert_eq!(hub.selected.as_deref(), Some("s1"));
+    }
+
+    /// From the detail, `⏎` goes one step further in rather than doing nothing.
+    #[test]
+    fn enter_on_the_detail_opens_the_dialog() {
+        let mut hooks = roster();
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        press(Key::Submit, &mut panel, &mut hooks);
+        assert_eq!(
+            panel.hub.as_ref().unwrap().screen,
+            crate::hub::HubScreen::Detail
+        );
+        press(Key::Submit, &mut panel, &mut hooks);
+        assert_eq!(
+            panel.hub.as_ref().unwrap().screen,
+            crate::hub::HubScreen::Dialog
+        );
+    }
+
+    /// `Esc` undoes one step: dialog → detail → roster → closed.
+    ///
+    /// The dialog must not fall straight back to the roster, or the key means
+    /// two different jumps depending on which screen it was pressed on.
+    #[test]
+    fn escape_walks_back_from_the_dialog_one_screen_at_a_time() {
+        let mut hooks = roster();
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        assert_eq!(
+            panel.hub.as_ref().unwrap().screen,
+            crate::hub::HubScreen::Dialog
+        );
+
+        press(Key::Cancel, &mut panel, &mut hooks);
+        assert_eq!(
+            panel.hub.as_ref().unwrap().screen,
+            crate::hub::HubScreen::Detail,
+            "the dialog returns to the detail it was opened from"
+        );
+
+        press(Key::Cancel, &mut panel, &mut hooks);
+        assert_eq!(
+            panel.hub.as_ref().unwrap().screen,
+            crate::hub::HubScreen::Roster
+        );
+
+        press(Key::Cancel, &mut panel, &mut hooks);
+        assert!(panel.hub.is_none(), "then the hub closes");
+    }
+
+    /// The dialog keeps the selection, so `Esc` lands on the same agent.
+    #[test]
+    fn the_dialog_keeps_the_selection_across_the_walk_back() {
+        let mut hooks = roster();
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        press(Key::Down, &mut panel, &mut hooks);
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        assert_eq!(panel.hub.as_ref().unwrap().selected.as_deref(), Some("s2"));
+        press(Key::Cancel, &mut panel, &mut hooks);
+        press(Key::Cancel, &mut panel, &mut hooks);
+        assert_eq!(
+            panel.hub.as_ref().unwrap().selected.as_deref(),
+            Some("s2"),
+            "the cursor did not move on the way back"
+        );
+    }
+
+    /// The dialog scrolls, and its bound is its own.
+    ///
+    /// The dialog drops the metadata sections, so its row count is lower than
+    /// the inspector's: a bound measured with the inspector's rows would let
+    /// `PgDn` bank rows the painter never draws.
+    #[test]
+    fn the_dialog_scrolls_within_its_own_bound() {
+        let mut hooks = roster();
+        hooks.blocks = (0..40)
+            .map(|n| aish_core::OutputBlock {
+                kind: aish_core::BlockKind::Text,
+                text: format!("line {n}"),
+                tool: String::new(),
+                ok: None,
+                at: 0,
+            })
+            .collect();
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        for _ in 0..20 {
+            press(Key::Down, &mut panel, &mut hooks);
+        }
+        let hub = panel.hub.as_ref().unwrap();
+        let max = hub_scroll_max(hub, &panel.snapshot, crate::hub::dialog_text_width(120), 27);
+        assert!(hub.scroll > 0, "the dialog scrolled");
+        assert!(
+            hub.scroll <= max,
+            "scroll {} must stay within the dialog's bound {max}",
+            hub.scroll
+        );
+    }
+
+    /// `⏎` on the dialog is a no-op, so it must not rewind the reader's place.
+    ///
+    /// `Esc` does reset the scroll — a screen that reopens at the top is the
+    /// expected behaviour — so the position that has to survive is the one
+    /// across a key that means nothing.
+    #[test]
+    fn pressing_enter_in_the_dialog_keeps_the_scroll_position() {
+        let mut hooks = roster();
+        hooks.blocks = (0..40)
+            .map(|n| aish_core::OutputBlock {
+                kind: aish_core::BlockKind::Text,
+                text: format!("line {n}"),
+                tool: String::new(),
+                ok: None,
+                at: 0,
+            })
+            .collect();
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        for _ in 0..5 {
+            press(Key::Down, &mut panel, &mut hooks);
+        }
+        let before = panel.hub.as_ref().unwrap().scroll;
+        assert!(before > 0);
+        press(Key::Submit, &mut panel, &mut hooks);
+        let hub = panel.hub.as_ref().unwrap();
+        assert_eq!(hub.screen, crate::hub::HubScreen::Dialog);
+        assert_eq!(hub.scroll, before, "a no-op key must not rewind");
+    }
+
+    /// The dialog composer sends a follow-up to the agent it was opened on.
+    #[test]
+    fn the_dialog_composer_sends_a_follow_up_to_the_selected_agent() {
+        let mut hooks = roster();
+        hooks.can_converse = true;
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        // Move the cursor on the roster: in the dialog `j`/`k` scroll the
+        // transcript instead, so the selection has to be made first.
+        press(Key::Down, &mut panel, &mut hooks);
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        assert_eq!(panel.hub.as_ref().unwrap().selected.as_deref(), Some("s2"));
+        press(Key::Char('i'), &mut panel, &mut hooks);
+        assert_eq!(panel.conversing.as_deref(), Some("s2"));
+        for ch in "go on".chars() {
+            press(Key::Char(ch), &mut panel, &mut hooks);
+        }
+        press(Key::Submit, &mut panel, &mut hooks);
+        assert_eq!(
+            hooks.conversed,
+            vec![("s2".to_string(), "go on".to_string())],
+            "the message reached the selected agent verbatim"
+        );
+        assert!(
+            panel.conversing.is_none(),
+            "a delivered message closes the composer"
+        );
+    }
+
+    /// A worker that cannot take a follow-up gets the words back.
+    ///
+    /// Reporting the message as sent when it was not reads as a worker that
+    /// ignored the person, and the only way they find out is by waiting for an
+    /// answer that never comes.
+    #[test]
+    fn an_undeliverable_follow_up_keeps_its_words_and_says_so() {
+        let mut hooks = roster();
+        hooks.can_converse = false;
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        press(Key::Char('i'), &mut panel, &mut hooks);
+        for ch in "go on".chars() {
+            press(Key::Char(ch), &mut panel, &mut hooks);
+        }
+        press(Key::Submit, &mut panel, &mut hooks);
+        assert_eq!(
+            panel.conversing.as_deref(),
+            Some("s1"),
+            "the composer stays open"
+        );
+        assert_eq!(panel.draft, "go on", "the words come back");
+        assert!(
+            panel.cursor == panel.draft.chars().count(),
+            "the cursor is at the end, ready to edit"
+        );
+    }
+
+    /// The composer parks the conversation draft, so `Esc` loses nothing.
+    #[test]
+    fn abandoning_a_dialog_message_keeps_the_conversation_draft() {
+        let mut hooks = roster();
+        hooks.can_converse = true;
+        let mut panel = start(&mut hooks);
+        for ch in "half a line".chars() {
+            press(Key::Char(ch), &mut panel, &mut hooks);
+        }
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        press(Key::Char('i'), &mut panel, &mut hooks);
+        assert_eq!(panel.draft, "", "the composer starts empty");
+        for ch in "not this".chars() {
+            press(Key::Char(ch), &mut panel, &mut hooks);
+        }
+        press(Key::Cancel, &mut panel, &mut hooks);
+        assert!(panel.conversing.is_none());
+        assert_eq!(
+            panel.draft, "half a line",
+            "the conversation's words survived the round trip"
+        );
+    }
+
+    /// An empty Enter must not reach the worker.
+    #[test]
+    fn an_empty_dialog_message_is_not_sent() {
+        let mut hooks = roster();
+        hooks.can_converse = true;
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        press(Key::Char('i'), &mut panel, &mut hooks);
+        press(Key::Submit, &mut panel, &mut hooks);
+        assert!(hooks.conversed.is_empty(), "nothing was sent");
+        assert_eq!(panel.conversing.as_deref(), Some("s1"));
+    }
+
+    /// The composer owns the keyboard: hub keys must not act behind it.
+    #[test]
+    fn the_dialog_composer_owns_printable_keys() {
+        let mut hooks = roster();
+        hooks.can_converse = true;
+        let mut panel = start(&mut hooks);
+        press(Key::OpenHub, &mut panel, &mut hooks);
+        press(Key::Char('t'), &mut panel, &mut hooks);
+        press(Key::Char('i'), &mut panel, &mut hooks);
+        // `x` would arm a stop and `d` a delete on the hub; inside the composer
+        // they are just characters.
+        for ch in "xd".chars() {
+            press(Key::Char(ch), &mut panel, &mut hooks);
+        }
+        assert_eq!(panel.draft, "xd");
+        let hub = panel.hub.as_ref().unwrap();
+        assert!(hub.confirm_stop.is_none(), "`x` did not arm a stop");
+        assert!(hub.confirm_delete.is_none(), "`d` did not arm a delete");
+    }
+
     /// The fast tick re-reads the ring and reports a change; a ring that has
     /// not moved reports nothing, so an idle worker does not repaint.
     #[test]
@@ -3448,7 +4499,12 @@ mod tests {
         assert!(!hub_live(&panel), "no hub, nothing live");
 
         press(Key::OpenHub, &mut panel, &mut hooks);
-        assert!(!hub_live(&panel), "the roster alone reads no transcript");
+        // The split view reads a transcript as soon as it opens, so an agent
+        // that is running is already live — the fast tick has to follow it.
+        assert!(
+            hub_live(&panel),
+            "an open hub on a running agent is live from the first frame"
+        );
         press(Key::Down, &mut panel, &mut hooks);
         press(Key::Submit, &mut panel, &mut hooks);
         let id = panel.hub.as_ref().unwrap().selected.clone().unwrap();

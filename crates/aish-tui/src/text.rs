@@ -38,6 +38,11 @@ pub fn confirm_delete(id: &str) -> String {
 }
 
 /// The hint row for the focused pane.
+///
+/// Only this pane's own keys: the two chords that work from everywhere — the hub
+/// and the exit — live in the fixed right-hand block of the hint row, because
+/// `hint_chat` already fills the 100-column budget in the narrowest supported
+/// terminal and appending to it would truncate a real key.
 pub fn hint(focus: crate::state::Focus) -> String {
     use crate::state::Focus;
     let key = match focus {
@@ -56,6 +61,22 @@ pub fn chat_pending() -> String {
 /// The CHAT tail when the waiting card is a watch proposal.
 pub fn chat_watch_pending() -> String {
     aish_i18n::t("shell.board.chat_watch_pending")
+}
+
+/// A card the person answered while the shell has not reported the verdict yet.
+///
+/// Deliberately not a verdict: the next snapshot replaces the card, and until
+/// then the row may only say the decision is in flight.
+pub fn card_submitted() -> String {
+    aish_i18n::t("shell.board.card_submitted")
+}
+
+/// The `^S`/`Alt+A` chord that opens the Agent Hub, for the hint row.
+///
+/// The hub is reachable from every pane but appeared in no hint or help line, so
+/// a person had to know it was there to find it.
+pub fn hub_chord() -> String {
+    aish_i18n::t("shell.board.hub_chord")
 }
 
 /// CHAT's off-bottom navigation signal: how many rows newer than the window,
@@ -83,6 +104,20 @@ pub fn hub_help() -> String {
 /// The roster's empty state, and the "no row selected" refusal under it.
 pub fn no_agent() -> String {
     aish_i18n::t("shell.board.no_agent")
+}
+
+/// A dialog message that could not be delivered to `id`.
+///
+/// Names the agent, because the person has to know which one did not take it —
+/// the words are still in the composer, and the next thing they do is either
+/// retry or fall back to a new ticket.
+/// Where stop and delete are, when they are pressed on a screen that has neither.
+pub fn session_actions_live_in_roster() -> String {
+    line("shell.board.session_actions_live_in_roster", &[])
+}
+
+pub fn cannot_converse(id: &str) -> String {
+    line("shell.board.cannot_converse", &[("id", id)])
 }
 
 /// A key pressed with no SIDE row selected.
@@ -137,6 +172,16 @@ pub fn answer_only_sessions() -> String {
 /// The answer composer opened for `id`.
 pub fn answering_prompt(id: &str) -> String {
     line("shell.board.answering_prompt", &[("id", id)])
+}
+
+/// `Esc` on the answer composer: the answer was dropped, the session still waits.
+pub fn answer_abandoned(id: &str) -> String {
+    line("shell.board.answer_abandoned", &[("id", id)])
+}
+
+/// `Tab` while an answer is being composed: the composer keeps the keyboard.
+pub fn answer_owns_the_keyboard() -> String {
+    aish_i18n::t("shell.board.answer_owns_the_keyboard")
 }
 
 /// Enter on the answer composer with nothing typed.

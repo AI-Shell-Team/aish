@@ -131,12 +131,24 @@ fn seed(id: &str) -> f32 {
 pub struct Motion {
     /// Whether any effect runs at all.
     enabled: bool,
-    /// First `now` each tracked id was seen, in milliseconds.
-    seen: HashMap<String, u64>,
+    /// First and last `now` each tracked id was seen, in milliseconds.
+    ///
+    /// `last` is what eviction reads. Evicting on `first` alone dropped every
+    /// long-lived key in one pass — see [`Motion::age`].
+    seen: HashMap<String, Seen>,
     /// Last drawn context fraction per session, for the easing.
     ctx: HashMap<String, f32>,
     /// The smallest frame interval the effects asked for on the last decorate.
     cadence: Option<u64>,
+}
+
+/// One tracked id's first and last sighting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Seen {
+    /// `now` the first time the id was asked for.
+    first: u64,
+    /// `now` the last time the id was asked for.
+    last: u64,
 }
 
 /// Everything the effects read, gathered once per frame.
@@ -147,32 +159,70 @@ struct Frame<'a> {
     snapshot: &'a Snapshot,
     panel: &'a Panel,
     now: u64,
+    /// Whether the painter wrote colour into this screen.
+    ///
+    /// Under `NO_COLOR` it wrote none, so the effects must not either — they
+    /// keep moving glyphs, which is what a monochrome terminal can still show.
+    /// Sampled once per frame; the answer cannot change while `decorate` runs.
+    colour: bool,
 }
 
 impl Frame<'_> {
     /// Draw one glyph and colour it.
     fn glyph(&mut self, x: u16, y: u16, ch: &str, colour: (u8, u8, u8)) {
         self.screen.set_glyph(x, y, ch);
-        self.screen.set_fg(x, y, colour);
+        if self.colour {
+            self.screen.set_fg(x, y, colour);
+        }
     }
 
     /// Recolour one already-painted cell.
     fn recolour(&mut self, x: u16, y: u16, colour: (u8, u8, u8)) {
-        self.screen.set_fg(x, y, colour);
+        if self.colour {
+            self.screen.set_fg(x, y, colour);
+        }
     }
 
     /// Fill a row's background between the border columns, keeping its glyphs.
     fn fill_bg(&mut self, x0: u16, x1: u16, y: u16, bg: (u8, u8, u8)) {
-        self.screen.tint_row(x0, y, x1.saturating_sub(x0), Some(bg));
+        if self.colour {
+            self.screen.tint_row(x0, y, x1.saturating_sub(x0), Some(bg));
+        }
+    }
+
+    /// The style to write a cell with, keeping what the painter already put
+    /// there.
+    ///
+    /// `CellStyle::apply` overwrites every attribute, so a bare
+    /// `CellStyle::fg(..)` dropped the row's background and its bold flag. Every
+    /// effect that re-`put` a row — the typewriter, the context meter, the tool
+    /// slide-in — therefore erased the selected row's background, and a
+    /// selection that was only a background colour vanished the moment
+    /// anything on that row animated.
+    fn row_style(&self, x: u16, y: u16, tone: Tone) -> CellStyle {
+        let existing = self.screen.cell(x, y);
+        CellStyle {
+            fg: self.colour.then(|| tone.rgb(self.palette)),
+            bg: existing.and_then(|cell| cell.bg),
+            bold: existing.is_some_and(|cell| cell.bold),
+            italic: existing.is_some_and(|cell| cell.italic),
+        }
     }
 }
 
 impl Motion {
-    /// A motion layer honouring the environment: off under `AISH_TUI_MOTION=0`,
-    /// `NO_COLOR` and in tests.
+    /// A motion layer honouring the environment: off under `AISH_TUI_MOTION=0`
+    /// and in tests.
+    ///
+    /// `NO_COLOR` no longer disables it. Colour is what `NO_COLOR` asks for, and
+    /// the glyph motion — the spinner turning, a row sliding in, the meter
+    /// easing — is information a monochrome terminal can still show; freezing it
+    /// made `NO_COLOR` mean "no motion", which is a different request and one
+    /// `AISH_TUI_MOTION=1` could not override. The effects write no colour when
+    /// the screen has none: [`Screen::set_fg`] and [`Screen::tint_row`] are
+    /// only called for cells that carry a colour to begin with.
     pub fn new() -> Self {
-        let env_off =
-            std::env::var("AISH_TUI_MOTION").is_ok_and(|value| value == "0") || !view::coloured();
+        let env_off = std::env::var("AISH_TUI_MOTION").is_ok_and(|value| value == "0");
         Self {
             enabled: !cfg!(test) && !env_off,
             ..Self::default()
@@ -218,6 +268,11 @@ impl Motion {
             return;
         }
         let mut cadence: Option<u64> = None;
+        // Sampled from the frame the painter just wrote: a `NO_COLOR` screen has
+        // no colour anywhere, so one row answers for the whole grid.
+        let colour = screen
+            .cells_row(0)
+            .any(|cell| cell.fg.is_some() || cell.bg.is_some());
         let mut frame = Frame {
             screen,
             palette: &palette,
@@ -225,6 +280,7 @@ impl Motion {
             snapshot: &panel.snapshot,
             panel,
             now: now_ms,
+            colour,
         };
 
         let mut ask = |interval: u64| {
@@ -257,20 +313,37 @@ impl Motion {
     /// The age of a tracked id; zero the first time it is asked for, so a new
     /// row starts its glow rather than appearing already settled.
     fn age(&mut self, key: &str, now_ms: u64) -> u64 {
-        if let Some(first) = self.seen.get(key) {
-            return now_ms.saturating_sub(*first);
+        if let Some(seen) = self.seen.get_mut(key) {
+            seen.last = now_ms;
+            return now_ms.saturating_sub(seen.first);
         }
-        // The map only ever needs the rows on screen right now. Once it has
-        // outgrown a screen's worth several times over, the long-settled
-        // entries are dropped: a forgotten id simply starts its glow again
-        // from a zero age, which no effect can distinguish from "just
-        // arrived" — and a row that has been visible for minutes is not
-        // moving. This keeps a day-long session's memory flat.
+        // The map only ever needs the rows on screen right now, so once it has
+        // outgrown a screen's worth several times over the least recently *seen*
+        // entry is dropped — one at a time, and never one this frame asked for.
+        //
+        // Evicting on `first` instead (`retain(|_, first| *first > now - GLOW)`)
+        // emptied the whole map in a single pass, because every long-lived key
+        // is old by definition: `sample:{id}:{value}` adds a key per sample at
+        // roughly 2/s, so after about four minutes the cap was reached and every
+        // session row, AGENDA row and the newest message restarted its glow and
+        // its typewriter at age 0, all at once.
         if self.seen.len() > SEEN_CAP {
-            let settled = now_ms.saturating_sub(GLOW);
-            self.seen.retain(|_, first| *first > settled);
+            let stale = self
+                .seen
+                .iter()
+                .min_by_key(|(_, seen)| seen.last)
+                .map(|(key, _)| key.clone());
+            if let Some(stale) = stale {
+                self.seen.remove(&stale);
+            }
         }
-        self.seen.insert(key.to_string(), now_ms);
+        self.seen.insert(
+            key.to_string(),
+            Seen {
+                first: now_ms,
+                last: now_ms,
+            },
+        );
         0
     }
 
@@ -393,16 +466,22 @@ impl Motion {
         let Some(row) = chat.rows.get(first) else {
             return;
         };
-        let key = format!("msg:{:016x}", hash_of(&row.text));
+        // Hash the message's own words and its arrival time, not just the first
+        // wrapped line: two messages that wrap to the same first line (the same
+        // opening words, or a long line that starts identically) collided, so
+        // the second inherited the first's settled age and never typed at all.
+        // The timestamp is read off the timeline item rather than stored on every
+        // `ChatRow`, which would clone a `String` per painted row per frame.
+        let at = row.at.as_deref().unwrap_or("");
+        let key = format!("msg:{:016x}:{:016x}", hash_of(&row.text), hash_of(at));
         let age = self.age(&key, frame.now);
         if age >= TYPE_MAX {
             return;
         }
-        let shown = (age * TYPE_CPS / 1000) as usize;
-        if shown == 0 {
-            ask(64);
-            return;
-        }
+        // The first frame writes one glyph, not nothing: returning early left
+        // the whole line `draw` had already painted on screen, so a new message
+        // flashed in full and then retyped itself from the start.
+        let shown = ((age * TYPE_CPS / 1000) as usize).max(1);
         let rows: Vec<(u16, String, Tone)> = chat
             .visible()
             .skip_while(|(_, row)| row.item != chat.rows[first].item)
@@ -415,7 +494,10 @@ impl Motion {
             let take = left.min(total);
             let head: String = text.chars().take(take).collect();
             let x = chat.x0 + view::MESSAGE_X;
-            let typed_style = CellStyle::fg(tone.rgb(frame.palette));
+            // Keep the cell the painter wrote: a bare `CellStyle::fg` resets the
+            // background and the bold flag, so typing over a row that carried
+            // either one erased it for the rest of the frame.
+            let typed_style = frame.row_style(x, y, tone);
             frame.screen.put(x, y, &head, &typed_style);
             if take < total {
                 // The tail waits its turn. This is one frame: `draw` repaints
@@ -435,29 +517,59 @@ impl Motion {
     fn agenda(&mut self, frame: &mut Frame<'_>, ask: &mut impl FnMut(u64)) {
         let side = &frame.layout.side;
         let palette = frame.palette;
-        let slots: Vec<(u16, String, AgendaState, String, bool)> = side
+        // The arrow column comes from the layout, which measured the title the
+        // painter clipped. Recomputing it here is what put the handoff scan
+        // three columns left of the arrow, on the title's first glyphs.
+        let slots: Vec<(u16, String, AgendaState, Option<u16>)> = side
             .agenda
             .slots
             .iter()
             .filter_map(|slot| {
                 let item = frame.snapshot.agenda.get(slot.index)?;
+                let dep_met = item.dep_met && !item.dep.is_empty();
                 Some((
                     slot.row,
                     item.id.clone(),
                     item.state,
-                    item.n.clone(),
-                    item.dep_met && !item.dep.is_empty(),
+                    dep_met.then_some(slot.dep_arrow_x).flatten(),
                 ))
             })
             .collect();
-        for (row, id, state, n, dep_met) in slots {
+        for (row, id, state, arrow_x) in slots {
             if state == AgendaState::Run {
+                let item = frame
+                    .snapshot
+                    .agenda
+                    .iter()
+                    .find(|item| item.id == id)
+                    .and_then(|item| item.progress);
                 ask(FRAME_SLIDE * 2);
-                // The cursor: a three-cell band on the track, 2 s round trip.
-                let band = progress_cursor(frame.now, seed(&id), 8);
                 let x = side.x1.saturating_sub(10);
-                for (offset, ch) in band.chars().enumerate() {
-                    frame.glyph(x + offset as u16, row, &ch.to_string(), palette.accent);
+                match item {
+                    // A real fill is the shell's own progress; overwriting it
+                    // with a three-cell band that travels back and forth told
+                    // the person nothing and hid the number that mattered.
+                    // Only the unfilled tail moves, so the bar still reads as
+                    // "working" without lying about how far it got.
+                    Some(_) => {
+                        let band = progress_cursor(frame.now, seed(&id), 8);
+                        let filled = view::progress_bar(item, 8)
+                            .chars()
+                            .take_while(|ch| *ch == '━')
+                            .count();
+                        for (offset, ch) in band.chars().enumerate().skip(filled) {
+                            frame.glyph(x + offset as u16, row, &ch.to_string(), palette.accent);
+                        }
+                    }
+                    // No progress reported: the idle cursor is the honest
+                    // picture, and it is the only case that animates the whole
+                    // track.
+                    None => {
+                        let band = progress_cursor(frame.now, seed(&id), 8);
+                        for (offset, ch) in band.chars().enumerate() {
+                            frame.glyph(x + offset as u16, row, &ch.to_string(), palette.accent);
+                        }
+                    }
                 }
                 let age = self.age(&format!("run:{id}"), frame.now);
                 if age < ROW_GLOW {
@@ -472,18 +584,18 @@ impl Motion {
                     }
                 }
             }
-            if dep_met && !state.ended() {
-                // `╰→` scans from chrome to ok in the 0.8 s after the
-                // dependency is satisfied.
-                let met = self.age(&format!("dep:{id}"), frame.now);
-                if met < HANDOFF_SCAN {
-                    ask(FRAME_SLIDE * 2);
-                    let colour = mix(palette.chrome, palette.ok, met as f32 / HANDOFF_SCAN as f32);
-                    // The arrow sits right after `glyph n `, on the title's
-                    // first cells.
-                    let x = side.x0 + 2 + 1 + visible_width(&n) + 1;
-                    for offset in 0..3 {
-                        frame.recolour(x + offset, row, colour);
+            if let Some(x) = arrow_x {
+                if !state.ended() {
+                    // `╰→` scans from chrome to ok in the 0.8 s after the
+                    // dependency is satisfied.
+                    let met = self.age(&format!("dep:{id}"), frame.now);
+                    if met < HANDOFF_SCAN {
+                        ask(FRAME_SLIDE * 2);
+                        let colour =
+                            mix(palette.chrome, palette.ok, met as f32 / HANDOFF_SCAN as f32);
+                        for offset in 0..3 {
+                            frame.recolour(x + offset, row, colour);
+                        }
                     }
                 }
             }
@@ -501,7 +613,7 @@ impl Motion {
             .iter()
             .filter_map(|slot| {
                 let session = frame.snapshot.sessions.get(slot.index)?;
-                Some((*slot, session.clone()))
+                Some((slot.clone(), session.clone()))
             })
             .collect();
         for (slot, session) in slots {
@@ -538,9 +650,17 @@ impl Motion {
                 view::ctx_bar(shown, 4),
                 (shown * 100.0).round() as u16
             );
+            // Keep the row's background: a bare `CellStyle::fg` cleared it, so a
+            // selected session row lost its selection as soon as the meter eased.
+            // The colour itself is only written when the screen has colour.
+            let meter_style = frame.row_style(slot.meter_x, slot.row, Tone::Accent);
+            let meter_style = CellStyle {
+                fg: frame.colour.then_some(tone),
+                ..meter_style
+            };
             frame
                 .screen
-                .put(slot.meter_x, slot.row, &meter, &CellStyle::fg(tone));
+                .put(slot.meter_x, slot.row, &meter, &meter_style);
 
             // Effect 4: a session that just went idle clears its meter left to
             // right, as the handoff hands its work to a new session.
@@ -548,11 +668,20 @@ impl Motion {
                 let age = self.age(&format!("idle:{}", session.id), now);
                 if age < HANDOFF_CLEAR {
                     ask(FRAME_SLIDE * 2);
-                    let cleared = (age * 12 / HANDOFF_CLEAR) as u16;
+                    // The meter is `ctx_bar(4)` plus a three-column percentage:
+                    // six cells of bar, a `▕`/`▏` on each side, then `{:>3}%` —
+                    // ten columns in all, `meter_x ..= meter_x + 9`.
+                    //
+                    // The old loop walked `meter_x + 11 - offset` for
+                    // `offset in 0..cleared`, which starts two columns past the
+                    // meter and stops one short of it: two cells outside the
+                    // meter were blanked and the leading `▕` was never cleared,
+                    // so the bar left a stub behind. It also ran right to left,
+                    // the opposite of what the comment promised.
+                    let meter_width = 10u64;
+                    let cleared = (age * meter_width / HANDOFF_CLEAR).min(meter_width) as u16;
                     for offset in 0..cleared {
-                        frame
-                            .screen
-                            .set_glyph(slot.meter_x + 11 - offset, slot.row, " ");
+                        frame.screen.set_glyph(slot.meter_x + offset, slot.row, " ");
                     }
                 }
             }
@@ -590,14 +719,23 @@ impl Motion {
         }
         let palette = frame.palette;
         let now = frame.now;
-        let mut x = slot.calls_x + 2;
+        // The name's start column and the verdict glyph's column both come from
+        // the layout, which walked the row exactly as the painter did. Walking
+        // it again here advanced by one column less per call, so the spinner
+        // drifted left and landed on the previous call's `✓`.
         for (index, call) in recent.iter().enumerate() {
-            if index > 0 {
-                x += 3;
-            }
-            let name_width = visible_width(&call.name);
+            let Some(&glyph_x) = slot.tool_glyph_x.get(index) else {
+                break;
+            };
+            let name_x = glyph_x.saturating_sub(visible_width(&call.name) + 1);
+            // Keyed on the call's position among the session's calls, not on its
+            // minute-resolution `at`: two calls of the same tool inside one
+            // minute shared a key, so the second inherited the first's settled
+            // age and never slid in or flashed its verdict. The offset from the
+            // end keeps the key stable as older calls drop off the front.
+            let position = session.tools.len() - recent.len() + index;
             let age = self.age(
-                &format!("tool:{}:{}:{}", session.id, call.name, call.at),
+                &format!("tool:{}:{position}:{}", session.id, call.name),
                 now,
             );
             let last = index + 1 == recent.len();
@@ -607,36 +745,33 @@ impl Motion {
                     if last && age < FRAME_SLIDE * 3 {
                         // Slide in from the right over three frames.
                         let shift = (3 - age / FRAME_SLIDE) as u16;
-                        let style = CellStyle::fg(palette.bright);
+                        // Keep the row's background: the slide-in re-`put` the
+                        // name with a bare foreground style and so erased the
+                        // selected row's background for the rest of the frame.
+                        let style = frame.row_style(name_x, slot.calls_row, Tone::Bright);
                         frame.screen.put(
-                            x + shift,
+                            name_x + shift,
                             slot.calls_row,
                             &format!("{} ", call.name),
                             &style,
                         );
                         for offset in 0..shift {
-                            frame.screen.set_glyph(x + offset, slot.calls_row, " ");
+                            frame.screen.set_glyph(name_x + offset, slot.calls_row, " ");
                         }
                     }
                     let step = ((now / FRAME_TOOL) % SMALL.len() as u64) as usize;
-                    frame.glyph(
-                        x + name_width + 1,
-                        slot.calls_row,
-                        SMALL[step],
-                        palette.accent,
-                    );
+                    frame.glyph(glyph_x, slot.calls_row, SMALL[step], palette.accent);
                 }
                 Some(ok) => {
                     if age < SETTLE {
                         ask(FRAME_SLIDE * 2);
                         let tone = if ok { palette.ok } else { palette.error };
                         let colour = mix(palette.accent_bright, tone, age as f32 / SETTLE as f32);
-                        frame.recolour(x + name_width + 1, slot.calls_row, colour);
+                        frame.recolour(glyph_x, slot.calls_row, colour);
                     }
                 }
             }
-            x += name_width + 1;
-            if x >= slot.calls_end {
+            if glyph_x >= slot.calls_end {
                 break;
             }
         }
@@ -880,6 +1015,92 @@ mod tests {
         assert_eq!(a, b);
     }
 
+    /// The three effects that used to recompute a column the layout already
+    /// knew must land on the layout's own anchors.
+    ///
+    /// Each of them was off by a fixed amount that grew with the row's text, so
+    /// no golden frame could see it: the dependency scan recoloured the title's
+    /// first glyphs, the trend glow lit the second-to-last ramp cell, and the
+    /// tool spinner drifted one column left per extra call.
+    #[test]
+    fn the_effects_land_on_the_layout_anchors() {
+        let panel = panel();
+        let layout = view::layout(&panel, 120, 30);
+        let side = &layout.side;
+
+        // D3: the dependency arrow. Its column is past the whole title, not
+        // just past the ordinal.
+        let row = side.agenda.slots[0];
+        let item = &panel.snapshot.agenda[row.index];
+        let arrow_x = row.dep_arrow_x.expect("this row draws an arrow");
+        let ordinal_end = side.x0 + 2 + 1 + visible_width(&item.n) + 1;
+        assert!(
+            arrow_x > ordinal_end,
+            "the arrow at {arrow_x} must sit past the ordinal at {ordinal_end}, \
+             not on the title"
+        );
+        // And exactly where the painter put it.
+        let mut screen = blank(&panel);
+        view::draw_with(&panel, &Palette::default(), &mut screen, true);
+        let painted = screen
+            .cell(arrow_x, row.row)
+            .map(|cell| cell.ch.clone())
+            .unwrap_or_default();
+        assert_eq!(painted, "╰", "column {arrow_x} must hold the arrow");
+
+        // D4: the trend line's newest cell is the anchor plus seven, and the
+        // anchor is where the ramp actually starts. `sparkline` left-pads a
+        // short history with blanks, so the first cell may be empty; the newest
+        // one never is.
+        let spark_x = side.watch_spark_x.expect("the trend line is drawn");
+        let watch_row = side.watch.slots[0].row;
+        let mut screen = blank(&panel);
+        view::draw_with(&panel, &Palette::default(), &mut screen, true);
+        let newest = screen
+            .cell(spark_x + 7, watch_row)
+            .map(|cell| cell.ch.clone())
+            .unwrap_or_default();
+        assert!(
+            view::SPARK.contains(&newest.chars().next().unwrap_or(' ')),
+            "the newest sample must be at the anchor + 7 = {}, found {newest:?}",
+            spark_x + 7
+        );
+        // The cell one to the left is the second-newest sample, never the
+        // newest: the old anchor made `+ 7` name this one instead.
+        let second = screen
+            .cell(spark_x + 6, watch_row)
+            .map(|cell| cell.ch.clone())
+            .unwrap_or_default();
+        assert_ne!(
+            newest, second,
+            "the anchor + 7 must be the newest sample, not the one before it"
+        );
+
+        // D5: every tool call's verdict glyph sits where the painter put it.
+        let slot = &side.session_slots[0];
+        if !slot.single {
+            let mut screen = blank(&panel);
+            view::draw_with(&panel, &Palette::default(), &mut screen, true);
+            for (index, &glyph_x) in slot.tool_glyph_x.iter().enumerate() {
+                let call = &panel.snapshot.sessions[slot.index].tools[index];
+                let painted = screen
+                    .cell(glyph_x, slot.calls_row)
+                    .map(|cell| cell.ch.clone())
+                    .unwrap_or_default();
+                let expected = match call.ok {
+                    None => "⠋",
+                    Some(true) => "✓",
+                    Some(false) => "✗",
+                };
+                assert_eq!(
+                    painted, expected,
+                    "call {index} ({}) must have its glyph at column {glyph_x}",
+                    call.name
+                );
+            }
+        }
+    }
+
     /// Each effect must actually change the frame it decorates, or it is dead
     /// code the golden tests cannot see.
     #[test]
@@ -907,7 +1128,7 @@ mod tests {
             "effect 1 (spinner) did not repaint the header glyph"
         );
         // 2. The tool spinner on the session's calls row.
-        let slot = layout.side.session_slots[0];
+        let slot = &layout.side.session_slots[0];
         assert!(
             slot.calls_row > slot.row && changed.iter().any(|(_, y)| *y == slot.calls_row),
             "effect 2 (tool spinner) did not repaint the calls row"
@@ -937,20 +1158,55 @@ mod tests {
             "effect 9 (context meter) did not repaint the meter"
         );
         // 3. The handoff arrow scan: the layout drew `╰→`, motion recolours it.
-        let agenda_dep = layout.side.agenda.slots.iter().any(|slot| {
-            changed
-                .iter()
-                .any(|(_, y)| *y == slot.row && *y == layout.side.agenda.slots[0].row)
+        // The assertion used to be "some cell on this row changed", which the
+        // bug passed: motion recoloured the title's first glyphs instead of the
+        // arrow. It now names the arrow's own column.
+        let arrow_x = layout.side.agenda.slots.iter().find_map(|slot| {
+            let item = panel.snapshot.agenda.get(slot.index)?;
+            (item.dep_met && !item.dep.is_empty()).then_some((slot.row, slot.dep_arrow_x?))
         });
-        assert!(agenda_dep, "effect 3 (handoff scan) repainted nothing");
+        if let Some((row, x)) = arrow_x {
+            assert!(
+                touched(x, row),
+                "effect 3 (handoff scan) did not recolour the arrow at column {x}"
+            );
+        }
         // 4/9. The handoff clear and the meter easing both re-put the meter,
         //    which lives on the session's first row.
-        // 10. The watch trend line's newest cell.
+        // 10. The watch trend line's newest cell. The anchor is the real start
+        // of the ramp, so `x + 7` is its last cell — the assertion used to pass
+        // against an anchor one column short, and so pinned the off-by-one.
         if let Some(x) = layout.side.watch_spark_x {
             let row = layout.side.watch.slots[0].row;
             assert!(
                 touched(x + 7, row),
-                "effect 10 (trend line) did not brighten the newest cell"
+                "effect 10 (trend line) did not brighten the newest cell at {}",
+                x + 7
+            );
+            // And it must be the *last* cell of the ramp, not one before it.
+            let ramp = view::sparkline(&panel.snapshot.watch[0].history);
+            assert_eq!(
+                visible_width(&ramp),
+                8,
+                "the ramp is eight cells, so its newest cell is the anchor + 7"
+            );
+        }
+        // 2. The tool spinner must land on the glyph column the painter used.
+        for (index, call) in panel.snapshot.sessions[slot.index]
+            .tools
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .enumerate()
+        {
+            if call.ok.is_some() {
+                continue;
+            }
+            let glyph_x = slot.tool_glyph_x[index];
+            assert!(
+                touched(glyph_x, slot.calls_row),
+                "effect 2 (tool spinner) missed the glyph at column {glyph_x}"
             );
         }
     }
@@ -975,6 +1231,84 @@ mod tests {
         }
     }
 
+    /// `NO_COLOR` must drop colour, not motion.
+    ///
+    /// It used to disable the motion layer outright, because `Motion::new` ANDed
+    /// it into `enabled` — so a monochrome terminal lost the spinner, the
+    /// slide-in and the meter easing, which are glyphs it can still draw.
+    #[test]
+    fn without_colour_the_glyphs_still_move() {
+        let panel = panel();
+        let mut screen = Screen::new(120, 30);
+        view::draw_with(&panel, &Palette::default(), &mut screen, false);
+        let plain = screen.clone();
+        Motion::forced().decorate(&mut screen, &panel, Duration::from_millis(120));
+
+        let mut moved = 0;
+        for y in 0..screen.height() {
+            for x in 0..screen.width() {
+                let a = plain.cell(x, y);
+                let b = screen.cell(x, y);
+                if a.map(|c| c.ch.clone()) != b.map(|c| c.ch.clone()) {
+                    moved += 1;
+                }
+                assert_eq!(
+                    a.map(|c| c.fg),
+                    b.map(|c| c.fg),
+                    "no colour may be written at {x},{y}"
+                );
+                assert_eq!(
+                    a.map(|c| c.bg),
+                    b.map(|c| c.bg),
+                    "no background may be written at {x},{y}"
+                );
+            }
+        }
+        assert!(moved > 0, "a monochrome frame must still animate");
+    }
+
+    /// The seen map must never drop a key that is still on screen.
+    ///
+    /// Evicting on `first` alone emptied the whole map in one pass, because
+    /// every long-lived key is old by definition: at ~2 sample keys per second
+    /// the cap was reached in about four minutes and every session row, AGENDA
+    /// row and the newest message restarted its glow at age 0 at once.
+    #[test]
+    fn the_seen_map_never_evicts_a_key_still_on_screen() {
+        let panel = panel();
+        let layout = view::layout(&panel, 120, 30);
+        let mut motion = Motion::forced();
+        let mut screen = blank(&panel);
+
+        // Seed the map well past the cap with keys this frame will ask for.
+        for index in 0..(SEEN_CAP * 2) {
+            motion.age(&format!("filler:{index}"), 1_000);
+        }
+        assert!(motion.seen.len() > SEEN_CAP);
+
+        // A live frame: every key it asks for must come back with its own age,
+        // not a fresh zero.
+        motion.decorate(&mut screen, &panel, Duration::from_millis(2_000));
+        for key in ["session:s1", "card:d1"] {
+            let seen = motion
+                .seen
+                .get(key)
+                .unwrap_or_else(|| panic!("{key} was evicted while still on screen"));
+            assert!(
+                seen.first <= 2_000,
+                "{key} must keep the age it earned, not restart at zero"
+            );
+        }
+        // And the map is still bounded.
+        assert!(
+            motion.seen.len() <= SEEN_CAP + 16,
+            "eviction must keep the map bounded, got {}",
+            motion.seen.len()
+        );
+        let _ = layout;
+    }
+
+    /// A breached WATCH row must breathe even without colour.
     #[test]
     fn a_breached_watch_row_breathes_its_background() {
         let mut panel = panel();

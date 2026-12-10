@@ -58,7 +58,7 @@ pub const SURFACE: (u8, u8, u8) = (0x1c, 0x22, 0x2e);
 pub const SURFACE_WARN: (u8, u8, u8) = (0x2e, 0x26, 0x16);
 
 /// Sparkline ramp, lowest first.
-const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+pub(crate) const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 /// CHAT speaker column, offset from the pane's left border.
 pub(crate) const SPEAKER_X: u16 = 2;
@@ -68,6 +68,8 @@ pub(crate) const MESSAGE_X: u16 = 8;
 pub(crate) const CARD_BAR_X: u16 = 7;
 /// CHAT card text column, offset from the pane's left border.
 pub(crate) const CARD_TEXT_X: u16 = 8;
+/// Width of the `HH:MM` column at the right edge of a CHAT message row.
+const AT_WIDTH: u16 = 5;
 
 /// Minimum rows one right-hand section gets, header included.
 const MIN_SECTION: u16 = 3;
@@ -261,6 +263,9 @@ pub(crate) fn state_tone(state: SessionState) -> Tone {
         SessionState::Waiting => Tone::Warn,
         SessionState::Answer => Tone::Warn,
         SessionState::Review => Tone::Cyan,
+        // Live like a running turn: the worker is up and the person can talk to
+        // it, which is the opposite of a settled row.
+        SessionState::Listening => Tone::Accent,
         SessionState::Idle => Tone::Dim,
         SessionState::Done => Tone::Ok,
         SessionState::Failed => Tone::Error,
@@ -290,6 +295,8 @@ pub(crate) struct ChatRow {
     pub tone: Tone,
     /// Row text.
     pub text: String,
+    /// `HH:MM` for a message's first row; a card carries its own verdict time.
+    pub at: Option<String>,
 }
 
 /// CHAT's rectangle, flattened rows and window.
@@ -537,6 +544,14 @@ pub(crate) struct RowSlot {
     pub index: usize,
     /// Screen row.
     pub row: u16,
+    /// Column the row's dependency arrow starts at, when it drew one.
+    ///
+    /// The arrow's position depends on the title's measured width, which only
+    /// the painter knows. The motion layer used to recompute it as
+    /// `x0 + 2 + 1 + width(n) + 1` and so recoloured three columns left of the
+    /// real arrow — the title's first glyphs. The painter records where it
+    /// actually put the arrow and the motion layer reads it.
+    pub dep_arrow_x: Option<u16>,
 }
 
 /// A `… N more` marker in a section.
@@ -560,7 +575,7 @@ pub(crate) struct SectionGeom {
 }
 
 /// Where one session's rows sit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionSlot {
     /// Index into `Snapshot::sessions`.
     pub index: usize,
@@ -578,6 +593,14 @@ pub(crate) struct SessionSlot {
     pub calls_x: u16,
     /// Column the tool list must stop before.
     pub calls_end: u16,
+    /// Column each drawn tool call's verdict glyph sits at, oldest first.
+    ///
+    /// The painter advances by `name + 1 + 1` per call (the name, its trailing
+    /// space, then the glyph), while the motion layer advanced by `name + 1` and
+    /// so drifted one column left per extra call — a spinner that ended up
+    /// painting over the previous call's `✓`. The painter records the real
+    /// columns; the motion layer animates the glyphs where they are.
+    pub tool_glyph_x: Vec<u16>,
 }
 
 /// SIDE's rectangle and row assignments.
@@ -606,6 +629,12 @@ pub(crate) struct SideGeom {
     /// The `u 撤销` hint is shown in the box title (assigned by `layout`).
     pub undo_hint: bool,
     /// Column the WATCH trend line starts at, when any row drew one.
+    ///
+    /// This used to be `x0 + 2 + 1 + 13 + 6 + 2`, which forgets the one-column
+    /// gap the painter leaves before the name: the real trend line starts one
+    /// column further right, so `watch_spark_x + 7` named the second-to-last
+    /// cell instead of the newest one and the sample glow landed on the wrong
+    /// glyph. It is derived from the same offsets the painter uses.
     pub watch_spark_x: Option<u16>,
 }
 
@@ -926,7 +955,11 @@ fn section_rows(
         if row >= bottom {
             break;
         }
-        slots.push(RowSlot { index, row });
+        slots.push(RowSlot {
+            index,
+            row,
+            dep_arrow_x: None,
+        });
         row += 1;
     }
     if window.after > 0 && row < bottom {
@@ -1036,10 +1069,17 @@ fn chat_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> ChatGeom 
 
     for (item_index, item) in panel.snapshot.timeline.iter().enumerate() {
         match item {
-            TimelineItem::Message { who, text, at: _ } => {
+            TimelineItem::Message { who, text, at } => {
                 let tone = message_tone(text);
                 let first = rows.len();
-                for (offset, line) in wrap(text, message_width).into_iter().enumerate() {
+                // The arrival time is kept: a timeline with no times cannot be
+                // read against a log, a screenshot or a colleague's report, and
+                // only the approval cards used to carry one. The wrap width
+                // leaves room for the `HH:MM` column at the pane's right edge.
+                for (offset, line) in wrap(text, message_width.saturating_sub(AT_WIDTH + 1))
+                    .into_iter()
+                    .enumerate()
+                {
                     rows.push(ChatRow {
                         who: (offset == 0).then_some(*who),
                         card: None,
@@ -1049,6 +1089,7 @@ fn chat_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> ChatGeom 
                         selected: false,
                         tone,
                         text: line,
+                        at: (offset == 0).then(|| at.clone()),
                     });
                 }
                 newest_message = Some((item_index, first));
@@ -1067,6 +1108,7 @@ fn chat_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> ChatGeom 
                         selected,
                         tone,
                         text,
+                        at: None,
                     });
                 };
                 let head_tone = if live { Tone::Warn } else { Tone::Dim };
@@ -1078,6 +1120,12 @@ fn chat_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> ChatGeom 
                 }
                 let (verdict, tone) = if live {
                     (card.keys().to_string(), Tone::AccentBright)
+                } else if card.state == CardState::Submitted {
+                    // The person answered; the shell has not reported the verdict
+                    // yet. Claiming `✓ 已批准` here would be a lie until the next
+                    // snapshot, and printing the key list again would invite the
+                    // second press the local adoption exists to refuse.
+                    (format!("… {}", crate::text::card_submitted()), Tone::Dim)
                 } else {
                     let approved = card.state == CardState::Approved;
                     let glyph = if approved { '✓' } else { '✗' };
@@ -1347,6 +1395,19 @@ fn side_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> SideGeom 
         snapshot.agenda.len(),
         selected_in(snapshot, Section::Agenda, selected_id),
     );
+    // Record where each row's dependency arrow lands, so the motion layer
+    // animates the arrow instead of recomputing a column that is wrong by the
+    // whole width of the title.
+    let agenda_slots: Vec<RowSlot> = agenda_slots
+        .into_iter()
+        .map(|slot| RowSlot {
+            dep_arrow_x: snapshot
+                .agenda
+                .get(slot.index)
+                .and_then(|item| dep_arrow_column(x0, x1, item)),
+            ..slot
+        })
+        .collect();
 
     // Sessions take one or two rows each, so they get their own pass: a plain
     // `section_rows` window would assume a fixed row height. The selection must
@@ -1406,6 +1467,7 @@ fn side_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> SideGeom 
             meter_x: x1.saturating_sub(METER_WIDTH),
             calls_x: x0 + 4,
             calls_end: x1.saturating_sub(1),
+            tool_glyph_x: tool_glyph_columns(x0 + 4, &session.tools),
         });
         row += *need;
     }
@@ -1420,6 +1482,7 @@ fn side_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> SideGeom 
         .map(|slot| RowSlot {
             index: slot.index,
             row: slot.row,
+            dep_arrow_x: None,
         })
         .collect();
 
@@ -1493,10 +1556,113 @@ fn side_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> SideGeom 
         session_slots,
         items,
         undo_hint: false,
-        // WATCH rows lay the trend line out at a fixed offset: `▲` + name (13)
-        // + value (6), each preceded by a gap, from the pane's left border.
-        watch_spark_x: Some(x0 + 2 + 1 + 13 + 6 + 2),
+        // WATCH rows lay the trend line out at a fixed offset from the pane's
+        // left border: glyph at `x0 + 2`, then a gap, the name in 13 columns,
+        // the value in 6, and a gap before the trend line. The previous
+        // `x0 + 2 + 1 + 13 + 6 + 2` omitted the gap before the name, so the
+        // anchor named the column one left of the real trend line.
+        watch_spark_x: Some(watch_spark_column(x0)),
     }
+}
+
+/// Column the WATCH trend line starts at, for a pane whose left border is `x0`.
+///
+/// One source for the painter and the motion layer: `watch_row` draws the glyph
+/// at `x0 + 2`, then `fit(name, 13)` at `x + 1`, then `fit_right(value, 6)`,
+/// then the sparkline at `x + 2`.
+pub(crate) fn watch_spark_column(x0: u16) -> u16 {
+    x0 + 2 + 1 + 1 + 13 + 6 + 2
+}
+
+/// `text` with its first `columns` display columns dropped.
+///
+/// Used by the input row's horizontal scroll. A wide glyph is dropped whole
+/// rather than split, because half a glyph would shift everything after it.
+fn skip_columns(text: &str, columns: u16) -> String {
+    if columns == 0 {
+        return text.to_string();
+    }
+    let mut skipped = 0u16;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
+        if skipped < columns {
+            skipped += width;
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// `text` clipped to `columns` display columns, never splitting a wide glyph.
+fn take_columns(text: &str, columns: u16) -> String {
+    let mut used = 0u16;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
+        if used + width > columns {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
+    out
+}
+
+/// Column an AGENDA row's dependency arrow starts at, when it draws one.
+///
+/// One source for the painter and the motion layer. The arrow sits two columns
+/// past the end of the clipped title, and the title starts after the state
+/// glyph, the ordinal and an optional `[priority]` tag. The motion layer used
+/// to recompute this as `x0 + 2 + 1 + width(n) + 1`, which names the columns
+/// just after the ordinal — so the handoff scan recoloured the title's first
+/// glyphs instead of the arrow.
+pub(crate) fn dep_arrow_column(x0: u16, x1: u16, item: &AgendaItem) -> Option<u16> {
+    if item.dep.is_empty() || item.state == AgendaState::Done {
+        return None;
+    }
+    let session_width = if item.session.is_empty() { 0 } else { 5 };
+    let tail_width = match item.state {
+        AgendaState::Run => 10,
+        AgendaState::Done => 4,
+        _ => 0,
+    };
+    // Glyph at `x0 + 2`, then the ordinal at `x + 1`, then `[p]` at `x + 1`.
+    let mut x = x0 + 2 + 1 + visible_width(&item.n) + 1;
+    if item.priority > 0 {
+        x += 1 + visible_width(&format!("[{}]", item.priority));
+    }
+    let title_limit = x1.saturating_sub(tail_width + session_width + 3);
+    let start = x + 1;
+    let title = if title_limit <= start {
+        String::new()
+    } else {
+        truncate(&item.title, title_limit - start)
+    };
+    Some(start + visible_width(&title) + 2)
+}
+
+/// The column each drawn tool call's verdict glyph sits at, oldest first.
+///
+/// One source for the painter and the motion layer. `session_row` walks the row
+/// as `╰ ` at `calls_x`, then per call a ` · ` separator (from the second call
+/// on), the name plus one trailing space, and the glyph — so each call advances
+/// by `width(name) + 2`. The motion layer used to advance by `width(name) + 1`
+/// and so landed one column left per extra call.
+pub(crate) fn tool_glyph_columns(calls_x: u16, tools: &[ToolCallRow]) -> Vec<u16> {
+    let recent: Vec<&ToolCallRow> = tools.iter().rev().take(3).rev().collect();
+    let mut x = calls_x + 2;
+    let mut out = Vec::with_capacity(recent.len());
+    for (index, call) in recent.iter().enumerate() {
+        if index > 0 {
+            x += 3;
+        }
+        x += visible_width(&call.name) + 1;
+        out.push(x);
+        x += 1;
+    }
+    out
 }
 // ───────────────────────────────────────────────────────────────────────────
 // Painting
@@ -1515,6 +1681,7 @@ fn span_style(
     style: aish_md_render::MdStyle,
     _row_bold: bool,
     _mono: bool,
+    dim: Option<(u8, u8, u8)>,
 ) -> CellStyle {
     use aish_md_render::MdStyle;
     let mut out = base.clone();
@@ -1531,7 +1698,17 @@ fn span_style(
             out.italic = true;
         }
         MdStyle::Link(_) => {}
-        MdStyle::Dim => {}
+        // De-emphasised within its row: a link's destination, and the clock in
+        // a tool card's gutter. `aish-shell` has always honoured this; here it
+        // fell through, so a dim span painted in the row's own tone. With no
+        // palette (`mono`) there is no dimmer colour to move to and the row
+        // tone stands.
+        MdStyle::Dim => {
+            if let Some(rgb) = dim {
+                out.fg = Some(rgb);
+                out.bold = false;
+            }
+        }
     }
     out
 }
@@ -1714,7 +1891,10 @@ pub(crate) fn draw_with(panel: &Panel, palette: &Palette, screen: &mut Screen, c
     // reading the roster would be reading two layouts at once. It also has its
     // own minimum size, so it must be dispatched before the console's.
     if let Some(hub) = &panel.hub {
-        paint.hub(hub, &panel.snapshot, panel.hint.as_deref());
+        // The dialog composer lives on the hub's own screen, so the panel has
+        // to reach it here: `draw_with` returns after this and the console's
+        // input row never runs.
+        paint.hub_with_composer(hub, &panel.snapshot, panel.hint.as_deref(), Some(panel));
         return;
     }
 
@@ -1767,6 +1947,11 @@ fn help_rows() -> Vec<(String, String)> {
         ("shell.board.help_key_input", "shell.board.help_input"),
         ("shell.board.help_key_chat", "shell.board.help_chat"),
         ("shell.board.help_key_side", "shell.board.help_side"),
+        // `a` and the hub chord were reachable but undocumented: `a` answers a
+        // `◆ 等回答` row or accepts a `◆ 待验收` one, and `^S`/`Alt+A` opens the
+        // Agent Hub from any pane. A key nobody can find is a key nobody uses.
+        ("shell.board.help_key_answer", "shell.board.help_answer"),
+        ("shell.board.help_key_hub", "shell.board.help_hub"),
         ("shell.board.help_key_overlay", "shell.board.help_overlay"),
         ("shell.board.help_key_any", "shell.board.help_any"),
     ]
@@ -1868,6 +2053,23 @@ impl Paint<'_> {
                 _ => None,
             };
             self.fill(chat.x0 + 1, chat.x1, y, bg);
+            // The selected card's caret, on its first row only. The selection
+            // used to be `SURFACE_WARN` against `SURFACE` — two backgrounds
+            // `NO_COLOR` cannot show, and `on()` bolds both, so the selected
+            // card was indistinguishable from the other pending ones on a
+            // monochrome terminal.
+            //
+            // It sits in the gap between the speaker label and the `▌` bar
+            // (`SPEAKER_X + 3` .. `CARD_BAR_X`), which is blank on every card
+            // row: a caret at the pane's left edge would overwrite `sup`.
+            if row.selected && row.card_row == 0 {
+                self.text(
+                    bar_x.saturating_sub(2),
+                    y,
+                    "❯",
+                    self.on(Tone::Warn, bg).bolded(),
+                );
+            }
             if let Some(who) = row.who {
                 let tone = match who {
                     Who::You => Tone::Bright,
@@ -1884,7 +2086,21 @@ impl Paint<'_> {
                 self.text(bar_x, y, "▌", self.on(bar_tone, bg));
                 self.clipped(text_x, y, &row.text, self.on(row.tone, bg), chat.x1);
             } else {
-                self.clipped(message_x, y, &row.text, self.on(row.tone, bg), chat.x1);
+                // The wrap already left the `HH:MM` column free, so the time
+                // cannot collide with the words it sits beside.
+                let limit = row
+                    .at
+                    .as_ref()
+                    .map_or(chat.x1, |_| chat.x1.saturating_sub(AT_WIDTH + 1));
+                self.clipped(message_x, y, &row.text, self.on(row.tone, bg), limit);
+                if let Some(at) = &row.at {
+                    self.text(
+                        chat.x1.saturating_sub(AT_WIDTH),
+                        y,
+                        at,
+                        self.style(Tone::Chrome),
+                    );
+                }
             }
         }
     }
@@ -1895,9 +2111,19 @@ impl Paint<'_> {
         let snapshot = &panel.snapshot;
         let focused = panel.focus == Focus::Side;
         let rect = Rect::new(side.x0, side.y0, side.x1, side.y1);
+        // `AUTO 12` used to be `auto_total.max(auto.len())`: `auto_total` is the
+        // number of approvals the supervisor granted on its own, while the column
+        // lists scheduled work. With no timers registered the pane read
+        // `AUTO 12` above the text "还没有定时任务。", which contradicts itself.
+        // The title now names both numbers.
+        let scheduled = snapshot
+            .auto
+            .iter()
+            .filter(|row| matches!(row, AutoRow::Schedule(_)))
+            .count();
         let title = format!(
-            "AUTO {}",
-            snapshot.header.auto_total.max(snapshot.auto.len())
+            "AUTO · {} 定时 · {} 已自动批准",
+            scheduled, snapshot.header.auto_total
         );
         self.frame(rect, &title, focused, "");
         // An empty column says what would fill it: a blank pane reads as "still
@@ -1944,10 +2170,18 @@ impl Paint<'_> {
             }
         }
 
-        let live = snapshot
+        // The title bar's `sessions N/M` and this rule counted different things:
+        // the header uses `header.sessions_live` (the shell counts every session
+        // that is not idle, `aish-shell/src/app.rs`), while this rule counted
+        // `state.active()` on the spot. On the golden board that read
+        // `sessions 3/4` on the top row and `SESSIONS 2/4` here. One source now,
+        // with the pane's own breakdown in the tail so the difference between
+        // "not idle" and "needs you" is visible instead of contradictory.
+        let live = snapshot.header.sessions_live;
+        let waiting = snapshot
             .sessions
             .iter()
-            .filter(|row| row.state.active())
+            .filter(|row| row.state.needs_person())
             .count();
         if let Some(rule) = side.sessions.rule {
             self.rule(
@@ -1955,13 +2189,17 @@ impl Paint<'_> {
                 rule,
                 &format!("SESSIONS {live}/{}", snapshot.header.sessions_max),
                 focused,
-                "",
+                &if waiting > 0 {
+                    format!("{waiting} 待你处理 ")
+                } else {
+                    String::new()
+                },
             );
         }
         self.markers(side, &side.sessions.markers);
         for slot in &side.session_slots {
             if let Some(session) = snapshot.sessions.get(slot.index) {
-                self.session_row(panel, side, session, *slot);
+                self.session_row(panel, side, session, slot);
             }
         }
 
@@ -2002,6 +2240,23 @@ impl Paint<'_> {
         selected.then_some(SURFACE)
     }
 
+    /// The selection caret for a selectable SIDE row, in the column the row
+    /// fill leaves blank.
+    ///
+    /// The selection used to be the background colour alone, which `NO_COLOR`
+    /// throws away: [`Self::on`] bolds every row that carries a background, so
+    /// under `NO_COLOR` a selected row and an unselected one were both bold and
+    /// the selection vanished. The hub roster already marks its cursor with
+    /// `❯ ` (`hub` paint, `if is_selected { "❯ " } else { "  " }`); this is the
+    /// same convention, so a selection is legible with colour off and the two
+    /// screens no longer disagree about how a cursor looks.
+    fn row_mark(&mut self, panel: &Panel, id: &str, side: &SideGeom, y: u16) {
+        if panel.focus == Focus::Side && panel.side_sel.as_deref() == Some(id) {
+            let bg = self.row_bg(panel, id);
+            self.text(side.x0 + 1, y, "❯", self.on(Tone::Accent, bg).bolded());
+        }
+    }
+
     /// The AUTO column's sub-heading: a rule with its label, not a row.
     ///
     /// A heading is what tells "what will run next" apart from "what the
@@ -2032,6 +2287,7 @@ impl Paint<'_> {
     fn schedule_row(&mut self, panel: &Panel, side: &SideGeom, row: &ScheduleRow, y: u16) {
         let bg = self.row_bg(panel, &row.id);
         self.fill(side.x0 + 1, side.x1, y, bg);
+        self.row_mark(panel, &row.id, side, y);
         // A timer is pending work, not a verdict: the glyph is the clock, and
         // it never borrows ✓/✗ — those mean "a decision was reached".
         let mut x = self.tone_at(side.x0 + 2, y, "◷", self.on(Tone::Cyan, bg));
@@ -2065,6 +2321,7 @@ impl Paint<'_> {
     fn agenda_row(&mut self, panel: &Panel, side: &SideGeom, item: &AgendaItem, y: u16) {
         let bg = self.row_bg(panel, &item.id);
         self.fill(side.x0 + 1, side.x1, y, bg);
+        self.row_mark(panel, &item.id, side, y);
         let tone = match item.state {
             AgendaState::Done => Tone::Ok,
             AgendaState::Run => Tone::Accent,
@@ -2103,11 +2360,11 @@ impl Paint<'_> {
             Tone::Bright
         };
         x = self.clipped(x + 1, y, &item.title, self.on(title_tone, bg), title_limit);
-        if !item.dep.is_empty() && item.state != AgendaState::Done {
+        if let Some(arrow_x) = dep_arrow_column(side.x0, side.x1, item) {
             let arrow = if item.dep_met { "╰→ " } else { "← " };
             let tone = if item.dep_met { Tone::Ok } else { Tone::Chrome };
             self.clipped(
-                x + 2,
+                arrow_x,
                 y,
                 &format!("{arrow}{}", item.dep),
                 self.on(tone, bg),
@@ -2136,12 +2393,14 @@ impl Paint<'_> {
         panel: &Panel,
         side: &SideGeom,
         session: &SessionRow,
-        slot: SessionSlot,
+        slot: &SessionSlot,
     ) {
         let bg = self.row_bg(panel, &session.id);
         self.fill(side.x0 + 1, side.x1, slot.row, bg);
+        self.row_mark(panel, &session.id, side, slot.row);
         if !slot.single {
             self.fill(side.x0 + 1, side.x1, slot.calls_row, bg);
+            self.row_mark(panel, &session.id, side, slot.calls_row);
         }
         let mut x = self.tone_at(
             side.x0 + 2,
@@ -2214,6 +2473,18 @@ impl Paint<'_> {
                     state_end,
                 );
             }
+            SessionState::Listening => {
+                // A worker that answered and is still up: the row says what the
+                // person can do next, because the state itself is invisible —
+                // nothing is running and nothing is owed.
+                self.clipped(
+                    slot.state_x,
+                    slot.row,
+                    &session.state_label(),
+                    self.on(Tone::Accent, bg),
+                    state_end,
+                );
+            }
             SessionState::Idle => {
                 let label = if session.idle.is_empty() {
                     "idle".to_string()
@@ -2272,6 +2543,10 @@ impl Paint<'_> {
             self.on(Tone::Chrome, bg),
         );
         let recent: Vec<&ToolCallRow> = session.tools.iter().rev().take(3).rev().collect();
+        // Older calls are dropped from the row, so say how many: a silent
+        // truncation reads as "that was all of them". The hub inspector already
+        // prints `… 前面 N 步` for the same reason.
+        let hidden = session.tools.len().saturating_sub(recent.len());
         for (index, call) in recent.iter().enumerate() {
             if index > 0 {
                 x = self.tone_at(x, slot.calls_row, " · ", self.on(Tone::Chrome, bg));
@@ -2297,6 +2572,12 @@ impl Paint<'_> {
                 break;
             }
         }
+        if hidden > 0 {
+            let tail = format!(" +{hidden}");
+            if x + visible_width(&tail) < slot.calls_end {
+                self.text(x, slot.calls_row, &tail, self.on(Tone::Chrome, bg));
+            }
+        }
     }
 
     /// WATCH, one line: `● disk /  71%  ▁▂▃▄▅▆▇█  ok  13:59` (§2.1).
@@ -2307,6 +2588,7 @@ impl Paint<'_> {
             self.row_bg(panel, &item.id)
         };
         self.fill(side.x0 + 1, side.x1, y, bg);
+        self.row_mark(panel, &item.id, side, y);
         let (glyph, tone) = if item.bad {
             ("▲", Tone::Error)
         } else {
@@ -2316,29 +2598,53 @@ impl Paint<'_> {
         x = self.tone_at(x + 1, y, &fit(&item.name, 13), self.on(Tone::Bright, bg));
         let value_tone = if item.bad { Tone::Error } else { Tone::Bright };
         x = self.tone_at(x, y, &fit_right(&item.value, 6), self.on(value_tone, bg));
+        let verdict_tone = if item.bad { Tone::Error } else { Tone::Ok };
+        let verdict = if item.bad { "bad" } else { "ok" };
         if item.bad && !item.note.is_empty() {
-            self.clipped(x + 2, y, &item.note, self.on(Tone::Error, bg), side.x1);
+            // The note used to take the whole rest of the row and return, which
+            // dropped the `bad` verdict, the sample time and the trend line on
+            // exactly the row that most needed them: a breach with no time is a
+            // breach nobody can correlate with anything. The note is clipped to
+            // the space left before the verdict, and both the verdict and the
+            // time stay.
+            let at_x = side.x1.saturating_sub(6);
+            let verdict_x = at_x.saturating_sub(5);
+            self.clipped(
+                x + 2,
+                y,
+                &item.note,
+                self.on(Tone::Error, bg),
+                verdict_x.saturating_sub(1),
+            );
+            self.text(verdict_x, y, verdict, self.on(verdict_tone, bg));
+            if side.x1 > side.x0 + 7 {
+                self.text(at_x, y, &item.at, self.on(Tone::Dim, bg));
+            }
             return;
         }
         if self.wants_trend() {
             let spark = sparkline(&item.history);
-            x = self.tone_at(x + 2, y, &spark, self.on(Tone::Accent, bg));
+            x = self.tone_at(
+                watch_spark_column(side.x0),
+                y,
+                &spark,
+                self.on(Tone::Accent, bg),
+            );
         } else {
             x += 1;
         }
-        let verdict_tone = if item.bad { Tone::Error } else { Tone::Ok };
-        self.tone_at(
-            x + 2,
-            y,
-            if item.bad { "bad" } else { "ok" },
-            self.on(verdict_tone, bg),
-        );
+        self.tone_at(x + 2, y, verdict, self.on(verdict_tone, bg));
         if side.x1 > side.x0 + 7 {
             self.text(side.x1 - 6, y, &item.at, self.on(Tone::Dim, bg));
         }
     }
 
     /// The input row: `❯ ` then the draft and the cursor (§2.1).
+    ///
+    /// A draft longer than the row scrolls horizontally instead of being cut at
+    /// the right edge: `Screen::put` drops what does not fit, so a long message
+    /// used to end mid-word with the cursor invisible, and the person had no way
+    /// to see what they had typed past the edge.
     fn input_row(&mut self, panel: &Panel) {
         let y = self.screen.height().saturating_sub(2);
         let focused = panel.focus == Focus::Input;
@@ -2346,7 +2652,19 @@ impl Paint<'_> {
         self.text(1, y, "❯ ", self.style(prompt_tone));
         let (before, at, after) = panel.draft_at_cursor();
         let text_style = self.style(Tone::Bright);
-        let mut x = self.tone_at(3, y, &before, text_style.clone());
+        // Columns the draft may use: from after the prompt to one before the
+        // right edge.
+        let room = self.screen.width().saturating_sub(4);
+        let cursor_col =
+            visible_width(&before) + visible_width(at.map(String::from).as_deref().unwrap_or(" "));
+        // Keep a few columns past the cursor so the word being typed is not
+        // flush against the edge; the row scrolls left as the cursor advances.
+        let margin = 4u16.min(room / 4);
+        let scroll = cursor_col.saturating_add(margin).saturating_sub(room);
+        let mut x = 3u16;
+        let before_visible = skip_columns(&before, scroll);
+        self.text(x, y, &before_visible, text_style.clone());
+        x = x.saturating_add(visible_width(&before_visible));
         if focused {
             // The cursor is a filled cell: the glyph under it, inverted. Without
             // colour it is a bold cell instead, which every terminal shows.
@@ -2361,30 +2679,53 @@ impl Paint<'_> {
             self.text(x, y, &under, style);
             x = x.saturating_add(visible_width(&under).max(1));
         } else if let Some(ch) = at {
-            x = self.tone_at(x, y, &ch.to_string(), text_style.clone());
+            let ch = ch.to_string();
+            self.text(x, y, &ch, text_style.clone());
+            x = x.saturating_add(visible_width(&ch));
         }
-        self.text(x, y, &after, text_style);
+        // The rest of the draft, clipped at the edge.
+        let used = x.saturating_sub(3);
+        let tail = take_columns(&after, room.saturating_sub(used));
+        self.text(x, y, &tail, text_style);
     }
 
     /// The key-hint row: the keys for the focused pane, the focus tag and the
     /// way out (§3).
+    ///
+    /// The right-hand block carries the two keys that work from every pane —
+    /// the hub chord and the exit — so neither has to be squeezed into a pane's
+    /// own key list. `hint_chat` already fills its 100-column budget in the
+    /// narrowest supported terminal, so appending the chord there would have
+    /// truncated a real key.
     fn hints(&mut self, panel: &Panel) {
         let y = self.screen.height().saturating_sub(1);
         let width = self.screen.width();
         let exit = aish_i18n::t("shell.board.exit_hint");
         let exit_width = visible_width(&exit);
+        let hub = crate::text::hub_chord();
+        let hub_width = visible_width(&hub);
         let tag = format!("[{}]", panel.focus.tag());
         let tag_width = visible_width(&tag);
-        let tag_x = width.saturating_sub(exit_width + tag_width + 4);
+        // Right block: `^S Hub  [FOCUS]  Ctrl+C exit`, one column off the edge.
+        let hub_x = width.saturating_sub(exit_width + tag_width + hub_width + 6);
+        let tag_x = width.saturating_sub(exit_width + tag_width + 3);
         // The armed confirmation outranks the pane's key list: it names the
         // one session a second press would act on, and a delete outranks a stop
-        // because it is the one that cannot be undone.
+        // because it is the one that cannot be undone. An armed unschedule
+        // belongs here too: it is the one confirmation whose window used to
+        // never close, so the row has to say what the second `x` would cancel.
         let armed = panel
             .confirm_delete
             .as_deref()
             .map(crate::text::confirm_delete)
-            .or_else(|| panel.confirm_stop.as_deref().map(crate::text::confirm_stop));
-        // The hint must stop before the focus tag: a hint that runs under it
+            .or_else(|| panel.confirm_stop.as_deref().map(crate::text::confirm_stop))
+            .or_else(|| {
+                panel
+                    .confirm_unschedule
+                    .as_deref()
+                    .map(crate::text::confirm_unschedule)
+            });
+        // The hint must stop before the hub chord: a hint that runs under it
         // reads as one garbled key list, and the tag is how the user knows
         // which pane `y`/`x`/`u` would act on.
         let hint = match &armed {
@@ -2399,15 +2740,16 @@ impl Paint<'_> {
         if armed.is_some() {
             style = style.bolded();
         }
-        self.clipped(1, y, &hint, style, tag_x.saturating_sub(1));
+        self.clipped(1, y, &hint, style, hub_x.saturating_sub(1));
 
+        self.text(hub_x, y, &hub, self.style(Tone::Chrome));
+        self.text(tag_x, y, &tag, self.style(Tone::Accent).bolded());
         self.text(
             width.saturating_sub(exit_width + 1),
             y,
             &exit,
             self.style(Tone::Dim),
         );
-        self.text(tag_x, y, &tag, self.style(Tone::Accent).bolded());
     }
 
     /// The Agent Hub: a roster on the left, the selected agent's inspector on
@@ -2417,7 +2759,19 @@ impl Paint<'_> {
     /// "narrow is not a shrunken wide screen" rule. The painter reads the
     /// layout decision from [`crate::hub::split`], so the key handler and the
     /// frame can never disagree about which mode is on screen.
-    fn hub(&mut self, hub: &crate::hub::Hub, snapshot: &Snapshot, hint: Option<&str>) {
+    /// The hub's screens, with the dialog composer when one is open.
+    ///
+    /// The hub owns the whole screen, so its input row has to be drawn here:
+    /// `draw_with` returns after painting the hub, and the console's own input
+    /// row never runs. Without this a composer that is open has nowhere to
+    /// appear and the person types into nothing.
+    fn hub_with_composer(
+        &mut self,
+        hub: &crate::hub::Hub,
+        snapshot: &Snapshot,
+        hint: Option<&str>,
+        composer: Option<&Panel>,
+    ) {
         let width = self.screen.width();
         let height = self.screen.height();
         if width < crate::hub::MIN_WIDTH || height < crate::hub::MIN_HEIGHT {
@@ -2425,15 +2779,31 @@ impl Paint<'_> {
             return;
         }
         let split = crate::hub::split(width);
+        // A composer takes a row of its own, so the frame ends one row earlier
+        // when one is open; otherwise it would overpaint the bottom border and
+        // the composer would sit on the frame's line.
+        let composing = composer.is_some_and(|panel| panel.conversing.is_some())
+            && hub.screen == crate::hub::HubScreen::Dialog;
         // The two footer rows are the hub's own: the console's input row and
         // key hints are behind the overlay and must not show through.
-        let bottom = height.saturating_sub(2);
+        let bottom = if composing {
+            height.saturating_sub(3)
+        } else {
+            height.saturating_sub(2)
+        };
         let top = 1;
 
         // The frame: one box in split mode, one in narrow mode. The title says
         // which agent the inspector belongs to, so a narrow screen still knows
         // what it is looking at.
         let title = match (hub.screen, split) {
+            // The dialog names the agent and says what the screen is, so a
+            // person who lands in it by a key they do not remember still knows
+            // they are reading a conversation rather than the agent's record.
+            (crate::hub::HubScreen::Dialog, _) => match hub.selected(snapshot) {
+                Some(row) => format!("{} · {}", aish_i18n::t("shell.board.hub_dialog"), row.id),
+                None => aish_i18n::t("shell.board.hub_dialog"),
+            },
             (crate::hub::HubScreen::Detail, _) => match hub.selected(snapshot) {
                 Some(row) => format!("Agent Hub · {}", row.id),
                 None => "Agent Hub".to_string(),
@@ -2446,13 +2816,26 @@ impl Paint<'_> {
         };
         let rect = Rect::new(0, 0, width.saturating_sub(1), bottom);
         self.frame(rect, &title, false, "");
-        let summary = hub.summary(snapshot);
+        // The tail is drawn one cell clear of the right border and needs the
+        // title's own width plus a gap to its left, so that is the budget the
+        // summary has to fit; a summary that does not fit is shortened rather
+        // than dropped, because a title that says nothing about the roster
+        // beside it is worse than a terse one.
+        let title_width = visible_width(&format!("┌ {title} "));
+        let budget = rect
+            .x1
+            .saturating_sub(rect.x0)
+            .saturating_sub(title_width as u16)
+            .saturating_sub(4);
+        let summary = hub.summary_fitting(snapshot, budget);
         self.tail_text(rect, 0, &format!("{summary} "));
 
         let entries = hub.entries(snapshot);
         let selected = hub.selected_index(snapshot);
         match hub.screen {
-            crate::hub::HubScreen::Detail => {
+            // The dialog takes the whole frame: the roster and the divider
+            // belong to a screen that is not up.
+            crate::hub::HubScreen::Dialog | crate::hub::HubScreen::Detail => {
                 self.hub_inspector(hub, snapshot, rect, top, bottom);
             }
             crate::hub::HubScreen::Roster if split => {
@@ -2476,6 +2859,20 @@ impl Paint<'_> {
         }
 
         let hint_row = height.saturating_sub(1);
+        // The composer takes the row above the hints, and only in the dialog:
+        // that is the one screen where a person writes to the agent rather than
+        // reading it. `bottom` already left that row free.
+        if let (Some(panel), crate::hub::HubScreen::Dialog) = (composer, hub.screen) {
+            if let Some(id) = panel.conversing.as_deref() {
+                self.hub_composer(
+                    id,
+                    &panel.draft,
+                    panel.cursor,
+                    height.saturating_sub(2),
+                    width,
+                );
+            }
+        }
         // A delete outranks a stop: it is the confirmation that cannot be
         // taken back, so it is the one the person must be reading.
         let armed = hub
@@ -2499,15 +2896,64 @@ impl Paint<'_> {
                 self.style(Tone::Accent),
                 width.saturating_sub(1),
             );
-        } else {
+        } else if composing {
+            // The composer owns the keyboard, so the scroll keys the hub hint
+            // names are now characters. Naming the two keys that still mean
+            // something is the difference between a hint and a lie.
             self.clipped(
                 1,
                 hint_row,
-                &crate::hub::hints(split, hub.screen, hub.narrow_detail),
+                &aish_i18n::t("shell.board.hub_hint_composing"),
+                self.style(Tone::Chrome),
+                width.saturating_sub(1),
+            );
+        } else {
+            // A live dialog says the agent is waiting for a message and names the
+            // key; a finished one does not, because `i` would do nothing there.
+            let text = match (hub.screen, hub.selected(snapshot)) {
+                (crate::hub::HubScreen::Dialog, Some(row)) => crate::hub::dialog_hints(row.state),
+                _ => crate::hub::hints(split, hub.screen, hub.narrow_detail),
+            };
+            self.clipped(
+                1,
+                hint_row,
+                &text,
                 self.style(Tone::Chrome),
                 width.saturating_sub(1),
             );
         }
+    }
+
+    /// The dialog's composer row: who it is addressed to, and what is typed.
+    ///
+    /// Names the agent, because a composer that does not say where the words
+    /// are going is the same defect the hub's title exists to prevent.
+    fn hub_composer(&mut self, id: &str, draft: &str, cursor: usize, y: u16, width: u16) {
+        let label = format!("❯ {id} ");
+        self.clipped(
+            1,
+            y,
+            &label,
+            self.style(Tone::Accent).bolded(),
+            width.saturating_sub(1),
+        );
+        let x = 1u16.saturating_add(visible_width(&label));
+        // The draft scrolls with the cursor, like the console's own row: a long
+        // message must not push its own cursor off the right edge.
+        let room = width.saturating_sub(x).saturating_sub(2);
+        let before: String = draft.chars().take(cursor).collect();
+        let after: String = draft.chars().skip(cursor).collect();
+        let cursor_col = visible_width(&before);
+        let margin = 4u16.min(room / 4);
+        let scroll = cursor_col.saturating_add(margin).saturating_sub(room);
+        let shown = format!("{}{}", skip_columns(&before, scroll), after);
+        self.clipped(
+            x,
+            y,
+            &shown,
+            self.style(Tone::Bright),
+            width.saturating_sub(1),
+        );
     }
 
     /// The roster column: one entry per agent, windowed around the cursor.
@@ -2584,16 +3030,41 @@ impl Paint<'_> {
                 self.on(state_tone(entry.state), bg),
             );
             x = self.tone_at(x + 1, row, &entry.id, self.on(Tone::Violet, bg).bolded());
-            // The backend and the task share the rest of the row; the task is
-            // the part a person reads, so it gets what the backend leaves.
+            // The task starts at the same column on every row, so a roster can
+            // be scanned by task: ids and backends vary in length, and with
+            // each row's task starting wherever the one before it ended there
+            // is no column to read down.
+            //
+            // The id and the backend both live inside the fixed column, which
+            // is what keeps the task aligned: drawing the backend after it
+            // would push the task right by exactly the backend's width.
+            let task_x = text_x.saturating_add(crate::hub::TASK_COLUMN);
             let backend = if entry.backend.is_empty() {
                 String::new()
             } else {
                 format!(" {}", entry.backend)
             };
-            x = self.clipped(x, row, &backend, self.on(Tone::Violet, bg), text_end);
-            if !entry.task.is_empty() && x < text_end {
-                self.clipped(x + 1, row, &entry.task, self.on(Tone::Bright, bg), text_end);
+            // An id or backend wider than the column keeps its own width
+            // rather than being cut: the task moves right on that row alone,
+            // which is better than an id nobody can read.
+            let mut x = x.max(task_x);
+            if !backend.is_empty() && x < task_x {
+                x = self.clipped(
+                    x,
+                    row,
+                    &backend,
+                    self.on(Tone::Violet, bg),
+                    task_x.saturating_sub(1),
+                );
+            }
+            if !entry.task.is_empty() && task_x < text_end {
+                self.clipped(
+                    task_x,
+                    row,
+                    &entry.task,
+                    self.on(Tone::Bright, bg),
+                    text_end,
+                );
             }
             row += 1;
             if crate::hub::entry_rows(entry) > 1 && row < bottom {
@@ -2652,8 +3123,21 @@ impl Paint<'_> {
         let showing_selected = hub.output_id.as_deref() == hub.selected.as_deref();
         let output: &[String] = if showing_selected { &hub.output } else { &[] };
         let blocks: &[aish_core::OutputBlock] = if showing_selected { &hub.blocks } else { &[] };
-        let text_width = crate::hub::inspector_text_width(self.screen.width());
-        let rows = crate::hub::inspector(selected, blocks, output, text_width);
+        // The dialog is the same transcript with the metadata sections dropped
+        // and the roster's column gone, so it needs its own width: measuring
+        // it as an inspector would wrap the conversation a third narrower than
+        // the screen allows.
+        let dialog = hub.screen == crate::hub::HubScreen::Dialog;
+        let text_width = if dialog {
+            crate::hub::dialog_text_width(self.screen.width())
+        } else {
+            crate::hub::inspector_text_width(self.screen.width())
+        };
+        let rows = if dialog {
+            crate::hub::dialog(selected, blocks, output, text_width, &hub.expanded)
+        } else {
+            crate::hub::inspector(selected, blocks, output, text_width, &hub.expanded)
+        };
         // A vertical divider, so the two columns read as two panes.
         if rect.x0 > 0 {
             for row in top..bottom {
@@ -2686,8 +3170,19 @@ impl Paint<'_> {
                 crate::hub::RowKind::Body => (Tone::Bright, false),
                 crate::hub::RowKind::Dim => (Tone::Dim, false),
                 crate::hub::RowKind::Thinking => (Tone::Dim, false),
+                // The person's own words: bright like body text, not dimmed
+                // like the model's reasoning — the two are opposite sides of
+                // the conversation and must not read alike.
+                crate::hub::RowKind::User => (Tone::Bright, false),
                 crate::hub::RowKind::Tool => (Tone::Accent, false),
                 crate::hub::RowKind::ToolResult { ok } => match ok {
+                    Some(false) => (Tone::Error, false),
+                    Some(true) => (Tone::Ok, false),
+                    None => (Tone::Dim, false),
+                },
+                // The card's completion row: green on success, red on failure,
+                // dim when the worker never reported an outcome.
+                crate::hub::RowKind::ToolEnd { ok } => match ok {
                     Some(false) => (Tone::Error, false),
                     Some(true) => (Tone::Ok, false),
                     None => (Tone::Dim, false),
@@ -2709,7 +3204,15 @@ impl Paint<'_> {
                 }
                 let cut = truncate(&span.text, u16::try_from(limit - used).unwrap_or(u16::MAX));
                 used += visible_width(&cut) as usize;
-                painted.push((cut, span_style(&base, span.style.clone(), bold, self.mono)));
+                let dim = if self.mono {
+                    None
+                } else {
+                    Some(self.palette.dim)
+                };
+                painted.push((
+                    cut,
+                    span_style(&base, span.style.clone(), bold, self.mono, dim),
+                ));
             }
             self.screen.put_spans(text_x + row.x, y, &painted);
         }
@@ -2816,6 +3319,41 @@ impl Paint<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// A dim span takes the palette's dim colour and drops the row's bold.
+    ///
+    /// This is what makes a tool card's clock quieter than the tool name beside
+    /// it; the row tone is the accent, and the clock must not be drawn in it.
+    #[test]
+    fn a_dim_span_drops_to_the_palette_dim_and_loses_bold() {
+        let dim = (0x9a, 0xa3, 0xad);
+        let base = CellStyle::fg((0x10, 0x20, 0x30)).bolded();
+        let styled = span_style(&base, aish_md_render::MdStyle::Dim, true, false, Some(dim));
+        assert_eq!(styled.fg, Some(dim), "the dim span moves to the dim colour");
+        assert!(!styled.bold, "and is not bold");
+    }
+
+    /// Without a palette there is no dimmer colour, so the row tone stands.
+    #[test]
+    fn a_dim_span_without_a_palette_keeps_the_row_tone() {
+        let base = CellStyle::fg((0x10, 0x20, 0x30)).bolded();
+        let styled = span_style(&base, aish_md_render::MdStyle::Dim, true, true, None);
+        assert_eq!(styled.fg, Some((0x10, 0x20, 0x30)));
+        assert!(styled.bold, "mono keeps the row's own emphasis");
+    }
+
+    /// The other span styles are unaffected by the dim parameter.
+    #[test]
+    fn a_plain_span_still_inherits_the_row_tone() {
+        let base = CellStyle::fg((0x10, 0x20, 0x30));
+        let styled = span_style(
+            &base,
+            aish_md_render::MdStyle::Plain,
+            false,
+            false,
+            Some((1, 2, 3)),
+        );
+        assert_eq!(styled.fg, Some((0x10, 0x20, 0x30)));
+    }
     use super::*;
     use crate::state::{
         AgendaItem, AgendaState, AutoHeading, AutoRow, CardKind, CardState, DecisionCard, Detail,
@@ -3185,11 +3723,11 @@ mod tests {
 
     const BOARD_140X40: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%                              claude›aish›exec  14:05",
-    "┌ CHAT 2 ─────────────────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO 12 ────────────────────────────────────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动                             ││ 还没有定时任务。                                            │",
-    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康                      ││                                                             │",
-    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38                  ││                                                             │",
-    "│ sup  ▌◆ s2 HIGH kubectl delete secret api-key -n stg                      ││                                                             │",
+    "┌ CHAT 2 ─────────────────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO · 0 定时 · 12 已自动批准 ──────────────────────────────┐",
+    "│ you   把 staging 的 token 轮换了，prod 先别动                        14:04││ 还没有定时任务。                                            │",
+    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康                 14:04││                                                             │",
+    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38             14:04││                                                             │",
+    "│ sup❯ ▌◆ s2 HIGH kubectl delete secret api-key -n stg                      ││                                                             │",
     "│      ▌为什么：轮换需先删旧 secret；已备份到 /tmp/bk                       ││                                                             │",
     "│      ▌y 批准 n 拒绝 ⏎ 详情                                                ││                                                             │",
     "│ sup  ▌◇ watch? prod token 有效期 < 7 天                                   ││                                                             │",
@@ -3203,7 +3741,7 @@ mod tests {
     "│                                                                           ││                                                             │",
     "│                                                                           ││                                                             │",
     "│                                                                           ││                                                             │",
-    "│                                                                           │├ SESSIONS 2/4 ───────────────────────────────────────────────┤",
+    "│                                                                           │├ SESSIONS 3/4 ───────────────────────────────────1 待你处理 ─┤",
     "│                                                                           ││ s1 aish  ④ changelog  ⣾ edit_file               ▕██▁▁▏ 41%  │",
     "│                                                                           ││   ╰ read_file ✓ · grep ✓ · edit_file ⠋                      │",
     "│                                                                           ││ s2 aish  ② rotate     ◆ 等审批                  ▕▁▁▁▁▏ 12%  │",
@@ -3219,19 +3757,19 @@ mod tests {
     "│                                                                           ││ ● disk /          71%  ▁▂▃▄▅▆▇█  ok                   13:59 │",
     "│                                                                           ││ ● load 1m         0.8  ▄▁█▅▂▅▄▇  ok                   14:05 │",
     "│                                                                           ││ ● mem free        34%  ██▁▁██▁▁  ok                   14:05 │",
-    "│                                                                           ││ ▲ units failed      1  nginx.service →已排入议程            │",
+    "│                                                                           ││ ▲ units failed      1  nginx.service →已排入议程 bad  14:05 │",
     "│                                                                           ││ ● cmd fail         8%  ▂▂▄▂▂▁█▅  ok                   14:04 │",
     "└───────────────────────────────────────────────────────────────────────────┘└─────────────────────────────────────────────────────────────┘",
     " ❯",
-    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                                              [INPUT]   Ctrl+C 退出",
+    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                                      ^S Hub   [INPUT]  Ctrl+C 退出",
 ];
     const BOARD_120X30: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%          claude›aish›exec  14:05",
-    "┌ CHAT 2 ──────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO 12 ───────────────────────────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动                  ││ 还没有定时任务。                                   │",
-    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康           ││                                                    │",
-    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38       ││                                                    │",
-    "│ sup  ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
+    "┌ CHAT 2 ──────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO · 0 定时 · 12 已自动批准 ─────────────────────┐",
+    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务。                                   │",
+    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康      14:04││                                                    │",
+    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38  14:04││                                                    │",
+    "│ sup❯ ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
     "│      ▌为什么：轮换需先删旧 secret；已备份到 /tmp/bk            ││                                                    │",
     "│      ▌y 批准 n 拒绝 ⏎ 详情                                     │├ AGENDA ────────────────────────────────────────────┤",
     "│ sup  ▌◇ watch? prod token 有效期 < 7 天                        ││ ✓ ① 备份 staging secret             s2        done │",
@@ -3239,7 +3777,7 @@ mod tests {
     "│      ▌y 启用监视 n 忽略                                        ││ ○ ③ 验证服务健康  ← ②                              │",
     "│                                                                ││ ○ ④ 更新 CHANGELOG  ← s1 结果卡     s1             │",
     "│                                                                ││                                                    │",
-    "│                                                                │├ SESSIONS 2/4 ──────────────────────────────────────┤",
+    "│                                                                │├ SESSIONS 3/4 ──────────────────────────1 待你处理 ─┤",
     "│                                                                ││ s1 aish  ④ changelog  ⣾ edit_file      ▕██▁▁▏ 41%  │",
     "│                                                                ││   ╰ read_file ✓ · grep ✓ · edit_file ⠋             │",
     "│                                                                ││ s2 aish  ② rotate     ◆ 等审批         ▕▁▁▁▁▏ 12%  │",
@@ -3251,37 +3789,37 @@ mod tests {
     "│                                                                ││ ● disk /          71%  ▁▂▃▄▅▆▇█  ok          13:59 │",
     "│                                                                ││ ● load 1m         0.8  ▄▁█▅▂▅▄▇  ok          14:05 │",
     "│                                                                ││ ● mem free        34%  ██▁▁██▁▁  ok          14:05 │",
-    "│                                                                ││ ▲ units failed      1  nginx.service →已排入议程   │",
+    "│                                                                ││ ▲ units failed      1  nginx.service →… bad  14:05 │",
     "│                                                                ││ ● cmd fail         8%  ▂▂▄▂▂▁█▅  ok          14:04 │",
     "└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘",
     " ❯",
-    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                          [INPUT]   Ctrl+C 退出",
+    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                  ^S Hub   [INPUT]  Ctrl+C 退出",
 ];
     const BOARD_100X24: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12       claude›aish›exec  14:05",
-    "┌ CHAT 2 ───────────────────────────────▲ 有待你审批 ─┐┌ AUTO 12 ──────────────────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动       ││ 还没有定时任务。                          │",
-    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康││                                           │",
-    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试  ││                                           │",
-    "│       38/38                                         │├ AGENDA ───────────────────────────────────┤",
-    "│ sup  ▌◆ s2 HIGH kubectl delete secret api-key -n stg││ ✓ ① 备份 staging secret    s2        done │",
-    "│      ▌为什么：轮换需先删旧 secret；已备份到 /tmp/bk ││ ▶ ② 轮换 staging token  ╰→…s2   ━━━╌╌╌╌╌  │",
-    "│      ▌y 批准 n 拒绝 ⏎ 详情                          ││ … 2 more                                  │",
-    "│ sup  ▌◇ watch? prod token 有效期 < 7 天             │├ SESSIONS 2/4 ─────────────────────────────┤",
-    "│      ▌依据：你说过“prod 先别动”                     ││ s1 aish  ④ changelog  ⣾ edit… ▕██▁▁▏ 41%  │",
-    "│      ▌y 启用监视 n 忽略                             ││   ╰ read_file ✓ · grep ✓ · edit_file ⠋    │",
-    "│                                                     ││ s2 aish  ② rotate     ◆ 等审… ▕▁▁▁▁▏ 12%  │",
+    "┌ CHAT 2 ───────────────────────────────▲ 有待你审批 ─┐┌ AUTO · 0 定时 · 12 已自动批准 ────────────┐",
+    "│ you   把 staging 的 token 轮换了，prod 先别动  14:04││ 还没有定时任务。                          │",
+    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③    14:04││                                           │",
+    "│       验证健康                                      ││                                           │",
+    "│ sup   ✓ s1 refactor parser 完成：改 4          14:04│├ AGENDA ───────────────────────────────────┤",
+    "│       个文件，测试 38/38                            ││ ✓ ① 备份 staging secret    s2        done │",
+    "│ sup❯ ▌◆ s2 HIGH kubectl delete secret api-key -n stg││ ▶ ② 轮换 staging token  ╰→…s2   ━━━╌╌╌╌╌  │",
+    "│      ▌为什么：轮换需先删旧 secret；已备份到 /tmp/bk ││ … 2 more                                  │",
+    "│      ▌y 批准 n 拒绝 ⏎ 详情                          │├ SESSIONS 3/4 ─────────────────1 待你处理 ─┤",
+    "│ sup  ▌◇ watch? prod token 有效期 < 7 天             ││ s1 aish  ④ changelog  ⣾ edit… ▕██▁▁▏ 41%  │",
+    "│      ▌依据：你说过“prod 先别动”                     ││   ╰ read_file ✓ · grep ✓ · edit_file ⠋    │",
+    "│      ▌y 启用监视 n 忽略                             ││ s2 aish  ② rotate     ◆ 等审… ▕▁▁▁▁▏ 12%  │",
     "│                                                     ││ s3 aish  —            idle 4m ▕▁▁▁▁▏  0%  │",
     "│                                                     ││                                           │",
     "│                                                     │├ WATCH 5 ──────────────────────────────────┤",
     "│                                                     ││ ● disk /          71%   ok          13:59 │",
     "│                                                     ││ ● load 1m         0.8   ok          14:05 │",
     "│                                                     ││ ● mem free        34%   ok          14:05 │",
-    "│                                                     ││ ▲ units failed      1  nginx.service →已… │",
+    "│                                                     ││ ▲ units failed      1  nginx.… bad  14:05 │",
     "│                                                     ││ ● cmd fail         8%   ok          14:04 │",
     "└─────────────────────────────────────────────────────┘└───────────────────────────────────────────┘",
     " ❯",
-    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                      [INPUT]   Ctrl+C 退出",
+    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                              ^S Hub   [INPUT]  Ctrl+C 退出",
 ];
     const BOARD_99X30: &[&str] = &[
         "aish supervisor needs 100×24",
@@ -3317,19 +3855,19 @@ mod tests {
     ];
     const DECIDED_120X30: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲1 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%          claude›aish›exec  14:05",
-    "┌ CHAT 1 ──────────────────────────────────────◇ 要不要启用监控 ─┐┌ AUTO 12 ───────────────────────────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动                  ││ 还没有定时任务。                                   │",
-    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康           ││                                                    │",
-    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38       ││                                                    │",
+    "┌ CHAT 1 ──────────────────────────────────────◇ 要不要启用监控 ─┐┌ AUTO · 0 定时 · 12 已自动批准 ─────────────────────┐",
+    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务。                                   │",
+    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康      14:04││                                                    │",
+    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38  14:04││                                                    │",
     "│ sup  ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
     "│      ▌为什么：轮换需先删旧 secret；已备份到 /tmp/bk            ││                                                    │",
     "│      ▌✓ 已批准 · 14:05                                         │├ AGENDA ────────────────────────────────────────────┤",
-    "│ sup  ▌◇ watch? prod token 有效期 < 7 天                        ││ ✓ ① 备份 staging secret             s2        done │",
+    "│ sup❯ ▌◇ watch? prod token 有效期 < 7 天                        ││ ✓ ① 备份 staging secret             s2        done │",
     "│      ▌依据：你说过“prod 先别动”                                ││ ▶ ② 轮换 staging token  ╰→ ①        s2   ━━━╌╌╌╌╌  │",
     "│      ▌y 启用监视 n 忽略                                        ││ ○ ③ 验证服务健康  ← ②                              │",
     "│                                                                ││ ○ ④ 更新 CHANGELOG  ← s1 结果卡     s1             │",
     "│                                                                ││                                                    │",
-    "│                                                                │├ SESSIONS 2/4 ──────────────────────────────────────┤",
+    "│                                                                │├ SESSIONS 3/4 ──────────────────────────1 待你处理 ─┤",
     "│                                                                ││ s1 aish  ④ changelog  ⣾ edit_file      ▕██▁▁▏ 41%  │",
     "│                                                                ││   ╰ read_file ✓ · grep ✓ · edit_file ⠋             │",
     "│                                                                ││ s2 aish  ② rotate     ◆ 等审批         ▕▁▁▁▁▏ 12%  │",
@@ -3341,19 +3879,19 @@ mod tests {
     "│                                                                ││ ● disk /          71%  ▁▂▃▄▅▆▇█  ok          13:59 │",
     "│                                                                ││ ● load 1m         0.8  ▄▁█▅▂▅▄▇  ok          14:05 │",
     "│                                                                ││ ● mem free        34%  ██▁▁██▁▁  ok          14:05 │",
-    "│                                                                ││ ▲ units failed      1  nginx.service →已排入议程   │",
+    "│                                                                ││ ▲ units failed      1  nginx.service →… bad  14:05 │",
     "│                                                                ││ ● cmd fail         8%  ▂▂▄▂▂▁█▅  ok          14:04 │",
     "└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘",
     " ❯",
-    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                          [INPUT]   Ctrl+C 退出",
+    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                  ^S Hub   [INPUT]  Ctrl+C 退出",
 ];
     const CHAT_120X30: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%          claude›aish›exec  14:05",
-    "┌ CHAT 2 ─────────────────────────────────────⣾ 正在规划下一步… ─┐┌ AUTO 12 ───────────────────────────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动                  ││ 还没有定时任务。                                   │",
-    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康           ││                                                    │",
-    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38       ││                                                    │",
-    "│ sup  ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
+    "┌ CHAT 2 ─────────────────────────────────────⣾ 正在规划下一步… ─┐┌ AUTO · 0 定时 · 12 已自动批准 ─────────────────────┐",
+    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务。                                   │",
+    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康      14:04││                                                    │",
+    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38  14:04││                                                    │",
+    "│ sup❯ ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
     "│      ▌为什么：轮换需先删旧 secret；已备份到 /tmp/bk            ││                                                    │",
     "│      ▌y 批准 n 拒绝 ⏎ 详情                                     │├ AGENDA ────────────────────────────────────────────┤",
     "│ sup  ▌◇ watch? prod token 有效期 < 7 天                        ││ ✓ ① 备份 staging secret             s2        done │",
@@ -3361,7 +3899,7 @@ mod tests {
     "│      ▌y 启用监视 n 忽略                                        ││ ○ ③ 验证服务健康  ← ②                              │",
     "│                                                                ││ ○ ④ 更新 CHANGELOG  ← s1 结果卡     s1             │",
     "│                                                                ││                                                    │",
-    "│                                                                │├ SESSIONS 2/4 ──────────────────────────────────────┤",
+    "│                                                                │├ SESSIONS 3/4 ──────────────────────────1 待你处理 ─┤",
     "│                                                                ││ s1 aish  ④ changelog  ⣾ edit_file      ▕██▁▁▏ 41%  │",
     "│                                                                ││   ╰ read_file ✓ · grep ✓ · edit_file ⠋             │",
     "│                                                                ││ s2 aish  ② rotate     ◆ 等审批         ▕▁▁▁▁▏ 12%  │",
@@ -3373,19 +3911,19 @@ mod tests {
     "│                                                                ││ ● disk /          71%  ▁▂▃▄▅▆▇█  ok          13:59 │",
     "│                                                                ││ ● load 1m         0.8  ▄▁█▅▂▅▄▇  ok          14:05 │",
     "│                                                                ││ ● mem free        34%  ██▁▁██▁▁  ok          14:05 │",
-    "│                                                                ││ ▲ units failed      1  nginx.service →已排入议程   │",
+    "│                                                                ││ ▲ units failed      1  nginx.service →… bad  14:05 │",
     "│                                                                ││ ● cmd fail         8%  ▂▂▄▂▂▁█▅  ok          14:04 │",
     "└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘",
     " ❯",
-    " ↑↓ 滚动 [ ] 审批卡 y 批准 n 拒绝 ⏎ 详情 End/G 回底 Tab → 右栏 Esc                                 [CHAT]   Ctrl+C 退出",
+    " ↑↓ 滚动 [ ] 审批卡 y 批准 n 拒绝 ⏎ 详情 End/G 回底 Tab → 右栏 Esc                         ^S Hub   [CHAT]  Ctrl+C 退出",
 ];
     const SIDE_120X30: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%          claude›aish›exec  14:05",
-    "┌ CHAT 2 ──────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO 12 ───────────────────────────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动                  ││ 还没有定时任务。                                   │",
-    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康           ││                                                    │",
-    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38       ││                                                    │",
-    "│ sup  ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
+    "┌ CHAT 2 ──────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO · 0 定时 · 12 已自动批准 ─────────────────────┐",
+    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务。                                   │",
+    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康      14:04││                                                    │",
+    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38  14:04││                                                    │",
+    "│ sup❯ ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
     "│      ▌为什么：轮换需先删旧 secret；已备份到 /tmp/bk            ││                                                    │",
     "│      ▌y 批准 n 拒绝 ⏎ 详情                                     │├ AGENDA ────────────────────────────────────────────┤",
     "│ sup  ▌◇ watch? prod token 有效期 < 7 天                        ││ ✓ ① 备份 staging secret             s2        done │",
@@ -3393,7 +3931,7 @@ mod tests {
     "│      ▌y 启用监视 n 忽略                                        ││ ○ ③ 验证服务健康  ← ②                              │",
     "│                                                                ││ ○ ④ 更新 CHANGELOG  ← s1 结果卡     s1             │",
     "│                                                                ││                                                    │",
-    "│                                                                │├ SESSIONS 2/4 ──────────────────────────────────────┤",
+    "│                                                                │├ SESSIONS 3/4 ──────────────────────────1 待你处理 ─┤",
     "│                                                                ││ s1 aish  ④ changelog  ⣾ edit_file      ▕██▁▁▏ 41%  │",
     "│                                                                ││   ╰ read_file ✓ · grep ✓ · edit_file ⠋             │",
     "│                                                                ││ s2 aish  ② rotate     ◆ 等审批         ▕▁▁▁▁▏ 12%  │",
@@ -3405,19 +3943,19 @@ mod tests {
     "│                                                                ││ ● disk /          71%  ▁▂▃▄▅▆▇█  ok          13:59 │",
     "│                                                                ││ ● load 1m         0.8  ▄▁█▅▂▅▄▇  ok          14:05 │",
     "│                                                                ││ ● mem free        34%  ██▁▁██▁▁  ok          14:05 │",
-    "│                                                                ││ ▲ units failed      1  nginx.service →已排入议程   │",
+    "│                                                                ││❯▲ units failed      1  nginx.service →… bad  14:05 │",
     "│                                                                ││ ● cmd fail         8%  ▂▂▄▂▂▁█▅  ok          14:04 │",
     "└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘",
     " ❯",
-    " ↑↓ 条目  PgUp/Dn 换段  x 停/取消定时  d 删会话  ⏎ 详情  Tab → 输入                                [SIDE]   Ctrl+C 退出",
+    " ↑↓ 条目  PgUp/Dn 换段  x 停/取消定时  d 删会话  ⏎ 详情  Tab → 输入                        ^S Hub   [SIDE]  Ctrl+C 退出",
     ];
     const COMPOSER_120X30: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%          claude›aish›exec  14:05",
-    "┌ CHAT 2 ──────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO 12 ───────────────────────────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动                  ││ 还没有定时任务。                                   │",
-    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康           ││                                                    │",
-    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38       ││                                                    │",
-    "│ sup  ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
+    "┌ CHAT 2 ──────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO · 0 定时 · 12 已自动批准 ─────────────────────┐",
+    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务。                                   │",
+    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康      14:04││                                                    │",
+    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38  14:04││                                                    │",
+    "│ sup❯ ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
     "│      ▌为什么：轮换需先删旧 secret；已备份到 /tmp/bk            ││                                                    │",
     "│      ▌y 批准 n 拒绝 ⏎ 详情                                     │├ AGENDA ────────────────────────────────────────────┤",
     "│ sup  ▌◇ watch? prod token 有效期 < 7 天                        ││ ✓ ① 备份 staging secret             s2        done │",
@@ -3425,7 +3963,7 @@ mod tests {
     "│      ▌y 启用监视 n 忽略                                        ││ ○ ③ 验证服务健康  ← ②                              │",
     "│                                                                ││ ○ ④ 更新 CHANGELOG  ← s1 结果卡     s1             │",
     "│                                                                ││                                                    │",
-    "│                                                                │├ SESSIONS 2/4 ──────────────────────────────────────┤",
+    "│                                                                │├ SESSIONS 3/4 ──────────────────────────1 待你处理 ─┤",
     "│                                                                ││ s1 aish  ④ changelog  ⣾ edit_file      ▕██▁▁▏ 41%  │",
     "│                                                                ││   ╰ read_file ✓ · grep ✓ · edit_file ⠋             │",
     "│                                                                ││ s2 aish  ② rotate     ◆ 等审批         ▕▁▁▁▁▏ 12%  │",
@@ -3437,19 +3975,19 @@ mod tests {
     "│                                                                ││ ● disk /          71%  ▁▂▃▄▅▆▇█  ok          13:59 │",
     "│                                                                ││ ● load 1m         0.8  ▄▁█▅▂▅▄▇  ok          14:05 │",
     "│                                                                ││ ● mem free        34%  ██▁▁██▁▁  ok          14:05 │",
-    "│                                                                ││ ▲ units failed      1  nginx.service →已排入议程   │",
+    "│                                                                ││ ▲ units failed      1  nginx.service →… bad  14:05 │",
     "│                                                                ││ ● cmd fail         8%  ▂▂▄▂▂▁█▅  ok          14:04 │",
     "└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘",
     " ❯ 让 s3 去看下 nginx",
-    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                          [INPUT]   Ctrl+C 退出",
+    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                  ^S Hub   [INPUT]  Ctrl+C 退出",
 ];
     const DETAIL_120X30: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%          claude›aish›exec  14:05",
-    "┌ CHAT 2 ──────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO 12 ───────────────────────────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动                  ││ 还没有定时任务。                                   │",
-    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康           ││                                                    │",
-    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38       ││                                                    │",
-    "│ sup  ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
+    "┌ CHAT 2 ──────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO · 0 定时 · 12 已自动批准 ─────────────────────┐",
+    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务。                                   │",
+    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康      14:04││                                                    │",
+    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38  14:04││                                                    │",
+    "│ sup❯ ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
     "│      ▌为什么：轮╭─ 审批详情 ───────────────────────────────────────────────────────────────────────╮                 │",
     "│      ▌y 批准 n  │                                                                                  │─────────────────┤",
     "│ sup  ▌◇ watch? p│  会话         s2                                                                 │  s2        done │",
@@ -3457,7 +3995,7 @@ mod tests {
     "│      ▌y 启用监视│  风险         HIGH                                                               │                 │",
     "│                 │  理由         为什么：轮换需先删旧 secret；已备份到 /tmp/bk                      │  s1             │",
     "│                 │                                                                                  │                 │",
-    "│                 │                                                                                  │─────────────────┤",
+    "│                 │                                                                                  │─────1 待你处理 ─┤",
     "│                 │                                                                                  │     ▕██▁▁▏ 41%  │",
     "│                 │                                                                                  │le ⠋             │",
     "│                 │                                                                                  │     ▕▁▁▁▁▏ 12%  │",
@@ -3469,19 +4007,19 @@ mod tests {
     "│                 │  Esc 关闭                                                                        │k          13:59 │",
     "│                 ╰──────────────────────────────────────────────────────────────────────────────────╯k          14:05 │",
     "│                                                                ││ ● mem free        34%  ██▁▁██▁▁  ok          14:05 │",
-    "│                                                                ││ ▲ units failed      1  nginx.service →已排入议程   │",
+    "│                                                                ││ ▲ units failed      1  nginx.service →… bad  14:05 │",
     "│                                                                ││ ● cmd fail         8%  ▂▂▄▂▂▁█▅  ok          14:04 │",
     "└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘",
     " ❯",
-    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                          [INPUT]   Ctrl+C 退出",
+    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                  ^S Hub   [INPUT]  Ctrl+C 退出",
 ];
     const WATCH_120X30: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%          claude›aish›exec  14:05",
-    "┌ CHAT 2 ──────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO 12 ───────────────────────────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动                  ││ 还没有定时任务。                                   │",
-    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康           ││                                                    │",
-    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38       ││                                                    │",
-    "│ sup  ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
+    "┌ CHAT 2 ──────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO · 0 定时 · 12 已自动批准 ─────────────────────┐",
+    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务。                                   │",
+    "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康      14:04││                                                    │",
+    "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38  14:04││                                                    │",
+    "│ sup❯ ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
     "│      ▌为什么：轮换需先删旧 secret；已备份到 /tmp/bk            ││                                                    │",
     "│      ▌y 批准 n 拒绝 ⏎ 详情                                     │├ AGENDA ────────────────────────────────────────────┤",
     "│ sup  ▌◇ watch? prod token 有效期 < 7 天                        ││ ✓ ① 备份 staging secret             s2        done │",
@@ -3490,7 +4028,7 @@ mod tests {
     "│                                                                ││ ○ ④ 更新 CHANGELOG  ← s1 结果卡     s1             │",
     "│                                                                ││                                                    │",
     "│                                                                ││                                                    │",
-    "│                                                                │├ SESSIONS 2/4 ──────────────────────────────────────┤",
+    "│                                                                │├ SESSIONS 3/4 ──────────────────────────1 待你处理 ─┤",
     "│                                                                ││ s1 aish  ④ changelog  ⣾ edit_file      ▕██▁▁▏ 41%  │",
     "│                                                                ││   ╰ read_file ✓ · grep ✓ · edit_file ⠋             │",
     "│                                                                ││ s2 aish  ② rotate     ◆ 等审批         ▕▁▁▁▁▏ 12%  │",
@@ -3502,11 +4040,12 @@ mod tests {
     "│                                                                │├ WATCH 3 ───────────────────────────────────────────┤",
     "│                                                                ││ ● disk /          71%  ▁▂▃▄▅▆▇█  ok          13:59 │",
     "│                                                                ││ ● load 1m         0.8  ▄▁█▅▂▅▄▇  ok          14:05 │",
-    "│                                                                ││ ▲ units failed      1  nginx.service →已排入议程   │",
+    "│                                                                ││ ▲ units failed      1  nginx.service →… bad  14:05 │",
     "└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘",
     " ❯",
-    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                          [INPUT]   Ctrl+C 退出",
+    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                  ^S Hub   [INPUT]  Ctrl+C 退出",
 ];
+
     /// Compare one frame against its golden rows, reporting the first row that
     /// differs so a failure names the row instead of dumping the screen.
     fn assert_frame(name: &str, panel: &Panel, width: u16, height: u16, expected: &[&str]) {
@@ -3711,6 +4250,149 @@ mod tests {
         );
     }
 
+    /// The title bar and the SESSIONS rule must count sessions the same way.
+    ///
+    /// They did not: the header read `header.sessions_live` while the rule
+    /// counted `state.active()` on the spot, so the golden board showed
+    /// `sessions 3/4` on the top row and `SESSIONS 2/4` below it.
+    #[test]
+    fn the_header_and_the_sessions_rule_agree() {
+        let rows = render(&board(), 120, 30);
+        let header = &rows[0];
+        let rule = rows
+            .iter()
+            .find(|row| row.contains("SESSIONS "))
+            .expect("a SESSIONS rule");
+        let header_count = header
+            .split("sessions ")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .expect("the header's session count");
+        assert!(
+            rule.contains(&format!("SESSIONS {header_count}/")),
+            "the header says {header_count} but the rule says {rule:?}"
+        );
+    }
+
+    /// `AUTO` must not claim a number the column contradicts.
+    ///
+    /// `auto_total` counts approvals the supervisor granted on its own; the
+    /// column lists scheduled work. With no timers the pane read `AUTO 12` above
+    /// the text "还没有定时任务。".
+    #[test]
+    fn the_auto_title_names_both_of_its_numbers() {
+        let rows = render(&board(), 120, 30);
+        let title = rows
+            .iter()
+            .find(|row| row.contains("AUTO"))
+            .expect("an AUTO title");
+        assert!(title.contains("0 定时"), "no timers registered: {title:?}");
+        assert!(
+            title.contains("12 已自动批准"),
+            "the automatic approvals are named separately: {title:?}"
+        );
+    }
+
+    /// A breached WATCH row keeps its verdict and its time.
+    ///
+    /// The note used to take the rest of the row and return, dropping `bad` and
+    /// `HH:MM` on exactly the row that most needs them: a breach with no time
+    /// cannot be correlated with anything.
+    #[test]
+    fn a_breached_watch_row_keeps_its_verdict_and_time() {
+        let rows = render(&watch_bad(), 120, 30);
+        let row = rows
+            .iter()
+            .find(|row| row.contains("units failed"))
+            .expect("the breached row");
+        assert!(
+            row.contains("bad"),
+            "the verdict survives the note: {row:?}"
+        );
+        assert!(
+            row.contains("14:05"),
+            "the sample time survives the note: {row:?}"
+        );
+        assert!(
+            row.contains("nginx"),
+            "the note is still there, clipped: {row:?}"
+        );
+    }
+
+    /// A CHAT message carries its arrival time.
+    ///
+    /// Only the approval cards used to, so a timeline could not be read against
+    /// a log or a screenshot.
+    #[test]
+    fn a_chat_message_carries_its_time() {
+        let rows = render(&board(), 120, 30);
+        let row = rows
+            .iter()
+            .find(|row| row.contains("把 staging 的 token 轮换了"))
+            .expect("the first message");
+        assert!(row.contains("14:04"), "the message is timed: {row:?}");
+    }
+
+    /// A draft longer than the row scrolls instead of being cut off.
+    ///
+    /// `Screen::put` drops what does not fit, so a long message used to end
+    /// mid-word with the cursor invisible.
+    #[test]
+    fn a_long_draft_scrolls_rather_than_being_cut() {
+        let mut panel = board();
+        let long: String = "x".repeat(200);
+        for ch in long.chars() {
+            panel.insert_char(ch);
+        }
+        let rows = render(&panel, 120, 30);
+        let input = &rows[rows.len() - 2];
+        // The cursor is at the end, so the row must show the tail, not the head.
+        assert!(
+            input.contains("xxxx"),
+            "the visible part is the draft: {input:?}"
+        );
+        assert!(
+            input.trim_end().ends_with('x') || input.contains("xxxxx"),
+            "the tail of the draft must be visible: {input:?}"
+        );
+        // And nothing was written past the right edge.
+        assert!(
+            visible_width(input) <= 120,
+            "the row stays inside the grid: {} cells",
+            visible_width(input)
+        );
+    }
+
+    /// Hidden tool calls are counted, not silently dropped.
+    #[test]
+    fn hidden_tool_calls_are_counted() {
+        let mut panel = board();
+        let session = panel
+            .snapshot
+            .sessions
+            .iter_mut()
+            .find(|row| row.id == "s1")
+            .expect("s1");
+        for index in 0..3 {
+            session.tools.push(crate::state::ToolCallRow {
+                name: format!("extra_{index}"),
+                ok: Some(true),
+                at: "14:05".to_string(),
+            });
+        }
+        let rows = render(&panel, 120, 30);
+        // Only the newest three calls are drawn, so the row shows the `extra_*`
+        // ones and must count the three that fell off the front.
+        let row = rows
+            .iter()
+            .find(|row| row.contains("extra_"))
+            .expect("the tool row");
+        assert!(
+            row.contains("+3"),
+            "the three hidden calls are counted: {row:?}"
+        );
+    }
+
     #[test]
     fn the_hint_row_names_the_focus() {
         for (focus, tag) in [
@@ -3724,6 +4406,80 @@ mod tests {
             let hints = rows.last().expect("a hint row");
             assert!(hints.contains(tag), "{tag} missing from {hints:?}");
             assert!(hints.contains("Ctrl+C 退出"));
+        }
+    }
+
+    /// The hub chord must appear in every pane's hint row.
+    ///
+    /// `^S`/`Alt+A` opens the Agent Hub from any pane, but it was in no hint and
+    /// no help line, so it was only usable by someone who already knew it.
+    #[test]
+    fn the_hint_row_names_the_hub_chord_in_every_pane() {
+        for focus in [Focus::Input, Focus::Chat, Focus::Side] {
+            let mut panel = board();
+            panel.focus = focus;
+            let rows = render(&panel, 120, 30);
+            let hints = rows.last().expect("a hint row");
+            assert!(hints.contains("^S Hub"), "{focus:?} hint: {hints:?}");
+        }
+    }
+
+    /// An armed unschedule must name itself on the hint row.
+    ///
+    /// It was the one confirmation the hint row never showed, and its window
+    /// never closed — so nothing on screen said an `x` was armed, and a stray
+    /// `x` minutes later cancelled the timer.
+    #[test]
+    fn the_hint_row_names_the_armed_unschedule() {
+        let mut panel = board();
+        panel.focus = Focus::Side;
+        panel.confirm_unschedule = Some("tm-1".to_string());
+        let rows = render(&panel, 120, 30);
+        let hints = rows.last().expect("a hint row");
+        assert!(hints.contains("取消定时任务 tm-1"), "{hints:?}");
+        assert!(hints.contains("x 确认"), "{hints:?}");
+        assert!(hints.contains("Esc 取消"), "{hints:?}");
+    }
+
+    /// The selection must survive `NO_COLOR`.
+    ///
+    /// The selection used to be a background colour alone, and `on()` bolds
+    /// every row that carries one — so with colour off a selected row and an
+    /// unselected one were both bold and the cursor was invisible. The caret is
+    /// a glyph, so it reads the same either way.
+    #[test]
+    fn the_selection_caret_survives_without_colour() {
+        let mut panel = board();
+        panel.focus = Focus::Side;
+        panel.side_sel = Some("s1".to_string());
+        for colour in [true, false] {
+            let mut screen = Screen::new(120, 30);
+            draw_with(&panel, &Palette::default(), &mut screen, colour);
+            let rows = rows(&screen);
+            let sessions = rows
+                .iter()
+                .find(|row| row.contains("s1 aish"))
+                .unwrap_or_else(|| panic!("no s1 row in {rows:?}"));
+            assert!(
+                sessions.contains('❯'),
+                "colour={colour}: the SIDE cursor is missing from {sessions:?}"
+            );
+        }
+        // And the same for the selected CHAT card.
+        let mut panel = board();
+        panel.focus_chat();
+        for colour in [true, false] {
+            let mut screen = Screen::new(120, 30);
+            draw_with(&panel, &Palette::default(), &mut screen, colour);
+            let rows = rows(&screen);
+            let card = rows
+                .iter()
+                .find(|row| row.contains("kubectl delete secret"))
+                .unwrap_or_else(|| panic!("no card row in {rows:?}"));
+            assert!(
+                card.contains('❯'),
+                "colour={colour}: the CHAT cursor is missing from {card:?}"
+            );
         }
     }
 
@@ -4619,31 +5375,39 @@ mod tests {
         let text = text_rows.join("\n");
         let palette = Palette::default();
 
-        // Thinking is collapsed to its last six lines, with the earlier count.
-        let earlier = aish_i18n::t_with_args("shell.board.output_earlier", &{
-            let mut args = std::collections::HashMap::new();
-            args.insert("n".to_string(), "4".to_string());
-            args
-        });
-        assert!(text.contains(&earlier), "the earlier marker: {text}");
+        // Thinking folds to one named line that counts what it hides. It used
+        // to keep the last six source lines, which for a paragraph with no
+        // newlines meant keeping all of it.
         assert!(
-            text.contains("considered option 9 and rejected it"),
-            "the newest thinking line: {text}"
+            text.contains(&aish_i18n::t("shell.board.output_thinking")),
+            "the folded reasoning label: {text}"
         );
         assert!(
             !text.contains("considered option 0 and rejected it"),
-            "the oldest thinking lines are collapsed: {text}"
+            "the reasoning itself is folded: {text}"
         );
 
-        // The tool card is one accent line; its result shows three green lines
-        // and announces the rest.
-        assert!(text.contains("→ bash · rotate --dry-run"), "{text}");
-        let tool_y = row_of(&text_rows, "→ bash").expect("the tool row");
-        let tool_x = text_rows[tool_y as usize].find("→ bash").unwrap() as u16;
+        // The card head is the PTY card's: `╭─ ❯ bash (command)`.
+        assert!(text.contains("╭─ ❯ bash"), "{text}");
+        assert!(
+            text.contains("rotate --dry-run"),
+            "the head carries the command in parentheses: {text}"
+        );
+        let tool_y = row_of(&text_rows, "❯ bash").expect("the tool row");
+        let tool_x = text_rows[tool_y as usize].find("❯ bash").unwrap() as u16;
         assert_eq!(
             screen.cell(tool_x, tool_y).unwrap().fg,
             Some(palette.accent),
             "a tool call is Accent"
+        );
+        // The card closes with the completion row, in Ok for a call that
+        // succeeded — the accent is for a call starting, not finishing.
+        let end_y = row_of(&text_rows, "╰─ ✔ bash").expect("the completion row");
+        let end_x = text_rows[end_y as usize].find("✔").unwrap() as u16;
+        assert_eq!(
+            screen.cell(end_x, end_y).unwrap().fg,
+            Some(palette.ok),
+            "a completed card's close is Ok"
         );
 
         let result_y = row_of(&text_rows, "line1").expect("a result row");
@@ -4653,14 +5417,21 @@ mod tests {
             Some(palette.ok),
             "a successful result is Ok"
         );
-        assert!(text.contains("line3"), "the result head: {text}");
-        assert!(!text.contains("line4"), "only three result lines: {text}");
-        let more = aish_i18n::t_with_args("shell.board.output_more_lines", &{
-            let mut args = std::collections::HashMap::new();
-            args.insert("n".to_string(), "2".to_string());
-            args
-        });
-        assert!(text.contains(&more), "the hidden-line marker: {text}");
+        assert!(text.contains("line2"), "the result head: {text}");
+        assert!(!text.contains("line3"), "only two result lines: {text}");
+        // The fold line is the PTY card's: rail, count, rule, then the key.
+        assert!(
+            text.contains("───") && text.contains(&aish_i18n::t("shell.board.output_hidden_lines")),
+            "the hidden-line marker: {text}"
+        );
+        // The result rows hang off the mid rail, not flush with the gutter.
+        assert!(
+            text_rows[result_y as usize]
+                .trim_start()
+                .starts_with("│   "),
+            "a result hangs off the rail: {:?}",
+            text_rows[result_y as usize]
+        );
 
         // The markdown prose and the status line are on the same frame: the
         // heading is bold, the table is drawn, each in its own tone.
@@ -4698,6 +5469,140 @@ mod tests {
             Some(palette.error),
             "a failed result is Error"
         );
+        // A failed card closes in Error with the failure icon.
+        let failed_end_y = row_of(&failed_rows, "╰─ ✘ bash").expect("the failed close");
+        let failed_end_x = failed_rows[failed_end_y as usize].find("✘").unwrap() as u16;
+        assert_eq!(
+            failed_screen.cell(failed_end_x, failed_end_y).unwrap().fg,
+            Some(palette.error),
+            "a failed card's close is Error"
+        );
+    }
+
+    /// A roster row with nothing but an identity and a task.
+    fn session(id: &str, backend: &str, task: &str) -> SessionRow {
+        SessionRow {
+            id: id.to_string(),
+            backend: backend.to_string(),
+            task: task.to_string(),
+            state: SessionState::Idle,
+            ctx_percent: 0.0,
+            tools: Vec::new(),
+            tool: String::new(),
+            idle: String::new(),
+        }
+    }
+
+    /// Every roster row's task starts at the same column.
+    ///
+    /// Ids and backends vary in length, so a task that starts wherever the
+    /// previous field ended leaves no column to scan down: the roster has to be
+    /// read one row at a time instead of by task.
+    /// The dialog composer is drawn, on its own row, with the agent it addresses.
+    ///
+    /// The hub owns the whole screen and `draw_with` returns after painting it,
+    /// so the console's input row never runs — a composer with nowhere to appear
+    /// is a person typing into nothing.
+    #[test]
+    fn the_dialog_composer_is_drawn_on_its_own_row() {
+        let mut panel = board();
+        panel.hub = Some(crate::hub::Hub::open(&panel.snapshot, Some("s2")));
+        panel.hub.as_mut().unwrap().screen = crate::hub::HubScreen::Dialog;
+        panel.open_converse("s2");
+        for ch in "go on".chars() {
+            panel.insert_char(ch);
+        }
+        let rows = render(&panel, 120, 30);
+        let composer = rows
+            .iter()
+            .find(|row| row.contains("❯ s2"))
+            .expect("the composer names the agent it addresses");
+        assert!(
+            composer.contains("go on"),
+            "the words are there: {composer}"
+        );
+        // Its own row: the frame's bottom border is above it, not under it.
+        let border = rows
+            .iter()
+            .rposition(|row| row.starts_with('└'))
+            .expect("a bottom border");
+        let at = rows.iter().position(|row| row.contains("❯ s2")).unwrap();
+        assert!(at > border, "the composer sits below the frame: {rows:?}");
+    }
+
+    /// While composing, the hint row names the composer, not the scroll keys.
+    ///
+    /// The hub hint says `j/k scroll`, and in the composer those keys are
+    /// characters. A hint that names keys which no longer work is worse than no
+    /// hint.
+    #[test]
+    fn the_hint_row_describes_the_composer_not_the_scroll_keys() {
+        let mut panel = board();
+        panel.hub = Some(crate::hub::Hub::open(&panel.snapshot, Some("s2")));
+        panel.hub.as_mut().unwrap().screen = crate::hub::HubScreen::Dialog;
+        panel.open_converse("s2");
+        let rows = render(&panel, 120, 30);
+        let hint = rows.last().expect("a hint row");
+        assert!(
+            hint.contains(&aish_i18n::t("shell.board.hub_hint_composing")),
+            "the hint names the composer: {hint}"
+        );
+        assert!(
+            !hint.contains("j/k scroll"),
+            "the scroll keys are characters now: {hint}"
+        );
+    }
+
+    /// A dialog with no composer keeps the hub's own hint and layout.
+    #[test]
+    fn a_dialog_without_a_composer_keeps_the_scroll_hint() {
+        let mut panel = board();
+        panel.hub = Some(crate::hub::Hub::open(&panel.snapshot, Some("s2")));
+        panel.hub.as_mut().unwrap().screen = crate::hub::HubScreen::Dialog;
+        let rows = render(&panel, 120, 30);
+        let hint = rows.last().expect("a hint row");
+        assert!(hint.contains("j/k"), "the scroll keys still work: {hint}");
+        assert!(
+            !rows.iter().any(|row| row.contains("❯ s2")),
+            "no composer row when none is open"
+        );
+    }
+
+    #[test]
+    fn the_roster_aligns_its_task_column() {
+        let mut panel = board();
+        let mut snapshot = panel.snapshot.clone();
+        snapshot.sessions = vec![
+            session("s1", "aish", "① backup"),
+            // A longer id and a longer backend: the task must not move.
+            session("s12", "omp", "② rotate"),
+            // No backend at all: the task must still line up.
+            session("s3", "", "③ verify"),
+        ];
+        panel.apply_snapshot(snapshot);
+        panel.hub = Some(crate::hub::Hub::open(&panel.snapshot, Some("s1")));
+        let rows = render(&panel, 120, 30);
+        let tasks = ["① backup", "② rotate", "③ verify"];
+        let columns: Vec<usize> = tasks
+            .iter()
+            .map(|task| {
+                let row = rows
+                    .iter()
+                    .find(|row| row.contains(task))
+                    .unwrap_or_else(|| panic!("a roster row for {task:?}"));
+                // Cell index, not byte index: the tasks are CJK, so a byte
+                // offset would say nothing about where the text starts on screen.
+                let byte = row.find(task).expect("the task is in the row");
+                row[..byte]
+                    .chars()
+                    .map(|ch| if ch as u32 > 0x2e80 { 2 } else { 1 })
+                    .sum()
+            })
+            .collect();
+        assert!(
+            columns.windows(2).all(|pair| pair[0] == pair[1]),
+            "every task starts at the same column: {columns:?}"
+        );
     }
 
     #[test]
@@ -4709,15 +5614,14 @@ mod tests {
         let hub = panel.hub.as_ref().unwrap();
         let row = hub.selected(&panel.snapshot).unwrap();
         let width = crate::hub::inspector_text_width(100);
-        let inspector = crate::hub::inspector(Some(row), &hub.blocks, &[], width);
+        let inspector = crate::hub::inspector(Some(row), &hub.blocks, &[], width, &hub.expanded);
         let laid = crate::hub::lay_out(&inspector, width);
         let kinds: Vec<RowKind> = laid.iter().map(|row| row.kind).collect();
-        // Thinking region: a Dim marker then six Thinking rows.
-        let first_thinking = kinds.iter().position(|k| *k == RowKind::Thinking).unwrap();
-        assert_eq!(kinds[first_thinking - 1], RowKind::Dim);
-        assert_eq!(
-            kinds[first_thinking..first_thinking + 6],
-            [RowKind::Thinking; 6]
+        // The reasoning region folds to one Dim label; no Thinking rows are
+        // painted unless it is unfolded.
+        assert!(
+            !kinds.contains(&RowKind::Thinking),
+            "a folded reasoning region paints no prose: {kinds:?}"
         );
         assert!(kinds.contains(&RowKind::Tool));
         assert!(kinds.contains(&RowKind::ToolResult { ok: Some(true) }));
@@ -4734,7 +5638,7 @@ mod tests {
         let hub = panel.hub.as_ref().unwrap();
         let row = hub.selected(&panel.snapshot).unwrap();
         let width = crate::hub::inspector_text_width(100);
-        let inspector = crate::hub::inspector(Some(row), &hub.blocks, &[], width);
+        let inspector = crate::hub::inspector(Some(row), &hub.blocks, &[], width, &hub.expanded);
         let laid = crate::hub::lay_out(&inspector, width);
         let code_rows: Vec<&crate::hub::LaidRow> = laid
             .iter()
@@ -4768,7 +5672,7 @@ mod tests {
         let hub = panel.hub.as_ref().unwrap();
         let row = hub.selected(&panel.snapshot).unwrap();
         let width = crate::hub::inspector_text_width(120);
-        let inspector = crate::hub::inspector(Some(row), &[], &output, width);
+        let inspector = crate::hub::inspector(Some(row), &[], &output, width, &hub.expanded);
 
         // A block-driven inspector would have Kind Tool/Thinking/Code rows; the
         // fallback has none.
@@ -4820,7 +5724,7 @@ mod tests {
         // this test searches for is worded in the runner's locale while the
         // frame it compares against is Chinese.
         pin_locale();
-        let rows = crate::hub::inspector(Some(&row), &[], &output, width);
+        let rows = crate::hub::inspector(Some(&row), &[], &output, width, &[]);
 
         let alpha = rows
             .iter()

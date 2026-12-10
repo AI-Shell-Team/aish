@@ -158,6 +158,11 @@ pub trait SupervisorClient: Send + Sync {
     /// lie.
     fn unschedule(&self, timer_id: &str) -> Result<bool, ClientError>;
     fn answer(&self, ticket: &str, text: &str) -> Result<(), ClientError>;
+    /// Send a worker that is still listening another message.
+    ///
+    /// `false` means no worker took it — one-shot, exited, or unknown — and the
+    /// caller must say so rather than report the message as delivered.
+    fn converse(&self, ticket: &str, text: &str) -> Result<bool, ClientError>;
     fn say(&self, ticket: &str, text: &str) -> Result<(), ClientError>;
     fn retry(&self, ticket: &str) -> Result<(), ClientError>;
     /// Post a line in the supervisor's voice, durably. `ticket` empty means a
@@ -254,6 +259,12 @@ pub struct InProcessClient {
     /// The structured twin of `output`, when the caller keeps one. `None` is a
     /// client that only ever had plain lines.
     blocks: Option<aish_supervisor_exec::WorkerBlocks>,
+    /// The runtime that owns this process's workers, when the caller has one.
+    ///
+    /// `None` means a client that cannot reach a listening worker: a follow-up
+    /// then answers `false`, which is the honest answer for a host with no
+    /// handle to deliver it through.
+    runtime: Option<std::sync::Arc<aish_supervisor::Runtime>>,
 }
 
 impl InProcessClient {
@@ -265,7 +276,14 @@ impl InProcessClient {
             supervisor,
             output,
             blocks: None,
+            runtime: None,
         }
+    }
+
+    /// Give the client the runtime that owns this process's workers.
+    pub fn with_runtime(mut self, runtime: std::sync::Arc<aish_supervisor::Runtime>) -> Self {
+        self.runtime = Some(runtime);
+        self
     }
 
     /// Serve the structured transcript from `blocks`.
@@ -361,6 +379,16 @@ impl SupervisorClient for InProcessClient {
 
     fn answer(&self, ticket: &str, text: &str) -> Result<(), ClientError> {
         Ok(self.supervisor.answer(ticket, text)?)
+    }
+
+    fn converse(&self, ticket: &str, text: &str) -> Result<bool, ClientError> {
+        // The local host runs the worker in this process, so its own runtime
+        // holds the handle. Without one there is nothing to deliver through,
+        // and saying so beats reporting a message that went nowhere.
+        Ok(self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.prompt(ticket, text)))
     }
 
     fn say(&self, ticket: &str, text: &str) -> Result<(), ClientError> {
@@ -722,6 +750,14 @@ impl SupervisorClient for DaemonClientHost {
         self.ipc.answer(ticket, text)?;
         self.refresh_now();
         Ok(())
+    }
+
+    fn converse(&self, ticket: &str, text: &str) -> Result<bool, ClientError> {
+        // The worker belongs to the daemon, so the message has to travel there;
+        // this process holds no handle to reach it with.
+        let delivered = self.ipc.converse(ticket, text)?;
+        self.refresh_now();
+        Ok(delivered)
     }
 
     fn say(&self, ticket: &str, text: &str) -> Result<(), ClientError> {

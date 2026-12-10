@@ -330,8 +330,13 @@ impl Screen {
     /// changes no more than [`GAP`] cells apart are merged so a styled row
     /// costs one cursor move instead of one per cell.
     pub fn diff(&self, previous: &Screen) -> Diff {
+        self.diff_with(previous, ColorDepth::detect())
+    }
+
+    /// [`Self::diff`] at an explicit colour depth.
+    pub fn diff_with(&self, previous: &Screen, depth: ColorDepth) -> Diff {
         if self.width != previous.width || self.height != previous.height {
-            return Diff::full_redraw(self);
+            return Diff::full_redraw_with(self, depth);
         }
 
         let mut buf = Vec::new();
@@ -358,7 +363,7 @@ impl Screen {
                 if !contiguous {
                     write_goto(&mut buf, x, y);
                 }
-                write_cell(&mut buf, cell, &mut previous_cell);
+                write_cell(&mut buf, cell, &mut previous_cell, depth);
                 last_written = Some(x);
                 row = Some(y);
             }
@@ -375,7 +380,12 @@ impl Screen {
 
     /// Escape sequences drawing the whole grid, cursor at home first.
     pub fn render_full(&self) -> Diff {
-        Diff::full_redraw(self)
+        Diff::full_redraw_with(self, ColorDepth::detect())
+    }
+
+    /// [`Self::render_full`] at an explicit colour depth.
+    pub fn render_full_with(&self, depth: ColorDepth) -> Diff {
+        Diff::full_redraw_with(self, depth)
     }
 }
 
@@ -398,7 +408,7 @@ impl Diff {
         self.bytes.is_empty()
     }
 
-    fn full_redraw(screen: &Screen) -> Self {
+    fn full_redraw_with(screen: &Screen, depth: ColorDepth) -> Self {
         let mut buf = Vec::with_capacity(screen.cells.len() * 8 + 32);
         buf.extend_from_slice(HOME.as_bytes());
         let mut previous_cell: Option<StyleKey> = None;
@@ -413,7 +423,7 @@ impl Diff {
                 if cell.is_continuation() {
                     continue;
                 }
-                write_cell(&mut buf, cell, &mut previous_cell);
+                write_cell(&mut buf, cell, &mut previous_cell, depth);
             }
         }
         buf.extend_from_slice(RESET.as_bytes());
@@ -492,7 +502,115 @@ fn write_goto(buf: &mut Vec<u8>, x: u16, y: u16) {
 /// the previous grid beyond the one it is reading.
 type StyleKey = (Option<(u8, u8, u8)>, Option<(u8, u8, u8)>, bool, bool);
 
-fn write_cell(buf: &mut Vec<u8>, cell: &Cell, previous: &mut Option<StyleKey>) {
+/// How many colours the terminal can show.
+///
+/// The console emits 24-bit SGR by default. A terminal that only understands
+/// the 256-colour cube — or the 16 ANSI colours — silently renders truecolour
+/// sequences as garbage or as the nearest of whatever it has, and the palette's
+/// twelve tones were chosen to be distinguishable at full depth. Detecting the
+/// depth and downgrading in the writer is what keeps a theme readable there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorDepth {
+    /// `38;2;r;g;b` / `48;2;r;g;b`.
+    #[default]
+    TrueColor,
+    /// `38;5;n` / `48;5;n` over the 6×6×6 cube plus the greyscale ramp.
+    Ansi256,
+    /// `30..37` / `90..97` and `40..47` / `100..107`.
+    Ansi16,
+}
+
+impl ColorDepth {
+    /// The depth the environment asks for.
+    ///
+    /// `COLORTERM=truecolor` (or `24bit`) wins over `TERM`, because a terminal
+    /// that announces truecolour may still be launched from a multiplexer whose
+    /// `TERM` is the plain `screen`/`tmux`. Without either, `TERM` decides:
+    /// `*256color*` is the 256-colour cube, anything else falls back to the 16
+    /// ANSI colours, which every terminal since the VT100 understands.
+    pub fn detect() -> Self {
+        let colorterm = std::env::var("COLORTERM").unwrap_or_default();
+        if colorterm.eq_ignore_ascii_case("truecolor") || colorterm.eq_ignore_ascii_case("24bit") {
+            return Self::TrueColor;
+        }
+        match std::env::var("TERM") {
+            Ok(term) if term.contains("256color") => Self::Ansi256,
+            Ok(term) if term.is_empty() => Self::TrueColor,
+            Ok(_) => Self::Ansi16,
+            // No `TERM` at all: assume the best, as every other terminal program
+            // does, rather than downgrading a modern emulator for no reason.
+            Err(_) => Self::TrueColor,
+        }
+    }
+
+    /// The SGR parameters for one colour, or `None` when it is the default.
+    fn sgr(self, rgb: Option<(u8, u8, u8)>, background: bool) -> Option<String> {
+        let (r, g, b) = rgb?;
+        Some(match self {
+            Self::TrueColor => {
+                let lead = if background { 48 } else { 38 };
+                format!("{lead};2;{r};{g};{b}")
+            }
+            Self::Ansi256 => {
+                let lead = if background { 48 } else { 38 };
+                format!("{lead};5;{}", ansi256_index(r, g, b))
+            }
+            Self::Ansi16 => ansi16_code(r, g, b, background).to_string(),
+        })
+    }
+}
+
+/// The 256-colour cube index nearest to `(r, g, b)`.
+///
+/// The cube is 6×6×6 over levels `0, 51, 102, 153, 204, 255`, followed by a
+/// 24-step greyscale ramp; the ramp is used when the colour is nearly grey,
+/// where it gives a finer step than the cube's three matching channels.
+fn ansi256_index(r: u8, g: u8, b: u8) -> u8 {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    // A near-grey has no hue to preserve, so the 24-step ramp is the better fit.
+    if max.saturating_sub(min) < 12 {
+        let level = (u16::from(max) + u16::from(min)) / 2;
+        if level < 8 {
+            return 16;
+        }
+        if level > 238 {
+            return 231;
+        }
+        // The ramp runs 232..=255 over grey levels 8..=238.
+        return 232 + (((level - 8) * 24 / 230) as u8).min(23);
+    }
+    let channel = |v: u8| -> u16 { (u16::from(v) * 5 + 127) / 255 };
+    (16 + 36 * channel(r) + 6 * channel(g) + channel(b)) as u8
+}
+
+/// The ANSI 16-colour SGR parameter nearest to `(r, g, b)`.
+fn ansi16_code(r: u8, g: u8, b: u8, background: bool) -> u8 {
+    // Threshold each channel on its own and pick the nearest of the eight
+    // colours, then add the bright offset when the colour is luminous.
+    let bit = |v: u8| -> u8 { u8::from(v >= 128) };
+    let index = bit(r) | (bit(g) << 1) | (bit(b) << 2);
+    let bright = r.max(g).max(b) >= 192;
+    let base = if background { 40 } else { 30 };
+    // 0 black, 1 red, 2 green, 3 yellow, 4 blue, 5 magenta, 6 cyan, 7 white.
+    let colour = match index {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 5,
+        6 => 6,
+        _ => 7,
+    };
+    if bright {
+        base + 60 + colour
+    } else {
+        base + colour
+    }
+}
+
+fn write_cell(buf: &mut Vec<u8>, cell: &Cell, previous: &mut Option<StyleKey>, depth: ColorDepth) {
     let key: StyleKey = (cell.fg, cell.bg, cell.bold, cell.italic);
     let style_changed = *previous != Some(key);
     if style_changed {
@@ -505,11 +623,11 @@ fn write_cell(buf: &mut Vec<u8>, cell: &Cell, previous: &mut Option<StyleKey>) {
         if cell.italic {
             buf.extend_from_slice(b"\x1b[3m");
         }
-        if let Some((r, g, b)) = cell.fg {
-            buf.extend_from_slice(format!("\x1b[38;2;{r};{g};{b}m").as_bytes());
+        if let Some(params) = depth.sgr(cell.fg, false) {
+            buf.extend_from_slice(format!("\x1b[{params}m").as_bytes());
         }
-        if let Some((r, g, b)) = cell.bg {
-            buf.extend_from_slice(format!("\x1b[48;2;{r};{g};{b}m").as_bytes());
+        if let Some(params) = depth.sgr(cell.bg, true) {
+            buf.extend_from_slice(format!("\x1b[{params}m").as_bytes());
         }
         *previous = Some(key);
     }
@@ -639,10 +757,63 @@ mod tests {
         let mut next = Screen::new(4, 1);
         next.put(0, 0, "same", &CellStyle::fg((1, 2, 3)));
 
-        let diff = next.diff(&previous);
+        // The depth is explicit: `diff` reads `COLORTERM`/`TERM`, and a golden
+        // assertion on SGR bytes must not depend on the runner's environment.
+        let diff = next.diff_with(&previous, ColorDepth::TrueColor);
         assert!(!diff.is_empty(), "a recolour must repaint");
         let text = String::from_utf8_lossy(&diff.bytes).into_owned();
         assert!(text.contains("38;2;1;2;3"), "{text:?}");
+    }
+
+    /// A 256-colour terminal must get `38;5;n`, never `38;2;r;g;b`.
+    #[test]
+    fn a_256_colour_terminal_gets_cube_indices() {
+        let mut previous = Screen::new(4, 1);
+        previous.put(0, 0, "same", &plain());
+        let mut next = Screen::new(4, 1);
+        next.put(0, 0, "same", &CellStyle::both((255, 0, 0), (0, 0, 255)));
+
+        let diff = next.diff_with(&previous, ColorDepth::Ansi256);
+        let text = String::from_utf8_lossy(&diff.bytes).into_owned();
+        assert!(text.contains("38;5;"), "foreground: {text:?}");
+        assert!(text.contains("48;5;"), "background: {text:?}");
+        assert!(!text.contains("38;2;"), "no truecolour may leak: {text:?}");
+        assert!(!text.contains("48;2;"), "no truecolour may leak: {text:?}");
+    }
+
+    /// A 16-colour terminal must get plain ANSI codes.
+    #[test]
+    fn a_16_colour_terminal_gets_ansi_codes() {
+        let mut previous = Screen::new(4, 1);
+        previous.put(0, 0, "same", &plain());
+        let mut next = Screen::new(4, 1);
+        next.put(0, 0, "same", &CellStyle::fg((255, 0, 0)));
+
+        let diff = next.diff_with(&previous, ColorDepth::Ansi16);
+        let text = String::from_utf8_lossy(&diff.bytes).into_owned();
+        assert!(text.contains("\x1b[91m"), "bright red: {text:?}");
+        assert!(
+            !text.contains("38;"),
+            "no indexed colour may leak: {text:?}"
+        );
+    }
+
+    /// The palette's twelve tones must stay distinguishable after a downgrade.
+    ///
+    /// A downgrade that collapsed two tones onto one cube index would make the
+    /// board unreadable on a 256-colour terminal, which is exactly what the
+    /// detection exists to prevent.
+    #[test]
+    fn the_palette_survives_a_256_colour_downgrade() {
+        let palette = crate::render::Palette::default();
+        let mut seen = std::collections::HashSet::new();
+        for tone in palette.tones() {
+            let (r, g, b) = tone.rgb(&palette);
+            assert!(
+                seen.insert(ansi256_index(r, g, b)),
+                "{tone:?} collides with another tone in the 256-colour cube"
+            );
+        }
     }
 
     #[test]

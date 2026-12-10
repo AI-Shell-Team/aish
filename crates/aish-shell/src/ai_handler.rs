@@ -593,7 +593,7 @@ impl AiHandler {
         max_turns: u32,
         work_dir: Option<&std::path::Path>,
     ) -> Result<String, String> {
-        use aish_llm::{ChatMessage, PromptContext, ToolLoopConfig};
+        use aish_llm::{PromptContext, ToolLoopConfig};
 
         // A sub-session has its own context and cancellation token, which is
         // what lets several workers run without sharing conversation state.
@@ -625,13 +625,7 @@ impl AiHandler {
         // The directory is stated in the prompt rather than set on the session:
         // a session has no notion of a working directory (the shell tool does),
         // so the agent must be told where it is expected to work.
-        let message = match work_dir {
-            Some(dir) => ChatMessage::user(format!(
-                "Work in this directory only: {}\n\n{prompt}",
-                dir.display()
-            )),
-            None => ChatMessage::user(prompt),
-        };
+        let message = aish_supervisor_exec::worker_user_message(prompt, work_dir);
         let outcome = aish_llm::run_tool_loop_until_done(&sub, &message, &[], &config).await;
         // An exhausted turn budget is not an answer. `run_worker_turn` is the
         // standalone `aish --exec` path and the in-process worker's turn, and

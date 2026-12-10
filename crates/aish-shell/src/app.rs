@@ -62,6 +62,7 @@ fn session_row_state(
             // line resumes the session.
             None => aish_tui::SessionState::Waiting,
         },
+        Lifecycle::Conversing => aish_tui::SessionState::Listening,
         Lifecycle::Idle => aish_tui::SessionState::Idle,
         Lifecycle::Done => aish_tui::SessionState::Done,
         Lifecycle::Failed => aish_tui::SessionState::Failed,
@@ -2955,7 +2956,11 @@ impl AishShell {
         /// needs the same supervisor the shell's loop uses.
         struct Hooks<'a> {
             supervisor: std::sync::Arc<aish_supervisor::Supervisor>,
-            runtime: &'a aish_supervisor::Runtime,
+            /// The runtime that owns this process's workers. Shared rather than
+            /// borrowed so the in-process client can hold it: a follow-up to a
+            /// worker this process spawned needs the handle that worker
+            /// registered on this runtime.
+            runtime: Arc<aish_supervisor::Runtime>,
             /// True when the resident daemon owns the tickets: every read goes
             /// through the client and passes are its job.
             daemon_mode: bool,
@@ -2964,7 +2969,8 @@ impl AishShell {
             conversation: &'a mut crate::board_brain::Conversation,
             /// Lines typed while a round was in flight, oldest first.
             pending: crate::board_brain::PendingInputs,
-            planning: Option<std::sync::mpsc::Receiver<Result<crate::board_brain::Reply, String>>>,
+            planning:
+                Option<std::sync::mpsc::Receiver<Result<crate::board_brain::PlannedReply, String>>>,
             /// A compression round running on the reactor: the turns it folds
             /// in and, once it returns, the summary that replaces them. The
             /// main thread installs it here because the archive lives on this
@@ -3290,11 +3296,7 @@ impl AishShell {
             ) -> Result<(), String> {
                 match &self.client {
                     Some(client) => action(client.as_ref()).map_err(|e| e.to_string()),
-                    None => action(&crate::supervisor_client::InProcessClient::new(
-                        Arc::clone(&self.supervisor),
-                        Arc::clone(&self.output),
-                    ))
-                    .map_err(|e| e.to_string()),
+                    None => action(&self.local_client()).map_err(|e| e.to_string()),
                 }
             }
 
@@ -3308,12 +3310,20 @@ impl AishShell {
             ) -> Result<T, String> {
                 match &self.client {
                     Some(client) => action(client.as_ref()).map_err(|e| e.to_string()),
-                    None => action(&crate::supervisor_client::InProcessClient::new(
-                        Arc::clone(&self.supervisor),
-                        Arc::clone(&self.output),
-                    ))
-                    .map_err(|e| e.to_string()),
+                    // The fallback is this process's own supervisor, so it is
+                    // given this process's runtime: a follow-up to a worker it
+                    // spawned needs the handle that worker registered here.
+                    None => action(&self.local_client()).map_err(|e| e.to_string()),
                 }
+            }
+
+            /// The in-process client, wired to the runtime that owns its workers.
+            fn local_client(&self) -> crate::supervisor_client::InProcessClient {
+                crate::supervisor_client::InProcessClient::new(
+                    Arc::clone(&self.supervisor),
+                    Arc::clone(&self.output),
+                )
+                .with_runtime(Arc::clone(&self.runtime))
             }
 
             /// Execute the session lifecycle operations a planner turn asked
@@ -3697,8 +3707,7 @@ impl AishShell {
                 let (view, console) = self.console_state();
                 // Read the dialogue *before* recording the request: the
                 // request is named once, in the prompt's own section.
-                let recent = self.conversation.recent();
-                self.conversation.record("you", &text);
+                let history = self.conversation.history_messages();
                 // Assembled here, on the main thread: a store handle (file,
                 // lock) must never be captured into the reactor future, and the
                 // block is bounded, so building it eagerly costs nothing.
@@ -3712,20 +3721,28 @@ impl AishShell {
                 } else {
                     self.backends.clone()
                 };
+                // Build the exact user turn once. Its state snapshot goes into
+                // the dialogue verbatim, so the next request can replay it and
+                // keep the previous turn inside the provider's cache prefix.
+                let state = crate::board_brain::planner_state(
+                    &view,
+                    &console.watch,
+                    &console.hub,
+                    &console.schedule,
+                    &backends,
+                    &memory,
+                );
+                let user = crate::board_brain::planner_user_message(&text, &state);
+                // The canonical history keeps the request only; the live
+                // `<state>` is part of this turn and is not replayed.
+                self.conversation.record("you", &text);
+                let timers = console.schedule;
                 let session = self.handler.supervisor_session();
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.planning = Some(rx);
                 self.reactor.spawn(async move {
-                    let reply = crate::board_brain::respond(
-                        &session,
-                        &text,
-                        &recent,
-                        &view,
-                        &console.watch,
-                        &console.hub,
-                        &console.schedule,
-                        &backends,
-                        &memory,
+                    let reply = crate::board_brain::respond_messages(
+                        &session, user, &history, &view, &timers,
                     )
                     .await;
                     let _ = tx.send(reply);
@@ -3848,7 +3865,7 @@ impl AishShell {
                 // The dialogue *without* the review's own line: a round reads
                 // the conversation as it stood when the card landed, which is
                 // what the person saw when they walked away.
-                let recent = self.conversation.recent();
+                let history = self.conversation.history_messages();
                 // Same rule as a planner round: the block is assembled on this
                 // thread, before the future owns anything.
                 let memory = self.memory_block();
@@ -3863,7 +3880,7 @@ impl AishShell {
                     let reply = crate::board_review::review(
                         &session,
                         &event,
-                        &recent,
+                        &history,
                         &view,
                         &console.watch,
                         &console.hub,
@@ -4335,30 +4352,34 @@ impl AishShell {
                             // is still the person's own, distinct request.
                             self.fallback_single_ticket(&error);
                         }
-                        Ok(reply) => {
-                            self.conversation.record("sup", &reply.message);
-                            self.note(reply.message);
+                        Ok(planned) => {
+                            let mut transcript = planned.transcript;
+                            let from_tool = planned.tool_call.is_some();
+                            let reply = planned.reply;
+                            let result_reply = reply.clone();
+                            let message = reply.message.clone();
+                            let refused = reply.refused.clone();
+                            let ignored_deps = reply.ignored_deps.clone();
+                            let mut created_ids = Vec::new();
+
+                            self.note(message.clone());
                             // Anything the reply asked for and did not get is
                             // said here, before the actions that did run: the
                             // person reads the turn top-down, and a refusal
                             // mentioned after the successes reads as a
-                            // footnote to work it actually cancelled. It is
-                            // also recorded, so the next turn knows the timer
-                            // was refused rather than registered.
-                            for line in &reply.refused {
-                                self.conversation.record("sup", line);
+                            // footnote to work it actually cancelled. These
+                            // lines are host-authored, so they do not enter the
+                            // model's wire history.
+                            for line in &refused {
                                 self.note(line.clone());
                             }
-                            // Edges the plan dropped because nothing could
-                            // satisfy them: both spaces the person reads — CHAT
-                            // and the next planner round — need to know the
-                            // graph was shortened, or the step silently runs
-                            // earlier than the model intended.
-                            for line in &reply.ignored_deps {
-                                let text = format!("▲ 已忽略未知依赖：{line}");
-                                self.conversation.record("sup", &text);
-                                self.note(text);
+                            for line in &ignored_deps {
+                                self.note(format!("▲ 已忽略未知依赖：{line}"));
                             }
+                            // The tool result below reports what actually
+                            // happened, so only action notes count.
+                            let notices_before = self.notices.len();
+
                             if let Some(watch) = reply.watch {
                                 match self.client_command_ok(|client| {
                                     client.propose_watch(&watch.spec, &watch.why)
@@ -4386,8 +4407,9 @@ impl AishShell {
                                     client.accept_plan(&thread, &self.goal, &reply.steps)
                                 }) {
                                     Ok(ids) => {
+                                        created_ids = ids;
                                         self.persist();
-                                        self.note(format!("新增 {} 项议程", ids.len()));
+                                        self.note(format!("新增 {} 项议程", created_ids.len()));
                                     }
                                     Err(error) => self.note(format!("提交失败：{error}")),
                                 }
@@ -4415,6 +4437,44 @@ impl AishShell {
                             // sense mid-turn.
                             if !reply.unschedule.is_empty() {
                                 self.apply_unschedule(&reply.unschedule);
+                            }
+
+                            // The tool result now reports the application
+                            // outcome, not a guess made before the actions ran.
+                            let results: Vec<String> = self
+                                .notices
+                                .iter()
+                                .skip(notices_before)
+                                .map(|notice| notice.text.clone())
+                                .collect();
+                            let actual = crate::board_brain::planner_tool_result(
+                                &result_reply,
+                                &results,
+                                &created_ids,
+                            );
+                            if from_tool {
+                                if let Some(last) = transcript.last_mut() {
+                                    if last.role == "tool" {
+                                        last.content = Some(aish_llm::MessageContent::Text(actual));
+                                    }
+                                }
+                                self.conversation.record_tool_messages(transcript);
+                                // The human line already lives in the tool
+                                // call's `message`; show it without replaying
+                                // it as a second assistant wire message.
+                                self.conversation.record_display("sup", &message);
+                            } else {
+                                self.conversation.record_tool_messages(transcript);
+                                if !message.is_empty() {
+                                    self.conversation.record("sup", &message);
+                                }
+                            }
+                            for line in &refused {
+                                self.conversation.record_display("sup", line);
+                            }
+                            for line in &ignored_deps {
+                                let text = format!("▲ 已忽略未知依赖：{line}");
+                                self.conversation.record_display("sup", &text);
                             }
                         }
                     }
@@ -4601,6 +4661,38 @@ impl AishShell {
                     )),
                 }
                 String::new()
+            }
+
+            /// The hub dialog's `i`: another turn in the same worker session.
+            ///
+            /// Goes through the client seam like every other panel action. The
+            /// worker belongs to whoever owns the tickets — this process in
+            /// local mode, the daemon in daemon mode — and the client is what
+            /// reaches the right one. Reaching for `self.runtime` directly sent
+            /// the message nowhere in daemon mode, because this process holds no
+            /// handle to a worker the daemon spawned.
+            fn converse_session(&mut self, id: &str, text: &str) -> bool {
+                let session = self.ticket_of_label(id);
+                let delivered =
+                    match self.client_command_ok(|client| client.converse(&session, text)) {
+                        Ok(delivered) => delivered,
+                        Err(refusal) => {
+                            self.note(aish_i18n::t_with_args(
+                                "shell.board.answer_failed",
+                                &session_args_err(id, &refusal),
+                            ));
+                            return false;
+                        }
+                    };
+                if delivered {
+                    self.note(aish_i18n::t_with_args(
+                        "shell.board.action_conversed",
+                        &session_args(&short_id(&session)),
+                    ));
+                    self.persist();
+                    self.run_pass();
+                }
+                delivered
             }
 
             /// `a` on a `◆ 待验收` row: accept the finished work. Ends the
@@ -5102,6 +5194,10 @@ impl AishShell {
                             Stage::Working { queued: false } => aish_tui::AgendaState::Run,
                             Stage::Person(PersonAction::Blocked)
                             | Stage::Person(PersonAction::Failed) => aish_tui::AgendaState::Fail,
+                            // A live conversation is not "waiting" on anything:
+                            // nobody has to act, and the agenda must not read as
+                            // blocked work.
+                            Stage::Conversing => aish_tui::AgendaState::Run,
                             Stage::Person(_)
                             | Stage::Working { queued: true }
                             | Stage::Interrupted
@@ -5583,7 +5679,7 @@ impl AishShell {
 
         let hooks = Hooks {
             supervisor: std::sync::Arc::clone(&self.supervisor),
-            runtime: runtime_ref,
+            runtime: Arc::clone(runtime_ref),
             daemon_mode,
             client: self.supervisor_client.clone(),
             conversation: &mut self.board_conversation,
@@ -6874,14 +6970,18 @@ impl AishShell {
                                         .unwrap_or_else(|| content.lines().count() as u64)
                                         as usize;
                                     let rail = theme::dim(theme::TOOL_BOX_MID);
-                                    let collapsed = collapse_display_lines(&content, 2);
+                                    let collapsed = collapse_display_lines(
+                                        &content,
+                                        aish_core::TOOL_RESULT_LINES_SHOWN,
+                                    );
                                     let mut preview_ansi = collapsed
                                         .lines()
                                         .map(|l| format!("{}   {}", rail, theme::dim(l)))
                                         .collect::<Vec<_>>()
                                         .join("\n");
-                                    if total_lines > 2 {
-                                        let hidden = total_lines - 2;
+                                    if total_lines > aish_core::TOOL_RESULT_LINES_SHOWN {
+                                        let hidden =
+                                            total_lines - aish_core::TOOL_RESULT_LINES_SHOWN;
                                         let ctrl_o = theme::bold(&theme::accent("Ctrl+O"));
                                         preview_ansi.push_str(&format!(
                                             "\n{}   {}{} lines hidden ─── {}{}",
