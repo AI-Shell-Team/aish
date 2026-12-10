@@ -409,7 +409,7 @@ fn named_refusal(agent: Agent, installed: &[Availability], consent: Consent) -> 
 pub fn eligible(installed: &[Availability], consent: Consent) -> Option<&Availability> {
     installed
         .iter()
-        .find(|one| one.usable() && one.agent.support(consent))
+        .find(|one| one.usable() && one.agent.unsupported_reason(consent).is_none())
 }
 
 /// Pick a worker after `failed` went wrong.
@@ -637,6 +637,14 @@ pub struct EscalatingExecutor {
     blocks: Option<aish_core::WorkerBlocks>,
     /// The plain-line ring the HUD reads, written alongside the blocks.
     output: Option<aish_core::WorkerOutput>,
+    /// The live session of the last external agent that left one open.
+    ///
+    /// `run_external_cancellable` answers with a `Report`, which has nowhere to
+    /// put a process handle. An ACP agent's session outlives its turn, so it is
+    /// parked here for the caller to take with [`Self::take_conversation`] and
+    /// register as the ticket's conversation — without that the hub's dialog is
+    /// a transcript, because there is nothing left to send a follow-up on.
+    conversation: parking_lot::Mutex<Option<std::sync::Arc<crate::acp::SharedSession>>>,
 }
 
 impl EscalatingExecutor {
@@ -656,6 +664,7 @@ impl EscalatingExecutor {
             consent: std::sync::atomic::AtomicU8::new(consent_code(Consent::Workspace)),
             blocks: None,
             output: None,
+            conversation: parking_lot::Mutex::new(None),
         }
     }
 
@@ -671,6 +680,7 @@ impl EscalatingExecutor {
             consent: std::sync::atomic::AtomicU8::new(consent_code(Consent::Workspace)),
             blocks: None,
             output: None,
+            conversation: parking_lot::Mutex::new(None),
         }
     }
 
@@ -702,6 +712,14 @@ impl EscalatingExecutor {
     /// events — the HUD reads one, the inspector the other — and both are
     /// written from the same callback so they cannot disagree about what
     /// happened.
+    /// Take the live session the last external agent left open, if any.
+    ///
+    /// Taking empties the slot, so a second call cannot hand the same session
+    /// to two tickets: one process, one conversation.
+    pub fn take_conversation(&self) -> Option<std::sync::Arc<crate::acp::SharedSession>> {
+        self.conversation.lock().take()
+    }
+
     pub fn with_output(mut self, output: aish_core::WorkerOutput) -> Self {
         self.output = Some(output);
         self
@@ -819,6 +837,12 @@ impl EscalatingExecutor {
         if let Err(err) = std::fs::create_dir_all(&dir) {
             return failure_report(agent, &Failure::Spawn(err.to_string()));
         }
+        // Clear the slot this run will fill. The executor is shared across
+        // tickets, so a session left here by an earlier run would otherwise be
+        // handed to this ticket by `take_conversation` — a different agent's
+        // process answering this ticket's follow-up, and a stop on this ticket
+        // killing the wrong process group.
+        *self.conversation.lock() = None;
         // The transcript is written as the agent talks, not after it exits.
         // One tap owns the delta batching for this run, so a burst of thinking
         // becomes one block that grows instead of hundreds of one-word ones; the
@@ -829,10 +853,14 @@ impl EscalatingExecutor {
         // `on_event` runs on this thread (the poll loop calls it), so the tap
         // behind a `RefCell` needs no lock: nothing else can touch it while a
         // borrow is live.
-        let tap = std::cell::RefCell::new(crate::agent_stream::BlockTap::new(
+        // Behind a `Mutex` in an `Arc`, not a `RefCell`: an ACP session's
+        // follow-up turns run on the driver thread, and their events must reach
+        // this same tap or the dialog would split into two transcripts. `RefCell`
+        // would have made that a panic rather than a wait.
+        let tap = std::sync::Arc::new(parking_lot::Mutex::new(crate::agent_stream::BlockTap::new(
             self.blocks.clone(),
             ticket_id,
-        ));
+        )));
         let output = self.output.clone();
         let ticket = ticket_id.to_string();
         let on_event = |event: crate::agent_stream::AgentEvent| {
@@ -841,27 +869,119 @@ impl EscalatingExecutor {
                     crate::agent_stream::record_output_line(output, &ticket, &line);
                 }
             }
-            tap.borrow_mut().push(&event);
+            tap.lock().push(&event);
         };
         // In text mode every line is progress or an answer, so all of them are
         // kept; a line the parser turned into an event has already become a
         // transcript entry and must not also be duplicated as a raw one.
         let keep_line: std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync> =
             std::sync::Arc::new(|line: &str| !line.trim().is_empty());
-        let outcome = agents::invoke_streaming(
-            &program,
-            agent,
-            prompt,
-            &dir,
-            self.budget,
-            self.consent(),
-            &agents::StreamSink {
+        // An agent with a live-session mode runs as one: the child stays up and
+        // its stdin is the protocol, so the same worker can be asked another
+        // question instead of being respawned with no memory of the first. The
+        // one-shot form stays for every agent that has no such mode.
+        // A session is tried first; a binary that cannot be driven as one falls
+        // back to the one-shot form, so a wrapper script or an older build still
+        // works. The fallback runs through the same tap, so its transcript
+        // reaches the panel the same way.
+        let mut acp_answer = None;
+        if agents::acp_capable(agent) {
+            match agents::invoke_acp(
+                &program,
+                agent,
+                prompt,
+                &dir,
+                self.budget,
+                self.consent(),
                 cancel,
-                keep_line,
-                on_event: &on_event,
-            },
-        );
-        tap.borrow_mut().finish();
+                &on_event,
+            ) {
+                Ok(agents::AcpOutcome::Answered { text, session }) => {
+                    // Parked, not dropped: this is the handle a follow-up
+                    // message is sent on. The driver is what turns a queued
+                    // message into a turn — `AcpSession::prompt` blocks, so
+                    // nothing else can run one while the first turn's thread
+                    // is still inside it, and that thread is gone by the time a
+                    // person types.
+                    // A follow-up's own words go through the same tap, so the
+                    // dialog shows what the person asked before the answer. The
+                    // sink is `Send + Sync` because `WorkerControl::prompt` is
+                    // called from whichever thread delivered the message.
+                    let echo_tap = tap.clone();
+                    let echo_output = output.clone();
+                    let echo_ticket = ticket.clone();
+                    session.set_echo(Box::new(move |event: crate::agent_stream::AgentEvent| {
+                        if let Some(line) = event.plain_line() {
+                            if let Some(output) = echo_output.as_ref() {
+                                crate::agent_stream::record_output_line(
+                                    output,
+                                    &echo_ticket,
+                                    &line,
+                                );
+                            }
+                        }
+                        echo_tap.lock().push(&event);
+                    }));
+                    let sink = tap.clone();
+                    let line_sink = output.clone();
+                    let line_ticket = ticket.clone();
+                    let driver = std::sync::Arc::clone(&session);
+                    let budget = self.budget;
+                    std::thread::spawn(move || {
+                        crate::acp::drive(
+                            driver,
+                            budget,
+                            // An ACP agent is resident by design: a person
+                            // reading a long answer is not an idle session.
+                            crate::acp::IDLE_WAIT,
+                            move |event: crate::agent_stream::AgentEvent| {
+                                if let Some(line) = event.plain_line() {
+                                    if let Some(output) = line_sink.as_ref() {
+                                        crate::agent_stream::record_output_line(
+                                            output,
+                                            &line_ticket,
+                                            &line,
+                                        );
+                                    }
+                                }
+                                sink.lock().push(&event);
+                            },
+                            // The turn's end is settled by the ticket's own
+                            // delivery path, not here: a follow-up is a new
+                            // turn on a ticket that is already conversing, and
+                            // reporting it from this thread would race the
+                            // runtime's slot.
+                            |_end| {},
+                        );
+                    });
+                    *self.conversation.lock() = Some(session);
+                    acp_answer = Some(text)
+                }
+                // No session to be had: run the one-shot form below.
+                Ok(agents::AcpOutcome::Unsupported) => {}
+                Err(failure) => {
+                    tap.lock().finish();
+                    return failure_report(agent, &failure);
+                }
+            }
+        }
+        let outcome = match acp_answer {
+            Some(answer) => Ok(answer),
+            None => agents::invoke_streaming(
+                &program,
+                agent,
+                prompt,
+                &dir,
+                self.budget,
+                self.consent(),
+                &agents::StreamSink {
+                    cancel,
+                    keep_line,
+                    on_event: &on_event,
+                },
+            ),
+        };
+        tap.lock().finish();
         match outcome {
             Ok(answer) => report_for(&answer),
             Err(failure) => failure_report(agent, &failure),
@@ -1164,9 +1284,9 @@ mod tests {
 
     #[test]
     fn a_policy_the_agent_cannot_express_removes_it_from_the_ladder() {
-        // opencode has no read-only switch, so under any consent it is skipped
-        // rather than launched with its own default authority.
-        let found = installed(&[Agent::Opencode]);
+        // pi has no read-only switch and no session mode, so under any consent
+        // it is skipped rather than launched with its own default authority.
+        let found = installed(&[Agent::Pi]);
         assert_eq!(
             choose_consenting(
                 "migrate the parser across the codebase",
@@ -1217,18 +1337,20 @@ mod tests {
         // A policy refusal must not be a silent success: the ticket learns the
         // agent was skipped and with which reason, and the ladder moves on.
         let tmp = tempfile::tempdir().unwrap();
-        let stub = tmp.path().join("opencode");
+        // pi is the agent that still has no way to express a policy: `pi -p`
+        // has no permission flag and there is no `pi acp`.
+        let stub = tmp.path().join("pi");
         std::fs::write(&stub, "#!/bin/sh\necho should-not-run\n").unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let executor = EscalatingExecutor::with_installed(
             vec![Availability {
-                agent: Agent::Opencode,
+                agent: Agent::Pi,
                 path: Some(stub),
                 readiness: crate::agents::Readiness::Verified,
             }],
             Some(tmp.path().join("work")),
         );
-        let report = executor.run_external_cancellable(Agent::Opencode, "tk-3", "do it", None);
+        let report = executor.run_external_cancellable(Agent::Pi, "tk-3", "do it", None);
         assert_eq!(report.state, ReportState::Failed);
         assert!(
             report.summary.contains("policy"),
@@ -1411,12 +1533,9 @@ mod tests {
             true,
             Consent::Workspace,
         );
-        assert_eq!(unsupported.agent, Agent::AishExec);
-        assert!(
-            unsupported.reason.contains("cannot run"),
-            "{}",
-            unsupported.reason
-        );
+        // opencode is dispatchable as a session, so naming it now gets it
+        // rather than falling through to the last rung.
+        assert_eq!(unsupported.agent, Agent::Opencode);
         assert!(
             !unsupported.reason.contains("not installed"),
             "{}",

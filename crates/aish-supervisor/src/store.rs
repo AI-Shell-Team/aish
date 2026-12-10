@@ -418,7 +418,7 @@ fn migrate_schema(conn: &Connection) -> Result<(), String> {
     // Columns added after the first release. Each is checked by name and added
     // with `ALTER TABLE`, because `CREATE TABLE IF NOT EXISTS` cannot widen a
     // table that already exists.
-    let added: [(&str, &str); 7] = [
+    let added: [(&str, &str); 8] = [
         (
             "prereqs",
             "ALTER TABLE ticket ADD COLUMN prereqs TEXT NOT NULL DEFAULT '[]';",
@@ -447,6 +447,13 @@ fn migrate_schema(conn: &Connection) -> Result<(), String> {
         // record. Nullable on purpose: a store written before it has none, and
         // a NULL card is an honest "no card yet".
         ("card", "ALTER TABLE ticket ADD COLUMN card TEXT;"),
+        // Whether a worker answered and is still listening. `0` for every store
+        // written before it, which is the safe reading: a restored ticket is not
+        // in a conversation until a worker says it is.
+        (
+            "conversing",
+            "ALTER TABLE ticket ADD COLUMN conversing INTEGER NOT NULL DEFAULT 0;",
+        ),
     ];
     let existing = ticket_columns(conn)?;
     for (name, statement) in added {
@@ -626,8 +633,8 @@ impl Store {
                 "INSERT INTO ticket
                    (id, title, thread, strength, basis, scope, ended, attention,
                     prereqs, priority, acceptance, last_progress_at, started_at, attempts,
-                    card, next_assignment, next_input)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    card, next_assignment, next_input, conversing)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     ticket.id,
                     ticket.title,
@@ -646,6 +653,7 @@ impl Store {
                     card,
                     ticket.assignments.len() as i64,
                     ticket.inputs.len() as i64,
+                    i64::from(ticket.conversing),
                 ],
             )
             .map_err(|e| format!("insert ticket {}: {e}", ticket.id))?;
@@ -848,7 +856,8 @@ impl Store {
         match read_rows(
             &conn,
             "SELECT id, title, thread, strength, basis, scope, ended, attention, prereqs,
-                    priority, acceptance, last_progress_at, started_at, attempts, card
+                    priority, acceptance, last_progress_at, started_at, attempts, card,
+                    conversing
              FROM ticket ORDER BY rowid",
             (),
             |row| {
@@ -874,6 +883,7 @@ impl Store {
                     card: row
                         .get::<_, Option<String>>(14)?
                         .and_then(|payload| serde_json::from_str(&payload).ok()),
+                    conversing: row.get::<_, i64>(15)? != 0,
                 })
             },
         ) {
@@ -911,6 +921,7 @@ impl Store {
                         assignments: Vec::new(),
                         inputs: Vec::new(),
                         card: row.card,
+                        conversing: row.conversing,
                     });
                 }
 
@@ -1070,6 +1081,7 @@ struct TicketSeed {
     started_at: u64,
     attempts: u8,
     card: Option<crate::card::ResultCard>,
+    conversing: bool,
 }
 
 /// Collect every row of `sql` that decodes.

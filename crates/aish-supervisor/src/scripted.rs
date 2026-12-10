@@ -334,6 +334,7 @@ impl Executor for ScriptedExecutor {
                 worker: "scripted".to_string(),
                 relay: None,
                 result_body: None,
+                conversing: false,
             });
         };
 
@@ -435,6 +436,7 @@ impl Executor for ScriptedExecutor {
                         worker: turn.worker,
                         relay: None,
                         result_body: None,
+                        conversing: false,
                     });
                 }
                 std::thread::sleep(step);
@@ -454,6 +456,7 @@ impl Executor for ScriptedExecutor {
             worker: turn.worker,
             relay: None,
             result_body: None,
+            conversing: false,
         })
     }
 }

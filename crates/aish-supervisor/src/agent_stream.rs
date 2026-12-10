@@ -41,7 +41,12 @@ pub const STREAM_FLUSH_BYTES: usize = 240;
 const RESULT_PREVIEW_CHARS: usize = 2000;
 
 /// How many result lines a block keeps.
-const RESULT_PREVIEW_LINES: usize = 16;
+///
+/// The ring's own cap ([`aish_core::TOOL_RESULT_LINES`]), not a second number:
+/// this used to be 16 against the ring's 24, so a long `omp --help` could be
+/// unfolded only as far as the smaller of the two and the rest was unreachable
+/// from the panel.
+const RESULT_PREVIEW_LINES: usize = aish_core::TOOL_RESULT_LINES;
 
 /// One normalized event from an external agent's stream.
 ///
@@ -58,6 +63,16 @@ pub enum AgentEvent {
     /// A chunk of assistant prose.
     Text {
         /// The delta, not the accumulated text.
+        text: String,
+    },
+    /// What the person asked the agent to do.
+    ///
+    /// An external agent replays the request it was given as a message of its
+    /// own, which is the only place the question survives: the supervisor's
+    /// prompt reaches the child on argv, never on a stream. Carrying it keeps
+    /// the transcript a conversation rather than a monologue.
+    User {
+        /// The whole request, not a delta: an agent states it once.
         text: String,
     },
     /// A tool call is about to run.
@@ -96,7 +111,9 @@ impl AgentEvent {
     /// defect the block channel exists to avoid.
     pub fn plain_line(&self) -> Option<String> {
         match self {
-            AgentEvent::Thinking { .. } | AgentEvent::Text { .. } => None,
+            // A request is already the first thing the HUD shows for a ticket
+            // (the dispatch line), so a second copy here would repeat it.
+            AgentEvent::Thinking { .. } | AgentEvent::Text { .. } | AgentEvent::User { .. } => None,
             AgentEvent::ToolStart { name, target, .. } => Some(if target.is_empty() {
                 format!("→ {name} …")
             } else {
@@ -175,7 +192,8 @@ pub fn final_text(_agent: Agent, accumulated: &[AgentEvent]) -> Option<String> {
     if !tail.is_empty() {
         return Some(tail);
     }
-    // No tool calls at all: every text event is assistant prose.
+    // No tool calls at all: every text event is assistant prose. A `User`
+    // event is the request, never part of an answer.
     let all: String = accumulated
         .iter()
         .filter_map(|event| match event {
@@ -194,7 +212,11 @@ fn join_text_after_last_tool(events: &[AgentEvent]) -> String {
         match event {
             AgentEvent::Text { text } => pieces.push(text),
             AgentEvent::Thinking { .. } | AgentEvent::Raw(_) => {}
-            AgentEvent::ToolStart { .. }
+            // A request is a turn boundary, not prose to concatenate: text
+            // before it answered a different question, so folding it into the
+            // tail would make the answer a blend of two turns.
+            AgentEvent::User { .. }
+            | AgentEvent::ToolStart { .. }
             | AgentEvent::ToolEnd { .. }
             | AgentEvent::Final { .. } => break,
         }
@@ -293,6 +315,17 @@ impl BlockTap {
                 }
                 self.text.push_str(text);
                 self.maybe_publish_text(Instant::now());
+            }
+            AgentEvent::User { text } => {
+                // A request opens a turn, so whatever the model was streaming
+                // belongs to the previous one and has to close first.
+                self.close_all();
+                let text = text.trim();
+                if text.is_empty() || text == self.last_text.trim() {
+                    return;
+                }
+                self.last_text = text.to_string();
+                self.block(BlockKind::User, "", text, None);
             }
             AgentEvent::ToolStart {
                 name,
@@ -561,18 +594,31 @@ fn parse_omp(line: &str) -> Option<AgentEvent> {
                     .find(|text| !text.trim().is_empty())
             })
             .map(|text| AgentEvent::Final { text }),
-        // Structural chatter: the session opened, a turn started, a message
-        // was recorded. None of it is news for the transcript.
-        "session"
-        | "agent_start"
-        | "turn_start"
-        | "message_start"
-        | "message_end"
-        | "tool_execution_update" => None,
+        // Structural chatter: the session opened, a turn started, a tool was
+        // still running. None of it is news for the transcript.
+        "session" | "agent_start" | "turn_start" | "tool_execution_update" => None,
+        // `message_start` and `message_end` carry the same message, so only one
+        // of them may report it or the transcript shows the request twice.
+        "message_start" => user_message(&value).map(|text| AgentEvent::User { text }),
+        "message_end" => None,
         // TODO(calibrate): an event this build has never seen is shown rather
         // than dropped, so a new omp release degrades to visible text.
         _ => Some(AgentEvent::Raw(line.to_string())),
     }
+}
+
+/// The person's request, when `value` wraps a user message.
+///
+/// omp replays the prompt it was given as a message of its own, which is the
+/// only place the question survives: the supervisor hands the prompt to the
+/// child on argv, so nothing else in the stream states what was asked.
+fn user_message(value: &Value) -> Option<String> {
+    let message = value.get("message")?;
+    if message.get("role").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let text = content_text(message.get("content")?)?;
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// The assistant text of a `turn_end` message, if the turn produced any.
@@ -587,7 +633,15 @@ fn message_text(message: &Value) -> Option<String> {
     if message.get("role").and_then(Value::as_str) != Some("assistant") {
         return None;
     }
-    let content = message.get("content")?;
+    content_text(message.get("content")?)
+}
+
+/// The text of a message `content` field, in either shape omp writes it.
+///
+/// A bare string, or an array of typed parts whose `text` ones are joined.
+/// Non-text parts (a tool call, an image) contribute nothing here; they reach
+/// the transcript as their own blocks.
+fn content_text(content: &Value) -> Option<String> {
     match content {
         Value::String(text) => Some(text.clone()),
         Value::Array(items) => {
@@ -796,21 +850,23 @@ mod tests {
             .map(|event| match event {
                 AgentEvent::Thinking { .. } => "thinking",
                 AgentEvent::Text { .. } => "text",
+                AgentEvent::User { .. } => "user",
                 AgentEvent::ToolStart { .. } => "tool_start",
                 AgentEvent::ToolEnd { .. } => "tool_end",
                 AgentEvent::Final { .. } => "final",
                 AgentEvent::Raw(_) => "raw",
             })
             .collect();
-        // Two calls, each bracketed; then the final assistant turn streams its
-        // prose and states it twice (`turn_end`, `agent_end`).
+        // The request the agent replays, then two calls each bracketed; then
+        // the final assistant turn streams its prose and states it twice
+        // (`turn_end`, `agent_end`).
         assert_eq!(
-            &kinds[..4],
-            ["tool_start", "tool_start", "tool_end", "tool_end"]
+            &kinds[..5],
+            ["user", "tool_start", "tool_start", "tool_end", "tool_end"]
         );
         assert_eq!(&kinds[kinds.len() - 2..], ["final", "final"], "{kinds:?}");
         assert!(
-            kinds[4..kinds.len() - 2].iter().all(|kind| *kind == "text"),
+            kinds[5..kinds.len() - 2].iter().all(|kind| *kind == "text"),
             "only prose between the last tool and the final answer: {kinds:?}"
         );
 
@@ -913,6 +969,7 @@ mod tests {
             kinds,
             vec![
                 BlockKind::Thinking,
+                BlockKind::User,
                 BlockKind::ToolCall,
                 BlockKind::ToolCall,
                 BlockKind::ToolResult,
@@ -922,8 +979,76 @@ mod tests {
             "{kinds:?}"
         );
         assert_eq!(ring[0].text, "Reading the file");
-        assert_eq!(ring[3].ok, Some(true), "the recorded read succeeded");
-        assert_eq!(ring[3].text, "hello\nworld");
+        assert_eq!(ring[1].text, "Read target.txt and tell me in one line how many lines it has. Then run the command 'echo done' once.");
+        assert_eq!(ring[4].ok, Some(true), "the recorded read succeeded");
+        assert_eq!(ring[4].text, "hello\nworld");
+    }
+
+    #[test]
+    fn the_request_is_reported_once_not_once_per_message_event() {
+        // omp brackets every message with `message_start` and `message_end`,
+        // carrying the same content in both. Reporting both would put the
+        // request in the transcript twice, so only the start may speak.
+        let raw = concat!(
+            r#"{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"do it"}]}}"#,
+            "\n",
+            r#"{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"do it"}]}}"#,
+            "\n"
+        );
+        let events = parse_all(Agent::Omp, raw);
+        assert_eq!(
+            events,
+            vec![AgentEvent::User {
+                text: "do it".to_string()
+            }],
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn an_assistant_or_tool_message_is_not_reported_as_a_request() {
+        for line in [
+            r#"{"type":"message_start","message":{"role":"assistant","content":[{"type":"text","text":"sure"}]}}"#,
+            r#"{"type":"message_start","message":{"role":"toolResult","content":[{"type":"text","text":"ok"}]}}"#,
+        ] {
+            assert_eq!(parse_line(Agent::Omp, line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_blank_request_is_not_reported() {
+        let line = r#"{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"   "}]}}"#;
+        assert_eq!(parse_line(Agent::Omp, line), None);
+    }
+
+    #[test]
+    fn the_request_never_becomes_part_of_the_answer() {
+        // A request is a turn boundary: prose before it answered a different
+        // question, so the answer is the prose after it, not both joined.
+        let events = vec![
+            AgentEvent::Text {
+                text: "stale".to_string(),
+            },
+            AgentEvent::User {
+                text: "now this".to_string(),
+            },
+            AgentEvent::Text {
+                text: "fresh".to_string(),
+            },
+        ];
+        assert_eq!(
+            final_text(Agent::Omp, &events).as_deref(),
+            Some("fresh"),
+            "the prose before the request must not leak into the answer"
+        );
+    }
+
+    #[test]
+    fn a_request_with_no_answer_yields_no_answer() {
+        let events = vec![AgentEvent::User {
+            text: "do it".to_string(),
+        }];
+        assert_eq!(final_text(Agent::Omp, &events), None);
     }
 
     #[test]

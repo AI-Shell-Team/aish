@@ -542,6 +542,7 @@ fn parse_block_kind(value: serde_json::Value, line: usize) -> Result<aish_core::
     if let serde_json::Value::String(name) = &value {
         return match name.as_str() {
             "text" => Ok(aish_core::BlockKind::Text),
+            "user" => Ok(aish_core::BlockKind::User),
             "thinking" => Ok(aish_core::BlockKind::Thinking),
             "tool_call" => Ok(aish_core::BlockKind::ToolCall),
             "tool_result" => Ok(aish_core::BlockKind::ToolResult),
@@ -855,13 +856,13 @@ impl DaemonReview {
         let (tx, rx) = std::sync::mpsc::channel();
         self.inflight = Some((event.clone(), rx));
         self.handle.spawn(async move {
-            // The daemon keeps no interactive dialogue, so the rolling
-            // conversation section is empty: the card, the agenda, the monitor
-            // readings and memory are the whole context, by design.
+            // The daemon keeps no interactive dialogue, so there is no
+            // history to send: the card, the agenda, the monitor readings and
+            // memory are the whole context, by design.
             let reply = board_review::review(
                 &base,
                 &event_for_task,
-                "",
+                &[],
                 &view,
                 &watches,
                 &sessions,

@@ -8,6 +8,7 @@
 //! The front end calls [`Supervisor::view`] and gets an immutable projection;
 //! it never inspects the store.
 
+pub mod acp;
 pub mod agent_stream;
 pub mod agents;
 pub mod approvals;
@@ -819,6 +820,7 @@ impl Supervisor {
                             read: false,
                         }],
                         card: None,
+                        conversing: false,
                     };
                     let id = ticket.id.clone();
                     state.tickets.push(ticket);
@@ -987,6 +989,26 @@ impl Supervisor {
         let id = ticket_id.to_string();
         deliver_once(&mut state, &id);
         Ok(())
+    }
+
+    /// Mark whether a ticket's worker answered and is still listening.
+    ///
+    /// The flag is what `ticket_stage` reads to say `Conversing`, and what keeps
+    /// the runtime slot — and the worker process with it — alive past the
+    /// delivery that reported the answer. Clearing it is how a conversation
+    /// ends: the worker is stopped, the idle timeout closes it, or a person
+    /// accepts the answer as the result.
+    ///
+    /// An unknown or ended ticket is ignored rather than refused: the caller is
+    /// the runtime settling a delivery, and a ticket that vanished under it must
+    /// not turn into an error on a path that has nothing left to do.
+    pub fn set_conversing(&self, ticket_id: &str, conversing: bool) {
+        let mut state = self.state.lock();
+        if let Some(ticket) = state.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if !ticket.ended {
+                ticket.conversing = conversing;
+            }
+        }
     }
 
     /// Hand a ticket's work to a fresh session.
@@ -1743,6 +1765,9 @@ impl Supervisor {
         rows.sort_by_key(|row| match row.stage {
             Stage::Person(_) => 0,
             Stage::Working { .. } | Stage::Interrupted => 1,
+            // A live conversation sorts with the work, not with the settled
+            // rows: a person is still in it, even though nothing is running.
+            Stage::Conversing => 1,
             Stage::Idle => 2,
             Stage::Ended => 3,
         });
@@ -2125,6 +2150,7 @@ impl Supervisor {
                     read: false,
                 }],
                 card: None,
+                conversing: false,
             });
             created.push(id);
         }

@@ -193,8 +193,21 @@ impl MockProvider {
                             .rev()
                             .find(|m| m["role"] == "user")
                             .or_else(|| messages.last())
-                            .and_then(|m| m["content"].as_str())
-                            .unwrap_or("")
+                            .map(|m| {
+                                let content = &m["content"];
+                                if let Some(text) = content.as_str() {
+                                    text.to_string()
+                                } else if let Some(parts) = content.as_array() {
+                                    parts
+                                        .iter()
+                                        .filter_map(|part| part["text"].as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                } else {
+                                    String::new()
+                                }
+                            })
+                            .unwrap_or_default()
                             .chars()
                             .take(512)
                             .collect::<String>();

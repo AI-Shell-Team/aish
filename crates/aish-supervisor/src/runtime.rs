@@ -173,6 +173,17 @@ pub struct Delivery {
     /// `report.summary` is for the board row; it must not replace evidence in
     /// the review card.
     pub result_body: Option<String>,
+    /// Whether a worker answered and is still listening for another message.
+    ///
+    /// The supervisor marks the ticket `conversing` from this, which is what
+    /// keeps the runtime slot — and with it the worker process — alive past the
+    /// delivery. Without the flag the ticket reads as finished work and the
+    /// worker is reaped, so the next message has nobody to reach.
+    ///
+    /// A bare `bool` rather than the handle: the executor keeps the handle (it
+    /// owns the process), and the supervisor only has to know that the
+    /// conversation is open.
+    pub conversing: bool,
 }
 
 impl Delivery {
@@ -183,6 +194,7 @@ impl Delivery {
             worker: "aish".to_string(),
             relay: None,
             result_body: None,
+            conversing: false,
         }
     }
 
@@ -193,6 +205,7 @@ impl Delivery {
             worker: worker.into(),
             relay: Some(handoff),
             result_body: None,
+            conversing: false,
         }
     }
 }
@@ -423,9 +436,9 @@ impl Runtime {
         self.supervisor.register_cancel(ticket_id, cancel.clone());
 
         let result = executor.run(ticket_id, &prompt, &cancel);
-        Self::release_slot(&self.workers, ticket_id, &cancel);
-        self.supervisor.release_cancel(ticket_id, &cancel);
         if cancel.is_cancelled() {
+            Self::release_slot(&self.workers, ticket_id, &cancel);
+            self.supervisor.release_cancel(ticket_id, &cancel);
             return;
         }
 
@@ -443,8 +456,17 @@ impl Runtime {
                 worker: String::new(),
                 relay: None,
                 result_body: None,
+                conversing: false,
             },
         };
+        // A worker that is still listening keeps its slot *and* its cancel
+        // registration: the slot holds the handle that keeps the process up, and
+        // the registration is what a later `x` reaches it through. Releasing
+        // either one leaves a worker the person can talk to but cannot stop.
+        if !delivery.conversing {
+            Self::release_slot(&self.workers, ticket_id, &cancel);
+            self.supervisor.release_cancel(ticket_id, &cancel);
+        }
         Self::settle_delivery(&self.supervisor, ticket_id, delivery);
     }
 
@@ -468,6 +490,11 @@ impl Runtime {
     /// turn" and gives both the threaded and detached paths the same behaviour.
     fn settle_delivery(supervisor: &Arc<Supervisor>, ticket_id: &str, delivery: Delivery) {
         let relay = delivery.relay.clone();
+        // The ticket's own flag, set before the report so `ticket_stage` reads a
+        // consistent picture: a conversation outranks the report its last turn
+        // produced, and a `Ready` report here would put the board into "accept
+        // this work" for a conversation that is still going.
+        supervisor.set_conversing(ticket_id, delivery.conversing);
         if let Err(refusal) = supervisor.report_delivery(
             ticket_id,
             delivery.report,
@@ -595,10 +622,17 @@ impl Runtime {
                         worker: String::new(),
                         relay: None,
                         result_body: None,
+                        conversing: false,
                     },
                 };
-                Runtime::release_slot(&workers, &ticket, &cancel);
-                supervisor.release_cancel(&ticket, &cancel);
+                // A worker that is still listening keeps its slot *and* its
+                // cancel registration: the slot holds the handle that keeps the
+                // process up, and the registration is what a later `x` reaches
+                // it through.
+                if !delivery.conversing {
+                    Runtime::release_slot(&workers, &ticket, &cancel);
+                    supervisor.release_cancel(&ticket, &cancel);
+                }
                 // A worker that was told to stop must not overwrite the ended
                 // ticket with the result of work nobody asked for any more.
                 if cancel.is_cancelled() {
@@ -658,6 +692,48 @@ impl Runtime {
         if cancel {
             control.cancel();
         }
+    }
+
+    /// Stop a worker this runtime still holds a handle to.
+    ///
+    /// The supervisor's own `stop_session` reaches a turn through the token it
+    /// registered, which covers a worker that is inside a turn. A worker that
+    /// answered and is still listening is past that: its turn returned, so the
+    /// only thing still holding it up is the control handle in this runtime's
+    /// slot. Without this entry a stop of a listening worker cancels a token
+    /// nobody is polling and the process stays up.
+    ///
+    /// Returns whether a handle was there to cancel.
+    pub fn stop_worker(&self, ticket_id: &str) -> bool {
+        let control = {
+            let guard = self.workers.lock();
+            match guard.get(ticket_id) {
+                Some(slot) => slot.control.clone(),
+                None => return false,
+            }
+        };
+        control.is_some_and(|control| {
+            control.cancel();
+            true
+        })
+    }
+
+    /// Send the person another message to a running worker.
+    ///
+    /// Returns whether it reached a worker that can take one. A `false` is not an
+    /// error: the worker is one-shot, has exited, or the ticket is unknown, and
+    /// the caller falls back to dispatching a new ticket. It must never be
+    /// reported as delivered — a follow-up that silently vanished reads to the
+    /// person as a worker that ignored them.
+    pub fn prompt(&self, ticket_id: &str, text: &str) -> bool {
+        let control = {
+            let guard = self.workers.lock();
+            match guard.get(ticket_id) {
+                Some(slot) => slot.control.clone(),
+                None => return false,
+            }
+        };
+        control.is_some_and(|control| control.prompt(text))
     }
 
     /// Signal a stop through every channel the worker has.
@@ -812,6 +888,7 @@ mod tests {
                     worker: "omp".to_string(),
                     relay: None,
                     result_body: None,
+                    conversing: false,
                 })
             }
         }

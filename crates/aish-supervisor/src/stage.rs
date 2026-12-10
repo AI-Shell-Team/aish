@@ -26,6 +26,13 @@ pub enum Stage {
     },
     /// Between turns; a trigger on its thread can continue it.
     Idle,
+    /// A worker answered and is still listening for another message.
+    ///
+    /// Distinct from `Person(Review)` because nothing is waiting for a person
+    /// to act: the work is not finished, so the board must not ask anyone to
+    /// accept it, and distinct from `Idle` because no trigger is coming — the
+    /// next thing that happens is the person typing.
+    Conversing,
     /// Its worker died with the process that was running it.
     Interrupted,
 }
@@ -69,6 +76,7 @@ impl Stage {
             Stage::Working { queued: true } => "Queued",
             Stage::Working { queued: false } => "Working",
             Stage::Idle => "Waiting for a trigger",
+            Stage::Conversing => "Listening for a reply",
             Stage::Interrupted => "Interrupted",
         }
     }
@@ -85,6 +93,12 @@ pub fn ticket_stage(ticket: &Ticket) -> Stage {
     }
     if ticket.attention.is_some() {
         return Stage::Person(PersonAction::Answer);
+    }
+    // A live conversation outranks the report its last turn produced: the
+    // worker answered, but the ticket is not waiting for review while the
+    // person can still say something more.
+    if ticket.conversing {
+        return Stage::Conversing;
     }
     let assignment = ticket.latest_assignment();
     // The *report* is looked up separately from the trailing row: a crashed or
@@ -438,6 +452,7 @@ mod tests {
             }],
             // A live ticket: no result card yet.
             card: None,
+            conversing: false,
         }
     }
 

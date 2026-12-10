@@ -37,6 +37,13 @@ pub const WORKER_BLOCK_LINES: usize = 400;
 pub enum BlockKind {
     /// Assistant prose, rendered as markdown.
     Text,
+    /// What the person asked for, rendered as plain text.
+    ///
+    /// The other half of a conversation: an external agent's stream reports
+    /// the request it was given as a message of its own, and a transcript that
+    /// shows only the answers cannot be read against the question. Plain text
+    /// rather than markdown because it is the person's own words.
+    User,
     /// The model's reasoning, shown dimmed.
     Thinking,
     /// A tool call started; `OutputBlock::text` is the argument summary.
@@ -74,11 +81,23 @@ pub struct OutputBlock {
     pub at: u64,
 }
 
-/// Result lines a tool card shows.
+/// Result lines a tool card stores.
 ///
-/// Three is the card's share of a row: enough to see what a command answered
-/// without turning the transcript into a log viewer.
-pub const TOOL_RESULT_LINES: usize = 3;
+/// The ring keeps more than a card shows: a card in the panel is two lines
+/// because the transcript is not a log viewer, but a person who wants the rest
+/// of a command's output has no other place to read it — the plain-text ring is
+/// 200 lines of the whole turn, and the offload file is not on screen. Storing
+/// the head of the output and letting the reader expand it costs ring space
+/// that is already budgeted, and loses nothing.
+pub const TOOL_RESULT_LINES: usize = 24;
+
+/// Result lines a tool card shows before it folds the rest.
+///
+/// Two, the height both renderers collapse to (the PTY card's
+/// `collapse_display_lines(.., 2)` and the panel's `RESULT_KEEP`): enough to
+/// see what a command answered without turning the transcript into a log
+/// viewer. One constant so the two cannot drift apart.
+pub const TOOL_RESULT_LINES_SHOWN: usize = 2;
 
 /// How long a tool call's argument summary may be.
 ///

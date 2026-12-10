@@ -432,10 +432,11 @@ impl BlockFingerprint {
         use std::hash::{Hash, Hasher};
         let kind = match block.kind {
             aish_core::BlockKind::Text => 0,
-            aish_core::BlockKind::Thinking => 1,
-            aish_core::BlockKind::ToolCall => 2,
-            aish_core::BlockKind::ToolResult => 3,
-            aish_core::BlockKind::Status => 4,
+            aish_core::BlockKind::User => 1,
+            aish_core::BlockKind::Thinking => 2,
+            aish_core::BlockKind::ToolCall => 3,
+            aish_core::BlockKind::ToolResult => 4,
+            aish_core::BlockKind::Status => 5,
         };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         // The tool name is part of the identity: two tool calls can share an

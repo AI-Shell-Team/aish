@@ -294,6 +294,51 @@ impl Agent {
         }
     }
 
+    /// The argv that asks this agent for a *live ACP session*, if it has one.
+    ///
+    /// ACP is a different shape from [`Self::stream_argv`]: the child stays up
+    /// and its stdin is the protocol, so a turn is a `session/prompt` request
+    /// rather than a process launch. That is what lets the same worker answer a
+    /// follow-up — [`Self::stream_argv`]'s one-shot forms cannot, because their
+    /// stdin is closed and the prompt is an argv.
+    ///
+    /// `None` means this build has no ACP client path for the agent, and the
+    /// caller falls back to the stream or text form.
+    pub fn acp_argv(self, consent: Consent) -> Option<Vec<String>> {
+        match self {
+            // `omp acp` is a subcommand, not a mode: it takes no prompt on argv
+            // (the prompt is the first `session/prompt`) and no `--no-session`
+            // (a live session is the point). Verified against omp v19.4.1.
+            //
+            // The consent level rides in `--approval-mode` as it does in the
+            // text form, so an ACP run never grants more authority than the one
+            // that would have run anyway.
+            Agent::Omp => {
+                let mut argv = vec!["acp".to_string()];
+                argv.push("--approval-mode".into());
+                argv.push(
+                    match consent {
+                        Consent::ReadOnly => "always-ask",
+                        Consent::Workspace => "write",
+                    }
+                    .into(),
+                );
+                Some(argv)
+            }
+            // `opencode acp` takes no permission flag at all: its tools ask over
+            // the protocol, which is the channel `crate::acp` answers. Verified
+            // against opencode 1.17.18 — the handshake and `session/new` work;
+            // its prompt path needs 1.18.0+ on a free tier, so a run can fail
+            // with the agent's own refusal rather than a protocol error.
+            //
+            // Unlike omp there is no argv consent to honour or ignore, so the
+            // detector's "ran without approval" line is the only thing that can
+            // report a tool that skipped asking.
+            Agent::Opencode => Some(vec!["acp".to_string()]),
+            Agent::Aish | Agent::AishExec | Agent::Claude | Agent::Codex | Agent::Pi => None,
+        }
+    }
+
     /// Whether this agent can be run headless under `consent`.
     ///
     /// `false` is not "it is missing": it means the tool has no non-interactive
@@ -310,6 +355,7 @@ impl Agent {
             // `opencode run` has no read-only switch, and its only
             // non-interactive permission flag (`--auto`) is documented as
             // "dangerous": neither level can be expressed truthfully.
+            //
             Agent::Opencode => false,
             // `pi -p` has no documented non-interactive permission flag either,
             // so dispatching it would run with its own default authority.
@@ -318,8 +364,15 @@ impl Agent {
     }
 
     /// Any reason this agent cannot be used under `consent`, for a panel line.
+    ///
+    /// `opencode` is usable only as a session: `opencode run` has no permission
+    /// flag, while `opencode acp` takes none *because* its tools ask over the
+    /// protocol — a channel this build answers. So the reason it cannot be used
+    /// depends on how it would be driven, which is what [`Self::acp_argv`]
+    /// decides.
     pub fn unsupported_reason(self, consent: Consent) -> Option<&'static str> {
         match self {
+            Agent::Opencode if self.acp_argv(consent).is_some() => None,
             Agent::Opencode => Some("no non-interactive permission mode"),
             Agent::Pi => Some("no non-interactive permission mode"),
             _ if self.support(consent) => None,
@@ -870,6 +923,180 @@ fn truncate_chars(text: &str, max: usize) -> String {
 /// pathological line into an allocation a ticket can trigger.
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 
+/// Whether this build should drive `agent` as a live ACP session.
+///
+/// The gate is deliberately narrower than "the agent has an ACP mode": it also
+/// asks whether the environment asked for it. Measured against omp v19.4.1, an
+/// ACP session ignores `--approval-mode` entirely — it never sends a permission
+/// request, so a `bash` call that writes outside the ticket's tree runs to
+/// completion with nothing to refuse. The one-shot form has no such hole: print
+/// mode has nobody to ask and denies on its own.
+///
+/// Turning ACP on by default would therefore hand every omp ticket write and
+/// execute authority no person chose, and would break every stub and wrapper
+/// that is not an ACP server. `AISH_AGENT_ACP=1` opts in. An agent that opts in
+/// and then fails the handshake falls back to the one-shot form, which every
+/// wrapper and older build still answers — the session is an upgrade, not a
+/// replacement.
+pub fn acp_capable(agent: Agent) -> bool {
+    acp_capable_with(agent, acp_opted_in())
+}
+
+/// [`acp_capable`] with the environment taken as an argument, so both branches
+/// are testable without mutating the process environment.
+fn acp_capable_with(agent: Agent, opted_in: bool) -> bool {
+    opted_in && agent.acp_argv(Consent::Workspace).is_some()
+}
+
+/// Whether the person opted this process into ACP sessions.
+fn acp_opted_in() -> bool {
+    std::env::var("AISH_AGENT_ACP").is_ok_and(|value| value == "1")
+}
+
+/// [`invoke_streaming`], for an agent that speaks ACP.
+///
+/// The child stays up for the whole call and its stdin carries the protocol, so
+/// this returns the session's first answer and leaves the process running for a
+/// follow-up — [`crate::acp::AcpSession::prompt`] is what continues it.
+///
+/// # Approval — measured, not assumed
+///
+/// `session/request_permission` is answered `cancelled` here: an agent that asks
+/// a process nobody is watching must not be told yes.
+///
+/// **That refusal is not a safety net.** Measured against omp v19.4.1, an ACP
+/// session never sends a permission request at all — `--approval-mode
+/// always-ask` and `write` behave identically, and a `bash` call that wrote a
+/// file outside the ticket's own tree ran to `completed` with no request to
+/// refuse. The consent flag rides in argv and omp ignores it in this mode.
+///
+/// So an ACP run can write and execute with no gate, which is why
+/// [`acp_capable`] requires an explicit `AISH_AGENT_ACP=1`. The one-shot path
+/// keeps its protection because print mode has nobody to ask and denies on its
+/// own. Wiring `session/request_permission` to the board's approval cards — and
+/// making an agent that skips the request visible rather than silently
+/// authoritative — is the remaining work.
+#[allow(clippy::too_many_arguments)]
+pub fn invoke_acp(
+    program: &Path,
+    agent: Agent,
+    prompt: &str,
+    dir: &Path,
+    budget: Duration,
+    consent: Consent,
+    cancel: Option<&crate::runtime::CancelToken>,
+    on_event: &dyn Fn(crate::agent_stream::AgentEvent),
+) -> Result<AcpOutcome, Failure> {
+    let Some(argv) = agent.acp_argv(consent) else {
+        return Ok(AcpOutcome::Unsupported);
+    };
+    if cancel.is_some_and(crate::runtime::CancelToken::is_cancelled) {
+        return Err(Failure::Cancelled);
+    }
+    // The argv is built for the *protocol*, not for a prompt: ACP takes the
+    // prompt as a `session/prompt` request, so a program wrapper that forwards
+    // argv verbatim still gets a well-formed command.
+    // A handshake that fails is `Unsupported`, not an error: the binary may be
+    // a wrapper script, an older build without the subcommand, or an agent this
+    // build cannot speak to. The caller then runs the one-shot form, which every
+    // one of those still answers — failing the ticket instead would make an
+    // agent that works perfectly unusable because a newer transport did not.
+    let session = match crate::acp::AcpSession::start(program, &argv, dir) {
+        Ok(session) => session,
+        Err(_) => return Ok(AcpOutcome::Unsupported),
+    };
+    // Shared before the first turn, so the session that answers it is the one
+    // the caller keeps for the next message. Dropping it here is what made the
+    // hub's dialog a transcript: there was nothing left to send a follow-up on.
+    let shared = crate::acp::SharedSession::new(session);
+    if let Some(cancel) = cancel {
+        // The listener goes through the session rather than signalling the group
+        // itself: `stop` kills the group *and* raises the flag a poll loop waits
+        // on, so a handshake still inside its budget ends at once instead of
+        // holding the agent's process — and its children — until the budget runs
+        // out. Signalling the group alone left exactly that gap.
+        let session = Arc::clone(&shared);
+        cancel.on_cancel(Arc::new(move || session.stop()));
+    }
+    match shared.prompt(prompt, budget, on_event) {
+        crate::acp::AcpEnd::Answered(text) => Ok(AcpOutcome::Answered {
+            text,
+            session: shared,
+        }),
+        // The session was established, so the transport works; a turn that
+        // stopped is the agent's own answer about the turn, not a reason to run
+        // the whole thing again in another shape.
+        //
+        // A stop is not the agent's answer: the process is already gone, and
+        // reporting it as a spawn failure would put a failed card on the board
+        // for a ticket the person closed.
+        crate::acp::AcpEnd::Stopped(why) => Err(stopped_or(cancel, Failure::Spawn(why))),
+        crate::acp::AcpEnd::Closed => Err(stopped_or(
+            cancel,
+            Failure::Spawn("the agent closed its ACP session".to_string()),
+        )),
+    }
+}
+
+/// [`Failure::Cancelled`] when the person stopped the ticket, `failure` otherwise.
+fn stopped_or(cancel: Option<&crate::runtime::CancelToken>, failure: Failure) -> Failure {
+    if cancel.is_some_and(crate::runtime::CancelToken::is_cancelled) {
+        Failure::Cancelled
+    } else {
+        failure
+    }
+}
+
+/// What one ACP attempt produced.
+///
+/// `Debug`, `Clone`, `PartialEq` and `Eq` are written by hand: the session is a
+/// live process and a protocol channel, so deriving them would mean either
+/// comparing two sessions for equality (meaningless) or printing a handle's
+/// internals. The answer text is the only part worth comparing, and a test that
+/// asserts on an outcome wants to say what the agent said.
+#[derive(Clone)]
+pub enum AcpOutcome {
+    /// The agent answered, and its session is still up for another message.
+    Answered {
+        /// What the agent said.
+        text: String,
+        /// The live session, so the caller can register it as the ticket's
+        /// conversation handle instead of dropping it.
+        session: Arc<crate::acp::SharedSession>,
+    },
+    /// This binary cannot be driven as a session — no ACP subcommand, a wrapper
+    /// script, or a handshake it did not answer. The caller falls back to the
+    /// one-shot form.
+    Unsupported,
+}
+
+impl std::fmt::Debug for AcpOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Answered { text, session } => f
+                .debug_struct("Answered")
+                .field("text", text)
+                .field("session", &session.session_id())
+                .finish(),
+            Self::Unsupported => f.write_str("Unsupported"),
+        }
+    }
+}
+
+impl PartialEq for AcpOutcome {
+    /// Only the answer is compared: a test says what the agent said, and two
+    /// sessions that said the same thing are the same outcome.
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Answered { text: a, .. }, Self::Answered { text: b, .. }) => a == b,
+            (Self::Unsupported, Self::Unsupported) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for AcpOutcome {}
+
 /// [`invoke_cancellable`], reporting the agent's event stream as it arrives.
 ///
 /// The child's stdout is a pipe read line by line by a reader thread, and every
@@ -1405,6 +1632,78 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// Which agents this build drives as a live session.
+    ///
+    /// A session is tried first and a binary that cannot be driven as one falls
+    /// back to the one-shot form, so a wrapper script or an older build still
+    /// works. `codex` stays one-shot: its `app-server` is not ACP.
+    #[test]
+    fn the_session_capable_agents_are_the_ones_with_an_acp_mode() {
+        assert!(acp_capable_with(Agent::Omp, true), "omp has `omp acp`");
+        assert!(
+            acp_capable_with(Agent::Opencode, true),
+            "opencode has `opencode acp`"
+        );
+        for agent in [
+            Agent::Aish,
+            Agent::AishExec,
+            Agent::Claude,
+            Agent::Codex,
+            Agent::Pi,
+        ] {
+            assert!(
+                !acp_capable_with(agent, true),
+                "{agent:?} has no ACP mode this build drives"
+            );
+        }
+    }
+
+    /// ACP is opt-in: the environment is what opens the gate, not the agent.
+    ///
+    /// An ACP session ignores `--approval-mode`, so driving one without an
+    /// explicit choice would grant write and execute authority that the
+    /// one-shot form denies.
+    #[test]
+    fn a_session_needs_the_environment_to_opt_in() {
+        assert!(!acp_capable_with(Agent::Omp, false));
+        assert!(!acp_capable_with(Agent::Opencode, false));
+    }
+
+    /// An agent's ACP argv carries no prompt: it is a `session/prompt` request.
+    #[test]
+    fn the_acp_argv_carries_the_consent_and_no_prompt() {
+        for (consent, expected) in [
+            (Consent::ReadOnly, "always-ask"),
+            (Consent::Workspace, "write"),
+        ] {
+            let argv = Agent::Omp.acp_argv(consent).expect("omp has an ACP mode");
+            assert_eq!(argv[0], "acp", "it is a subcommand: {argv:?}");
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair[0] == "--approval-mode" && pair[1] == expected),
+                "the consent rides in argv: {argv:?}"
+            );
+            assert!(
+                !argv.iter().any(|arg| arg == "--no-session"),
+                "a live session is the point: {argv:?}"
+            );
+            assert!(
+                !argv.iter().any(|arg| arg == "-p" || arg == "--mode"),
+                "the prompt is a request, not a flag: {argv:?}"
+            );
+        }
+        // opencode's ACP takes no permission flag at all: its tools ask over the
+        // protocol, which is the channel `crate::acp` answers.
+        let opencode = Agent::Opencode
+            .acp_argv(Consent::Workspace)
+            .expect("opencode has an ACP mode");
+        assert_eq!(opencode, vec!["acp".to_string()], "{opencode:?}");
+        assert!(
+            Agent::Codex.acp_argv(Consent::Workspace).is_none(),
+            "no ACP client path for codex in this build"
+        );
+    }
+
     fn stub(dir: &Path, name: &str, body: &str) -> PathBuf {
         // Write-through a unique staged name and rename into place: writing
         // straight to `path` can race on the same inode when a prior child
@@ -1483,12 +1782,20 @@ mod tests {
                 );
             }
         }
-        // And an agent that cannot express either level says so instead of
-        // silently accepting the flag set it happens to have.
+        // And an agent that cannot express either level in the *one-shot* form
+        // says so instead of silently accepting the flag set it happens to
+        // have. Over ACP it is usable: `opencode acp` takes no permission flag
+        // because its tools ask over the protocol, which this build answers.
         assert!(!Agent::Opencode.support(Consent::ReadOnly));
-        assert!(Agent::Opencode
-            .unsupported_reason(Consent::Workspace)
-            .is_some());
+        assert_eq!(
+            Agent::Opencode.unsupported_reason(Consent::Workspace),
+            None,
+            "opencode is dispatchable as a session"
+        );
+        assert!(
+            Agent::Pi.unsupported_reason(Consent::Workspace).is_some(),
+            "pi has no ACP mode and no permission flag"
+        );
     }
 
     #[test]
@@ -2094,9 +2401,16 @@ Error: not logged in. Run `codex login` first.";
             for consent in [Consent::ReadOnly, Consent::Workspace] {
                 assert!(
                     !agent.support(consent),
-                    "{agent:?} cannot honour {consent:?}"
+                    "{agent:?} cannot honour {consent:?} in the one-shot form"
                 );
-                assert!(agent.unsupported_reason(consent).is_some());
+                // opencode is usable as a session (`opencode acp` asks over the
+                // protocol); pi has neither form.
+                let session_capable = agent.acp_argv(consent).is_some();
+                assert_eq!(
+                    agent.unsupported_reason(consent).is_none(),
+                    session_capable,
+                    "{agent:?}: a session mode is the only thing that makes it usable"
+                );
             }
         }
         // The rest of the roster is not implied: a stub for one agent does not

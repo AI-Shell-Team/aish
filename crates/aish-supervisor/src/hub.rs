@@ -71,6 +71,13 @@ pub enum SessionLifecycle {
     /// Between turns; can be resumed.
     #[default]
     Idle,
+    /// A worker answered and is still listening for another message.
+    ///
+    /// Neither `Waiting` nor `Idle`: nothing is waiting for a person to act,
+    /// and no trigger is coming — the next thing that happens is the person
+    /// typing. A separate lifecycle so the board can say so instead of asking
+    /// someone to review work that is not finished.
+    Conversing,
     /// Finished and accepted (or ended by a stop); resumable.
     Done,
     /// Could not finish and is not coming back without a person; resumable
@@ -86,6 +93,7 @@ impl std::str::FromStr for SessionLifecycle {
             "running" => Ok(SessionLifecycle::Running),
             "waiting" => Ok(SessionLifecycle::Waiting),
             "idle" => Ok(SessionLifecycle::Idle),
+            "conversing" => Ok(SessionLifecycle::Conversing),
             "done" => Ok(SessionLifecycle::Done),
             "failed" => Ok(SessionLifecycle::Failed),
             other => Err(format!("unknown session lifecycle: {other}")),
@@ -104,6 +112,7 @@ impl SessionLifecycle {
             SessionLifecycle::Running => "running",
             SessionLifecycle::Waiting => "waiting",
             SessionLifecycle::Idle => "idle",
+            SessionLifecycle::Conversing => "conversing",
             SessionLifecycle::Done => "done",
             SessionLifecycle::Failed => "failed",
         }
@@ -122,7 +131,9 @@ impl SessionLifecycle {
     ///
     /// `Running` is refused because the work is already happening; `Waiting`
     /// is refused because the session is blocked on an answer, and silently
-    /// restarting it would throw that question away.
+    /// restarting it would throw that question away. `Conversing` is refused for
+    /// the same reason as `Running`: a worker is listening, and a resume would
+    /// start a second one beside it.
     pub fn can_resume(self) -> bool {
         matches!(
             self,
@@ -239,6 +250,7 @@ pub fn lifecycle_of(ticket: &Ticket, tickets: &[Ticket]) -> SessionLifecycle {
         Stage::Person(PersonAction::Answer | PersonAction::Review) => SessionLifecycle::Waiting,
         Stage::Person(PersonAction::Blocked | PersonAction::Failed) => SessionLifecycle::Failed,
         Stage::Working { queued: false } => SessionLifecycle::Running,
+        Stage::Conversing => SessionLifecycle::Conversing,
         Stage::Working { queued: true } | Stage::Idle | Stage::Interrupted => {
             SessionLifecycle::Idle
         }
@@ -670,6 +682,7 @@ impl crate::Supervisor {
                 read: false,
             }],
             card: None,
+            conversing: false,
         });
         crate::launch_once(&mut state, &id);
         // An id is content-addressed, so the same goal in the same thread is the
@@ -790,6 +803,10 @@ impl crate::Supervisor {
                 }
             }
             ticket.attention = None;
+            // A stop ends the conversation as well as the turn: the worker is
+            // being killed, so a ticket left marked `conversing` would keep
+            // reading as "listening" for a process that is gone.
+            ticket.conversing = false;
             ticket.attempts = 0;
             // A person's stop is a reset: the backoff decided for the turn
             // that just ended must not delay the resume they ask for next.
@@ -989,6 +1006,7 @@ mod tests {
                 read: false,
             }],
             card: None,
+            conversing: false,
         }
     }
 

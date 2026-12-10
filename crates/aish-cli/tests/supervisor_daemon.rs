@@ -2026,8 +2026,13 @@ fn the_daemon_reviews_a_ready_card_and_ends_the_ticket_with_no_board_open() {
         bodies[0]
     );
     assert!(
-        !bodies[0].contains("\"tools\":[{"),
-        "a review round must offer no tools: {}",
+        bodies[0].contains("review_reply"),
+        "a review round offers only its control-plane tool: {}",
+        bodies[0]
+    );
+    assert!(
+        !bodies[0].contains("bash_exec"),
+        "a review round must offer no executor tools: {}",
         bodies[0]
     );
 

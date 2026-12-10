@@ -757,8 +757,8 @@ impl LlmSession {
         self.token_stats.lock().unwrap().merge_totals(other);
     }
 
-    /// Record token usage from an API response.
-    pub(crate) fn record_usage_public(&self, usage: crate::usage::TokenUsage) {
+    /// Record token usage from a one-shot control-plane round.
+    pub fn record_usage_public(&self, usage: crate::usage::TokenUsage) {
         self.record_usage(usage);
     }
 
@@ -794,6 +794,11 @@ impl LlmSession {
     /// they started with.
     pub fn set_max_tokens(&mut self, max_tokens: Option<u32>) {
         self.max_tokens = max_tokens;
+    }
+
+    /// Current output-token budget; `None` means the provider's own limit.
+    pub fn max_tokens(&self) -> Option<u32> {
+        self.max_tokens
     }
 
     /// Update the reasoning-effort level of the running session.

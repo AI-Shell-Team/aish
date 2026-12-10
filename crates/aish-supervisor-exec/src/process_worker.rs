@@ -50,6 +50,12 @@ use crate::{record_output, WorkerOutput};
 /// Its only job is to make a nested supervisor impossible: a worker that
 /// started its own board would spawn workers forever.
 pub const WORKER_ENV: &str = "AISH_SUPERVISOR_WORKER";
+/// Set to `1` when the child should keep its session and wait for follow-ups.
+///
+/// An environment variable rather than a flag for the same reason the channel
+/// and the ticket travel that way: argv is world-readable in the process list,
+/// and this is not a secret but it is not a thing a person types either.
+pub const CONVERSE_ENV: &str = "AISH_WORKER_CONVERSE";
 
 /// Hidden flag carrying the ticket id into the child.
 ///
@@ -220,6 +226,16 @@ impl WorkerControl for ExecWorker {
             let _ = child.kill();
         }
     }
+
+    /// Send a follow-up to a child that is waiting for one.
+    ///
+    /// `false` when the channel has nobody on the other end — the child was
+    /// spawned one-shot, has exited, or was never up. The caller has to fall back
+    /// to a new ticket in that case, so this must not report success it cannot
+    /// deliver.
+    fn prompt(&self, text: &str) -> bool {
+        self.channel.prompt(text)
+    }
 }
 
 impl Drop for ExecWorker {
@@ -264,6 +280,7 @@ pub fn spawn_exec_worker(
     prompt: &str,
     dir: &Path,
     max_turns: u32,
+    converse: bool,
 ) -> std::io::Result<(Arc<ExecWorker>, Arc<WorkerChannel>)> {
     std::fs::create_dir_all(dir)?;
     let channel = Arc::new(WorkerChannel::bind(ticket)?);
@@ -296,6 +313,7 @@ pub fn spawn_exec_worker(
         .env(aish_supervisor::worker_channel::CHANNEL_ENV, channel.path())
         .env(aish_supervisor::worker_channel::TICKET_ENV, ticket)
         .env(WORKER_ENV, "1")
+        .env(CONVERSE_ENV, if converse { "1" } else { "0" })
         // A worker must never start a PTY daemon or another supervisor: it is
         // one turn, and both would outlive it.
         .env("AISH_PTY_DAEMON", "0")
@@ -464,6 +482,12 @@ pub struct ProcessTurn<'a> {
     pub cancel: &'a aish_supervisor::runtime::CancelToken,
     /// Called with the stop handle immediately after the spawn.
     pub on_spawn: Option<OnSpawn>,
+    /// Whether the child keeps its session and waits for follow-up prompts.
+    ///
+    /// `false` is the one-shot shape: the child answers and exits. `true` leaves
+    /// it waiting, which is what lets a person continue a task from the hub's
+    /// dialog instead of starting a new ticket that knows nothing about it.
+    pub converse: bool,
 }
 
 /// Run one turn as an independent child process.
@@ -486,14 +510,10 @@ pub fn run_process_turn(turn: ProcessTurn<'_>) -> Result<TurnOutcome, String> {
         cancel,
         on_spawn,
         token,
+        converse,
     } = turn;
-    let (worker, channel) = spawn_exec_worker(program, ticket, prompt, dir, max_turns)
+    let (worker, channel) = spawn_exec_worker(program, ticket, prompt, dir, max_turns, converse)
         .map_err(|err| format!("aish --exec could not start: {err}"))?;
-    // Registered before the child can be blocked anywhere: from here a `Cancel`
-    // reaches the process itself, not only a token it may not poll yet.
-    if let Some(register) = on_spawn {
-        register(Arc::clone(&worker) as Arc<dyn WorkerControl>);
-    }
     // The turn's own stop switch is the *real* stop path, not a fallback for
     // the runtime's control handle. A person's Stop signals this token
     // synchronously, and the runtime's `Cancel` effect only reaches the process
@@ -520,6 +540,14 @@ pub fn run_process_turn(turn: ProcessTurn<'_>) -> Result<TurnOutcome, String> {
     }
     let host: Arc<dyn WorkerHost> = Arc::new(host);
     channel.serve(host);
+    // Registered once the channel is serving, not before: a handle published
+    // before `serve` cannot reach the child yet (`connected()` is false until
+    // the accept sets the writer), so a follow-up sent through it would be
+    // refused as undeliverable. `cancel` is unaffected — it signals the token
+    // and the reaper, both of which work without the socket.
+    if let Some(register) = on_spawn {
+        register(Arc::clone(&worker) as Arc<dyn WorkerControl>);
+    }
 
     let started = Instant::now();
     let budget = crate::process_worker::TURN_BUDGET;
@@ -527,6 +555,10 @@ pub fn run_process_turn(turn: ProcessTurn<'_>) -> Result<TurnOutcome, String> {
     let mut logged_cancel = false;
     // When the socket first closed without the child saying how its turn ended.
     let mut disconnected_at: Option<Instant> = None;
+    // The turn this wait is for. A child that answers and then waits for a
+    // follow-up reports `finished` without ending the conversation, so the
+    // channel stays open and `turns()` is what says this turn is over.
+    let turns_before = channel.turns();
     // Watch the child, the channel and the supervisor's stop request on the
     // same loop: the child may be mid-model-call with no idea the ticket is
     // over, and — the defect this loop exists to prevent — the child may have
@@ -563,10 +595,11 @@ pub fn run_process_turn(turn: ProcessTurn<'_>) -> Result<TurnOutcome, String> {
                 None => None,
             }
         };
-        // The channel's ending is a turn ending in its own right. `Finished`
-        // means the child reported and closed; `Cancelled` means the host asked
-        // it to stop. Either way there is a report to build, and the process
-        // behind the channel is only a launcher that may still be up.
+        // The channel's ending is a turn ending in its own right. A reported
+        // turn (`turns()` moved) is the child answering and then waiting for a
+        // follow-up, so the channel is still open; `Cancelled` means the host
+        // asked it to stop. Either way there is a report to build, and the
+        // process behind the channel is only a launcher that may still be up.
         let channel_end = channel.end();
         if let Some(status) = exited {
             return finish_turn(
@@ -578,6 +611,23 @@ pub fn run_process_turn(turn: ProcessTurn<'_>) -> Result<TurnOutcome, String> {
                 ticket,
                 dir,
                 cancelled,
+            );
+        }
+        // The child reported a turn. What that means depends on how it was
+        // spawned: a conversing worker stays up for a follow-up, so its channel
+        // is left open; a one-shot worker is done, and its turn ends here
+        // without waiting for a launcher that may never exit.
+        if channel.turns() > turns_before {
+            return finish_turn_keeping(
+                None,
+                &worker,
+                &channel,
+                &token,
+                &output,
+                ticket,
+                dir,
+                cancelled || channel_end == Some(ChannelEnd::Cancelled),
+                converse,
             );
         }
         if channel_end.is_some() {
@@ -623,6 +673,7 @@ pub fn run_process_turn(turn: ProcessTurn<'_>) -> Result<TurnOutcome, String> {
                 cancelled,
                 failure: Some(reason),
                 incomplete: None,
+                conversation: None,
             });
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -630,7 +681,11 @@ pub fn run_process_turn(turn: ProcessTurn<'_>) -> Result<TurnOutcome, String> {
 }
 
 /// Everything one process turn produced, before it becomes a `Report`.
-#[derive(Debug, Clone, Default)]
+///
+/// `Debug` is written by hand because [`TurnOutcome::conversation`] holds a
+/// live process handle: a trait object with no printable form, and printing its
+/// address would say nothing about the outcome.
+#[derive(Clone, Default)]
 pub struct TurnOutcome {
     /// The child's final text; empty when it failed or was stopped.
     pub text: String,
@@ -648,6 +703,29 @@ pub struct TurnOutcome {
     /// as `Blocked` with the reason, so a person can resume it with a bigger
     /// instruction instead of reading a `Ready` for half a task.
     pub incomplete: Option<String>,
+    /// The worker still listening for a follow-up, when it was spawned to
+    /// converse and is still up.
+    ///
+    /// Handed back rather than driven here because the conversation outlives
+    /// this function: a person answers whenever they answer, and the caller is
+    /// the side that knows how to reach them. `None` for a one-shot child, a
+    /// finished conversation, or a stop — a handle to a worker that cannot take
+    /// another message would be a promise this type cannot keep.
+    pub conversation: Option<Arc<dyn WorkerControl>>,
+}
+
+impl std::fmt::Debug for TurnOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnOutcome")
+            .field("text", &self.text)
+            .field("question", &self.question)
+            .field("cancelled", &self.cancelled)
+            .field("failure", &self.failure)
+            .field("incomplete", &self.incomplete)
+            // Whether a conversation is still open, not the handle itself.
+            .field("conversing", &self.conversation.is_some())
+            .finish()
+    }
 }
 
 /// How long one child turn may run before the parent kills it.
@@ -667,16 +745,47 @@ pub struct TurnOutcome {
 /// slot for an afternoon.
 pub const TURN_BUDGET: Duration = Duration::from_secs(1800);
 
+/// How long an idle worker waits for the person to say something more.
+///
+/// Short and repeated rather than one long block: the wait has to notice a host
+/// that went away (the channel reader sets `host_alive` and cancels), and an
+/// idle worker holding a `MAX_WORKERS` slot for half an hour would starve every
+/// later ticket the way the old process-only wait did.
+pub const PROMPT_WAIT: Duration = Duration::from_secs(2);
+
 #[allow(clippy::too_many_arguments)]
 fn finish_turn(
     status: Option<std::process::ExitStatus>,
-    worker: &ExecWorker,
+    worker: &Arc<ExecWorker>,
     channel: &WorkerChannel,
     turn: &aish_supervisor::session::TurnToken,
     output: &WorkerOutput,
     ticket: &str,
     dir: &Path,
     cancelled: bool,
+) -> Result<TurnOutcome, String> {
+    finish_turn_keeping(
+        status, worker, channel, turn, output, ticket, dir, cancelled, false,
+    )
+}
+
+/// [`finish_turn`], with a say over whether the conversation survives.
+///
+/// `keep_open` is what separates a turn that ended from a conversation that did:
+/// a child that answered and is waiting for a follow-up must keep its process,
+/// its channel and its session row, because the next message needs all three.
+/// Tearing them down here is what made the hub's dialog a transcript.
+#[allow(clippy::too_many_arguments)]
+fn finish_turn_keeping(
+    status: Option<std::process::ExitStatus>,
+    worker: &Arc<ExecWorker>,
+    channel: &WorkerChannel,
+    turn: &aish_supervisor::session::TurnToken,
+    output: &WorkerOutput,
+    ticket: &str,
+    dir: &Path,
+    cancelled: bool,
+    keep_open: bool,
 ) -> Result<TurnOutcome, String> {
     use aish_supervisor::session::SessionState;
 
@@ -689,43 +798,51 @@ fn finish_turn(
     // happen is reading `channel.question()` while the serve thread is still
     // parsing that frame: a question read too early is `None`, and the ticket
     // then reports `Failed` for a turn that is actually waiting on a person.
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while channel.end().is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    // The question/greeting frames precede the ending on the same socket, so by
-    // the time the ending is visible the serve thread has already handled them.
-    // One more short grace period covers the case where the *last* frame was the
-    // question and the reader is between frames.
-    if channel.question().is_none() && channel.end().is_none() {
-        let grace = Instant::now() + Duration::from_millis(200);
-        while channel.question().is_none() && Instant::now() < grace {
-            std::thread::sleep(Duration::from_millis(5));
+    //
+    // A conversation that goes on has no ending to wait for — `finished` is
+    // already in hand from the turn counter — so the wait is skipped rather
+    // than spent in full on every follow-up.
+    if !keep_open {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while channel.end().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The question/greeting frames precede the ending on the same socket, so
+        // by the time the ending is visible the serve thread has already handled
+        // them. One more short grace period covers the case where the *last*
+        // frame was the question and the reader is between frames.
+        if channel.question().is_none() && channel.end().is_none() {
+            let grace = Instant::now() + Duration::from_millis(200);
+            while channel.question().is_none() && Instant::now() < grace {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
     let question = channel.question();
     let finished = channel.finished();
     let end = channel.end();
     let log_tail = read_log_tail(dir);
-    // The launcher may still be alive when the turn ended on the channel (a
-    // wrapper that outlives the agent it started). Give it a moment to exit on
-    // its own — a real child is already gone by the time its `finished` frame is
-    // parsed — and then stop the whole group, because the ticket is over and
-    // nothing it started may keep running.
-    //
-    // The handle is taken inside its own scope: the launcher grace can last up
-    // to `LAUNCHER_GRACE`, and holding the child mutex across it would stall a
-    // stop's reaper on the same lock.
-    let launcher = { worker.child.lock().take() };
-    stop_launcher(worker, launcher);
-    channel.close();
-    // Fenced by the turn: a child that outlived a stop must not write an idle
-    // row for the session the person already closed.
-    turn.edit("", |row| {
-        row.state = SessionState::Idle;
-        row.set_approval(None);
-    });
-    let _ = std::fs::remove_file(dir.join(".aish-worker.log"));
+    if !keep_open {
+        // The launcher may still be alive when the turn ended on the channel (a
+        // wrapper that outlives the agent it started). Give it a moment to exit
+        // on its own — a real child is already gone by the time its `finished`
+        // frame is parsed — and then stop the whole group, because the ticket is
+        // over and nothing it started may keep running.
+        //
+        // The handle is taken inside its own scope: the launcher grace can last
+        // up to `LAUNCHER_GRACE`, and holding the child mutex across it would
+        // stall a stop's reaper on the same lock.
+        let launcher = { worker.child.lock().take() };
+        stop_launcher(worker, launcher);
+        channel.close();
+        // Fenced by the turn: a child that outlived a stop must not write an idle
+        // row for the session the person already closed.
+        turn.edit("", |row| {
+            row.state = SessionState::Idle;
+            row.set_approval(None);
+        });
+        let _ = std::fs::remove_file(dir.join(".aish-worker.log"));
+    }
 
     if cancelled {
         record_output(output, ticket, "[stopped by the person]");
@@ -735,6 +852,7 @@ fn finish_turn(
             cancelled: true,
             failure: None,
             incomplete: None,
+            conversation: None,
         });
     }
     if let Some(question) = question {
@@ -744,6 +862,7 @@ fn finish_turn(
             cancelled: false,
             failure: None,
             incomplete: None,
+            conversation: None,
         });
     }
     // A child that ended at its turn budget reported that explicitly. Its text
@@ -763,6 +882,7 @@ fn finish_turn(
             cancelled: false,
             failure: None,
             incomplete: Some(reason),
+            conversation: None,
         });
     }
     // The turn succeeded when the child said so — through its `finished` frame,
@@ -803,6 +923,7 @@ fn finish_turn(
                 cancelled: false,
                 failure: Some(why),
                 incomplete: None,
+                conversation: None,
             });
         }
         return Ok(TurnOutcome {
@@ -811,6 +932,15 @@ fn finish_turn(
             cancelled: false,
             failure: None,
             incomplete: None,
+            // Only a conversation that is still open may be handed back. The
+            // worker is reachable exactly when the channel was left serving and
+            // the child did not exit, so a one-shot child or a crashed one gets
+            // `None` rather than a handle that would refuse every message.
+            conversation: if keep_open && channel.connected() {
+                Some(Arc::clone(worker) as Arc<dyn WorkerControl>)
+            } else {
+                None
+            },
         });
     }
     // The child's own words come first: a `finished{ok:false}` frame said why,
@@ -849,6 +979,7 @@ fn finish_turn(
         cancelled: false,
         failure: Some(reason),
         incomplete: None,
+        conversation: None,
     })
 }
 
@@ -979,6 +1110,26 @@ pub fn run_child_turn(
     max_turns: u32,
     channel_path: &Path,
     ticket: &str,
+) -> ChildEnd {
+    run_child_turn_with(config, prompt, dir, max_turns, channel_path, ticket, false)
+}
+
+/// [`run_child_turn`], with a say over whether the child waits for follow-ups.
+///
+/// `converse` is explicit because the two shapes have different lifetimes: a
+/// one-shot child must exit the moment it answers, or a host that never sends
+/// another prompt leaves the process holding a worker slot. A conversing child
+/// waits, which is what lets the hub's dialog continue a task instead of
+/// starting a new one.
+#[allow(clippy::too_many_arguments)]
+pub fn run_child_turn_with(
+    config: &ConfigModel,
+    prompt: &str,
+    dir: &Path,
+    max_turns: u32,
+    channel_path: &Path,
+    ticket: &str,
+    converse: bool,
 ) -> ChildEnd {
     use aish_llm::{PromptContext, ToolLoopConfig};
     use aish_supervisor::worker_channel::{CHANNEL_ENV, CONNECT_BUDGET};
@@ -1151,10 +1302,7 @@ pub fn run_child_turn(
         prompt_context: PromptContext::MainChat,
         ..ToolLoopConfig::default()
     };
-    let user = aish_llm::ChatMessage::user(format!(
-        "Work in this directory only: {}\n\n{prompt}",
-        dir.display()
-    ));
+    let user = crate::worker_user_message(prompt, Some(dir));
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1167,44 +1315,118 @@ pub fn run_child_turn(
             return ChildEnd::Failed(why);
         }
     };
-    let outcome = runtime.block_on(aish_llm::agents::run_tool_loop_until_done(
-        &session,
-        &user,
-        &[],
-        &loop_config,
-    ));
+    // Every turn so far, replayed as context for the next one. `run_tool_loop`
+    // builds its message list from scratch on each call, so a follow-up without
+    // this would answer as if the first turn never happened — the model would
+    // see a new question with no history behind it.
+    let mut history: Vec<aish_llm::ChatMessage> = Vec::new();
+    // A resumed worker starts from the conversation on disk, so a process that
+    // ended — a stop, the idle timeout, a restart — does not cost the person
+    // everything the worker already learned. Only the text turns are replayed:
+    // the tool calls of a past turn are not something this model can re-execute,
+    // and replaying them as prose would tell it work happened that did not.
+    let dialog = crate::dialog::Dialog::in_dir(dir);
+    // A conversation on disk outlives the process, is replayed into every later
+    // turn, and sits in a directory an earlier agent on the same ticket may
+    // read. A token the person pasted or a worker quoted is redacted before it
+    // is written, the same way the board's own transcript redacts its turns.
+    let scanner = aish_security::SecurityManager::new(aish_security::load_policy(None))
+        .secret_scanner()
+        .clone();
+    // What the person said for this turn, recorded with the answer it produced.
+    let mut first_user_text = prompt.to_string();
+    for turn in dialog.read() {
+        let message = match turn.role.as_str() {
+            "user" => aish_llm::ChatMessage::user(turn.text),
+            _ => aish_llm::ChatMessage::assistant(turn.text),
+        };
+        history.push(message);
+    }
+    let mut next = user;
+    // What the conversation ended with, once a turn is genuinely over.
+    let ending: ChildEnd = loop {
+        let outcome = runtime.block_on(aish_llm::agents::run_tool_loop_until_done(
+            &session,
+            &next,
+            &history,
+            &loop_config,
+        ));
 
-    if client.cancelled() {
-        let _ = client.finished(false, "stopped by the person", false);
-        return ChildEnd::Cancelled;
-    }
-    if let Some(question) = questions.take() {
-        let _ = client.question(&question);
-        return ChildEnd::Asked(question);
-    }
-    // A loop that ran out of budget did not finish the task. Its text is the
-    // last progress line, and handing that back as the answer (which the old
-    // shape did, because the text was non-empty) is how a half-done ticket
-    // reached the board marked `ready`. The host is told which it is; the CLI
-    // exits non-zero for the same reason, so the standalone `--exec` caller
-    // cannot mistake it for a result either.
-    if outcome.status == aish_llm::LoopStatus::Incomplete {
-        let why = aish_llm::incomplete_summary(max_turns, &outcome.text);
-        let _ = client.finished(false, &why, true);
-        return ChildEnd::Incomplete(why);
-    }
-    if outcome.text.trim().is_empty() {
-        let why = format!("worker ended with {:?}", outcome.status);
-        let _ = client.finished(false, &why, false);
-        return ChildEnd::Failed(why);
-    }
-    if crate::looks_like_unescaped_tool_call(&outcome.text) {
-        let why = "the model returned an unexecuted tool call instead of running it".to_string();
-        let _ = client.finished(false, &why, false);
-        return ChildEnd::Failed(why);
-    }
-    let _ = client.finished(true, &outcome.text, false);
-    ChildEnd::Done(outcome.text)
+        if client.cancelled() {
+            let _ = client.finished(false, "stopped by the person", false);
+            break ChildEnd::Cancelled;
+        }
+        if let Some(question) = questions.take() {
+            // A question ends the turn: the answer has to reach the worker as
+            // the next turn's input, which is the host's job, not a reply here.
+            let _ = client.question(&question);
+            break ChildEnd::Asked(question);
+        }
+        // The loop that ran out of budget did not finish the task. Its text is
+        // the last progress line, and handing that back as the answer (which
+        // the old shape did, because the text was non-empty) is how a half-done
+        // ticket reached the board marked `ready`. The host is told which it
+        // is; the CLI exits non-zero for the same reason, so the standalone
+        // `--exec` caller cannot mistake it for a result either.
+        if outcome.status == aish_llm::LoopStatus::Incomplete {
+            let why = aish_llm::incomplete_summary(max_turns, &outcome.text);
+            let _ = client.finished(false, &why, true);
+            break ChildEnd::Incomplete(why);
+        }
+        if outcome.text.trim().is_empty() {
+            let why = format!("worker ended with {:?}", outcome.status);
+            let _ = client.finished(false, &why, false);
+            break ChildEnd::Failed(why);
+        }
+        if crate::looks_like_unescaped_tool_call(&outcome.text) {
+            let why =
+                "the model returned an unexecuted tool call instead of running it".to_string();
+            let _ = client.finished(false, &why, false);
+            break ChildEnd::Failed(why);
+        }
+
+        // This turn is an answer. Report it, then wait: the person may have
+        // more to say, and a worker that exits here would make the hub's dialog
+        // a transcript instead of a conversation.
+        let _ = client.finished(true, &outcome.text, false);
+        // Persist the exchange before anything can end the process, so a worker
+        // that is stopped or times out can be resumed with its memory intact.
+        dialog.append(&crate::dialog::Turn::user(
+            aish_security::secret::redact_secrets(&first_user_text, &scanner),
+        ));
+        dialog.append(&crate::dialog::Turn::assistant(
+            aish_security::secret::redact_secrets(&outcome.text, &scanner),
+        ));
+        history.push(next);
+        history.extend(outcome.new_messages);
+
+        if !converse {
+            break ChildEnd::Done(outcome.text);
+        }
+        // Wait for the person. The wait is short and repeated: a host that is
+        // alive but silent keeps the conversation open, while one that went away
+        // ends it — the reader thread's exit closes the prompt channel, so a
+        // dead socket wakes this at once instead of stranding the process.
+        let text = loop {
+            if client.cancelled() {
+                break None;
+            }
+            match client.next_prompt(PROMPT_WAIT) {
+                Some(text) => break Some(text),
+                None if !client.host_alive() => break None,
+                None => continue,
+            }
+        };
+        let Some(text) = text else {
+            break ChildEnd::Done(outcome.text);
+        };
+        if text.trim().is_empty() {
+            break ChildEnd::Done(outcome.text);
+        }
+        first_user_text = text.clone();
+        next = aish_llm::ChatMessage::user(text);
+    };
+    ending
 }
 
 /// The one-line target of a tool call, from its raw arguments.
@@ -1375,9 +1597,22 @@ mod tests {
             } else {
                 return None;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(20));
         }
         None
+    }
+
+    /// Wait for a file the child writes, so a test can observe that it got far
+    /// enough to act on what it was sent.
+    fn wait_for_file(path: impl AsRef<Path>, budget: Duration) -> bool {
+        let deadline = Instant::now() + budget;
+        while Instant::now() < deadline {
+            if path.as_ref().exists() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
     }
 
     /// A temp config tree with the environment pointed at it.
@@ -1426,6 +1661,33 @@ mod tests {
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn worker_user_message_separates_environment_and_task() {
+        let message = crate::worker_user_message("do it", Some(std::path::Path::new("/tmp/work")));
+        let parts = match message.content.as_ref().expect("content") {
+            aish_llm::MessageContent::Blocks(parts) => parts,
+            other => panic!("expected parts, got {other:?}"),
+        };
+        assert_eq!(parts.len(), 2, "environment and task are distinct parts");
+        let environment = match &parts[0] {
+            aish_llm::ContentBlock::Text { text } => text,
+            other => panic!("expected text environment, got {other:?}"),
+        };
+        let task = match &parts[1] {
+            aish_llm::ContentBlock::Text { text } => text,
+            other => panic!("expected text task, got {other:?}"),
+        };
+        assert!(environment.contains("/tmp/work"), "{environment}");
+        assert!(task.contains("do it"), "{task}");
+
+        let message = crate::worker_user_message("do it", None);
+        let parts = match message.content.as_ref().expect("content") {
+            aish_llm::MessageContent::Blocks(parts) => parts,
+            other => panic!("expected parts, got {other:?}"),
+        };
+        assert_eq!(parts.len(), 1, "no directory means no environment part");
     }
 
     /// A `--exec` child is a supervisor worker with no terminal: it must get the
@@ -1516,6 +1778,7 @@ mod tests {
             "do it",
             tmp.path(),
             crate::WORKER_MAX_TURNS,
+            false,
         )
         .unwrap();
         assert!(
@@ -1581,6 +1844,7 @@ mod tests {
             blocks: None,
             cancel: &aish_supervisor::runtime::CancelToken::new(),
             on_spawn: None,
+            converse: false,
         })
         .expect("turn runs");
         assert_eq!(outcome.failure, None);
@@ -1591,6 +1855,118 @@ mod tests {
         assert_eq!(row.tools.last().map(|t| t.name.as_str()), Some("bash"));
         assert_eq!(row.tools.last().and_then(|t| t.ok), Some(true));
         assert!(output.lock().get("tk-1").is_some());
+    }
+
+    /// A conversing child answers, waits, and answers again in the same session.
+    ///
+    /// The stub speaks the protocol the way a real child does: report a turn,
+    /// read a `prompt` command off the socket, report the next turn. That second
+    /// report is the point — a one-shot child would have exited after the first,
+    /// and the hub's dialog would be a transcript.
+    ///
+    /// The follow-up goes through the handle the outcome hands back, which is
+    /// the path the panel uses: the caller owns the conversation, not this
+    /// function.
+    #[test]
+    fn a_conversing_child_answers_a_follow_up_in_the_same_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let program = stub_program(
+            tmp.path(),
+            "#!/usr/bin/env python3\n\
+             import json, os, socket, sys\n\
+             s = socket.socket(socket.AF_UNIX)\n\
+             s.connect(os.environ['AISH_WORKER_CHANNEL'])\n\
+             f = s.makefile('rwb')\n\
+             f.write(b'{\"kind\":\"ready\",\"ticket\":\"tk-1\",\"pid\":1}\\n')\n\
+             f.write(json.dumps({\"kind\":\"finished\",\"ok\":True,\"text\":\"first\"}).encode()+b'\\n')\n\
+             f.flush()\n\
+             # Wait for the person's follow-up, then answer it.\n\
+             cmd = json.loads(f.readline())\n\
+             assert cmd['kind'] == 'prompt', cmd\n\
+             open(os.path.join(os.getcwd(), 'saw.txt'), 'w').write(cmd['text'])\n\
+             f.write(json.dumps({\"kind\":\"finished\",\"ok\":True,\"text\":\"second\"}).encode()+b'\\n')\n\
+             f.flush()\n\
+             sys.exit(0)\n",
+        );
+        let sessions = aish_supervisor::session::new_table();
+        let token = turn_for(&sessions, "tk-1");
+        let output: WorkerOutput = Arc::new(parking_lot::Mutex::new(Default::default()));
+        let outcome = run_process_turn(ProcessTurn {
+            program: &program,
+            ticket: "tk-1",
+            prompt: "do it",
+            dir: tmp.path(),
+            max_turns: crate::WORKER_MAX_TURNS,
+            gate: gate_for(token.clone()),
+            token,
+            output: Arc::clone(&output),
+            blocks: None,
+            cancel: &aish_supervisor::runtime::CancelToken::new(),
+            on_spawn: None,
+            converse: true,
+        })
+        .expect("turn runs");
+        assert_eq!(outcome.text, "first", "the first turn's answer");
+        let conversation = outcome
+            .conversation
+            .expect("a conversing child hands its handle back");
+
+        // The first turn is reported; now say something more.
+        assert!(
+            conversation.prompt("and now this"),
+            "the follow-up reached the child"
+        );
+        // The child answers the follow-up in the same session.
+        assert!(
+            wait_for_file(tmp.path().join("saw.txt"), Duration::from_secs(10)),
+            "the child read the follow-up"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("saw.txt")).unwrap(),
+            "and now this",
+            "the child read the follow-up verbatim"
+        );
+        conversation.cancel();
+    }
+
+    /// A one-shot child does not wait: the default is still one turn and exit.
+    #[test]
+    fn a_one_shot_child_exits_without_waiting_for_a_follow_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The stub would block forever on a `prompt` read; a one-shot child must
+        // exit before it ever gets there, so this test finishing is the proof.
+        let program = stub_program(
+            tmp.path(),
+            "#!/usr/bin/env python3\n\
+             import json, os, socket, sys\n\
+             s = socket.socket(socket.AF_UNIX)\n\
+             s.connect(os.environ['AISH_WORKER_CHANNEL'])\n\
+             f = s.makefile('rwb')\n\
+             f.write(b'{\"kind\":\"ready\",\"ticket\":\"tk-1\",\"pid\":1}\\n')\n\
+             f.write(json.dumps({\"kind\":\"finished\",\"ok\":True,\"text\":\"done\"}).encode()+b'\\n')\n\
+             f.flush()\n\
+             f.readline()\n\
+             sys.exit(0)\n",
+        );
+        let sessions = aish_supervisor::session::new_table();
+        let token = turn_for(&sessions, "tk-1");
+        let output: WorkerOutput = Arc::new(parking_lot::Mutex::new(Default::default()));
+        let outcome = run_process_turn(ProcessTurn {
+            program: &program,
+            ticket: "tk-1",
+            prompt: "do it",
+            dir: tmp.path(),
+            max_turns: crate::WORKER_MAX_TURNS,
+            gate: gate_for(token.clone()),
+            token,
+            output: Arc::clone(&output),
+            blocks: None,
+            cancel: &aish_supervisor::runtime::CancelToken::new(),
+            on_spawn: None,
+            converse: false,
+        })
+        .expect("turn runs");
+        assert_eq!(outcome.text, "done");
     }
 
     #[test]
@@ -1628,6 +2004,7 @@ mod tests {
             blocks: Some(Arc::clone(&blocks)),
             cancel: &aish_supervisor::runtime::CancelToken::new(),
             on_spawn: None,
+            converse: false,
         })
         .expect("turn runs");
         assert_eq!(outcome.text, "all done");
@@ -1673,6 +2050,7 @@ mod tests {
             blocks: None,
             cancel: &aish_supervisor::runtime::CancelToken::new(),
             on_spawn: None,
+            converse: false,
         })
         .expect("turn runs");
         assert_eq!(
@@ -1725,6 +2103,7 @@ mod tests {
             blocks: None,
             cancel: &aish_supervisor::runtime::CancelToken::new(),
             on_spawn: None,
+            converse: false,
         })
         .expect("turn runs");
         assert_eq!(outcome.text, "legacy answer");
@@ -1768,6 +2147,7 @@ mod tests {
             blocks: None,
             cancel: &aish_supervisor::runtime::CancelToken::new(),
             on_spawn: None,
+            converse: false,
         })
         .expect("turn runs");
         // The child's verdict is the turn's verdict: it reported `ok: false`
@@ -1821,6 +2201,7 @@ mod tests {
             blocks: None,
             cancel: &cancel,
             on_spawn: None,
+            converse: false,
         })
         .expect("turn runs");
         assert!(outcome.cancelled, "{outcome:?}");
@@ -1854,6 +2235,7 @@ mod tests {
             blocks: None,
             cancel: &aish_supervisor::runtime::CancelToken::new(),
             on_spawn: None,
+            converse: false,
         })
         .expect("turn runs");
         let failure = outcome.failure.expect("failed");
@@ -1889,6 +2271,7 @@ mod tests {
             blocks: None,
             cancel: &aish_supervisor::runtime::CancelToken::new(),
             on_spawn: None,
+            converse: false,
         })
         .expect("turn runs");
         assert_eq!(outcome.question.as_deref(), Some("which branch?"));

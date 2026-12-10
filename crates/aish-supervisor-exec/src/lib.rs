@@ -29,14 +29,16 @@ use std::sync::Arc;
 pub mod approval_gate;
 /// Coalescing a token stream into structured blocks.
 pub mod blocks;
+/// A conversation's turns on disk, so a worker that is gone can be resumed.
+pub mod dialog;
 /// The default worker: an independent `aish --exec` process.
 pub mod process_worker;
 
 pub use approval_gate::ApprovalGate;
 pub use process_worker::{
     channel_from_env, exec_program, is_worker_child, process_worker_available, run_child_turn,
-    spawn_exec_worker, ticket_from_env, ChildEnd, ExecWorker, ExecWorkerTable, TurnHost,
-    TurnOutcome,
+    run_child_turn_with, spawn_exec_worker, ticket_from_env, ChildEnd, ExecWorker, ExecWorkerTable,
+    TurnHost, TurnOutcome, CONVERSE_ENV,
 };
 
 // The shared output ring lives in `aish-core` (the supervisor crate reads it
@@ -89,6 +91,39 @@ pub fn worker_turns_from_config(config: &ConfigModel) -> u32 {
     match config.supervisor.max_turns {
         0 => WORKER_MAX_TURNS,
         turns => turns,
+    }
+}
+
+/// The worker's user turn: the working directory and the task as separate text
+/// parts.
+///
+/// The system prompt and tool schemas are the stable prefix; this is the one
+/// observation (where the worker is) plus the task it was handed. Keeping them
+/// as parts instead of one concatenated string is the same structure the
+/// supervisor uses, and it leaves the boundary visible to the model.
+pub fn worker_user_message(prompt: &str, dir: Option<&std::path::Path>) -> aish_llm::ChatMessage {
+    use aish_llm::{ChatMessage, ContentBlock, MessageContent};
+
+    let mut parts = Vec::with_capacity(2);
+    if let Some(dir) = dir {
+        parts.push(ContentBlock::Text {
+            text: format!(
+                "<environment>\nworking directory: {}\n</environment>",
+                dir.display()
+            ),
+        });
+    }
+    parts.push(ContentBlock::Text {
+        text: format!("<task>\n{prompt}\n</task>"),
+    });
+    ChatMessage {
+        role: "user".into(),
+        content: Some(MessageContent::Blocks(parts)),
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        cache_control: None,
     }
 }
 
@@ -1267,6 +1302,36 @@ impl DetachedExecutor {
         self.attempted.lock().remove(ticket_id);
     }
 
+    /// Keep a worker that answered and is still listening reachable.
+    ///
+    /// The handle is registered again because this is the moment the first one
+    /// would otherwise be dropped: `run_process_turn` returned, its local
+    /// `ExecWorker` is going out of scope, and `ExecWorker`'s `Drop` cancels the
+    /// channel and kills the process group. Observed: a child that had reached
+    /// its wait (`converse=true cancelled=false`) vanished with no exit log,
+    /// because the drop killed it. The runtime slot is what holds the handle
+    /// alive past that point, so registering it here is what keeps the worker
+    /// up.
+    ///
+    /// The escalation history is kept too: this is not a failure, so the next
+    /// turn must not restart the ladder from the top.
+    fn keep_conversation(
+        &self,
+        ticket_id: &str,
+        turn: &aish_supervisor::session::TurnToken,
+        conversation: Arc<dyn aish_supervisor::runtime::WorkerControl>,
+    ) {
+        if let Some(runtime) = self.supervisor_runtime.as_ref() {
+            runtime.set_control(ticket_id, conversation);
+        }
+        // The session row says what the person can do next; the ticket's own
+        // `conversing` flag is the supervisor's to set, from `Delivery`.
+        turn.edit("", |row| {
+            row.state = aish_supervisor::session::SessionState::Idle;
+            row.set_approval(None);
+        });
+    }
+
     /// The shared window buffer, for the front end that displays it.
     pub fn output(&self) -> &WorkerOutput {
         &self.output
@@ -1629,6 +1694,7 @@ impl aish_supervisor::Executor for DetachedExecutor {
                         worker: "aish".to_string(),
                         relay: None,
                         result_body: None,
+                        conversing: false,
                     });
                 }
                 let handoff = aish_supervisor::card::handoff_for(row, &outcome.text);
@@ -1906,6 +1972,7 @@ impl DetachedExecutor {
                 worker: String::new(),
                 relay: None,
                 result_body: None,
+                conversing: false,
             });
         }
         Dispatch::GiveUp(reason)
@@ -2003,6 +2070,12 @@ impl DetachedExecutor {
             blocks: Some(Arc::clone(&self.blocks)),
             cancel,
             on_spawn,
+            // The worker's follow-up mode is the supervisor's decision, not the
+            // executor's: it is the side that owns the board a person reads. The
+            // opt-in is an environment variable rather than a config field so a
+            // machine can turn it on for a session without editing the profile,
+            // and so a wrong guess costs a turn rather than a stuck worker slot.
+            converse: std::env::var(process_worker::CONVERSE_ENV).is_ok_and(|value| value == "1"),
         })?;
         if outcome.cancelled || cancel.is_cancelled() {
             return Err("stopped by the person".to_string());
@@ -2025,6 +2098,7 @@ impl DetachedExecutor {
                 worker: aish_supervisor::Agent::AishExec.label().to_string(),
                 relay: None,
                 result_body: None,
+                conversing: false,
             });
         }
         if let Some(failure) = outcome.failure {
@@ -2052,6 +2126,7 @@ impl DetachedExecutor {
                 worker: aish_supervisor::Agent::AishExec.label().to_string(),
                 relay: None,
                 result_body: None,
+                conversing: false,
             });
         }
         if outcome.text.trim().is_empty() {
@@ -2064,6 +2139,29 @@ impl DetachedExecutor {
             ));
         }
         record_output(&self.output, ticket_id, &outcome.text);
+        // A worker that is still listening is not a finished ticket. Reporting
+        // `Ready` here would put the board into "accept this work" for a
+        // conversation that is still going, and `end_episode` would release the
+        // runtime slot that keeps the worker alive — the two together are what
+        // made the hub's dialog a transcript instead of a conversation.
+        if let Some(conversation) = outcome.conversation.clone() {
+            self.keep_conversation(ticket_id, turn, conversation);
+            return Ok(aish_supervisor::Delivery {
+                report: aish_supervisor::domain::Report {
+                    // Not `Ready`: nothing is waiting for review. `Waiting` is
+                    // the state whose question is `None`, which reads as "a
+                    // person is in this loop" without promising an acceptance.
+                    state: aish_supervisor::domain::ReportState::Waiting,
+                    summary: outcome.text.clone(),
+                    question: None,
+                    reviewed: false,
+                },
+                worker: aish_supervisor::Agent::AishExec.label().to_string(),
+                relay: None,
+                result_body: None,
+                conversing: true,
+            });
+        }
         let row = turn.row();
         let card = aish_supervisor::card::card_for_turn(row.as_ref(), &outcome.text, None);
         // Relay: a window this close to full hands its work to a successor
@@ -2088,6 +2186,7 @@ impl DetachedExecutor {
                         worker: aish_supervisor::Agent::AishExec.label().to_string(),
                         relay: None,
                         result_body: None,
+                        conversing: false,
                     });
                 }
                 let handoff = aish_supervisor::card::handoff_for(row, &outcome.text);
@@ -2131,6 +2230,7 @@ impl DetachedExecutor {
             worker: aish_supervisor::Agent::AishExec.label().to_string(),
             relay: None,
             result_body: Some(outcome.text),
+            conversing: false,
         })
     }
 
@@ -2154,11 +2254,48 @@ impl DetachedExecutor {
             .with_acceptance(&acceptance);
         let summary = bounded_summary(&card);
         let result_body = card.body.clone();
+        // An ACP agent's session is still up, so this is a conversation rather
+        // than a finished ticket. Registering the handle is what keeps it alive:
+        // the turn's own handle goes out of scope here, and the runtime slot is
+        // the only thing holding the process past that point.
+        let conversation = self.agents.take_conversation();
+        let conversing = conversation.is_some();
+        if let Some(session) = conversation {
+            self.keep_acp_conversation(ticket_id, session);
+        }
         aish_supervisor::Delivery {
-            report: aish_supervisor::domain::Report { summary, ..report },
+            report: aish_supervisor::domain::Report {
+                // Not `Ready`: a session is still open, so nothing is waiting
+                // for review. `Waiting` with no question reads as "a person is
+                // in this loop" without promising an acceptance.
+                state: if conversing {
+                    aish_supervisor::domain::ReportState::Waiting
+                } else {
+                    report.state
+                },
+                summary,
+                ..report
+            },
             worker: agent.label().to_string(),
             relay: None,
             result_body: Some(result_body),
+            conversing,
+        }
+    }
+
+    /// Keep an ACP session reachable for the next message.
+    ///
+    /// The handle is registered on the runtime for the same reason
+    /// [`Self::keep_conversation`] registers an exec worker's: the turn that
+    /// opened the session is over, and without a slot holding it the next
+    /// message has nothing to be sent on.
+    fn keep_acp_conversation(
+        &self,
+        ticket_id: &str,
+        session: std::sync::Arc<aish_supervisor::acp::SharedSession>,
+    ) {
+        if let Some(runtime) = self.supervisor_runtime.as_ref() {
+            runtime.set_control(ticket_id, session);
         }
     }
 

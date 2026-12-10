@@ -42,7 +42,7 @@ use std::io::{BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -81,6 +81,26 @@ enum Frame {
     Oversized,
     /// The peer closed the connection.
     Eof,
+}
+
+/// A worker-supplied line made safe for a log record.
+///
+/// The line is arbitrary bytes the worker chose: control characters would let
+/// it forge or redraw whatever the log is attached to, and a megabyte of text
+/// turns one warning into a log-filling event. Stripped, capped, and marked
+/// when cut.
+fn loggable(line: &str) -> String {
+    const MAX_LOG_CHARS: usize = 200;
+    let cleaned: String = line
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_LOG_CHARS)
+        .collect();
+    if line.chars().count() > MAX_LOG_CHARS {
+        format!("{cleaned}…")
+    } else {
+        cleaned
+    }
 }
 
 /// Read one newline-terminated frame without ever holding more than `max`
@@ -281,7 +301,10 @@ pub enum WorkerEvent {
 }
 
 /// What a host tells its worker child.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+///
+/// Not `Copy`: a follow-up prompt carries text. Every existing use borrows the
+/// command (`self.send(&HostCommand::Cancel)`), so nothing needed the copy.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HostCommand {
     /// Answer an [`WorkerEvent::Approval`].
@@ -290,6 +313,21 @@ pub enum HostCommand {
         id: u64,
         /// The verdict.
         approve: bool,
+    },
+    /// Start another turn in the same worker process.
+    ///
+    /// The child keeps its session — the model history, the registered tools
+    /// and the approval channel — so a follow-up costs a turn, not a respawn.
+    /// This is what makes the hub's dialog a conversation rather than a
+    /// transcript: without it the only way to say anything more is a new
+    /// ticket, which loses everything the worker already learned.
+    ///
+    /// Only meaningful after the child reported [`WorkerEvent::Finished`]: a
+    /// worker mid-turn is busy, and a host that wants to interrupt sends
+    /// [`HostCommand::Cancel`] instead.
+    Prompt {
+        /// The person's message, verbatim.
+        text: String,
     },
     /// Stop the turn: the ticket is over.
     Cancel,
@@ -380,6 +418,12 @@ pub struct WorkerChannel {
     ended: Arc<Mutex<Option<ChannelEnd>>>,
     question: Arc<Mutex<Option<String>>>,
     finished: Arc<Mutex<Option<FinishedReport>>>,
+    /// How many turns the child has reported finishing.
+    ///
+    /// The serve loop stays up after a `finished`, because the child now waits
+    /// for a follow-up. A counter is what tells the host's wait loop that *this*
+    /// turn ended while the conversation goes on.
+    turns: Arc<AtomicU64>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -423,6 +467,7 @@ impl WorkerChannel {
             ended: Arc::new(Mutex::new(None)),
             question: Arc::new(Mutex::new(None)),
             finished: Arc::new(Mutex::new(None)),
+            turns: Arc::new(AtomicU64::new(0)),
             thread: Mutex::new(None),
         })
     }
@@ -493,7 +538,7 @@ impl WorkerChannel {
         loop {
             if self.stop.load(Ordering::SeqCst) && !cancel_sent {
                 cancel_sent = true;
-                self.send(&HostCommand::Cancel);
+                let _ = self.send(&HostCommand::Cancel);
             }
             let bytes = match read_frame(
                 &mut reader,
@@ -559,7 +604,7 @@ impl WorkerChannel {
             if parsed.is_err() {
                 // A malformed line is not a reason to drop the channel: the
                 // next one may be the approval the worker is blocked on.
-                tracing::warn!(line = %trimmed, "worker channel: unparseable event");
+                tracing::warn!(line = %loggable(trimmed), "worker channel: unparseable event");
                 continue;
             }
             let Ok(event) = parsed else { continue };
@@ -583,7 +628,7 @@ impl WorkerChannel {
                         why,
                     };
                     let outcome = host.decide(&request);
-                    self.send(&HostCommand::Approval {
+                    let _ = self.send(&HostCommand::Approval {
                         id,
                         approve: outcome.is_approved(),
                     });
@@ -624,28 +669,34 @@ impl WorkerChannel {
                         text,
                         incomplete,
                     });
-                    self.record_end(ChannelEnd::Finished);
-                    // The child waits for EOF after reporting completion. Close
-                    // the accepted stream before waiting for its process to exit.
-                    self.writer.lock().take();
-                    return;
+                    // Record that a turn ended, but keep serving: the child now
+                    // waits for a follow-up, and closing the stream here would
+                    // make the next `Prompt` undeliverable — the hub's dialog
+                    // would be a transcript again. The loop retires on EOF, on
+                    // `stop`, or when the host says the conversation is over.
+                    self.record_turn_end();
                 }
             }
         }
     }
 
     /// Write one command to the child, if it is connected.
-    fn send(&self, command: &HostCommand) {
+    /// Write one command to the child, if it is connected.
+    ///
+    /// Returns whether every byte reached the socket: a follow-up written to a
+    /// descriptor the peer already closed must not be reported as delivered.
+    fn send(&self, command: &HostCommand) -> bool {
         let payload = match serde_json::to_string(command) {
             Ok(payload) => payload,
-            Err(_) => return,
+            Err(_) => return false,
         };
         let mut guard = self.writer.lock();
-        if let Some(stream) = guard.as_mut() {
-            let _ = stream.write_all(payload.as_bytes());
-            let _ = stream.write_all(b"\n");
-            let _ = stream.flush();
-        }
+        let Some(stream) = guard.as_mut() else {
+            return false;
+        };
+        stream.write_all(payload.as_bytes()).is_ok()
+            && stream.write_all(b"\n").is_ok()
+            && stream.flush().is_ok()
     }
 
     fn record_end(&self, end: ChannelEnd) {
@@ -653,6 +704,21 @@ impl WorkerChannel {
         if slot.is_none() {
             *slot = Some(end);
         }
+        drop(slot);
+        // An ended channel has no writer. Without this, `connected()` stayed
+        // true after the child reported `finished` and exited, so a follow-up
+        // was written into a closed socket and reported as delivered.
+        self.writer.lock().take();
+    }
+
+    /// Count one more turn the child reported as finished.
+    fn record_turn_end(&self) {
+        self.turns.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many turns the child has reported finishing.
+    pub fn turns(&self) -> u64 {
+        self.turns.load(Ordering::SeqCst)
     }
 
     /// Ask the child to stop.
@@ -662,12 +728,45 @@ impl WorkerChannel {
     /// child (it sets a flag), which is cheaper than coordinating two senders.
     pub fn cancel(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.send(&HostCommand::Cancel);
+        let _ = self.send(&HostCommand::Cancel);
         // The write above only reaches a child that is *reading* its socket. A
         // blocked child is woken by the socket closing, which is also what tells
         // it the host is gone — the same ending a killed child produces, without
         // waiting out a grace period first.
         self.writer.lock().take();
+    }
+
+    /// Ask the child to run another turn with `text`.
+    ///
+    /// Returns whether the command reached a connected child. A `false` means
+    /// the worker is gone or was never up, and the caller has to fall back to a
+    /// new ticket — the caller must not report the follow-up as delivered when
+    /// it was not.
+    pub fn prompt(&self, text: &str) -> bool {
+        // The handle is published right after `serve` starts, and the accept
+        // that installs the writer happens on the serve thread a moment later.
+        // A follow-up sent in that window would otherwise be refused as
+        // undeliverable and the caller would fall back to a new ticket, losing
+        // the session for no reason. The wait is bounded and short: a channel
+        // with no child must still answer `false` promptly.
+        let deadline = Instant::now() + CONNECT_BUDGET;
+        loop {
+            // The end can land between the connection and this write; the
+            // check is repeated inside the wait for that reason.
+            if self.stop.load(Ordering::SeqCst) || self.end().is_some() {
+                return false;
+            }
+            if self.connected() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(POLL);
+        }
+        self.send(&HostCommand::Prompt {
+            text: text.to_string(),
+        })
     }
 
     /// Whether the child has connected and said `ready`.
@@ -693,7 +792,7 @@ impl WorkerChannel {
     /// Stop the child, wait for the serve thread, and remove the socket.
     pub fn close(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.send(&HostCommand::Cancel);
+        let _ = self.send(&HostCommand::Cancel);
         // Dropping the accepted stream is what wakes a reader blocked on
         // `read_line`; closing the listener is not enough once connected.
         self.writer.lock().take();
@@ -720,6 +819,16 @@ impl Drop for WorkerChannel {
 pub struct WorkerClient {
     writer: Mutex<UnixStream>,
     pending: Arc<Mutex<HashMap<u64, Sender<bool>>>>,
+    /// The receiving half, read by [`Self::next_prompt`].
+    ///
+    /// A channel rather than one slot: a person can type while the worker is
+    /// still on its previous turn, and dropping the earlier message would lose
+    /// something they said. The reader thread only ever sends, so there is no
+    /// waiter to strand — a `next_prompt` that times out leaves nothing behind.
+    ///
+    /// Behind a mutex because a `Receiver` is `Send` but not `Sync`, and the
+    /// client is shared with the confirmation callback.
+    prompts_rx: Mutex<Receiver<String>>,
     next_id: AtomicU64,
     host_alive: Arc<AtomicBool>,
     cancel: CancelToken,
@@ -753,11 +862,13 @@ impl WorkerClient {
         stream.set_read_timeout(Some(POLL))?;
         let reader_stream = stream.try_clone()?;
         let pending: Arc<Mutex<HashMap<u64, Sender<bool>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let (prompts_tx, prompts_rx) = mpsc::channel::<String>();
         let host_alive = Arc::new(AtomicBool::new(true));
         let finished: Arc<Mutex<Option<FinishedReport>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
 
         let thread_pending = Arc::clone(&pending);
+        let thread_prompts = prompts_tx.clone();
         let thread_alive = Arc::clone(&host_alive);
         let thread_cancel = cancel.clone();
         let thread_finished = Arc::clone(&finished);
@@ -804,6 +915,12 @@ impl WorkerClient {
                             let _ = sender.send(approve);
                         }
                     }
+                    Ok(HostCommand::Prompt { text }) => {
+                        // Queued, not handled here: starting a turn needs the
+                        // model loop, which lives on the caller's thread. The
+                        // reader's only job is to not lose the message.
+                        let _ = thread_prompts.send(text);
+                    }
                     Ok(HostCommand::Cancel) => thread_cancel.cancel(),
                     Err(_) => continue,
                 }
@@ -815,12 +932,19 @@ impl WorkerClient {
             for (_, sender) in thread_pending.lock().drain() {
                 let _ = sender.send(false);
             }
+            // Drop this thread's sender so a `next_prompt` blocked on the
+            // channel wakes. The client keeps its own clone, which is why the
+            // send half has to be released here rather than left to the client's
+            // drop: a worker waiting for a follow-up must learn the host is gone
+            // instead of sitting on a channel that can never deliver.
+            drop(thread_prompts);
             let _ = &thread_finished;
         });
 
         Ok(Self {
             writer: Mutex::new(stream),
             pending,
+            prompts_rx: Mutex::new(prompts_rx),
             next_id: AtomicU64::new(1),
             host_alive,
             cancel,
@@ -869,6 +993,28 @@ impl WorkerClient {
                 ApprovalOutcome::Denied
             }
         }
+    }
+
+    /// Wait for the next follow-up prompt, or `None` when the host went away.
+    ///
+    /// Called between turns: the child reported `finished`, and now it wants to
+    /// know whether the person said anything more.
+    ///
+    /// `None` covers two cases the caller must tell apart by asking
+    /// [`Self::host_alive`]: a host that is alive but has not spoken yet (keep
+    /// waiting), and a host that is gone (end the conversation). Only the reader
+    /// thread holds the sending half, so its exit closes the channel and wakes
+    /// this immediately rather than waiting out `budget`.
+    pub fn next_prompt(&self, budget: Duration) -> Option<String> {
+        self.prompts_rx.lock().recv_timeout(budget).ok()
+    }
+
+    /// Whether the host is still reachable.
+    ///
+    /// Distinct from a prompt that has not arrived yet: a silent host keeps the
+    /// conversation open, a gone one ends it.
+    pub fn host_alive(&self) -> bool {
+        self.host_alive.load(Ordering::SeqCst)
     }
 
     /// Tell the host the worker needs a person and is ending its turn.
@@ -989,6 +1135,20 @@ pub trait WorkerControl: Send + Sync {
     fn cancel(&self);
     /// End the worker outright. For a worker that ignored [`Self::cancel`].
     fn kill(&self);
+    /// Send the person another message, starting a turn in the same session.
+    ///
+    /// `false` means the worker cannot take one: it is a one-shot child, it has
+    /// already exited, or nobody is listening. The caller must then fall back to
+    /// a new ticket rather than report the message as delivered — a follow-up
+    /// that silently vanished is worse than one that visibly did not go.
+    ///
+    /// A default rather than a required method: a control handle that has no
+    /// channel to write to (an in-process worker, a test double) is a worker
+    /// that cannot converse, and forcing every implementor to say so would make
+    /// the common case carry a method it never uses.
+    fn prompt(&self, _text: &str) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -1103,13 +1263,13 @@ mod tests {
             "the host must learn the child's pid"
         );
         client.finished(true, "done", false).unwrap();
+        // A reported turn no longer ends the channel: the child waits for a
+        // follow-up, so closing the stream here would make the next `Prompt`
+        // undeliverable.
         assert!(
-            wait_until(
-                || channel.end() == Some(ChannelEnd::Finished),
-                Duration::from_secs(2)
-            ),
-            "{:?}",
-            channel.end()
+            wait_until(|| channel.turns() == 1, Duration::from_secs(2)),
+            "the turn is counted: {}",
+            channel.turns()
         );
         assert_eq!(
             channel.finished(),
@@ -1119,11 +1279,20 @@ mod tests {
                 incomplete: false,
             })
         );
+        assert!(
+            channel.connected(),
+            "the channel stays open for the next turn"
+        );
         channel.close();
     }
 
+    /// A follow-up prompt reaches a child that already reported a turn.
+    ///
+    /// This is what makes the hub's dialog a conversation: the worker keeps its
+    /// session, so the second message is answered with the first turn's context
+    /// rather than from scratch.
     #[test]
-    fn finished_closes_the_host_stream_before_waiting_for_the_child() {
+    fn a_follow_up_prompt_reaches_a_child_that_already_reported() {
         let dir = tempfile::tempdir().unwrap();
         let channel = channel_at(dir.path());
         let host = FixedHost::new(ApprovalOutcome::Approved);
@@ -1131,17 +1300,85 @@ mod tests {
         let client =
             WorkerClient::connect(channel.path(), Duration::from_secs(5), CancelToken::new())
                 .expect("connect");
-        client.finished(true, "done", false).unwrap();
-        assert!(wait_until(
-            || channel.end() == Some(ChannelEnd::Finished),
-            Duration::from_secs(2)
-        ));
-        assert!(wait_until(
-            || !client.host_alive.load(Ordering::SeqCst),
-            Duration::from_secs(2)
-        ));
-        drop(client);
+        client.ready("tk-1").unwrap();
+        client.finished(true, "first", false).unwrap();
+        assert!(wait_until(|| channel.turns() == 1, Duration::from_secs(2)));
+
+        // The host sends a follow-up; the child's reader queues it.
+        assert!(channel.prompt("and now this"), "the prompt was delivered");
+        let text = client
+            .next_prompt(Duration::from_secs(5))
+            .expect("the child receives the follow-up");
+        assert_eq!(text, "and now this");
         channel.close();
+    }
+
+    /// A prompt to a channel with no child is refused, not silently dropped.
+    ///
+    /// The caller has to fall back to a new ticket, so it must be able to tell
+    /// "delivered" from "nobody was listening".
+    #[test]
+    fn a_prompt_to_a_channel_with_no_child_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let channel = channel_at(dir.path());
+        assert!(
+            !channel.prompt("anyone there?"),
+            "no child connected, so nothing was sent"
+        );
+        channel.close();
+    }
+
+    /// A prompt serialises as its own command kind.
+    #[test]
+    fn a_prompt_command_round_trips_on_the_wire() {
+        let command: HostCommand =
+            serde_json::from_str(r#"{"kind":"prompt","text":"go on"}"#).unwrap();
+        assert_eq!(
+            command,
+            HostCommand::Prompt {
+                text: "go on".to_string()
+            }
+        );
+    }
+
+    /// A child that never asked for a prompt times out instead of blocking.
+    #[test]
+    fn next_prompt_times_out_when_the_host_says_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let channel = channel_at(dir.path());
+        let host = FixedHost::new(ApprovalOutcome::Approved);
+        channel.serve(host);
+        let client =
+            WorkerClient::connect(channel.path(), Duration::from_secs(5), CancelToken::new())
+                .expect("connect");
+        client.ready("tk-1").unwrap();
+        assert!(
+            client.next_prompt(Duration::from_millis(100)).is_none(),
+            "a silent host yields no prompt"
+        );
+        // The channel is still usable: a timeout is not a disconnect.
+        assert!(client.host_alive());
+        channel.close();
+    }
+
+    /// The child still learns the host is gone when the socket really closes.
+    ///
+    /// `finished` no longer closes the stream — the conversation goes on — so
+    /// the case that matters is the host going away, which must still be
+    /// reported to the child rather than leaving it waiting.
+    #[test]
+    fn closing_the_channel_tells_the_child_the_host_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let channel = channel_at(dir.path());
+        let host = FixedHost::new(ApprovalOutcome::Approved);
+        channel.serve(host);
+        let client =
+            WorkerClient::connect(channel.path(), Duration::from_secs(5), CancelToken::new())
+                .expect("connect");
+        client.ready("tk-1").unwrap();
+        channel.close();
+        assert!(wait_until(|| !client.host_alive(), Duration::from_secs(2)));
+        drop(client);
     }
 
     #[test]

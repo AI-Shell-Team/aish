@@ -154,6 +154,14 @@ pub enum Request {
     },
     /// Answer a worker's question.
     Answer { ticket: String, text: String },
+    /// Send a worker that is still listening another message.
+    ///
+    /// Separate from [`Self::Answer`] because the two reach different things:
+    /// an answer resumes a turn parked on a question, while this starts another
+    /// turn in a session whose worker answered and stayed up. The reply says
+    /// whether a worker took it — a follow-up that reached nobody must not be
+    /// reported as delivered.
+    Converse { ticket: String, text: String },
     /// Send the worker a message without an open question.
     Say { ticket: String, text: String },
     /// Retry a failed ticket.
@@ -412,6 +420,16 @@ impl DaemonState {
                 self.persisted(ResponseBody::yes(serde_json::json!({"created": created})))
             }
             Request::Answer { ticket, text } => self.command(self.supervisor.answer(ticket, text)),
+            Request::Converse { ticket, text } => {
+                // The runtime owns the worker's control handle, so this is the
+                // only place a follow-up can reach a process that is already
+                // listening. `false` is an honest answer, not a failure: the
+                // worker may be one-shot, may have exited, or may be unknown.
+                let delivered = self.runtime.prompt(ticket, text);
+                self.persisted(ResponseBody::yes(
+                    serde_json::json!({ "delivered": delivered }),
+                ))
+            }
             Request::Say { ticket, text } => self.command(self.supervisor.say(ticket, text)),
             Request::Retry { ticket } => self.command(self.supervisor.retry(ticket)),
             Request::Accept { ticket } => self.command(self.supervisor.accept(ticket)),
@@ -429,6 +447,11 @@ impl DaemonState {
                 Err(refusal) => ResponseBody::no(refusal.to_string()),
             },
             Request::StopSession { session } => {
+                // A listening worker is past its turn, so the token the
+                // supervisor cancels reaches nobody; the runtime holds the handle
+                // that does. Both are asked: a worker inside a turn needs the
+                // token, and one that answered and stayed up needs the handle.
+                self.runtime.stop_worker(session);
                 self.command_session(self.supervisor.stop_session(session))
             }
             // A delete already cancelled the running turn before it dropped
@@ -1427,6 +1450,18 @@ impl DaemonClient {
             text: text.into(),
         })?;
         Ok(())
+    }
+
+    /// Send a listening worker another message; `false` when none took it.
+    pub fn converse(&self, ticket: &str, text: &str) -> Result<bool, ClientError> {
+        let payload = self.exchange(&Request::Converse {
+            ticket: ticket.into(),
+            text: text.into(),
+        })?;
+        Ok(payload
+            .get("delivered")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false))
     }
 
     /// Post a line in the supervisor's voice; returns the notice id.

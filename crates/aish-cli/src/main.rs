@@ -2316,7 +2316,16 @@ fn run_supervised_exec(
     channel: &std::path::Path,
     ticket: &str,
 ) -> i32 {
-    match aish_supervisor_exec::run_child_turn(config, prompt, dir, max_turns, channel, ticket) {
+    // Whether to keep the session and wait for follow-ups comes from the
+    // supervisor, which is the side that knows whether a person can still say
+    // something. A child that guesses wrong either exits and loses the
+    // conversation, or waits forever and holds a worker slot.
+    let converse = std::env::var(aish_supervisor_exec::CONVERSE_ENV)
+        .map(|value| value == "1")
+        .unwrap_or(false);
+    match aish_supervisor_exec::run_child_turn_with(
+        config, prompt, dir, max_turns, channel, ticket, converse,
+    ) {
         aish_supervisor_exec::ChildEnd::Done(answer) => {
             println!("{answer}");
             0

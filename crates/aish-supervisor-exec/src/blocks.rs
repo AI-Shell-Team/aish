@@ -513,10 +513,17 @@ mod tests {
         }
     }
 
+    /// The ring stores more of a result than a card shows, so the reader can
+    /// unfold a card and read the output the two-line card could not carry.
     #[test]
     fn a_tool_result_keeps_the_head_of_its_output_and_its_verdict() {
         use aish_core::LlmEventType;
         let mut stream = BlockStream::new();
+        // More lines than the card shows, fewer than the ring stores.
+        let output = (0..aish_core::TOOL_RESULT_LINES_SHOWN + 1)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let actions = apply_event(
             &mut stream,
             &event(
@@ -524,7 +531,7 @@ mod tests {
                 serde_json::json!({
                     "tool_name": "grep",
                     "ok": false,
-                    "output_preview": "one\ntwo\nthree\nfour",
+                    "output_preview": output,
                 }),
                 9,
             ),
@@ -536,8 +543,46 @@ mod tests {
                 assert_eq!(block.kind, BlockKind::ToolResult);
                 assert_eq!(block.tool, "grep");
                 assert_eq!(block.ok, Some(false));
-                assert_eq!(block.text, "one\ntwo\nthree");
+                // The head is kept whole: the card shows two of these and
+                // `e` unfolds the rest, so truncating here would leave nothing
+                // to unfold.
+                assert_eq!(block.text, output);
                 assert_eq!(block.at, 9);
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    /// Output longer than the ring stores is still cut, so one command cannot
+    /// evict the rest of the turn from the block window.
+    #[test]
+    fn a_tool_result_longer_than_the_ring_stores_is_cut() {
+        use aish_core::LlmEventType;
+        let mut stream = BlockStream::new();
+        let output = (0..aish_core::TOOL_RESULT_LINES + 10)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let actions = apply_event(
+            &mut stream,
+            &event(
+                LlmEventType::ToolExecutionEnd,
+                serde_json::json!({
+                    "tool_name": "grep",
+                    "ok": true,
+                    "output_preview": output,
+                }),
+                1,
+            ),
+            Instant::now(),
+        );
+        match &actions[0] {
+            BlockAction::Block(block) => {
+                assert_eq!(
+                    block.text.lines().count(),
+                    aish_core::TOOL_RESULT_LINES,
+                    "the stored head is capped"
+                );
             }
             other => panic!("expected a tool result, got {other:?}"),
         }

@@ -295,6 +295,15 @@ pub struct Ticket {
     /// replaying a transcript (one ticket, one turn).
     #[serde(default)]
     pub card: Option<crate::card::ResultCard>,
+    /// Whether a worker answered and is still listening for another message.
+    ///
+    /// A separate flag rather than a report state, because the ticket has *not*
+    /// finished: nothing is waiting for review, and a `ready` report here would
+    /// put the board into "accept this work" for a conversation that is still
+    /// going. Cleared when the worker ends, when the idle timeout closes it, or
+    /// when a person accepts the answer as the result.
+    #[serde(default)]
+    pub conversing: bool,
 }
 
 impl Ticket {
