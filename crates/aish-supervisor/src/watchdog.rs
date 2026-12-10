@@ -82,6 +82,14 @@ pub(crate) struct LoopTrack {
 /// ring, not a fact about the ticket that belongs in the durable state.
 pub(crate) type LoopMarks = parking_lot::Mutex<HashMap<String, LoopTrack>>;
 
+/// One warning to write once the block-ring lock is out of scope.
+struct LoopWarning {
+    ticket: String,
+    tool: String,
+    target: String,
+    run: u32,
+}
+
 /// The trailing run of identical tool calls in one block window.
 ///
 /// Only [`BlockKind::ToolCall`] blocks count: a result, a paragraph or a
@@ -222,7 +230,7 @@ impl Supervisor {
     ///
     /// Returns how many tickets were stamped.
     pub fn observe_blocks(&self, blocks: &WorkerBlocks) -> usize {
-        let (grown, warnings): (Vec<String>, Vec<(String, String, String, u32)>) = {
+        let (grown, warnings): (Vec<String>, Vec<LoopWarning>) = {
             let mut marks = self.block_marks.lock();
             let mut tracks = self.loop_marks.lock();
             let ring = blocks.lock();
@@ -261,7 +269,12 @@ impl Supervisor {
                 }
                 if track.run >= LOOP_WARN_REPEATS && !track.warned {
                     track.warned = true;
-                    warnings.push((ticket_id.clone(), tool, target, track.run));
+                    warnings.push(LoopWarning {
+                        ticket: ticket_id.clone(),
+                        tool,
+                        target,
+                        run: track.run,
+                    });
                 }
             }
             // A ticket whose ring is gone has no calls left to repeat.
@@ -270,8 +283,14 @@ impl Supervisor {
         };
         // Outside every ring/state lock: `record_block` takes the ring, and
         // `note_ticket` takes the state.
-        for (ticket, tool, target, run) in warnings {
-            self.warn_loop(blocks, &ticket, &tool, &target, run);
+        for warning in warnings {
+            self.warn_loop(
+                blocks,
+                &warning.ticket,
+                &warning.tool,
+                &warning.target,
+                warning.run,
+            );
         }
         self.stamp_grown(&grown)
     }

@@ -5761,12 +5761,11 @@ mod tests {
         resumed.next_due = now + 120;
         supervisor.schedule(resumed);
         assert!(
-            supervisor
+            !supervisor
                 .state
                 .lock()
                 .timer_health
-                .get("tm-nightly")
-                .is_none(),
+                .contains_key("tm-nightly"),
             "registering again clears the pause"
         );
         assert_eq!(supervisor.fire_due_timers(now + 120), 1);
