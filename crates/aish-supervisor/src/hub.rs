@@ -847,6 +847,8 @@ impl crate::Supervisor {
         // critical section: fencing alone would leave a row claiming work, parking
         // alone would let the still-cancelling turn write it again.
         crate::session::fence(&self.sessions(), &self.session_generations, id);
+        // A stopped turn is not evidence about the next one.
+        self.forget_loop(id);
         Ok(())
     }
 
@@ -953,6 +955,13 @@ impl crate::Supervisor {
         self.dependency_cards.lock().remove(id);
         self.output_marks.lock().remove(id);
         self.block_marks.lock().remove(id);
+        self.forget_loop(id);
+        // A ticket's standing answers die with it: a recreated id must not
+        // inherit authority it was never given.
+        self.state
+            .lock()
+            .grants
+            .retain(|grant| grant.ticket != id);
         Ok(())
     }
 

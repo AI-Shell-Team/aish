@@ -177,6 +177,20 @@ pub trait SupervisorClient: Send + Sync {
     fn stop(&self, ticket: &str) -> Result<(), ClientError>;
     /// Answer an approval card: approve it, or deny it.
     fn decide(&self, decision: &str, approve: bool) -> Result<(), ClientError>;
+
+    /// [`Self::decide`], saying how long an approval stands.
+    ///
+    /// Defaults to the one-shot answer so a client that predates scopes — and
+    /// every test double — keeps working; the two real clients override it.
+    fn decide_scoped(
+        &self,
+        decision: &str,
+        approve: bool,
+        scope: aish_supervisor::decision::ApprovalScope,
+    ) -> Result<(), ClientError> {
+        let _ = scope;
+        self.decide(decision, approve)
+    }
     /// Take back an automatic decision while its undo window is open.
     fn undo(&self, auto: &str) -> Result<(), ClientError>;
     fn accept_plan(
@@ -419,6 +433,17 @@ impl SupervisorClient for InProcessClient {
     fn decide(&self, decision: &str, approve: bool) -> Result<(), ClientError> {
         self.supervisor
             .decide(decision, approve)
+            .map_err(ClientError::Daemon)
+    }
+
+    fn decide_scoped(
+        &self,
+        decision: &str,
+        approve: bool,
+        scope: aish_supervisor::decision::ApprovalScope,
+    ) -> Result<(), ClientError> {
+        self.supervisor
+            .decide_with_scope(decision, approve, scope)
             .map_err(ClientError::Daemon)
     }
 
@@ -798,6 +823,17 @@ impl SupervisorClient for DaemonClientHost {
         Ok(())
     }
 
+    fn decide_scoped(
+        &self,
+        decision: &str,
+        approve: bool,
+        scope: aish_supervisor::decision::ApprovalScope,
+    ) -> Result<(), ClientError> {
+        self.ipc.decide_scoped(decision, approve, scope)?;
+        self.refresh_now();
+        Ok(())
+    }
+
     fn undo(&self, auto: &str) -> Result<(), ClientError> {
         self.ipc.undo(auto)?;
         self.refresh_now();
@@ -1014,6 +1050,9 @@ fn console_from_wire(wire: &ViewWire) -> ConsoleData {
                 // approval installs; dropping it would make the card text the
                 // only record of what was proposed.
                 spec: decision.watch.clone(),
+                // Scopes are an answer's property, not the card's; the panel
+                // renders a pending card the same either way.
+                scope: aish_supervisor::decision::ApprovalScope::Once,
             })
         })
         .collect();
@@ -1034,6 +1073,7 @@ fn console_from_wire(wire: &ViewWire) -> ConsoleData {
                 // An automatic verdict is only ever reached for a tool call, so
                 // there is never a monitor spec on this side.
                 spec: None,
+                scope: aish_supervisor::decision::ApprovalScope::Once,
             })
         })
         .collect::<Vec<_>>();

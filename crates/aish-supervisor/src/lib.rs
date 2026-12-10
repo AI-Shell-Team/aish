@@ -314,6 +314,18 @@ pub(crate) struct State {
     /// shipped signals a person removed. Lives with the rest of the durable
     /// state so a restart does not re-ask a question already answered.
     explore: crate::explore::ExploreMemory,
+    /// Standing approvals a person gave for one ticket; see [`ApprovalGrant`].
+    ///
+    /// Kept here rather than in the ticket because the gate asks "is this call
+    /// already allowed" without owning the ticket, and because a ticket that
+    /// ends takes its grants with it.
+    grants: Vec<crate::decision::ApprovalGrant>,
+    /// Per-timer failure streak and pause flag; see [`TimerHealth`].
+    ///
+    /// Beside the timers because it is about the schedule: a fire that could
+    /// not run, or a turn that failed, is the timer's problem to stop repeating,
+    /// not the ticket's to carry.
+    timer_health: std::collections::HashMap<String, crate::store::TimerHealth>,
     /// The stop switch of each ticket's running turn.
     ///
     /// A worker blocked in an approval is parked on a condvar, not polling
@@ -354,6 +366,10 @@ pub struct Supervisor {
     /// [`Self::output_marks`]. The block ring is the second liveness signal;
     /// see [`Supervisor::observe_blocks`].
     block_marks: crate::watchdog::BlockMarks,
+    /// Per-ticket loop tracks: the block ring's "the same call again" evidence.
+    /// Beside the watermarks for the same reason — an observation of the
+    /// worker's output, not a fact about the ticket.
+    loop_marks: crate::watchdog::LoopMarks,
     /// Live worker sessions, shared with the executors that write them. Held as
     /// a handle (not inside `State`) because the workers update it on their own
     /// threads without a supervisor command behind every tool call.
@@ -643,11 +659,14 @@ impl Supervisor {
                 command_window: crate::watch::CommandWindow::new(),
                 notices: Vec::new(),
                 explore: crate::explore::ExploreMemory::default(),
+                timer_health: std::collections::HashMap::new(),
+                grants: Vec::new(),
                 cancels: std::collections::HashMap::new(),
             }),
             decide_cv: parking_lot::Condvar::new(),
             output_marks: Default::default(),
             block_marks: Default::default(),
+            loop_marks: Default::default(),
             sessions: Mutex::new(std::sync::Arc::new(Mutex::new(
                 std::collections::BTreeMap::new(),
             ))),
@@ -1951,6 +1970,8 @@ impl Supervisor {
             watch: state.watch.clone(),
             notices: state.notices.clone(),
             explore: state.explore.clone(),
+            timer_health: state.timer_health.clone(),
+            grants: state.grants.clone(),
         }
     }
 
@@ -2177,11 +2198,15 @@ impl Supervisor {
     /// schedule in place (and resets its clock) instead of duplicating.
     pub fn schedule(&self, timer: TimerSpec) {
         let mut state = self.state.lock();
-        if let Some(existing) = state.timers.iter_mut().find(|t| t.id == timer.id) {
+        let id = timer.id.clone();
+        if let Some(existing) = state.timers.iter_mut().find(|t| t.id == id) {
             *existing = timer;
         } else {
             state.timers.push(timer);
         }
+        // Registering a schedule again is the person saying "try this": the
+        // failure streak (and a pause it caused) starts over with it.
+        state.timer_health.remove(&id);
     }
 
     /// Remove a timer by id. Unknown ids are fine: unscheduling twice is not
@@ -2195,7 +2220,54 @@ impl Supervisor {
         let mut state = self.state.lock();
         let before = state.timers.len();
         state.timers.retain(|timer| timer.id != timer_id);
+        state.timer_health.remove(timer_id);
         state.timers.len() != before
+    }
+
+    /// Fold one finished turn into the health of the timer that fired it.
+    ///
+    /// A `Ready` turn is the timer working, so the streak resets. A `Failed` or
+    /// `Blocked` turn counts as one failed fire; at [`TIMER_FATIGUE_LIMIT`] the
+    /// timer is paused and one notice says so. Other states (progress,
+    /// waiting for a person) are not verdicts about the schedule.
+    pub fn record_timer_outcome(&self, ticket_id: &str) {
+        let mut state = self.state.lock();
+        let (timer_id, task, failed, ready) = {
+            let Some(ticket) = state.tickets.iter().find(|t| t.id == ticket_id) else {
+                return;
+            };
+            let Some(timer_id) = timer_of(&state.timers, ticket).map(str::to_string) else {
+                return;
+            };
+            let Some(report) = ticket.latest_report() else {
+                return;
+            };
+            let Some(task) = state
+                .timers
+                .iter()
+                .find(|timer| timer.id == timer_id)
+                .map(|timer| timer.task.clone())
+            else {
+                return;
+            };
+            (
+                timer_id,
+                task,
+                matches!(report.state, ReportState::Failed | ReportState::Blocked),
+                report.state == ReportState::Ready,
+            )
+        };
+        if !failed && !ready {
+            return;
+        }
+        if ready {
+            if let Some(health) = state.timer_health.get_mut(&timer_id) {
+                health.failures = 0;
+            }
+            return;
+        }
+        let at = now_secs();
+        note_timer_failure(&mut state, &timer_id, &task, at);
     }
 
     /// The registered timers, for the daemon's scheduler.
@@ -2230,6 +2302,14 @@ impl Supervisor {
                 .timers
                 .iter()
                 .filter(|timer| timer.next_due <= now)
+                // A paused timer is not a due timer: firing it would only
+                // recreate the failure streak that paused it.
+                .filter(|timer| {
+                    !state
+                        .timer_health
+                        .get(&timer.id)
+                        .is_some_and(|health| health.muted)
+                })
                 .cloned()
                 .collect()
         };
@@ -2259,7 +2339,11 @@ impl Supervisor {
                 acceptance: Vec::new(),
                 at: now,
             };
-            self.receive(&trigger);
+            let outcome = self.receive_with_tickets(&trigger);
+            // A fire that could not run is the timer's failure, not a turn's:
+            // counting it here is what lets a broken job go quiet even though
+            // no worker ever started.
+            let skipped = matches!(outcome.effect, IntakeEffect::SkippedTimer);
             {
                 let mut state = self.state.lock();
                 if timer.once {
@@ -2269,6 +2353,9 @@ impl Supervisor {
                     state.timers.retain(|t| t.id != timer.id);
                 } else if let Some(entry) = state.timers.iter_mut().find(|t| t.id == timer.id) {
                     entry.next_due = (slot + 1) * entry.every_seconds.max(1);
+                }
+                if skipped {
+                    note_timer_failure(&mut state, &timer.id, &timer.task, now);
                 }
             }
             fired += 1;
@@ -2313,17 +2400,34 @@ impl Supervisor {
             state: DecisionState::Pending,
             at,
             spec: new.spec,
+            scope: crate::decision::ApprovalScope::Once,
         });
         trim_decisions(&mut state.decisions);
         id
     }
 
-    /// Answer a pending decision.
+    /// Answer a pending decision for this call only.
     ///
     /// Answering twice is a refusal, not a silent second approval: the first
     /// answer is the one the worker acted on, and accepting a late `deny` would
     /// claim a stop that never happened.
     pub fn decide(&self, id: &str, approve: bool) -> Result<(), String> {
+        self.decide_with_scope(id, approve, crate::decision::ApprovalScope::Once)
+    }
+
+    /// Answer a pending decision, saying how long the answer stands.
+    ///
+    /// A [`ApprovalScope::Ticket`] approval also records a grant: the same tool
+    /// on the same argument summary, for this ticket, will not ask again. That
+    /// is what turns thirty file edits into one question — and the reason the
+    /// grant is keyed on the target as well as the tool: "allow this ticket to
+    /// run `cargo test`" must not also allow `rm -rf`.
+    pub fn decide_with_scope(
+        &self,
+        id: &str,
+        approve: bool,
+        scope: crate::decision::ApprovalScope,
+    ) -> Result<(), String> {
         let mut state = self.state.lock();
         let Some(decision) = state.decisions.iter_mut().find(|d| d.id == id) else {
             return Err(format!("unknown decision: {id}"));
@@ -2337,6 +2441,22 @@ impl Supervisor {
         } else {
             DecisionState::Denied
         };
+        decision.scope = scope;
+        // Taken before the borrow below ends: a ticket-scoped answer is the
+        // grant, and the decision record keeps only the scope that was chosen.
+        let grant = if approve
+            && scope == crate::decision::ApprovalScope::Ticket
+            && decision.kind == crate::decision::DecisionKind::DangerousTool
+        {
+            Some(crate::decision::ApprovalGrant {
+                ticket: subject_ticket.clone(),
+                tool: decision.tool.clone(),
+                target: decision.args_summary.clone(),
+                at: now_secs(),
+            })
+        } else {
+            None
+        };
         // A watch proposal is a promise: approving the card is what installs
         // the monitor, and denying it must leave the board exactly as it was.
         // Doing this here (rather than in the panel) is what makes the reply to
@@ -2346,6 +2466,16 @@ impl Supervisor {
         } else {
             None
         };
+        if let Some(grant) = grant {
+            state.grants.push(grant);
+            // A grant is tiny; the cap keeps a long-lived board from growing a
+            // list nobody reads. Oldest first: the newest answers are the ones
+            // still being used.
+            let excess = state.grants.len().saturating_sub(MAX_GRANTS);
+            if excess > 0 {
+                state.grants.drain(..excess);
+            }
+        }
         let install = if approve { proposal.clone() } else { None };
         if let Some(spec) = install {
             if let Err(err) = Self::install_watch(&mut state, &spec, WatchOrigin::Proposed) {
@@ -2451,6 +2581,7 @@ impl Supervisor {
             },
             at: now_secs(),
             spec: new.spec,
+            scope: crate::decision::ApprovalScope::Once,
         });
         trim_decisions(&mut state.decisions);
         id
@@ -2512,6 +2643,7 @@ impl Supervisor {
             state: DecisionState::Pending,
             at: now,
             spec: decision.spec,
+            scope: decision.scope,
         });
         Ok(undo_id)
     }
@@ -2678,6 +2810,7 @@ impl Supervisor {
             state: DecisionState::Pending,
             at: now,
             spec: Some(candidate.spec.clone()),
+            scope: crate::decision::ApprovalScope::Once,
         });
         trim_decisions(&mut state.decisions);
         state.explore.record_proposal(
@@ -2813,6 +2946,23 @@ impl Supervisor {
         let id = format!("n-board-{at}-{}", self.state.lock().notices.len());
         self.post_notice(crate::notice::Notice::board(id.clone(), text, at));
         id
+    }
+
+    /// Whether a standing answer covers this call.
+    ///
+    /// Read by the approval gate before it asks: the person already said yes
+    /// to this exact tool and target on this ticket.
+    pub fn approval_granted(&self, ticket: &str, tool: &str, target: &str) -> bool {
+        self.state
+            .lock()
+            .grants
+            .iter()
+            .any(|grant| grant.covers(ticket, tool, target))
+    }
+
+    /// The standing approvals, for a caller that shows or revokes them.
+    pub fn grants(&self) -> Vec<crate::decision::ApprovalGrant> {
+        self.state.lock().grants.clone()
     }
 
     /// The supervisor's lines, oldest first.
@@ -3025,6 +3175,8 @@ impl Supervisor {
         state.watch = persisted.watch;
         state.notices = persisted.notices;
         state.explore = persisted.explore;
+        state.timer_health = persisted.timer_health;
+        state.grants = persisted.grants;
 
         // Nothing survived the process that was running these assignments, so
         // a persisted `Running` is wrong twice over: the row claims work is in
@@ -3242,6 +3394,67 @@ fn post_notice_locked(state: &mut State, notice: crate::notice::Notice) {
 /// ahead of it or stack behind it; the fire waits for the retry to have its
 /// turn. The caller still advances `next_due`, so a skipped slot is a skipped
 /// fire, not a paused timer.
+/// Fires or failed turns in a row that pause a timer.
+///
+/// Five periods is the point where a person has seen the same failure a
+/// workday's worth of times and nobody has acted on it. The timer stops there
+/// and says so once, instead of painting the board red every period and
+/// spending a model call to do it.
+pub const TIMER_FATIGUE_LIMIT: u32 = 5;
+
+/// Count one failed fire or turn for `timer`, pausing it at the limit.
+///
+/// Returns the notice text when this call muted it, so the caller can log; the
+/// notice is posted here because it is the same fact as the counter.
+fn note_timer_failure(state: &mut State, timer_id: &str, task: &str, at: u64) -> Option<String> {
+    let health = state.timer_health.entry(timer_id.to_string()).or_default();
+    health.failures = health.failures.saturating_add(1);
+    if health.failures < TIMER_FATIGUE_LIMIT || health.muted {
+        return None;
+    }
+    health.muted = true;
+    let line = timer_paused_line(task, health.failures);
+    post_notice_locked(
+        state,
+        crate::notice::Notice::board(format!("n-timer-muted-{timer_id}"), line.clone(), at),
+    );
+    Some(line)
+}
+
+/// The line a paused timer leaves in CHAT.
+fn timer_paused_line(task: &str, failures: u32) -> String {
+    let task = aish_core::one_line(task, 60);
+    format!(
+        "⏸ 定时任务连续 {failures} 次没有跑成，已暂停：{task}（重新 /schedule 可恢复）"
+    )
+}
+
+/// The timer a ticket came from, read from the trigger id its input carries.
+///
+/// The link is derived rather than stored: a timer fire's trigger is
+/// `timer-{timer id}-{slot}`, so the ticket already says where it came from. A
+/// column would have to be migrated and kept in sync for a fact that is
+/// already in the input list.
+fn timer_of<'a>(timers: &'a [TimerSpec], ticket: &Ticket) -> Option<&'a str> {
+    for input in &ticket.inputs {
+        let Some(rest) = input.trigger_id.strip_prefix("timer-") else {
+            continue;
+        };
+        for timer in timers {
+            let Some(slot) = rest
+                .strip_prefix(timer.id.as_str())
+                .and_then(|tail| tail.strip_prefix('-'))
+            else {
+                continue;
+            };
+            if !slot.is_empty() && slot.chars().all(|ch| ch.is_ascii_digit()) {
+                return Some(timer.id.as_str());
+            }
+        }
+    }
+    None
+}
+
 fn timer_skip_reason(ticket: &Ticket, now: u64) -> Option<&'static str> {
     if ticket.ended {
         return None;
@@ -3341,6 +3554,11 @@ pub fn explicit_mandate(scope: &str) -> Mandate {
         scope: scope.to_string(),
     }
 }
+
+/// Most standing approvals kept. The oldest are dropped first; a person who
+/// has granted more than this is not reading the cards anyway, and the cap is
+/// what keeps the list from growing with every edited file.
+const MAX_GRANTS: usize = 200;
 
 /// Now, in unix seconds.
 pub fn now_secs() -> u64 {
@@ -5487,6 +5705,125 @@ mod tests {
         );
     }
 
+    /// A job that keeps failing stops firing instead of painting the board red
+    /// every period.
+    ///
+    /// Five periods is the limit: the failed turn is one, and every fire that
+    /// could not run behind it is another. The timer is paused with one line
+    /// saying so, and registering the schedule again is what un-pauses it.
+    #[test]
+    fn a_timer_that_keeps_failing_is_paused_once() {
+        let supervisor = Supervisor::new();
+        let timer = || TimerSpec {
+            id: "tm-nightly".to_string(),
+            task: "run the nightly build".to_string(),
+            every_seconds: 60,
+            thread: "th-nightly".to_string(),
+            next_due: 0,
+            kind: crate::store::TimerKind::Goal,
+            once: false,
+        };
+        supervisor.schedule(timer());
+        assert_eq!(supervisor.fire_due_timers(60), 1, "the first fire runs");
+        let id = supervisor.view().rows()[0].id.clone();
+        supervisor
+            .report(
+                &id,
+                Report {
+                    state: ReportState::Failed,
+                    summary: "build broke".to_string(),
+                    question: None,
+                    reviewed: true,
+                },
+            )
+            .expect("report");
+        supervisor.record_timer_outcome(&id);
+
+        // Four more fires cannot run behind the failed ticket; each is a
+        // failed fire.
+        let mut now = 60;
+        for _ in 0..4 {
+            now += 60;
+            supervisor.fire_due_timers(now);
+        }
+        let paused: Vec<String> = supervisor
+            .notices()
+            .into_iter()
+            .map(|notice| notice.text)
+            .filter(|text| text.contains("已暂停"))
+            .collect();
+        assert_eq!(paused.len(), 1, "one line, not one per period: {paused:?}");
+        assert!(paused[0].contains("nightly build"), "{}", paused[0]);
+
+        // Paused means not fired, even when it is due.
+        assert_eq!(supervisor.fire_due_timers(now + 60), 0);
+
+        // Registering the same schedule again is the resume switch.
+        let mut resumed = timer();
+        resumed.next_due = now + 120;
+        supervisor.schedule(resumed);
+        assert!(
+            supervisor
+                .state
+                .lock()
+                .timer_health
+                .get("tm-nightly")
+                .is_none(),
+            "registering again clears the pause"
+        );
+        assert_eq!(supervisor.fire_due_timers(now + 120), 1);
+    }
+
+    /// A turn that worked clears the streak, so a timer that failed once and
+    /// then succeeded is not one failure closer to being paused.
+    #[test]
+    fn a_working_timer_turn_resets_its_failure_streak() {
+        let supervisor = Supervisor::new();
+        supervisor.schedule(TimerSpec {
+            id: "tm-1".to_string(),
+            task: "collect the numbers".to_string(),
+            every_seconds: 60,
+            thread: "th-1".to_string(),
+            next_due: 0,
+            kind: crate::store::TimerKind::Goal,
+            once: false,
+        });
+        supervisor.fire_due_timers(60);
+        let id = supervisor.view().rows()[0].id.clone();
+        supervisor
+            .report(
+                &id,
+                Report {
+                    state: ReportState::Failed,
+                    summary: "temporary".to_string(),
+                    question: None,
+                    reviewed: true,
+                },
+            )
+            .expect("report");
+        supervisor.record_timer_outcome(&id);
+        assert_eq!(
+            supervisor.state.lock().timer_health["tm-1"].failures,
+            1
+        );
+        supervisor
+            .report(
+                &id,
+                Report {
+                    state: ReportState::Ready,
+                    summary: "done".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            )
+            .expect("report");
+        supervisor.record_timer_outcome(&id);
+        assert_eq!(
+            supervisor.state.lock().timer_health["tm-1"].failures,
+            0
+        );
+    }
+
     /// A timer fire must not stack work behind a ticket that is waiting on a
     /// person.
     ///
@@ -5887,6 +6224,42 @@ mod tests {
         crate::decision::NewDecision::tool(ticket, "bash", crate::decision::RiskTier::High)
             .with_args("kubectl delete secret api-key -n stg")
             .why("destructive")
+    }
+
+    /// A ticket-scoped answer covers the same call and nothing else.
+    #[test]
+    fn a_ticket_scoped_approval_covers_only_that_call() {
+        let supervisor = Supervisor::new();
+        let decision = supervisor.request_decision(
+            crate::decision::NewDecision::tool("tk-1", "bash", crate::decision::RiskTier::Medium)
+                .with_args("cargo test --all")
+                .why("runs a command"),
+        );
+        supervisor
+            .decide_with_scope(&decision, true, crate::decision::ApprovalScope::Ticket)
+            .expect("approve");
+        assert!(supervisor.approval_granted("tk-1", "bash", "cargo test --all"));
+        assert!(
+            !supervisor.approval_granted("tk-2", "bash", "cargo test --all"),
+            "another ticket asks again"
+        );
+        assert!(
+            !supervisor.approval_granted("tk-1", "bash", "rm -rf /"),
+            "another target asks again"
+        );
+        assert!(
+            !supervisor.approval_granted("tk-1", "write_file", "cargo test --all"),
+            "another tool asks again"
+        );
+
+        // A one-shot answer leaves no standing grant behind.
+        let once = supervisor.request_decision(
+            crate::decision::NewDecision::tool("tk-1", "bash", crate::decision::RiskTier::Medium)
+                .with_args("ls")
+                .why("lists files"),
+        );
+        supervisor.decide(&once, true).expect("approve");
+        assert!(!supervisor.approval_granted("tk-1", "bash", "ls"));
     }
 
     #[test]

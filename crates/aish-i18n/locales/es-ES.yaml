@@ -213,7 +213,7 @@ shell:
     help_title: "teclas"
     help_tab: "Cambiar panel: entrada → CHAT → lateral → entrada; Shift+Tab invierte"
     help_input: "escribe directamente · ⏎ enviar al supervisor · ←→ Home End · Ctrl+U/W"
-    help_chat: "↑↓ desplazar · [ ] tarjeta anterior/siguiente · y aprobar · n rechazar · ⏎ detalle · End/G fin"
+    help_chat: "↑↓ desplazar · [ ] tarjeta anterior/siguiente · y aprobar una vez · Y para este ticket · n rechazar · ⏎ detalle · End/G fin"
     help_side: "↑↓ fila · PgUp/PgDn sección · x detiene la fila o cancela el temporizador (2×) · d elimina la sesión definitivamente (2×)"
     help_answer: "a responde una fila ◆ en espera / acepta una fila ◆ por revisar"
     help_hub: "^S o Alt+A abre el Agent Hub, desde cualquier panel"

@@ -27,4 +27,9 @@ impl ApprovalSink for SupervisorApprovals {
     fn record_auto(&self, req: &ApprovalRequest, outcome: ApprovalOutcome) {
         self.supervisor.record_auto_decision(card(req), outcome);
     }
+
+    fn granted(&self, req: &ApprovalRequest) -> bool {
+        self.supervisor
+            .approval_granted(&req.ticket, &req.tool, &req.args_summary)
+    }
 }

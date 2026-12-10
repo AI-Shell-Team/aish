@@ -87,8 +87,10 @@ pub enum Key {
     PrevCard,
     /// `]`: next pending card.
     NextCard,
-    /// `y`: approve the selected card.
+    /// `y`: approve the selected card, once.
     Approve,
+    /// `Y`: approve the same action for the rest of this ticket.
+    ApproveTicket,
     /// `n`: deny the selected card.
     Deny,
     /// `x`: stop a session (press twice).
@@ -177,6 +179,7 @@ impl Key {
             KeyCode::Char('[') => Key::PrevCard,
             KeyCode::Char(']') => Key::NextCard,
             KeyCode::Char('y') => Key::Approve,
+            KeyCode::Char('Y') => Key::ApproveTicket,
             KeyCode::Char('n') => Key::Deny,
             KeyCode::Char('x') => Key::Stop,
             KeyCode::Char('a') => Key::Answer,
@@ -271,6 +274,21 @@ pub trait AppHooks {
 
     /// Answer a card: approve it, or deny it.
     fn decide(&mut self, card: &str, approve: bool) -> String;
+
+    /// [`Self::decide`], saying how long an approval stands.
+    ///
+    /// Defaults to the one-shot answer so a front end that predates scopes —
+    /// and every test double — keeps working; the shell overrides it, and `Y`
+    /// is the key that passes [`aish_core::ApprovalScope::Ticket`].
+    fn decide_scoped(
+        &mut self,
+        card: &str,
+        approve: bool,
+        scope: aish_core::ApprovalScope,
+    ) -> String {
+        let _ = scope;
+        self.decide(card, approve)
+    }
 
     /// Remove a scheduled task. Returns the supervisor's reply line.
     ///
@@ -1278,7 +1296,9 @@ fn hub_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H, width: u16, 
         // `y`/`n` decide a card, and a hub screen has no card to decide. The
         // keys were swallowed silently, which reads as a broken keyboard rather
         // than as a screen with nothing to approve.
-        Key::Approve | Key::Deny if hub.screen == crate::hub::HubScreen::Dialog => {
+        Key::Approve | Key::ApproveTicket | Key::Deny
+            if hub.screen == crate::hub::HubScreen::Dialog =>
+        {
             note = Some(crate::text::approvals_live_in_chat());
         }
         // `i` opens the dialog composer: type another message for this agent.
@@ -1492,6 +1512,7 @@ fn typed_char(key: Key) -> Option<char> {
 fn text_of(key: Key) -> Option<char> {
     Some(match key {
         Key::Approve => 'y',
+        Key::ApproveTicket => 'Y',
         Key::Deny => 'n',
         Key::Stop => 'x',
         Key::Answer => 'a',
@@ -1513,7 +1534,7 @@ fn chat_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H) {
         Key::End | Key::Char('G') => panel.follow_chat(),
         Key::PrevCard => panel.step_card(-1),
         Key::NextCard => panel.step_card(1),
-        Key::Approve | Key::Deny => {
+        Key::Approve | Key::ApproveTicket | Key::Deny => {
             let Some(card) = panel.selected_card() else {
                 say(panel, &crate::text::no_card_selected());
                 return;
@@ -1530,7 +1551,13 @@ fn chat_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H) {
                 return;
             }
             let id = card.id.clone();
-            let reply = hooks.decide(&id, key == Key::Approve);
+            let approve = key != Key::Deny;
+            let scope = if key == Key::ApproveTicket {
+                aish_core::ApprovalScope::Ticket
+            } else {
+                aish_core::ApprovalScope::Once
+            };
+            let reply = hooks.decide_scoped(&id, approve, scope);
             // Adopt the decision locally before re-anchoring. `reanchor_cards`
             // reads `self.snapshot`, which still lists this card as pending
             // until the next slow tick, so without this the selection stayed on
@@ -1943,11 +1970,20 @@ mod tests {
         assert_eq!(panel.draft, "append", "no letter is lost on the way in");
     }
 
+    /// `Y` is the ticket-scoped approval, and still a capital Y in a draft.
+    #[test]
+    fn shift_y_approves_for_the_rest_of_the_ticket() {
+        let event = KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::NONE);
+        assert_eq!(Key::from_key_event(event), Key::ApproveTicket);
+        assert_eq!(typed_char(Key::ApproveTicket), Some('Y'));
+    }
+
     /// `y`, `n`, `a`, `x`, `d`, `?`, `[` and `]` are all characters in a draft.
     #[test]
     fn every_command_key_is_a_character_in_a_draft() {
         for (key, ch) in [
             (Key::Approve, 'y'),
+            (Key::ApproveTicket, 'Y'),
             (Key::Deny, 'n'),
             (Key::Answer, 'a'),
             (Key::Stop, 'x'),

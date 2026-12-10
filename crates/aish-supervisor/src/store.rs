@@ -60,6 +60,31 @@ pub struct Persisted {
     /// is the same state a fresh daemon starts from.
     #[serde(default)]
     pub explore: crate::explore::ExploreMemory,
+    /// Consecutive failures and the pause state per timer id. Defaulted so a
+    /// store written before it loads every timer as healthy, which is what its
+    /// past fires say nothing about.
+    #[serde(default)]
+    pub timer_health: std::collections::HashMap<String, TimerHealth>,
+    /// Standing approvals given for one ticket. Defaulted so a store written
+    /// before scopes existed loads with none — every past answer was once-only.
+    #[serde(default)]
+    pub grants: Vec<crate::decision::ApprovalGrant>,
+}
+
+/// How one timer has been doing: failures in a row, and whether that paused it.
+///
+/// Kept beside the timer rather than inside [`TimerSpec`] so a timer's schedule
+/// stays a fact the person registered, and "it has been failing" stays an
+/// observation the supervisor made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TimerHealth {
+    /// Fires or turns since the last successful turn, counted in a row.
+    #[serde(default)]
+    pub failures: u32,
+    /// Set once the fatigue limit is reached. A muted timer is not fired at all
+    /// until the person registers it again, which resets this.
+    #[serde(default)]
+    pub muted: bool,
 }
 
 /// What a timer's task text means.
@@ -386,6 +411,18 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
          CREATE TABLE IF NOT EXISTS explore (
              id TEXT PRIMARY KEY,
              payload TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS timer_health (
+             id TEXT PRIMARY KEY,
+             failures INTEGER NOT NULL,
+             muted INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS approval_grant (
+             seq INTEGER PRIMARY KEY AUTOINCREMENT,
+             ticket TEXT NOT NULL,
+             tool TEXT NOT NULL,
+             target TEXT NOT NULL,
+             at INTEGER NOT NULL
          );",
     )
     .map_err(|e| format!("create schema: {e}"))
@@ -784,6 +821,35 @@ impl Store {
             .map_err(|e| format!("insert explore memory: {e}"))?;
         }
 
+        // Per-timer failure streaks: two integers each, read whole with the
+        // rest. A store written before the table existed reads as all-healthy.
+        tx.execute("DELETE FROM timer_health", [])
+            .map_err(|e| format!("clear timer health: {e}"))?;
+        for (id, health) in &state.timer_health {
+            tx.execute(
+                "INSERT INTO timer_health (id, failures, muted) VALUES (?1, ?2, ?3)",
+                params![id, i64::from(health.failures), i64::from(health.muted)],
+            )
+            .map_err(|e| format!("insert timer health: {e}"))?;
+        }
+
+        // Standing approvals, oldest first: the cap trims them, and a ticket's
+        // grants are removed when it is deleted, so this stays a short list.
+        tx.execute("DELETE FROM approval_grant", [])
+            .map_err(|e| format!("clear approval grants: {e}"))?;
+        for grant in &state.grants {
+            tx.execute(
+                "INSERT INTO approval_grant (ticket, tool, target, at) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    grant.ticket,
+                    grant.tool,
+                    grant.target,
+                    grant.at as i64
+                ],
+            )
+            .map_err(|e| format!("insert approval grant: {e}"))?;
+        }
+
         tx.commit().map_err(|e| format!("commit: {e}"))
     }
 
@@ -1040,6 +1106,45 @@ impl Store {
         // One row, read whole. A payload that cannot be decoded is an empty
         // memory, which costs a re-proposal at worst; refusing the load would
         // cost the tickets. An absent row is simply a fresh memory.
+        match read_rows(
+            &conn,
+            "SELECT id, failures, muted FROM timer_health",
+            (),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    TimerHealth {
+                        failures: row.get::<_, i64>(1)?.clamp(0, i64::from(u32::MAX)) as u32,
+                        muted: row.get::<_, i64>(2)? != 0,
+                    },
+                ))
+            },
+        ) {
+            Ok(rows) => {
+                for (id, health) in rows {
+                    state.timer_health.insert(id, health);
+                }
+            }
+            Err(err) => note_failure(failures, "read timer health", err),
+        }
+
+        match read_rows(
+            &conn,
+            "SELECT ticket, tool, target, at FROM approval_grant ORDER BY seq",
+            (),
+            |row| {
+                Ok(crate::decision::ApprovalGrant {
+                    ticket: row.get::<_, String>(0)?,
+                    tool: row.get::<_, String>(1)?,
+                    target: row.get::<_, String>(2)?,
+                    at: row.get::<_, i64>(3)?.max(0) as u64,
+                })
+            },
+        ) {
+            Ok(grants) => state.grants = grants,
+            Err(err) => note_failure(failures, "read approval grants", err),
+        }
+
         match conn.query_row(
             "SELECT payload FROM explore WHERE id = 'memory'",
             (),
@@ -1566,6 +1671,7 @@ mod tests {
             state: DecisionState::Pending,
             at: 7,
             spec: None,
+            scope: crate::decision::ApprovalScope::Once,
         }];
         let mut watch = WatchItem::sample(
             &crate::watch::WatchSpec::new(
@@ -1582,6 +1688,19 @@ mod tests {
         watch.push_sample(93.0);
         persisted.watch = vec![watch];
         persisted.notices = vec![crate::notice::Notice::board("n-1", "disk 越界", 10)];
+        persisted.timer_health.insert(
+            "tm-1".to_string(),
+            TimerHealth {
+                failures: 4,
+                muted: false,
+            },
+        );
+        persisted.grants = vec![crate::decision::ApprovalGrant {
+            ticket: "tk-1".to_string(),
+            tool: "bash".to_string(),
+            target: "cargo test --all".to_string(),
+            at: 11,
+        }];
 
         store.save(&persisted).expect("saved");
         let loaded = store.load();
@@ -1592,6 +1711,14 @@ mod tests {
         assert_eq!(
             loaded.notices, persisted.notices,
             "the conversation survives"
+        );
+        assert_eq!(
+            loaded.timer_health, persisted.timer_health,
+            "a failure streak survives a restart"
+        );
+        assert_eq!(
+            loaded.grants, persisted.grants,
+            "a standing approval survives a restart"
         );
     }
 
@@ -1909,6 +2036,7 @@ mod tests {
             state: DecisionState::Pending,
             at: 7,
             spec: None,
+            scope: crate::decision::ApprovalScope::Once,
         }];
         persisted.timers = vec![TimerSpec {
             id: "t1".to_string(),

@@ -213,7 +213,7 @@ shell:
     help_title: "touches"
     help_tab: "Changer de volet : saisie → CHAT → colonne → saisie ; Shift+Tab inverse"
     help_input: "taper directement · ⏎ envoyer au superviseur · ←→ Home End · Ctrl+U/W"
-    help_chat: "↑↓ défiler · [ ] carte précédente/suivante · y approuver · n refuser · ⏎ détail · End/G bas"
+    help_chat: "↑↓ défiler · [ ] carte précédente/suivante · y approuver une fois · Y pour ce ticket · n refuser · ⏎ détail · End/G bas"
     help_side: "↑↓ ligne · PgUp/PgDn section · x arrête la ligne ou annule le minuteur (2×) · d supprime une session définitivement (2×)"
     help_answer: "a répond à une ligne ◆ en attente / accepte une ligne ◆ à valider"
     help_hub: "^S ou Alt+A ouvre l'Agent Hub, depuis n'importe quel volet"

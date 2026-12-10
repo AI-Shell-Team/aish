@@ -132,6 +132,29 @@ impl std::str::FromStr for DecisionState {
     }
 }
 
+pub use aish_core::ApprovalScope;
+
+/// A standing answer for one ticket, recorded when a card is approved with
+/// [`ApprovalScope::Ticket`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ApprovalGrant {
+    /// The ticket the answer belongs to.
+    pub ticket: String,
+    /// The tool the person allowed.
+    pub tool: String,
+    /// The argument summary the answer was given on; a different command asks.
+    pub target: String,
+    /// Unix seconds when it was granted.
+    pub at: u64,
+}
+
+impl ApprovalGrant {
+    /// Whether this grant answers `(ticket, tool, target)`.
+    pub fn covers(&self, ticket: &str, tool: &str, target: &str) -> bool {
+        self.ticket == ticket && self.tool == tool && self.target == target
+    }
+}
+
 /// One approval question and its answer.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Decision {
@@ -158,6 +181,10 @@ pub struct Decision {
     /// existed still load.
     #[serde(default)]
     pub spec: Option<crate::watch::WatchSpec>,
+    /// How long the answer stands. Defaulted so a decision stored before
+    /// scopes existed reads as the one-shot answer it was.
+    #[serde(default)]
+    pub scope: ApprovalScope,
 }
 
 impl Decision {
@@ -278,6 +305,16 @@ pub trait ApprovalSink: Send + Sync {
     /// journal: the caller already has its outcome, and only a supervisor that
     /// shows an AUTO column needs the audit row.
     fn record_auto(&self, _req: &ApprovalRequest, _outcome: ApprovalOutcome) {}
+
+    /// Whether a standing answer already covers this call.
+    ///
+    /// The gate asks before it consults the policy or a judge: a person who
+    /// allowed this exact tool and target for this ticket has answered more
+    /// specifically than either. A sink without a journal has no standing
+    /// answers, which is the safe default.
+    fn granted(&self, _req: &ApprovalRequest) -> bool {
+        false
+    }
 }
 
 /// The verdict the risk policy can reach on its own.
@@ -814,6 +851,7 @@ mod tests {
             state: DecisionState::Pending,
             at: 1,
             spec: None,
+            scope: ApprovalScope::Once,
         };
         assert!(decision.is_pending());
         decision.state = DecisionState::Denied;

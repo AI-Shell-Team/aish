@@ -489,6 +489,10 @@ impl Runtime {
     /// here rather than in the executor keeps the executor's job to "run one
     /// turn" and gives both the threaded and detached paths the same behaviour.
     fn settle_delivery(supervisor: &Arc<Supervisor>, ticket_id: &str, delivery: Delivery) {
+        // A finished turn's calls are history; the next turn starts with a
+        // clean loop count, so a run that was stopped for repeating cannot
+        // reap the retry before it has made a single call.
+        supervisor.forget_loop(ticket_id);
         let relay = delivery.relay.clone();
         // The ticket's own flag, set before the report so `ticket_stage` reads a
         // consistent picture: a conversation outranks the report its last turn
@@ -503,6 +507,10 @@ impl Runtime {
         ) {
             tracing::warn!(%ticket_id, ?refusal, "worker report rejected");
         }
+        // A turn that came from a timer is that timer's evidence: it resets
+        // the failure streak when it worked, and pauses a job that keeps
+        // failing instead of firing it forever.
+        supervisor.record_timer_outcome(ticket_id);
         if let Some(handoff) = relay {
             if let Err(refusal) = supervisor.relay(ticket_id, &handoff) {
                 tracing::warn!(%ticket_id, ?refusal, "relay refused");

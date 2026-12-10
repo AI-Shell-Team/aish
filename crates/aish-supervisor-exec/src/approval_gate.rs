@@ -73,6 +73,18 @@ impl ApprovalGate {
     /// by the sink's contract — so this returns.
     pub fn decide(&self, request: ApprovalRequest) -> ApprovalOutcome {
         let risk = request.risk;
+        // A standing answer for this ticket comes first: it is an explicit yes
+        // for this exact tool and target, which is stronger evidence than the
+        // autonomy mode's guess or a judge's reading of the mandate. HIGH is
+        // excluded — a destructive call is never covered by a blanket answer.
+        if risk != RiskTier::High {
+            if let Some(sink) = &self.sink {
+                if sink.granted(&request) {
+                    sink.record_auto(&request, ApprovalOutcome::Approved);
+                    return ApprovalOutcome::Approved;
+                }
+            }
+        }
         let mandate_scope = self.mandate.as_ref().map(|owned| MandateScope {
             scope: &owned.scope,
             acceptance: &owned.acceptance,
@@ -180,6 +192,7 @@ mod tests {
         outcome: ApprovalOutcome,
         asked: Mutex<Vec<ApprovalRequest>>,
         auto: Mutex<Vec<(String, ApprovalOutcome)>>,
+        granted: bool,
     }
 
     impl Sink {
@@ -188,6 +201,16 @@ mod tests {
                 outcome,
                 asked: Mutex::new(Vec::new()),
                 auto: Mutex::new(Vec::new()),
+                granted: false,
+            })
+        }
+
+        fn with_grant(outcome: ApprovalOutcome, granted: bool) -> Arc<Self> {
+            Arc::new(Self {
+                outcome,
+                asked: Mutex::new(Vec::new()),
+                auto: Mutex::new(Vec::new()),
+                granted,
             })
         }
     }
@@ -199,6 +222,9 @@ mod tests {
         }
         fn record_auto(&self, req: &ApprovalRequest, outcome: ApprovalOutcome) {
             self.auto.lock().push((req.why.clone(), outcome));
+        }
+        fn granted(&self, _req: &ApprovalRequest) -> bool {
+            self.granted
         }
     }
 
@@ -247,6 +273,29 @@ mod tests {
             gate.decide(request(RiskTier::Medium)),
             ApprovalOutcome::Approved
         );
+    }
+
+    /// A standing answer for this ticket skips the question, but never for
+    /// HIGH: a destructive call is decided by a person each time.
+    #[test]
+    fn a_standing_answer_answers_a_medium_call_without_asking() {
+        let sink = Sink::with_grant(ApprovalOutcome::Denied, true);
+        let gate = make_gate(
+            Some(sink.clone() as Arc<dyn ApprovalSink>),
+            AutonomyMode::Off,
+            None,
+        );
+        assert_eq!(
+            gate.decide(request(RiskTier::Medium)),
+            ApprovalOutcome::Approved
+        );
+        assert!(sink.asked.lock().is_empty(), "nobody was asked");
+        // HIGH still asks; this sink denies.
+        assert_eq!(
+            gate.decide(request(RiskTier::High)),
+            ApprovalOutcome::Denied
+        );
+        assert_eq!(sink.asked.lock().len(), 1, "the high call was asked");
     }
 
     #[test]

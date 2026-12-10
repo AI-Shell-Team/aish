@@ -463,6 +463,47 @@ pub struct LlmEvent {
     pub metadata: Option<serde_json::Value>,
 }
 
+/// How long an approval answer stands.
+///
+/// Two levels on purpose: a third, cross-ticket "always" would be a policy
+/// rule, and aish already has one — the security policy's risk levels, in the
+/// person's own policy file, where it can be seen and removed. A second,
+/// invisible store of standing approvals would be a place authority hides.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalScope {
+    /// This call only.
+    #[default]
+    Once,
+    /// The same tool and the same argument summary, for the rest of this
+    /// ticket. A different target, or another ticket, asks again.
+    Ticket,
+}
+
+impl ApprovalScope {
+    /// The wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalScope::Once => "once",
+            ApprovalScope::Ticket => "ticket",
+        }
+    }
+}
+
+impl std::str::FromStr for ApprovalScope {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "once" => Ok(ApprovalScope::Once),
+            "ticket" => Ok(ApprovalScope::Ticket),
+            other => Err(format!("unknown approval scope: {other}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

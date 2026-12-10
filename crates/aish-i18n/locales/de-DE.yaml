@@ -213,7 +213,7 @@ shell:
     help_title: "Tasten"
     help_tab: "Bereich wechseln: Eingabe → CHAT → Seite → Eingabe; Shift+Tab rückwärts"
     help_input: "direkt tippen · ⏎ an den Supervisor · ←→ Home End · Ctrl+U/W"
-    help_chat: "↑↓ scrollen · [ ] vorherige/nächste Karte · y freigeben · n ablehnen · ⏎ Detail · End/G unten"
+    help_chat: "↑↓ scrollen · [ ] vorherige/nächste Karte · y einmal freigeben · Y für dieses Ticket · n ablehnen · ⏎ Detail · End/G unten"
     help_side: "↑↓ Zeile · PgUp/PgDn Abschnitt · x stoppt die Zeile/Aufgabe (2×) · d löscht endgültig (2×)"
     help_answer: "a antwortet einer ◆ Wartezeile / nimmt eine ◆ Prüfzeile an"
     help_hub: "^S oder Alt+A öffnet den Agent Hub, aus jedem Bereich"

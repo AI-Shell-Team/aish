@@ -2836,6 +2836,8 @@ impl AishShell {
                 watch: restored.watch,
                 notices: restored.notices,
                 explore: restored.explore,
+                timer_health: restored.timer_health,
+                grants: restored.grants,
             };
             self.supervisor =
                 std::sync::Arc::new(aish_supervisor::Supervisor::from_persisted(merged));
@@ -4505,12 +4507,26 @@ impl AishShell {
             }
 
             fn decide(&mut self, card: &str, approve: bool) -> String {
-                let verdict = if approve {
-                    "✓ 已批准"
-                } else {
-                    "✗ 已拒绝"
+                self.decide_scoped(
+                    card,
+                    approve,
+                    aish_supervisor::decision::ApprovalScope::Once,
+                )
+            }
+
+            /// `y` (once) or `Y` (for the rest of this ticket) on a card.
+            fn decide_scoped(
+                &mut self,
+                card: &str,
+                approve: bool,
+                scope: aish_supervisor::decision::ApprovalScope,
+            ) -> String {
+                let verdict = match (approve, scope) {
+                    (false, _) => "✗ 已拒绝",
+                    (true, aish_supervisor::decision::ApprovalScope::Ticket) => "✓ 已批准（本任务）",
+                    (true, aish_supervisor::decision::ApprovalScope::Once) => "✓ 已批准",
                 };
-                match self.client_command(|client| client.decide(card, approve)) {
+                match self.client_command(|client| client.decide_scoped(card, approve, scope)) {
                     Ok(()) => {
                         self.note(format!("{verdict} {card}"));
                         // A verdict is one of the four facts this memory keeps:

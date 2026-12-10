@@ -213,7 +213,7 @@ shell:
     help_title: "キー"
     help_tab: "ペイン切替：入力 → CHAT → 右欄 → 入力；Shift+Tab で逆順"
     help_input: "直接入力 · ⏎ supervisor へ送信 · ←→ Home End · Ctrl+U/W"
-    help_chat: "↑↓ スクロール · [ ] 前/次のカード · y 承認 · n 拒否 · ⏎ 詳細 · End/G 末尾"
+    help_chat: "↑↓ スクロール · [ ] 前/次のカード · y 1回承認 · Y このタスクで承認 · n 拒否 · ⏎ 詳細 · End/G 末尾"
     help_side: "↑↓ 行 · PgUp/PgDn セクション · x 行を停止／タイマーを取消(2回) · d セッションを完全削除(2回)"
     help_answer: "a で ◆ 回答待ち行に応答 / ◆ 検収待ち行を検収"
     help_hub: "^S または Alt+A で Agent Hub を開く（どのペインからでも）"

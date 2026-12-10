@@ -393,7 +393,7 @@ shell:
     help_title: "按键"
     help_tab: "切窗口：输入 → CHAT → 右栏 → 输入；Shift+Tab 反向"
     help_input: "直接打字 · ⏎ 发给 supervisor · ←→ Home End · Ctrl+U/W"
-    help_chat: "↑↓ 滚动 · [ ] 上/下一张审批卡 · y 批准 · n 拒绝 · ⏎ 详情 · End/G 回底部"
+    help_chat: "↑↓ 滚动 · [ ] 上/下一张审批卡 · y 批准一次 · Y 本任务内批准 · n 拒绝 · ⏎ 详情 · End/G 回底部"
     help_side: "↑↓ 条目 · PgUp/PgDn 换段 · x 停会话或取消定时(连按) · d 永久删除会话(连按)"
     help_answer: "a 回答 ◆ 等回答 行 / 验收 ◆ 待验收 行"
     help_hub: "^S 或 Alt+A 打开 Agent Hub（任意窗格可用）"

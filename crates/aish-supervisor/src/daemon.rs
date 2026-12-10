@@ -196,8 +196,15 @@ pub enum Request {
     DeleteSession { session: String },
     /// Read every session.
     Sessions,
-    /// Answer an approval question: approve or deny it.
-    Decide { decision: String, approve: bool },
+    /// Answer an approval question: approve or deny it, and say how long the
+    /// answer stands. `scope` defaulted so a client written before scopes
+    /// existed still answers for one call.
+    Decide {
+        decision: String,
+        approve: bool,
+        #[serde(default)]
+        scope: crate::decision::ApprovalScope,
+    },
     /// Propose a monitor: raises a card and installs nothing until it is
     /// approved. The spec is validated on arrival, so a malformed proposal is a
     /// refusal rather than a card that fails when answered.
@@ -468,11 +475,19 @@ impl DaemonState {
                     Err(err) => ResponseBody::no(err.to_string()),
                 }
             }
-            Request::Decide { decision, approve } => {
-                match self.supervisor.decide(decision, *approve) {
+            Request::Decide {
+                decision,
+                approve,
+                scope,
+            } => {
+                match self
+                    .supervisor
+                    .decide_with_scope(decision, *approve, *scope)
+                {
                     Ok(()) => self.persisted(ResponseBody::yes(serde_json::json!({
                         "decision": decision,
                         "state": if *approve { "approved" } else { "denied" },
+                        "scope": scope.as_str(),
                     }))),
                     Err(err) => ResponseBody::no(err),
                 }
@@ -1552,11 +1567,22 @@ impl DaemonClient {
             .map_err(|err| ClientError::Protocol(err.to_string()))
     }
 
-    /// Answer an approval question.
+    /// Answer an approval question for this call only.
     pub fn decide(&self, decision: &str, approve: bool) -> Result<(), ClientError> {
+        self.decide_scoped(decision, approve, crate::decision::ApprovalScope::Once)
+    }
+
+    /// Answer an approval question, saying how long the answer stands.
+    pub fn decide_scoped(
+        &self,
+        decision: &str,
+        approve: bool,
+        scope: crate::decision::ApprovalScope,
+    ) -> Result<(), ClientError> {
         self.exchange(&Request::Decide {
             decision: decision.into(),
             approve,
+            scope,
         })?;
         Ok(())
     }
@@ -2258,6 +2284,7 @@ mod tests {
         let first = state.handle(&Request::Decide {
             decision: id.clone(),
             approve: true,
+            scope: crate::decision::ApprovalScope::Once,
         });
         assert!(matches!(first, ResponseBody::Yes { .. }));
         assert_eq!(
@@ -2267,6 +2294,7 @@ mod tests {
         let second = state.handle(&Request::Decide {
             decision: id,
             approve: false,
+            scope: crate::decision::ApprovalScope::Once,
         });
         assert!(matches!(second, ResponseBody::No { .. }));
     }
@@ -2302,6 +2330,7 @@ mod tests {
             Request::Decide {
                 decision: "d-1".to_string(),
                 approve: true,
+                scope: crate::decision::ApprovalScope::Once,
             },
             Request::Undo {
                 auto: "au-1".to_string(),
@@ -2441,6 +2470,7 @@ mod tests {
             .handle(&Request::Decide {
                 decision: card,
                 approve: true,
+                scope: crate::decision::ApprovalScope::Once,
             })
             .yes_payload();
         let view: ViewWire =
@@ -2477,6 +2507,7 @@ mod tests {
             .handle(&Request::Decide {
                 decision: card,
                 approve: false,
+                scope: crate::decision::ApprovalScope::Once,
             })
             .yes_payload();
         assert!(state.supervisor.watch().is_empty(), "deny installs nothing");

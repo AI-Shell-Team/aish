@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aish_core::{OutputBlock, WorkerBlocks, WorkerOutput};
+use aish_core::{BlockKind, OutputBlock, WorkerBlocks, WorkerOutput};
 
 use crate::decision::DecisionState;
 use crate::domain::{Assignment, AssignmentState, Report, ReportState};
@@ -44,7 +44,105 @@ pub fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// Consecutive identical tool calls that earn one warning.
+///
+/// A worker retrying a flaky step a couple of times is normal; five calls with
+/// the same tool and the same arguments, with nothing else in between, is the
+/// shape a model makes when it has stopped reading its own results. The warning
+/// is written once so a model that does notice can change course.
+pub(crate) const LOOP_WARN_REPEATS: u32 = 5;
+
+/// Consecutive identical tool calls that end the ticket.
+///
+/// Twice the warning: the first threshold exists to be heeded. A worker that
+/// reaches this one is burning a model budget to produce the same call again,
+/// and the ticket ends with the repetition named rather than as `stalled` — the
+/// two are different problems and read differently to a person.
+pub(crate) const LOOP_STOP_REPEATS: u32 = 10;
+
+/// What a ticket's most recent tool calls look like, for the loop detector.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct LoopTrack {
+    /// The tool of the run being counted.
+    tool: String,
+    /// Its argument summary: two calls are "the same call" only when both the
+    /// tool and this line match.
+    target: String,
+    /// Longest run of identical calls seen while this subject stayed the same.
+    ///
+    /// A maximum rather than a live count: the block ring trims from the front,
+    /// so a window rescan can see a shorter run than the turn has actually
+    /// produced. Counting downward would forget a loop that is still going.
+    run: u32,
+    /// Whether the one warning for this run has been written.
+    warned: bool,
+}
+
+/// Per-ticket loop tracks, beside the watermarks: an observation of the block
+/// ring, not a fact about the ticket that belongs in the durable state.
+pub(crate) type LoopMarks = parking_lot::Mutex<HashMap<String, LoopTrack>>;
+
+/// The trailing run of identical tool calls in one block window.
+///
+/// Only [`BlockKind::ToolCall`] blocks count: a result, a paragraph or a
+/// thinking block between two calls does not break a run, because the loop the
+/// detector is after is "call X, read the same answer, call X again". Returns
+/// `None` when the window ends without a call.
+fn trailing_tool_run(window: &std::collections::VecDeque<OutputBlock>) -> Option<(String, String, u32)> {
+    let mut run: Option<(String, String, u32)> = None;
+    for block in window.iter().rev() {
+        if block.kind != BlockKind::ToolCall {
+            continue;
+        }
+        let same = matches!(
+            &run,
+            Some((tool, target, _)) if *tool == block.tool && *target == block.text
+        );
+        if same {
+            if let Some(entry) = run.as_mut() {
+                entry.2 += 1;
+            }
+            continue;
+        }
+        // A different call ends the run: everything older is another run.
+        if run.is_some() {
+            break;
+        }
+        run = Some((block.tool.clone(), block.text.clone(), 1));
+    }
+    run
+}
+
+/// The one line a loop warning writes, short enough for a card row.
+fn loop_warning_line(tool: &str, target: &str, run: u32) -> String {
+    let target = aish_core::one_line(target, 60);
+    format!("⚠ 连续 {run} 次相同的 {tool} 调用（{target}），worker 可能卡在循环里")
+}
+
+/// The report summary a loop-ended ticket carries.
+///
+/// `looping` and `stalled` are different problems: one worker is producing the
+/// same step, the other has stopped producing anything. The summary is what
+/// tells a person which one to fix.
+fn loop_reason(track: &LoopTrack) -> String {
+    let target = aish_core::one_line(&track.target, 80);
+    format!(
+        "looping: {} identical `{}` calls ('{}'); stopped instead of re-dispatching",
+        track.run, track.tool, target
+    )
+}
+
 impl Supervisor {
+    /// Forget a ticket's loop evidence.
+    ///
+    /// Called when a turn is stopped or ends: a retry must get the chance to
+    /// make its first call before the detector can stop it again. Without
+    /// this, reviving a ticket that was ended for looping would reap the new
+    /// turn on its first pass.
+    pub fn forget_loop(&self, ticket_id: &str) {
+        self.loop_marks.lock().remove(ticket_id);
+    }
+
     /// Record a sign of life for `ticket_id`.
     ///
     /// Called by the supervisor itself on dispatch and on every report, and by
@@ -122,10 +220,12 @@ impl Supervisor {
     ///
     /// Returns how many tickets were stamped.
     pub fn observe_blocks(&self, blocks: &WorkerBlocks) -> usize {
-        let grown: Vec<String> = {
+        let (grown, warnings): (Vec<String>, Vec<(String, String, String, u32)>) = {
             let mut marks = self.block_marks.lock();
+            let mut tracks = self.loop_marks.lock();
             let ring = blocks.lock();
             let mut grown = Vec::new();
+            let mut warnings = Vec::new();
             for (ticket_id, window) in ring.iter() {
                 let current = BlockMark {
                     len: window.len(),
@@ -139,10 +239,67 @@ impl Supervisor {
                         grown.push(ticket_id.clone());
                     }
                 }
+                // The same window is also the loop evidence: a worker that
+                // keeps calling one tool with one set of arguments looks alive
+                // to the stall clock, so the repetition has to be counted
+                // somewhere else.
+                let Some((tool, target, run)) = trailing_tool_run(window) else {
+                    continue;
+                };
+                let track = tracks.entry(ticket_id.clone()).or_default();
+                if track.tool == tool && track.target == target {
+                    track.run = track.run.max(run);
+                } else {
+                    *track = LoopTrack {
+                        tool: tool.clone(),
+                        target: target.clone(),
+                        run,
+                        warned: false,
+                    };
+                }
+                if track.run >= LOOP_WARN_REPEATS && !track.warned {
+                    track.warned = true;
+                    warnings.push((ticket_id.clone(), tool, target, track.run));
+                }
             }
-            grown
+            // A ticket whose ring is gone has no calls left to repeat.
+            tracks.retain(|ticket, _| ring.contains_key(ticket));
+            (grown, warnings)
         };
+        // Outside every ring/state lock: `record_block` takes the ring, and
+        // `note_ticket` takes the state.
+        for (ticket, tool, target, run) in warnings {
+            self.warn_loop(blocks, &ticket, &tool, &target, run);
+        }
         self.stamp_grown(&grown)
+    }
+
+    /// Write the one warning for a ticket whose calls have started repeating.
+    ///
+    /// The transcript line is what a person watching the panel reads; the
+    /// notice is what CHAT keeps once the panel is closed. Both say the same
+    /// thing, and neither is repeated for the same run.
+    fn warn_loop(
+        &self,
+        blocks: &WorkerBlocks,
+        ticket: &str,
+        tool: &str,
+        target: &str,
+        run: u32,
+    ) {
+        let line = loop_warning_line(tool, target, run);
+        aish_core::record_block(
+            blocks,
+            ticket,
+            OutputBlock {
+                kind: BlockKind::Status,
+                text: line.clone(),
+                tool: tool.to_string(),
+                ok: None,
+                at: now_secs(),
+            },
+        );
+        self.note_ticket(ticket, line);
     }
 
     /// Advance the stall clock for the tickets named in `grown`.
@@ -211,6 +368,64 @@ impl Supervisor {
         // under the state lock.
         let mut stopping: Vec<crate::runtime::CancelToken> = Vec::new();
         let mut state = self.state.lock();
+        // A looping ticket is not silent: every call is output, so the stall
+        // filter below can never catch it. End it here, before the stall
+        // decision, so one pass cannot both stop it and re-dispatch it into the
+        // same loop.
+        let looping: Vec<(String, LoopTrack)> = {
+            let tracks = self.loop_marks.lock();
+            tracks
+                .iter()
+                .filter(|(_, track)| track.run >= LOOP_STOP_REPEATS)
+                .map(|(ticket, track)| (ticket.clone(), track.clone()))
+                .collect()
+        };
+        let mut looped: Vec<String> = Vec::new();
+        for (ticket_id, track) in &looping {
+            let Some(index) = state.tickets.iter().position(|t| &t.id == ticket_id) else {
+                continue;
+            };
+            if state.tickets[index].ended {
+                continue;
+            }
+            let reason = loop_reason(track);
+            for assignment in &mut state.tickets[index].assignments {
+                if assignment.state == AssignmentState::Running {
+                    assignment.state = AssignmentState::Interrupted;
+                }
+            }
+            state.running.retain(|running| running != ticket_id);
+            state.queue.enqueue(Effect::Cancel {
+                ticket_id: ticket_id.clone(),
+            });
+            if let Some(token) = state.cancels.get(ticket_id).cloned() {
+                stopping.push(token);
+            }
+            let ticket = &mut state.tickets[index];
+            ticket.ended = true;
+            ticket.attention = None;
+            let report = Report {
+                state: ReportState::Failed,
+                summary: reason.clone(),
+                question: None,
+                reviewed: false,
+            };
+            ended_failures.push((ticket_id.clone(), ticket.title.clone(), reason));
+            match ticket.assignments.last_mut() {
+                Some(assignment) => {
+                    assignment.report = Some(report);
+                    assignment.state = AssignmentState::Ended;
+                }
+                None => ticket.assignments.push(Assignment {
+                    id: format!("{ticket_id}-closed"),
+                    state: AssignmentState::Ended,
+                    report: Some(report),
+                    worker: String::new(),
+                }),
+            }
+            retired.push(ticket_id.clone());
+            looped.push(ticket_id.clone());
+        }
         // Decide before mutating: a ticket reaped here must not be a candidate
         // again on the same pass, and the stages below change as we go.
         //
@@ -363,7 +578,13 @@ impl Supervisor {
             let line = crate::notice::failure_line(&title, ReportState::Failed, &reason);
             self.note_ticket(&ticket_id, line);
         }
-        stalled
+        // Forget the evidence behind a stopped loop: a retry is a new turn and
+        // must not be reaped before it has made its first call.
+        for ticket_id in &looped {
+            self.forget_loop(ticket_id);
+        }
+        looped.extend(stalled);
+        looped
     }
 }
 
@@ -504,6 +725,102 @@ mod tests {
             .iter()
             .map(|queued| queued.effect.kind())
             .collect()
+    }
+
+    /// Push `count` identical tool calls, each with a result, into a ring.
+    fn push_calls(blocks: &WorkerBlocks, ticket: &str, count: u32) {
+        for n in 0..count {
+            aish_core::record_block(
+                blocks,
+                ticket,
+                OutputBlock {
+                    kind: BlockKind::ToolCall,
+                    text: "cargo test --all".to_string(),
+                    tool: "bash".to_string(),
+                    ok: None,
+                    at: u64::from(n),
+                },
+            );
+            aish_core::record_block(
+                blocks,
+                ticket,
+                OutputBlock {
+                    kind: BlockKind::ToolResult,
+                    text: "test failed".to_string(),
+                    tool: "bash".to_string(),
+                    ok: Some(false),
+                    at: u64::from(n),
+                },
+            );
+        }
+    }
+
+    /// The same call ten times is a loop, not a worker making progress.
+    #[test]
+    fn a_worker_calling_the_same_tool_forever_is_ended_as_looping() {
+        let (supervisor, id) = working("make the flaky test pass");
+        let blocks: WorkerBlocks = Default::default();
+        push_calls(&blocks, &id, LOOP_STOP_REPEATS);
+        supervisor.observe_blocks(&blocks);
+        let reaped = supervisor.reap_stalled(now_secs(), Duration::from_secs(300), 2);
+        assert_eq!(reaped, vec![id.clone()], "the looping ticket is reaped");
+        let state = supervisor.state.lock();
+        let ticket = state.tickets.iter().find(|t| t.id == id).expect("ticket");
+        assert!(ticket.ended, "a loop is over, not re-dispatched");
+        let report = ticket.latest_report().expect("a report");
+        assert_eq!(report.state, ReportState::Failed);
+        assert!(
+            report.summary.contains("looping:") && report.summary.contains("cargo test --all"),
+            "the summary names the loop: {}",
+            report.summary
+        );
+        drop(state);
+        assert!(
+            supervisor.loop_marks.lock().get(&id).is_none(),
+            "a retry starts without the old count"
+        );
+    }
+
+    /// The first threshold warns once; the second is what ends the ticket.
+    #[test]
+    fn repeated_calls_earn_one_warning_and_one_notice() {
+        let (supervisor, id) = working("poll the build");
+        let blocks: WorkerBlocks = Default::default();
+        push_calls(&blocks, &id, LOOP_WARN_REPEATS);
+        supervisor.observe_blocks(&blocks);
+        let statuses = |blocks: &WorkerBlocks| -> Vec<String> {
+            blocks
+                .lock()
+                .get(&id)
+                .map(|window| {
+                    window
+                        .iter()
+                        .filter(|block| block.kind == BlockKind::Status)
+                        .map(|block| block.text.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let warnings = statuses(&blocks);
+        assert_eq!(warnings.len(), 1, "one warning per run: {warnings:?}");
+        assert!(
+            warnings[0].contains("连续 5 次相同的 bash 调用"),
+            "{}",
+            warnings[0]
+        );
+        assert!(
+            supervisor
+                .notices()
+                .iter()
+                .any(|notice| notice.ticket == id),
+            "the warning also reaches CHAT"
+        );
+        // Another observation of the same run must not repeat it.
+        supervisor.observe_blocks(&blocks);
+        assert_eq!(statuses(&blocks).len(), 1);
+        // Five calls is a warning, not a death sentence.
+        let reaped = supervisor.reap_stalled(now_secs(), Duration::from_secs(300), 2);
+        assert!(reaped.is_empty(), "{reaped:?}");
     }
 
     #[test]
