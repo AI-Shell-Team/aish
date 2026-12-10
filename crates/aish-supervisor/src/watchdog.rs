@@ -88,7 +88,9 @@ pub(crate) type LoopMarks = parking_lot::Mutex<HashMap<String, LoopTrack>>;
 /// thinking block between two calls does not break a run, because the loop the
 /// detector is after is "call X, read the same answer, call X again". Returns
 /// `None` when the window ends without a call.
-fn trailing_tool_run(window: &std::collections::VecDeque<OutputBlock>) -> Option<(String, String, u32)> {
+fn trailing_tool_run(
+    window: &std::collections::VecDeque<OutputBlock>,
+) -> Option<(String, String, u32)> {
     let mut run: Option<(String, String, u32)> = None;
     for block in window.iter().rev() {
         if block.kind != BlockKind::ToolCall {
@@ -279,14 +281,7 @@ impl Supervisor {
     /// The transcript line is what a person watching the panel reads; the
     /// notice is what CHAT keeps once the panel is closed. Both say the same
     /// thing, and neither is repeated for the same run.
-    fn warn_loop(
-        &self,
-        blocks: &WorkerBlocks,
-        ticket: &str,
-        tool: &str,
-        target: &str,
-        run: u32,
-    ) {
+    fn warn_loop(&self, blocks: &WorkerBlocks, ticket: &str, tool: &str, target: &str, run: u32) {
         let line = loop_warning_line(tool, target, run);
         aish_core::record_block(
             blocks,

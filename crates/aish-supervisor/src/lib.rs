@@ -3424,9 +3424,7 @@ fn note_timer_failure(state: &mut State, timer_id: &str, task: &str, at: u64) ->
 /// The line a paused timer leaves in CHAT.
 fn timer_paused_line(task: &str, failures: u32) -> String {
     let task = aish_core::one_line(task, 60);
-    format!(
-        "⏸ 定时任务连续 {failures} 次没有跑成，已暂停：{task}（重新 /schedule 可恢复）"
-    )
+    format!("⏸ 定时任务连续 {failures} 次没有跑成，已暂停：{task}（重新 /schedule 可恢复）")
 }
 
 /// The timer a ticket came from, read from the trigger id its input carries.
@@ -5802,10 +5800,7 @@ mod tests {
             )
             .expect("report");
         supervisor.record_timer_outcome(&id);
-        assert_eq!(
-            supervisor.state.lock().timer_health["tm-1"].failures,
-            1
-        );
+        assert_eq!(supervisor.state.lock().timer_health["tm-1"].failures, 1);
         supervisor
             .report(
                 &id,
@@ -5818,10 +5813,7 @@ mod tests {
             )
             .expect("report");
         supervisor.record_timer_outcome(&id);
-        assert_eq!(
-            supervisor.state.lock().timer_health["tm-1"].failures,
-            0
-        );
+        assert_eq!(supervisor.state.lock().timer_health["tm-1"].failures, 0);
     }
 
     /// A timer fire must not stack work behind a ticket that is waiting on a

@@ -840,12 +840,7 @@ impl Store {
         for grant in &state.grants {
             tx.execute(
                 "INSERT INTO approval_grant (ticket, tool, target, at) VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    grant.ticket,
-                    grant.tool,
-                    grant.target,
-                    grant.at as i64
-                ],
+                params![grant.ticket, grant.tool, grant.target, grant.at as i64],
             )
             .map_err(|e| format!("insert approval grant: {e}"))?;
         }

@@ -958,10 +958,7 @@ impl crate::Supervisor {
         self.forget_loop(id);
         // A ticket's standing answers die with it: a recreated id must not
         // inherit authority it was never given.
-        self.state
-            .lock()
-            .grants
-            .retain(|grant| grant.ticket != id);
+        self.state.lock().grants.retain(|grant| grant.ticket != id);
         Ok(())
     }
 

@@ -4523,7 +4523,9 @@ impl AishShell {
             ) -> String {
                 let verdict = match (approve, scope) {
                     (false, _) => "✗ 已拒绝",
-                    (true, aish_supervisor::decision::ApprovalScope::Ticket) => "✓ 已批准（本任务）",
+                    (true, aish_supervisor::decision::ApprovalScope::Ticket) => {
+                        "✓ 已批准（本任务）"
+                    }
                     (true, aish_supervisor::decision::ApprovalScope::Once) => "✓ 已批准",
                 };
                 match self.client_command(|client| client.decide_scoped(card, approve, scope)) {
