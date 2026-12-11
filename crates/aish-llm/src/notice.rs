@@ -122,12 +122,14 @@ pub struct StepNotice {
     pub source: NoticeSource,
     /// The notice body as it appears on the wire.
     pub text: String,
-    /// The producer's own text, before the wire wrapper.
+    /// The producer's input id and own text, before the wire wrapper.
     ///
     /// Only a person's message carries one: it is what
     /// [`StepNoticeSource::restore`] hands back when the request it rode never
     /// completed, so the caller does not have to parse the wrapper it wrote.
-    raw: Option<String>,
+    /// The id is what makes the restore in-place: the input table keeps the
+    /// message where the person typed it, ahead of anything that arrived later.
+    raw: Option<(String, String)>,
 }
 
 impl StepNotice {
@@ -140,18 +142,31 @@ impl StepNotice {
     }
 
     /// A person's message, wrapped as the running turn expects it.
-    pub fn person(text: impl Into<String>) -> Self {
+    pub fn person_with_id(id: impl Into<String>, text: impl Into<String>) -> Self {
         let text = text.into();
         Self {
             source: NoticeSource::Person,
             text: person_notice(&text),
-            raw: Some(text),
+            raw: Some((id.into(), text)),
         }
+    }
+
+    /// A person's message with no input to hand back.
+    pub fn person(text: impl Into<String>) -> Self {
+        Self::person_with_id("", text)
     }
 
     /// The producer's text, if this notice came from a person.
     pub fn raw(&self) -> Option<&str> {
-        self.raw.as_deref()
+        self.raw.as_ref().map(|(_, text)| text.as_str())
+    }
+
+    /// The producer's input id, when it has one.
+    pub fn raw_id(&self) -> Option<&str> {
+        self.raw
+            .as_ref()
+            .map(|(id, _)| id.as_str())
+            .filter(|id| !id.is_empty())
     }
 
     /// The notice as one text block of the current turn.
@@ -228,6 +243,11 @@ mod tests {
     fn a_person_notice_keeps_the_raw_text_for_restore() {
         let notice = StepNotice::person("  use the staging key  ");
         assert_eq!(notice.raw(), Some("  use the staging key  "));
+        assert_eq!(notice.raw_id(), None, "a test notice has no input id");
+        assert_eq!(
+            StepNotice::person_with_id("say-tk-1", "use staging").raw_id(),
+            Some("say-tk-1")
+        );
         assert_eq!(
             notice.render(),
             "<notice source=\"person\">\nThe person supervising this task sent this while you \

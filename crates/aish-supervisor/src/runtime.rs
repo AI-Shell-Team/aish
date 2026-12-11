@@ -446,7 +446,13 @@ impl Runtime {
         if cancel.is_cancelled() {
             // A stopped turn delivers nothing; the ticket is over, so the
             // steered text is dropped with it rather than queued again.
-            Self::recover_steers(&self.supervisor, &self.steered, ticket_id, false);
+            Self::recover_steers(
+                &self.supervisor,
+                &self.workers,
+                &self.steered,
+                ticket_id,
+                true,
+            );
             Self::release_slot(&self.workers, ticket_id, &cancel);
             self.supervisor.release_cancel(ticket_id, &cancel);
             return;
@@ -471,9 +477,10 @@ impl Runtime {
         };
         Self::recover_steers(
             &self.supervisor,
+            &self.workers,
             &self.steered,
             ticket_id,
-            matches!(delivery.report.state, ReportState::Failed),
+            false,
         );
         // A worker that is still listening keeps its slot *and* its cancel
         // registration: the slot holds the handle that keeps the process up, and
@@ -661,9 +668,10 @@ impl Runtime {
                 // carries it. A stopped turn drops it with the ticket.
                 Runtime::recover_steers(
                     &supervisor,
+                    &workers,
                     &steered,
                     &ticket,
-                    !cancel.is_cancelled() && matches!(delivery.report.state, ReportState::Failed),
+                    cancel.is_cancelled(),
                 );
                 // A worker that is still listening keeps its slot *and* its
                 // cancel registration: the slot holds the handle that keeps the
@@ -727,48 +735,62 @@ impl Runtime {
             );
             return;
         };
-        for text in self.supervisor.take_mid_turn_says(ticket_id) {
+        let says = self.supervisor.take_mid_turn_says(ticket_id);
+        if says.is_empty() {
+            return;
+        }
+        // Hold the table across the writes: a turn that settles between a write
+        // and the record would leave an id recovery cannot see.
+        let mut steered = self.steered.lock();
+        let pending = steered.entry(ticket_id.to_string()).or_default();
+        for (id, text) in says {
             tracing::debug!(
                 ticket = %ticket_id,
                 "supervisor: handing a mid-turn message to the running worker"
             );
-            if control.steer(&text) {
-                // The child has it, but its turn may still fail before the
-                // model sees it. Keep the text until the turn settles.
-                self.steered
-                    .lock()
-                    .entry(ticket_id.to_string())
-                    .or_default()
-                    .push(text);
-            } else {
-                // The turn ended between the pass's look and the write. The
-                // message is already taken, so it goes back as a person's input
-                // — a correction that cannot be steered is still a request.
-                let _ = self.supervisor.say(ticket_id, &text);
+            pending.push(id.clone());
+            if !control.steer(&id, &text) {
+                // The turn ended between the pass's look and the write. Put the
+                // input back where the person typed it; it was not delivered.
+                pending.retain(|recorded| *recorded != id);
+                self.supervisor.restore_mid_turn_says(ticket_id, &[id]);
             }
+        }
+        if pending.is_empty() {
+            steered.remove(ticket_id);
         }
     }
 
-    /// Make a failed turn's mid-turn messages unread again.
+    /// Mark what a turn delivered, and make the rest unread again in place.
     ///
-    /// The steer was written to the child before its turn ran, so the host
-    /// already marked the input read. A turn that ends in `Failed` never
-    /// delivered it to the model; re-queuing it as a person's input is what
-    /// keeps the correction from vanishing, and the next dispatch carries it.
-    /// A turn that ended any other way drops the entry: the model saw the
-    /// message, or the ticket is over.
+    /// A steer is written before the child reaches its next step; a turn that
+    /// ends first never sees it. The child reports the input ids it drained in
+    /// its `finished` report, so the host can tell the two apart. A stopped turn
+    /// drops its pending messages with the ticket; a failed one restores them.
+    /// Restoring in place — not re-saying — keeps a later correction later.
     fn recover_steers(
         supervisor: &Supervisor,
+        workers: &Mutex<HashMap<String, WorkerSlot>>,
         steered: &Mutex<HashMap<String, Vec<String>>>,
         ticket_id: &str,
-        failed: bool,
+        cancelled: bool,
     ) {
-        let texts = steered.lock().remove(ticket_id).unwrap_or_default();
-        if !failed {
+        let pending = steered.lock().remove(ticket_id).unwrap_or_default();
+        if pending.is_empty() || cancelled {
             return;
         }
-        for text in texts {
-            let _ = supervisor.say(ticket_id, &text);
+        let delivered: Vec<String> = workers
+            .lock()
+            .get(ticket_id)
+            .and_then(|slot| slot.control.as_ref())
+            .map(|control| control.delivered())
+            .unwrap_or_default();
+        let undelivered: Vec<String> = pending
+            .into_iter()
+            .filter(|id| !delivered.contains(id))
+            .collect();
+        if !undelivered.is_empty() {
+            supervisor.restore_mid_turn_says(ticket_id, &undelivered);
         }
     }
 
@@ -1467,7 +1489,10 @@ mod tests {
         supervisor.say(&id, "use the staging key").expect("said");
 
         let runtime = Runtime::new(Arc::clone(&supervisor));
-        let control = Arc::new(RecordingControl::default());
+        let control = Arc::new(RecordingControl {
+            accept: true,
+            ..Default::default()
+        });
         runtime.workers.lock().insert(
             id.clone(),
             WorkerSlot {
@@ -1479,7 +1504,13 @@ mod tests {
 
         runtime.steer_live_worker(&id);
 
-        assert_eq!(control.steers(), vec!["use the staging key".to_string()]);
+        let sends = control.steers();
+        assert_eq!(sends.len(), 1, "one message, one write");
+        assert_eq!(sends[0].1, "use the staging key");
+        assert!(
+            sends[0].0.starts_with(crate::SAY_PREFIX),
+            "the write carries the input id the child reports back"
+        );
         assert!(
             supervisor.take_mid_turn_says(&id).is_empty(),
             "a message the child took must not become a second turn"
@@ -1499,11 +1530,9 @@ mod tests {
         let runtime = Runtime::new(Arc::clone(&supervisor));
         runtime.steer_live_worker(&id);
 
-        assert_eq!(
-            supervisor.take_mid_turn_says(&id),
-            vec!["use the staging key".to_string()],
-            "the poller still finds the correction"
-        );
+        let says = supervisor.take_mid_turn_says(&id);
+        assert_eq!(says.len(), 1, "the poller still finds the correction");
+        assert_eq!(says[0].1, "use the staging key");
     }
 
     #[test]
@@ -1515,7 +1544,10 @@ mod tests {
         supervisor.say(&id, "use the staging key").expect("said");
 
         let runtime = Runtime::new(Arc::clone(&supervisor));
-        let control = Arc::new(RecordingControl::default());
+        let control = Arc::new(RecordingControl {
+            accept: true,
+            ..Default::default()
+        });
         runtime.workers.lock().insert(
             id.clone(),
             WorkerSlot {
@@ -1526,18 +1558,20 @@ mod tests {
         );
         runtime.steer_live_worker(&id);
         assert_eq!(
-            runtime.steered.lock().get(&id),
-            Some(&vec!["use the staging key".to_string()]),
-            "the text is held until the turn settles"
+            runtime.steered.lock().get(&id).map(Vec::len),
+            Some(1),
+            "the input id is held until the turn settles"
         );
 
-        Runtime::recover_steers(&supervisor, &runtime.steered, &id, true);
+        Runtime::recover_steers(&supervisor, &runtime.workers, &runtime.steered, &id, false);
 
+        let says = supervisor.take_mid_turn_says(&id);
         assert_eq!(
-            supervisor.take_mid_turn_says(&id),
-            vec!["use the staging key".to_string()],
+            says.len(),
+            1,
             "a failed turn makes the correction unread again"
         );
+        assert_eq!(says[0].1, "use the staging key");
         assert!(
             runtime.steered.lock().get(&id).is_none(),
             "the entry is consumed"
@@ -1545,7 +1579,7 @@ mod tests {
     }
 
     #[test]
-    fn a_completed_turn_drops_its_steered_message() {
+    fn a_delivered_message_is_not_repeated_by_a_successful_turn() {
         let supervisor = Arc::new(Supervisor::new());
         supervisor.receive(&ask("deploy the api", "th1"));
         let id = supervisor.view().rows()[0].id.clone();
@@ -1553,6 +1587,72 @@ mod tests {
         supervisor.say(&id, "use the staging key").expect("said");
 
         let runtime = Runtime::new(Arc::clone(&supervisor));
+        let control = Arc::new(RecordingControl {
+            accept: true,
+            ..Default::default()
+        });
+        runtime.workers.lock().insert(
+            id.clone(),
+            WorkerSlot {
+                running: true,
+                cancel: CancelToken::new(),
+                control: Some(Arc::clone(&control) as Arc<dyn crate::worker_channel::WorkerControl>),
+            },
+        );
+        runtime.steer_live_worker(&id);
+        // The child reports the id it drained in its `finished` report.
+        let drained = runtime.steered.lock().get(&id).cloned().unwrap_or_default();
+        control.delivered.lock().extend(drained);
+        Runtime::recover_steers(&supervisor, &runtime.workers, &runtime.steered, &id, false);
+
+        assert!(
+            supervisor.take_mid_turn_says(&id).is_empty(),
+            "a delivered message is not repeated"
+        );
+    }
+
+    #[test]
+    fn a_late_steer_on_a_successful_turn_stays_unread() {
+        let supervisor = Arc::new(Supervisor::new());
+        supervisor.receive(&ask("deploy the api", "th1"));
+        let id = supervisor.view().rows()[0].id.clone();
+        let _ = supervisor.take_inputs(&id);
+        supervisor.say(&id, "use the staging key").expect("said");
+
+        let runtime = Runtime::new(Arc::clone(&supervisor));
+        let control = Arc::new(RecordingControl {
+            accept: true,
+            ..Default::default()
+        });
+        runtime.workers.lock().insert(
+            id.clone(),
+            WorkerSlot {
+                running: true,
+                cancel: CancelToken::new(),
+                control: Some(Arc::clone(&control) as Arc<dyn crate::worker_channel::WorkerControl>),
+            },
+        );
+        runtime.steer_live_worker(&id);
+        // The write succeeded, but the child finished before its next step: no
+        // id in the report. The message must survive as the next turn's input.
+        Runtime::recover_steers(&supervisor, &runtime.workers, &runtime.steered, &id, false);
+
+        let says = supervisor.take_mid_turn_says(&id);
+        assert_eq!(says.len(), 1, "a late correction is not lost");
+        assert_eq!(says[0].1, "use the staging key");
+    }
+
+    #[test]
+    fn a_write_that_fails_puts_the_message_back_immediately() {
+        let supervisor = Arc::new(Supervisor::new());
+        supervisor.receive(&ask("deploy the api", "th1"));
+        let id = supervisor.view().rows()[0].id.clone();
+        let _ = supervisor.take_inputs(&id);
+        supervisor.say(&id, "use the staging key").expect("said");
+
+        let runtime = Runtime::new(Arc::clone(&supervisor));
+        // The control refuses the write: the turn ended between the pass's look
+        // and the socket write.
         let control = Arc::new(RecordingControl::default());
         runtime.workers.lock().insert(
             id.clone(),
@@ -1563,22 +1663,26 @@ mod tests {
             },
         );
         runtime.steer_live_worker(&id);
-        Runtime::recover_steers(&supervisor, &runtime.steered, &id, false);
 
         assert!(
-            supervisor.take_mid_turn_says(&id).is_empty(),
-            "a delivered message is not repeated"
+            runtime.steered.lock().get(&id).is_none(),
+            "a refused write is not recorded as pending"
         );
+        let says = supervisor.take_mid_turn_says(&id);
+        assert_eq!(says.len(), 1, "the message is unread again");
+        assert_eq!(says[0].1, "use the staging key");
     }
 
     /// A worker control that records what it was asked to hand to the turn.
     #[derive(Default)]
     struct RecordingControl {
-        steers: parking_lot::Mutex<Vec<String>>,
+        steers: parking_lot::Mutex<Vec<(String, String)>>,
+        delivered: parking_lot::Mutex<Vec<String>>,
+        accept: bool,
     }
 
     impl RecordingControl {
-        fn steers(&self) -> Vec<String> {
+        fn steers(&self) -> Vec<(String, String)> {
             self.steers.lock().clone()
         }
     }
@@ -1586,9 +1690,12 @@ mod tests {
     impl crate::worker_channel::WorkerControl for RecordingControl {
         fn cancel(&self) {}
         fn kill(&self) {}
-        fn steer(&self, text: &str) -> bool {
-            self.steers.lock().push(text.to_string());
-            true
+        fn steer(&self, id: &str, text: &str) -> bool {
+            self.steers.lock().push((id.to_string(), text.to_string()));
+            self.accept
+        }
+        fn delivered(&self) -> Vec<String> {
+            self.delivered.lock().clone()
         }
     }
 

@@ -915,7 +915,7 @@ impl Supervisor {
     /// never calls this, so the message stays unread and becomes that next
     /// turn's input — the correction is delivered once, not lost and not
     /// duplicated.
-    pub fn take_mid_turn_says(&self, ticket_id: &str) -> Vec<String> {
+    pub fn take_mid_turn_says(&self, ticket_id: &str) -> Vec<(String, String)> {
         let mut state = self.state.lock();
         let Some(ticket) = state.tickets.iter_mut().find(|t| t.id == ticket_id) else {
             return Vec::new();
@@ -923,14 +923,36 @@ impl Supervisor {
         if ticket.ended {
             return Vec::new();
         }
-        let mut texts = Vec::new();
+        let mut says = Vec::new();
         for input in &mut ticket.inputs {
             if !input.read && input.trigger_id.starts_with(SAY_PREFIX) {
                 input.read = true;
-                texts.push(input.text.clone());
+                says.push((input.trigger_id.clone(), input.text.clone()));
             }
         }
-        texts
+        says
+    }
+
+    /// Make a running turn's messages unread again, in place.
+    ///
+    /// A steering write marks the input read before the child has necessarily
+    /// drained it. When the turn ends without that delivery, the input goes back
+    /// where the person typed it instead of being appended as a new message:
+    /// order is what makes "actually use production" supersede "use staging".
+    /// An id that no longer exists (the ticket ended) is ignored.
+    pub fn restore_mid_turn_says(&self, ticket_id: &str, input_ids: &[String]) {
+        if input_ids.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock();
+        let Some(ticket) = state.tickets.iter_mut().find(|t| t.id == ticket_id) else {
+            return;
+        };
+        for input in &mut ticket.inputs {
+            if input_ids.iter().any(|id| id == &input.trigger_id) {
+                input.read = false;
+            }
+        }
     }
 
     /// Whether a worker turn for this ticket would have anything to run.
@@ -3712,14 +3734,25 @@ mod tests {
         let _ = supervisor.take_inputs(&id);
 
         supervisor.say(&id, "use the staging key").expect("said");
-        assert_eq!(
-            supervisor.take_mid_turn_says(&id),
-            vec!["use the staging key".to_string()],
-            "the correction reaches the running turn"
+        let says = supervisor.take_mid_turn_says(&id);
+        assert_eq!(says.len(), 1, "the correction reaches the running turn");
+        assert_eq!(says[0].1, "use the staging key");
+        assert!(
+            says[0].0.starts_with(SAY_PREFIX),
+            "the take reports the input id, so a lost write can be put back"
         );
         assert!(
             supervisor.take_mid_turn_says(&id).is_empty(),
             "one message is delivered to one step, not every step"
+        );
+
+        // A turn that ended before the child drained the message makes it
+        // unread again, in place.
+        supervisor.restore_mid_turn_says(&id, &[says[0].0.clone()]);
+        assert_eq!(
+            supervisor.take_mid_turn_says(&id),
+            vec![(says[0].0.clone(), "use the staging key".to_string())],
+            "an undelivered correction is unread again"
         );
         assert!(
             supervisor.take_inputs(&id).is_empty(),

@@ -242,8 +242,19 @@ impl WorkerControl for ExecWorker {
     /// The child queues it and sends it to the model at its next step; a write
     /// that fails means the turn is already over, and the caller then keeps the
     /// input for the next turn instead of reporting it as delivered.
-    fn steer(&self, text: &str) -> bool {
-        self.channel.steer(text)
+    fn steer(&self, id: &str, text: &str) -> bool {
+        self.channel.steer(id, text)
+    }
+
+    /// Input ids the child reported draining in its last `finished` frame.
+    ///
+    /// The write only proves the child has the message; this proves the model
+    /// saw it, which is what lets the host restore the rest.
+    fn delivered(&self) -> Vec<String> {
+        self.channel
+            .finished()
+            .map(|report| report.delivered)
+            .unwrap_or_default()
     }
 }
 
@@ -1137,7 +1148,7 @@ impl aish_llm::StepNoticeSource for ChannelSteers {
         self.client
             .try_steer()
             .into_iter()
-            .map(aish_llm::StepNotice::person)
+            .map(|(id, text)| aish_llm::StepNotice::person_with_id(id, text))
             .collect()
     }
 

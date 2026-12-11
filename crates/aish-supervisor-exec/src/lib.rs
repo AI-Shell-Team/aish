@@ -1034,7 +1034,7 @@ impl aish_llm::StepNoticeSource for LivePersonSays {
         self.supervisor
             .take_mid_turn_says(&self.ticket)
             .into_iter()
-            .map(aish_llm::StepNotice::person)
+            .map(|(id, text)| aish_llm::StepNotice::person_with_id(id, text))
             .collect()
     }
 
@@ -1042,11 +1042,12 @@ impl aish_llm::StepNoticeSource for LivePersonSays {
     /// so the next turn carries it as the person's input. The supervisor owns
     /// the input table, which is why this is the only side that can put it back.
     fn restore(&self, notices: Vec<aish_llm::StepNotice>) {
-        for notice in notices {
-            if let Some(text) = notice.raw() {
-                let _ = self.supervisor.say(&self.ticket, text);
-            }
-        }
+        let ids: Vec<String> = notices
+            .iter()
+            .filter_map(|notice| notice.raw_id().map(str::to_string))
+            .collect();
+        // In place, not re-said: a later correction stays later.
+        self.supervisor.restore_mid_turn_says(&self.ticket, &ids);
     }
 }
 
