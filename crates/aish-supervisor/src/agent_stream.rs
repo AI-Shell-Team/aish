@@ -595,8 +595,15 @@ fn parse_omp(line: &str) -> Option<AgentEvent> {
             })
             .map(|text| AgentEvent::Final { text }),
         // Structural chatter: the session opened, a turn started, a tool was
-        // still running. None of it is news for the transcript.
-        "session" | "agent_start" | "turn_start" | "tool_execution_update" => None,
+        // still running, or its arguments were still streaming. None of it is
+        // news for the transcript, and a raw line per delta flooded the panel
+        // with `{"type":"tool_stream_update",…}` while an edit was written.
+        "session"
+        | "agent_start"
+        | "turn_start"
+        | "tool_execution_update"
+        | "tool_stream_update"
+        | "thinking_level_changed" => None,
         // `message_start` and `message_end` carry the same message, so only one
         // of them may report it or the transcript shows the request twice.
         "message_start" => user_message(&value).map(|text| AgentEvent::User { text }),
@@ -1019,6 +1026,20 @@ mod tests {
     fn a_blank_request_is_not_reported() {
         let line = r#"{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"   "}]}}"#;
         assert_eq!(parse_line(Agent::Omp, line), None);
+    }
+
+    #[test]
+    fn omp_streaming_and_level_chatter_stays_out_of_the_transcript() {
+        // The regression: every one of these became a status block, so an edit
+        // painted the panel with raw `tool_stream_update` JSON.
+        for line in [
+            r#"{"type":"tool_stream_update","toolCallId":"call_1","toolName":"edit"}"#,
+            r#"{"type":"thinking_level_changed","level":"low"}"#,
+            r#"{"type":"tool_execution_update","toolCallId":"call_1","toolName":"edit"}"#,
+            r#"{"type":"turn_start"}"#,
+        ] {
+            assert_eq!(parse_line(Agent::Omp, line), None, "{line}");
+        }
     }
 
     #[test]
