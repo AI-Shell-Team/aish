@@ -265,6 +265,32 @@ impl ConfigLoader {
         removed
     }
 
+    /// The directory aish keeps its user files in: `MEMORY.md`, the supervisor's
+    /// memory, `security_policy.yaml` and `config.yaml` all live here.
+    ///
+    /// Priority:
+    /// 1. `$AISH_CONFIG_DIR` — the value *is* the aish directory, not its
+    ///    parent. This is what every isolated-config test and deployment sets,
+    ///    so appending `aish/` to it (as [`MemoryManager::default_path`] once
+    ///    did) silently splits one profile into two directories.
+    /// 2. `$XDG_CONFIG_HOME/aish`
+    /// 3. `~/.config/aish`
+    ///
+    /// Every new file that belongs next to the config resolves through this
+    /// one function, so an `AISH_CONFIG_DIR` override cannot apply to the
+    /// config and not to the files beside it.
+    pub fn config_dir() -> PathBuf {
+        if let Ok(dir) = std::env::var("AISH_CONFIG_DIR") {
+            if !dir.is_empty() {
+                return PathBuf::from(dir);
+            }
+        }
+
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("aish")
+    }
+
     /// Return the default config path following XDG conventions.
     ///
     /// Priority:
@@ -272,14 +298,7 @@ impl ConfigLoader {
     /// 2. `$XDG_CONFIG_HOME/aish/config.yaml`
     /// 3. `~/.config/aish/config.yaml`
     pub fn default_config_path() -> PathBuf {
-        if let Ok(dir) = std::env::var("AISH_CONFIG_DIR") {
-            return PathBuf::from(dir).join("config.yaml");
-        }
-
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("aish")
-            .join("config.yaml")
+        Self::config_dir().join("config.yaml")
     }
 
     /// Apply environment variable overrides on top of the loaded config.
@@ -615,6 +634,49 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             original,
             "a rejected file must not be rewritten"
+        );
+    }
+
+    #[test]
+    fn load_backfills_the_watchdog_keys_into_an_old_supervisor_section() {
+        // A config written before the watchdog existed has only `mode`. It must
+        // load (defaults for the new keys), and the file is migrated in place
+        // like any other missing field.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "model: glm-4.7\nsupervisor:\n  mode: daemon\n").unwrap();
+
+        let config = ConfigLoader::load(Some(&path)).unwrap();
+        assert_eq!(config.supervisor.mode, crate::model::SupervisorMode::Daemon);
+        assert_eq!(config.supervisor.stall_timeout_secs, 300);
+        assert_eq!(config.supervisor.max_attempts, 2);
+
+        let section = top_level(&path, "supervisor").expect("section kept");
+        let section = section.as_mapping().expect("a mapping");
+        let get = |key: &str| {
+            section
+                .get(serde_yaml::Value::String(key.to_string()))
+                .cloned()
+        };
+        assert_eq!(
+            get("stall_timeout_secs"),
+            Some(serde_yaml::Value::Number(300.into())),
+            "the default timeout is written back"
+        );
+        assert_eq!(
+            get("max_attempts"),
+            Some(serde_yaml::Value::Number(2.into())),
+            "the default attempt budget is written back"
+        );
+        assert_eq!(
+            get("max_turns"),
+            Some(serde_yaml::Value::Number(60.into())),
+            "the default worker turn budget is written back"
+        );
+        assert_eq!(
+            get("mode"),
+            Some(serde_yaml::Value::String("daemon".to_string())),
+            "the user's value is preserved"
         );
     }
 

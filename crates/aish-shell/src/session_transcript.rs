@@ -38,8 +38,13 @@ impl TranscriptSessionHandle {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = session_uuid;
     }
 
-    fn get(&self) -> String {
+    /// The session every later append targets.
+    pub fn current(&self) -> String {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn get(&self) -> String {
+        self.current()
     }
 }
 

@@ -46,6 +46,26 @@ impl ToolResult {
             meta: None,
         }
     }
+
+    /// Whether this result ends the turn it was produced in.
+    ///
+    /// A tool can decide that there is nothing left for the model to do with the
+    /// round: `ask_supervisor` parks the whole turn on a person, and the answer
+    /// arrives as the *next* turn's input. Without this the loop asks the model
+    /// to keep going after a question, which spends a request on a turn that is
+    /// already waiting and — for a worker — keeps the ticket showing `Running`
+    /// while a person is the only one who can move it.
+    ///
+    /// Distinct from `dispatch_status: short_circuit`, which means "the run
+    /// ended abnormally" (`ok: false`); this is a normal ending of a successful
+    /// call.
+    pub fn ends_turn(&self) -> bool {
+        self.meta
+            .as_ref()
+            .and_then(|meta| meta.get("end_turn"))
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+    }
 }
 
 /// A single tool call requested by the LLM.
@@ -1004,5 +1024,34 @@ mod tests {
             parsed.provider_metadata.unwrap()["google"]["thoughtSignature"],
             "s"
         );
+    }
+
+    #[test]
+    fn test_ends_turn_reads_the_flag() {
+        let ending = ToolResult {
+            ok: true,
+            output: "asked".to_string(),
+            meta: Some(serde_json::json!({ "end_turn": true })),
+        };
+        assert!(ending.ends_turn());
+
+        // Everything else is a normal result: no meta, a different key, or a
+        // falsy flag. Reading any of these as "end the turn" would silently
+        // truncate ordinary turns.
+        assert!(!ToolResult::success("done").ends_turn());
+        assert!(!ToolResult::error("failed").ends_turn());
+        for meta in [
+            serde_json::json!({ "end_turn": false }),
+            serde_json::json!({ "end_turn": "true" }),
+            serde_json::json!({ "dispatch_status": "short_circuit" }),
+            serde_json::json!({}),
+        ] {
+            let result = ToolResult {
+                ok: true,
+                output: String::new(),
+                meta: Some(meta.clone()),
+            };
+            assert!(!result.ends_turn(), "{meta} must not end a turn");
+        }
     }
 }

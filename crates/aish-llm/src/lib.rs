@@ -36,10 +36,11 @@ pub mod types;
 pub mod usage;
 
 pub use agents::{
-    effective_max_turns, parent_has_skill_tool, resolve_tool_names_for_agent,
-    resolve_tools_for_agent, run_tool_loop_until_done, spawn, spawn_builtin, spawn_definition,
-    spawn_request, AgentDefinition, AgentRegistry, LoopOutcome, LoopStatus, SpawnConfig,
-    SpawnLabels, SpawnRequest, SpawnResult, ToolLoopConfig, ToolStrategy, GLOBAL_MAX_TURNS,
+    effective_max_turns, incomplete_summary, is_incomplete_summary, parent_has_skill_tool,
+    resolve_tool_names_for_agent, resolve_tools_for_agent, run_tool_loop_until_done, spawn,
+    spawn_builtin, spawn_definition, spawn_request, AgentDefinition, AgentRegistry, LoopOutcome,
+    LoopStatus, SpawnConfig, SpawnLabels, SpawnRequest, SpawnResult, ToolLoopConfig, ToolStrategy,
+    GLOBAL_MAX_TURNS, INCOMPLETE_SUMMARY_TAG,
 };
 pub use aish_core::ApiProtocol;
 pub use api::{

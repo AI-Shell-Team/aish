@@ -1,7 +1,11 @@
+use std::sync::Arc;
+
 use aish_core::{MemoryCategory, MemoryScope};
 use aish_i18n;
 use aish_llm::{PreflightResult, PreflightSecurityContext, SecurityPanelMode, Tool, ToolResult};
 use aish_memory::ttl::resolve_ttl;
+use aish_security::secret::SecretScanner;
+use aish_security::{RiskLevel, SecurityAnalysis, SecurityDecision};
 
 use super::prompt;
 /// Callback type for memory search operations.
@@ -29,6 +33,30 @@ pub struct MemorySearchResult {
     pub expired: bool,
 }
 
+/// Everything the in-process memory callbacks need.
+///
+/// The tool itself only knows the four closure slots; this is the state the
+/// shell used to capture inline when it registered the tool. Building it here
+/// keeps the shell, a supervisor daemon worker and any future caller on the
+/// same callbacks — the store/recall/forget semantics (dedup keys, TTL,
+/// provenance, redaction) must not fork per process.
+#[derive(Clone, Default)]
+pub struct MemoryWiring {
+    /// Shared manager. `None` inside means the memory file could not be
+    /// opened; every action degrades to "not available" or an empty result.
+    pub mm: aish_memory::SharedMemoryManager,
+    /// Session UUID recorded as provenance on stored entries.
+    pub session_uuid: Option<String>,
+    /// Host recorded as provenance on stored entries.
+    pub audit_host: Option<String>,
+    /// Redactor applied to memory content on the way in (store) and out
+    /// (search/list). `None` disables redaction and exists for tests only:
+    /// production callers must pass the policy's scanner, or a secret the LLM
+    /// chose to remember would be written to `MEMORY.md` verbatim and later
+    /// re-injected into every prompt.
+    pub scanner: Option<SecretScanner>,
+}
+
 /// Tool for searching, storing, and managing long-term memories.
 pub struct MemoryTool {
     search: MemorySearchFn,
@@ -38,20 +66,6 @@ pub struct MemoryTool {
 }
 
 impl MemoryTool {
-    pub fn new(
-        search: MemorySearchFn,
-        store: MemoryStoreFn,
-        delete: MemoryDeleteFn,
-        list: MemoryListFn,
-    ) -> Self {
-        Self {
-            search,
-            store,
-            delete,
-            list,
-        }
-    }
-
     /// Create a no-op memory tool that always returns empty results.
     pub fn noop() -> Self {
         Self {
@@ -59,6 +73,115 @@ impl MemoryTool {
             store: Box::new(|_, _, _, _, _, _| aish_i18n::t("tools.memory.not_available")),
             delete: Box::new(|_| false),
             list: Box::new(|_| Vec::new()),
+        }
+    }
+
+    /// Build the tool from live memory state instead of hand-written closures.
+    ///
+    /// This is the single wiring every process shares: the shell registers it
+    /// with its own manager, a supervisor worker receives it through
+    /// `ToolSlots::memory`. Content is redacted at both ends —
+    /// a secret the model decided to remember must never reach `MEMORY.md`
+    /// verbatim, and entries written before redaction existed are still
+    /// masked on the way out.
+    pub fn wire(wiring: MemoryWiring) -> Self {
+        let MemoryWiring {
+            mm,
+            session_uuid,
+            audit_host,
+            scanner,
+        } = wiring;
+
+        let mm_for_search = Arc::clone(&mm);
+        let search_scanner = scanner.clone();
+        let search: MemorySearchFn = Box::new(
+            move |query: &str, limit: usize| -> Vec<MemorySearchResult> {
+                let mut guard = mm_for_search.lock().unwrap();
+                match guard.as_mut() {
+                    Some(mm) => mm
+                        .recall(query, limit)
+                        .into_iter()
+                        .map(|entry| memory_result(entry, search_scanner.as_ref()))
+                        .collect(),
+                    None => Vec::new(),
+                }
+            },
+        );
+
+        let mm_for_store = Arc::clone(&mm);
+        let store_scanner = scanner.clone();
+        let store: MemoryStoreFn = Box::new(
+            move |content: &str,
+                  category: &str,
+                  source: &str,
+                  importance: f32,
+                  scope: &str,
+                  ttl_seconds: Option<u64>| {
+                let mut guard = mm_for_store.lock().unwrap();
+                let Some(mm) = guard.as_mut() else {
+                    return aish_i18n::t("tools.memory.not_available");
+                };
+                let content = match &store_scanner {
+                    Some(scanner) => aish_security::secret::redact_secrets(content, scanner),
+                    None => content.to_string(),
+                };
+                let memory_source = aish_memory::MemorySource {
+                    label: source.to_string(),
+                    session_uuid: session_uuid.clone(),
+                    host: audit_host.clone(),
+                };
+                match mm.store_with_provenance(
+                    &content,
+                    parse_category(category),
+                    parse_scope(scope),
+                    memory_source,
+                    importance as f64,
+                    ttl_seconds,
+                ) {
+                    Ok(id) => id.to_string(),
+                    Err(error) => {
+                        // The key lives in the shell's namespace because the
+                        // shell produced this message before the callbacks
+                        // moved here; keeping it preserves the exact output
+                        // the person (and any script matching on it) sees.
+                        let mut args = std::collections::HashMap::new();
+                        args.insert("error".to_string(), error.to_string());
+                        aish_i18n::t_with_args("shell.general_error", &args)
+                    }
+                }
+            },
+        );
+
+        let mm_for_delete = Arc::clone(&mm);
+        let delete: MemoryDeleteFn = Box::new(move |id: usize| {
+            let mut guard = mm_for_delete.lock().unwrap();
+            match guard.as_mut() {
+                Some(mm) => mm.remove(id as i64).unwrap_or(false),
+                None => false,
+            }
+        });
+
+        let mm_for_list = Arc::clone(&mm);
+        let list_scanner = scanner.clone();
+        let list: MemoryListFn = Box::new(move |limit: usize| -> Vec<MemorySearchResult> {
+            let guard = mm_for_list.lock().unwrap();
+            match guard.as_ref() {
+                Some(mm) => mm
+                    .list()
+                    .iter()
+                    .rev()
+                    .take(limit)
+                    .map(|entry| memory_result(entry, list_scanner.as_ref()))
+                    .collect(),
+                None => Vec::new(),
+            }
+        });
+
+        Self {
+            search,
+            store,
+            delete,
+            list,
         }
     }
 }
@@ -182,14 +305,29 @@ impl Tool for MemoryTool {
                     ));
                 }
 
+                // A forget deletes a durable, cross-session fact and there is
+                // no undo, so it is HIGH, not the generic confirmation level.
+                // `PreflightSecurityContext::fallback` leaves `decision` empty,
+                // which the supervisor's `risk_tier` folds down to Medium — and
+                // a Medium confirmation under `autonomy: auto` is approved
+                // without asking anybody. HIGH is the only level the worker
+                // approval gate never auto-approves.
+                let analysis = SecurityAnalysis {
+                    risk_level: RiskLevel::High,
+                    reasons: vec!["forget deletes a cross-session user memory".to_string()],
+                    impact_description: "Removes one entry from MEMORY.md".to_string(),
+                    ..SecurityAnalysis::default()
+                };
+
                 PreflightResult::Confirm {
                     message: msg.clone(),
-                    security: Some(PreflightSecurityContext::fallback(
-                        "memory",
-                        Some(id.to_string()),
-                        msg,
-                        SecurityPanelMode::Confirm,
-                    )),
+                    security: Some(PreflightSecurityContext {
+                        tool_name: "memory".to_string(),
+                        target: Some(id.to_string()),
+                        message: msg,
+                        mode: SecurityPanelMode::Confirm,
+                        decision: Some(SecurityDecision::confirm(RiskLevel::High, analysis)),
+                    }),
                 }
             }
             // search and list are read-only — no confirmation needed
@@ -340,7 +478,30 @@ fn store_policy(args: &serde_json::Value) -> (String, String, Option<u64>) {
     (category, scope, ttl)
 }
 
-/// Short lowercase scope name matching what the shell callback persists
+/// Project a stored entry into the tool-facing result, masking any secret the
+/// entry carries. Entries written before redaction was wired may still hold a
+/// key, and `search`/`list` output is handed straight back to the model.
+fn memory_result(
+    entry: &aish_memory::MemoryEntry,
+    scanner: Option<&SecretScanner>,
+) -> MemorySearchResult {
+    let content = match scanner {
+        Some(scanner) => aish_security::secret::redact_secrets(&entry.content, scanner),
+        None => entry.content.clone(),
+    };
+    MemorySearchResult {
+        id: entry.id as usize,
+        content,
+        category: format!("{:?}", entry.category).to_lowercase(),
+        source: entry.source.clone(),
+        scope: format!("{:?}", entry.scope).to_lowercase(),
+        created_at: entry.created_at.clone(),
+        expires_at: entry.expires_at.clone(),
+        expired: aish_memory::MemoryManager::is_expired(entry),
+    }
+}
+
+/// Short lowercase scope name matching what the store callback persists
 /// after its own parse (invalid values fall back to "user").
 fn effective_scope(scope: &str) -> &str {
     match parse_scope(scope) {
@@ -351,8 +512,7 @@ fn effective_scope(scope: &str) -> &str {
 }
 
 /// Parse a category string (from the LLM tool call) into a MemoryCategory.
-/// Falls back to `Other` for unrecognized values, matching the shell-side
-/// `parse_category_str`.
+/// Falls back to `Other` for unrecognized values.
 fn parse_category(s: &str) -> MemoryCategory {
     match s.to_lowercase().as_str() {
         "preference" => MemoryCategory::Preference,
@@ -375,6 +535,163 @@ fn parse_scope(s: &str) -> MemoryScope {
 }
 
 #[cfg(test)]
+mod wiring_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn decision_of(result: &PreflightResult) -> Option<&SecurityDecision> {
+        match result {
+            PreflightResult::Confirm { security, .. } | PreflightResult::Block { security, .. } => {
+                security.as_ref().and_then(|s| s.decision.as_ref())
+            }
+            PreflightResult::Allow => None,
+        }
+    }
+
+    #[test]
+    fn forget_preflight_is_high_risk_and_requires_confirmation() {
+        let tool = MemoryTool::noop();
+        let result = tool.preflight(&serde_json::json!({
+            "action": "forget",
+            "memory_id": 7,
+        }));
+        let decision = decision_of(&result).expect("forget carries a decision");
+        assert_eq!(decision.level, RiskLevel::High);
+        assert!(decision.require_confirmation);
+        assert!(!decision.analysis.reasons.is_empty());
+        assert!(!decision.analysis.impact_description.is_empty());
+    }
+
+    #[test]
+    fn store_preflight_stays_at_the_default_level() {
+        // A store needs confirmation but no explicit level: Medium is
+        // auto-approvable under a mandate, unlike forget.
+        let tool = MemoryTool::noop();
+        let result = tool.preflight(&serde_json::json!({
+            "action": "store",
+            "content": "prefers vim",
+        }));
+        assert!(matches!(result, PreflightResult::Confirm { .. }));
+        assert!(decision_of(&result).is_none());
+    }
+
+    #[test]
+    fn search_and_list_preflight_are_allowed() {
+        let tool = MemoryTool::noop();
+        for action in ["search", "list"] {
+            assert_eq!(
+                tool.preflight(&serde_json::json!({ "action": action })),
+                PreflightResult::Allow
+            );
+        }
+    }
+
+    fn temp_manager() -> (tempfile::TempDir, aish_memory::SharedMemoryManager) {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = aish_memory::MemoryManager::new(dir.path().join("MEMORY.md")).unwrap();
+        (dir, Arc::new(Mutex::new(Some(manager))))
+    }
+
+    #[test]
+    fn wire_round_trips_store_search_forget_list() {
+        let (_dir, mm) = temp_manager();
+        let tool = MemoryTool::wire(MemoryWiring {
+            mm: Arc::clone(&mm),
+            session_uuid: Some("session-1".to_string()),
+            audit_host: Some("host-1".to_string()),
+            scanner: None,
+        });
+
+        let stored = tool.execute(serde_json::json!({
+            "action": "store",
+            "content": "deploys via the staging pipeline",
+            "category": "solution",
+            "scope": "project",
+        }));
+        assert!(stored.ok, "{}", stored.output);
+        let id: usize = {
+            let after_hash = stored
+                .output
+                .split('#')
+                .nth(1)
+                .unwrap_or_else(|| panic!("stored output carries the id: {}", stored.output));
+            let digits: String = after_hash
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits
+                .parse()
+                .unwrap_or_else(|_| panic!("stored output carries the id: {}", stored.output))
+        };
+
+        let found = tool.execute(serde_json::json!({
+            "action": "search",
+            "query": "staging",
+        }));
+        assert!(found.ok);
+        assert!(found.output.contains("deploys via the staging pipeline"));
+
+        let listed = tool.execute(serde_json::json!({ "action": "list" }));
+        assert!(listed.ok);
+        assert!(listed.output.contains(&format!("#{id}")));
+
+        let forgotten = tool.execute(serde_json::json!({
+            "action": "forget",
+            "memory_id": id,
+        }));
+        assert!(forgotten.ok, "{}", forgotten.output);
+
+        let gone = tool.execute(serde_json::json!({ "action": "search", "query": "staging" }));
+        assert!(gone.ok);
+        assert!(!gone.output.contains("deploys via the staging pipeline"));
+    }
+
+    #[test]
+    fn wire_redacts_secrets_on_the_way_in_and_out() {
+        let (_dir, mm) = temp_manager();
+        let scanner = aish_security::secret::SecretScanner::new(&[]);
+        let tool = MemoryTool::wire(MemoryWiring {
+            mm: Arc::clone(&mm),
+            scanner: Some(scanner),
+            ..MemoryWiring::default()
+        });
+
+        let stored = tool.execute(serde_json::json!({
+            "action": "store",
+            "content": "deploy key AKIAIOSFODNN7EXAMPLE",
+        }));
+        assert!(stored.ok, "{}", stored.output);
+
+        {
+            let guard = mm.lock().unwrap();
+            let manager = guard.as_ref().expect("manager present");
+            assert_eq!(manager.list().len(), 1);
+            assert!(!manager.list()[0].content.contains("AKIAIOSFODNN7EXAMPLE"));
+        }
+
+        let listed = tool.execute(serde_json::json!({ "action": "list" }));
+        assert!(listed.ok);
+        assert!(listed.output.contains("[REDACTED:"));
+        assert!(!listed.output.contains("AKIAIOSFODNN7EXAMPLE"));
+    }
+
+    #[test]
+    fn wire_reports_not_available_when_the_manager_is_missing() {
+        let tool = MemoryTool::wire(MemoryWiring::default());
+        let res = tool.execute(serde_json::json!({
+            "action": "store",
+            "content": "prefers vim",
+        }));
+        assert!(
+            res.output
+                .contains(&aish_i18n::t("tools.memory.not_available")),
+            "{}",
+            res.output
+        );
+    }
+}
+
+#[cfg(test)]
 mod ttl_policy_tests {
     use super::*;
 
@@ -382,15 +699,15 @@ mod ttl_policy_tests {
     fn tool_with_capture(
         captured: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<u64>)>>>,
     ) -> MemoryTool {
-        MemoryTool::new(
-            Box::new(|_, _| Vec::new()),
-            Box::new(move |_c, _cat, _src, _imp, scope, ttl| {
+        MemoryTool {
+            search: Box::new(|_, _| Vec::new()),
+            store: Box::new(move |_c, _cat, _src, _imp, scope, ttl| {
                 captured.lock().unwrap().push((scope.to_string(), ttl));
                 "1".to_string()
             }),
-            Box::new(|_| false),
-            Box::new(|_| Vec::new()),
-        )
+            delete: Box::new(|_| false),
+            list: Box::new(|_| Vec::new()),
+        }
     }
 
     #[test]

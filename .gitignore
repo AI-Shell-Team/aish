@@ -95,3 +95,9 @@ tmp
 CLAUDE.md
 opencode
 .worktrees/
+
+# Local scratch workspace (warp checkout + build artifacts)
+rust-esc/
+
+# Agent harness runtime state
+.omo/

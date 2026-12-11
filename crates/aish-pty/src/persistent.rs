@@ -6229,10 +6229,23 @@ fn child_main(slave_fd: RawFd, control_write_fd: RawFd, rcfile_path: &str, cwd: 
     }
 
     // Set CWD.
-    let _ = std::env::set_current_dir(cwd);
+    //
+    // Env and cwd are applied with the raw libc calls, not
+    // `std::env::set_var` / `set_current_dir`: both take process-wide locks
+    // the forked child may have inherited in a held state (a thread of the
+    // parent held them at fork time), and a child that then blocks on such a
+    // lock never reaches `execve` — it hangs until something kills it.
+    let cwd_c = std::ffi::CString::new(cwd).unwrap_or_default();
+    // SAFETY: no threads exist in this child; `cwd_c` is NUL-terminated.
+    unsafe { libc::chdir(cwd_c.as_ptr()) };
 
-    // Set env.
-    std::env::set_var("TERM", "xterm-256color");
+    // SAFETY: same single-threaded-child reasoning; both strings are
+    // NUL-terminated literals. The key is `TERM`, the value the terminal type:
+    // writing the value into the key slot would leave TERM unset and add a
+    // junk variable named `xterm-256color`.
+    unsafe {
+        libc::setenv(c"TERM".as_ptr(), c"xterm-256color".as_ptr(), 1);
+    }
 
     // dup2 control_write_fd to fd 3 if it's not already.
     if control_write_fd != 3 {
@@ -6248,7 +6261,12 @@ fn child_main(slave_fd: RawFd, control_write_fd: RawFd, rcfile_path: &str, cwd: 
         }
         let _ = close(control_write_fd);
     }
-    std::env::set_var("AISH_CONTROL_FD", "3");
+    // SAFETY: single-threaded child; NUL-terminated literal key and value.
+    unsafe {
+        let key = c"AISH_CONTROL_FD";
+        let value = c"3";
+        libc::setenv(key.as_ptr(), value.as_ptr(), 1);
+    }
 
     let c_shell = CString::new("/bin/bash").unwrap();
     let c_rcfile = CString::new(rcfile_path).unwrap();

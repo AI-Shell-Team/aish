@@ -298,7 +298,7 @@ fn write_test_config(
     fs::write(
         path,
         format!(
-            "model: {model}\napi_base: {api_base}\napi_key: {api_key}\ntemperature: {temperature}\npty_daemon_enabled: true\ninline_completion:\n  enabled: false\n"
+            "model: {model}\napi_base: {api_base}\napi_key: {api_key}\ntemperature: {temperature}\npty_daemon_enabled: true\ninline_completion:\n  enabled: false\nsupervisor:\n  auto_review: false\n"
         ),
     )
     .expect("write test config");

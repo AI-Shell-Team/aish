@@ -269,53 +269,6 @@ fn longest_token_width(spans: &[Span]) -> usize {
     max.max(1)
 }
 
-/// Drop trailing whitespace-only spans and trim trailing whitespace from the
-/// final text span. Keeps wrapped lines free of dangling spaces that would
-/// otherwise push the right border off the calculated column width.
-fn trim_trailing_whitespace(spans: &mut Spans) {
-    loop {
-        // Snapshot the trailing span's text so we don't hold an immutable
-        // borrow of `spans` across the mutable `pop`/`truncate` below.
-        let Some(text) = spans.last().map(|s| s.text.clone()) else {
-            return;
-        };
-        if text.is_empty() || text.chars().all(char::is_whitespace) {
-            spans.pop();
-            continue;
-        }
-        let trimmed_len = text.trim_end().len();
-        if trimmed_len < text.len() {
-            spans.last_mut().unwrap().text.truncate(trimmed_len);
-        }
-        return;
-    }
-}
-
-/// Tokenize spans into `(text, style)` units where every unit is either a run
-/// of non-whitespace characters or a single whitespace character. Whitespace
-/// is preserved as its own token so spacing can be reconstructed, and dropped
-/// at line boundaries during wrapping.
-fn tokenize(spans: &[Span]) -> Vec<(String, Style)> {
-    let mut tokens = Vec::new();
-    for span in spans {
-        let mut cur = String::new();
-        for ch in span.text.chars() {
-            if ch.is_whitespace() {
-                if !cur.is_empty() {
-                    tokens.push((std::mem::take(&mut cur), span.style.clone()));
-                }
-                tokens.push((ch.to_string(), span.style.clone()));
-            } else {
-                cur.push(ch);
-            }
-        }
-        if !cur.is_empty() {
-            tokens.push((cur, span.style.clone()));
-        }
-    }
-    tokens
-}
-
 /// Wrap a span sequence to `width` cells, breaking any single token that is
 /// wider than the column. Returns one or more lines (each a `Spans`).
 ///
@@ -325,28 +278,52 @@ fn tokenize(spans: &[Span]) -> Vec<(String, Style)> {
 /// - Other tokens wrap at word boundaries; whitespace at the wrap point is
 ///   dropped so it doesn't land at the start of the next line.
 pub fn wrap_spans(spans: &[Span], width: usize) -> Vec<Spans> {
+    let runs: Vec<(String, Style)> = spans
+        .iter()
+        .map(|span| (span.text.clone(), span.style.clone()))
+        .collect();
+    wrap_runs(&runs, width)
+        .into_iter()
+        .map(|line| {
+            line.into_iter()
+                .map(|(text, style)| Span { text, style })
+                .collect()
+        })
+        .collect()
+}
+
+/// Wrap a run sequence to `width` cells, keeping each run's payload with its
+/// text.
+///
+/// This is the one wrapping algorithm: [`wrap_spans`] is the [`Style`] payload
+/// of it, and a caller with its own neutral style type (the fullscreen UI's
+/// markdown spans, say) gets identical break positions without a second copy of
+/// the rules. Behaviour, including the trailing-whitespace trim and the
+/// grapheme-level break of an over-wide token, matches [`wrap_spans`] exactly.
+pub fn wrap_runs<T: Clone>(runs: &[(String, T)], width: usize) -> Vec<Vec<(String, T)>> {
     if width == 0 {
-        return vec![spans.to_vec()];
+        return vec![runs.to_vec()];
     }
-    if spans_width(spans) <= width {
-        let mut line = spans.to_vec();
-        trim_trailing_whitespace(&mut line);
+    let full_width: usize = runs.iter().map(|(text, _)| width_of(text)).sum();
+    if full_width <= width {
+        let mut line = runs.to_vec();
+        trim_trailing_runs(&mut line);
         return vec![line];
     }
 
-    let tokens = tokenize(spans);
-    let mut lines: Vec<Spans> = Vec::new();
-    let mut cur: Spans = Vec::new();
+    let tokens = tokenize_runs(runs);
+    let mut lines: Vec<Vec<(String, T)>> = Vec::new();
+    let mut cur: Vec<(String, T)> = Vec::new();
     let mut cur_width = 0usize;
 
     for (text, style) in tokens {
-        let tw = UnicodeWidthStr::width(text.as_str());
+        let tw = width_of(&text);
         let is_whitespace = !text.is_empty() && text.chars().all(char::is_whitespace);
 
         // Token wider than the whole column — break it grapheme by grapheme.
         if !is_whitespace && tw > width {
             if cur_width > 0 {
-                trim_trailing_whitespace(&mut cur);
+                trim_trailing_runs(&mut cur);
                 lines.push(std::mem::take(&mut cur));
                 cur_width = 0;
             }
@@ -355,10 +332,7 @@ pub fn wrap_spans(spans: &[Span], width: usize) -> Vec<Spans> {
             for ch in text.chars() {
                 let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
                 if piece_w + cw > width && piece_w > 0 {
-                    cur.push(Span {
-                        text: std::mem::take(&mut piece),
-                        style: style.clone(),
-                    });
+                    cur.push((std::mem::take(&mut piece), style.clone()));
                     lines.push(std::mem::take(&mut cur));
                     piece_w = 0;
                 }
@@ -366,10 +340,7 @@ pub fn wrap_spans(spans: &[Span], width: usize) -> Vec<Spans> {
                 piece_w += cw;
             }
             if !piece.is_empty() {
-                cur.push(Span {
-                    text: piece,
-                    style: style.clone(),
-                });
+                cur.push((piece, style.clone()));
                 cur_width = piece_w;
             }
             continue;
@@ -377,7 +348,7 @@ pub fn wrap_spans(spans: &[Span], width: usize) -> Vec<Spans> {
 
         if cur_width + tw > width {
             // Token doesn't fit on the current line — flush and start fresh.
-            trim_trailing_whitespace(&mut cur);
+            trim_trailing_runs(&mut cur);
             if !cur.is_empty() {
                 lines.push(std::mem::take(&mut cur));
             }
@@ -386,28 +357,69 @@ pub fn wrap_spans(spans: &[Span], width: usize) -> Vec<Spans> {
                 // Drop whitespace that would otherwise begin a new line.
                 continue;
             }
-            cur.push(Span {
-                text,
-                style: style.clone(),
-            });
+            cur.push((text, style));
             cur_width = tw;
         } else {
-            cur.push(Span {
-                text,
-                style: style.clone(),
-            });
+            cur.push((text, style));
             cur_width += tw;
         }
     }
 
     if !cur.is_empty() {
-        trim_trailing_whitespace(&mut cur);
+        trim_trailing_runs(&mut cur);
         lines.push(cur);
     }
     if lines.is_empty() {
         lines.push(Vec::new());
     }
     lines
+}
+
+/// Visible width of one run's text.
+fn width_of(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
+/// Drop trailing whitespace-only runs and trim trailing whitespace from the
+/// final run. The generic twin of [`trim_trailing_whitespace`].
+fn trim_trailing_runs<T>(runs: &mut Vec<(String, T)>) {
+    loop {
+        let Some((text, _)) = runs.last() else {
+            return;
+        };
+        if text.is_empty() || text.chars().all(char::is_whitespace) {
+            runs.pop();
+            continue;
+        }
+        let trimmed_len = text.trim_end().len();
+        if trimmed_len < text.len() {
+            runs.last_mut().unwrap().0.truncate(trimmed_len);
+        }
+        return;
+    }
+}
+
+/// Tokenize runs into `(text, payload)` units, keeping whitespace as its own
+/// token. The generic twin of [`tokenize`].
+fn tokenize_runs<T: Clone>(runs: &[(String, T)]) -> Vec<(String, T)> {
+    let mut tokens = Vec::new();
+    for (text, style) in runs {
+        let mut cur = String::new();
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                if !cur.is_empty() {
+                    tokens.push((std::mem::take(&mut cur), style.clone()));
+                }
+                tokens.push((ch.to_string(), style.clone()));
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            tokens.push((cur, style.clone()));
+        }
+    }
+    tokens
 }
 
 /// Allocate column widths within `available` cells.

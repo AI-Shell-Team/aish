@@ -710,6 +710,27 @@ impl LlmSession {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Record `messages`' token estimate as the current prompt depth.
+    ///
+    /// The native tool loop (the path supervisor workers take) has to report it
+    /// too: without this, a worker's `last_prompt_estimate` stayed at zero for
+    /// the whole turn and any context meter built on it read 0%.
+    pub(crate) fn note_prompt_estimate(&self, messages: &[ChatMessage]) -> u64 {
+        let estimate = estimate_chat_tokens(messages, &self.context_budget_policy) as u64;
+        self.last_prompt_estimate
+            .store(estimate, std::sync::atomic::Ordering::Relaxed);
+        estimate
+    }
+
+    /// The full context window this session was configured with, in tokens.
+    ///
+    /// Callers that only hold a snapshot (a worker's context meter) need the
+    /// denominator, and re-deriving it from config would give a different answer
+    /// whenever the window came from a model table or a legacy budget key.
+    pub fn context_window_tokens(&self) -> usize {
+        self.context_budget_policy.context_window_tokens
+    }
+
     /// Return the compaction mode applied during the current turn, if any.
     /// `Some("full_compact")` — history was summarized down;
     /// `Some("microcompact")` — only stale tool output was cleared.
@@ -736,8 +757,8 @@ impl LlmSession {
         self.token_stats.lock().unwrap().merge_totals(other);
     }
 
-    /// Record token usage from an API response.
-    pub(crate) fn record_usage_public(&self, usage: crate::usage::TokenUsage) {
+    /// Record token usage from a one-shot control-plane round.
+    pub fn record_usage_public(&self, usage: crate::usage::TokenUsage) {
         self.record_usage(usage);
     }
 
@@ -773,6 +794,11 @@ impl LlmSession {
     /// they started with.
     pub fn set_max_tokens(&mut self, max_tokens: Option<u32>) {
         self.max_tokens = max_tokens;
+    }
+
+    /// Current output-token budget; `None` means the provider's own limit.
+    pub fn max_tokens(&self) -> Option<u32> {
+        self.max_tokens
     }
 
     /// Update the reasoning-effort level of the running session.
@@ -1814,12 +1840,15 @@ impl LlmSession {
 
             self.update_plan_state_after_tool(&tool_call.name, &args, &result);
 
-            // Prepare output preview only for bash tool (used for terminal display).
-            let (output_preview, total_lines) = if tool_call.name == "bash" {
+            // One preview shape for every tool: the supervisor's worker card
+            // shows the first line of what a call returned, and a file read is
+            // as worth showing as a shell command's output. Offloaded output
+            // stays truncated at the tool's own preview, so a 100 MB read does
+            // not become an event.
+            let (output_preview, total_lines) = {
                 let s = &result.output;
-                // Use raw line count from PTY output (stored in meta by
-                // the bash tool) instead of counting lines in the tagged
-                // tool output which may be truncated by offload.
+                // Use the raw line count the bash tool stored in meta: the
+                // tagged output here may already be truncated by offload.
                 let total = result
                     .meta
                     .as_ref()
@@ -1834,8 +1863,6 @@ impl LlmSession {
                     end -= 1;
                 }
                 (Some(s[..end].to_string()), total)
-            } else {
-                (None, 0)
             };
 
             let mut event_data = serde_json::json!({
@@ -1844,12 +1871,14 @@ impl LlmSession {
                 "ok": result.ok,
                 "tool_args": args,
             });
-            if let Some(preview) = output_preview {
+            if let Some(preview) = output_preview.filter(|p| !p.is_empty()) {
                 event_data["output_preview"] = serde_json::Value::String(preview);
             }
-            if tool_call.name == "bash" && total_lines > 0 {
+            if total_lines > 0 {
                 event_data["output_total_lines"] =
                     serde_json::Value::Number(serde_json::Number::from(total_lines));
+            }
+            if tool_call.name == "bash" {
                 // Pass full output for Ctrl+O expand panel display.
                 // When output was offloaded, read full content from disk
                 // (result.output only contains a 1 KB preview in that case).
@@ -2452,7 +2481,11 @@ impl LlmSession {
         }
     }
 
-    fn emit_content_delta(&self, delta: &str, accumulated: &str) {
+    /// One content-delta event, in the shape every front end already parses.
+    ///
+    /// Crate-visible so the sub-agent tool loop streams with the same event
+    /// vocabulary as the main chat path instead of inventing a second one.
+    pub(crate) fn emit_content_delta(&self, delta: &str, accumulated: &str) {
         self.emit_event(LlmEvent {
             event_type: LlmEventType::ContentDelta,
             data: serde_json::json!({
@@ -4161,6 +4194,116 @@ mod tests {
             event.data["tool_args"]["command"].as_str(),
             Some("sudo ls /root")
         );
+    }
+
+    /// Every tool's end event carries a preview, not just the shell's: the
+    /// supervisor cards show the first line of whatever a call returned, and a
+    /// file read is as informative as a command's output.
+    #[tokio::test]
+    async fn tool_execution_end_event_previews_non_bash_tool_output() {
+        struct ReadTool;
+
+        impl Tool for ReadTool {
+            fn name(&self) -> &str {
+                "read_file"
+            }
+            fn description(&self) -> &str {
+                "read a file"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            fn execute(&self, _args: serde_json::Value) -> crate::types::ToolResult {
+                crate::types::ToolResult::success("line one\nline two\nline three")
+            }
+        }
+
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.register_tool(Box::new(ReadTool));
+
+        let seen_event = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_event_cb = seen_event.clone();
+        session.set_event_callback(std::sync::Arc::new(move |event| {
+            if matches!(event.event_type, aish_core::LlmEventType::ToolExecutionEnd) {
+                *seen_event_cb.lock().unwrap() = Some(event);
+            }
+            None
+        }));
+
+        let tool_call = ToolCall {
+            id: "call_1".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({ "path": "a.txt" }).to_string(),
+            provider_metadata: None,
+        };
+        let result = session.execute_tool_external(&tool_call).await;
+        assert!(result.ok);
+
+        let event = seen_event
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("missing ToolExecutionEnd event");
+        assert_eq!(
+            event.data["output_preview"].as_str(),
+            Some("line one\nline two\nline three")
+        );
+        assert_eq!(event.data["output_total_lines"].as_u64(), Some(3));
+        // The bash-only full-output path stays bash-only.
+        assert!(event.data.get("output_full").is_none());
+    }
+
+    /// The preview is cut at 512 bytes on a character boundary, so a long
+    /// multi-byte result never yields a broken string.
+    #[tokio::test]
+    async fn tool_execution_end_preview_is_utf8_safe() {
+        struct LongTool;
+
+        impl Tool for LongTool {
+            fn name(&self) -> &str {
+                "grep"
+            }
+            fn description(&self) -> &str {
+                "greps"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            fn execute(&self, _args: serde_json::Value) -> crate::types::ToolResult {
+                // 3 bytes per character: byte 512 lands mid-character.
+                crate::types::ToolResult::success("漢".repeat(400))
+            }
+        }
+
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.register_tool(Box::new(LongTool));
+
+        let seen_event = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_event_cb = seen_event.clone();
+        session.set_event_callback(std::sync::Arc::new(move |event| {
+            if matches!(event.event_type, aish_core::LlmEventType::ToolExecutionEnd) {
+                *seen_event_cb.lock().unwrap() = Some(event);
+            }
+            None
+        }));
+
+        let tool_call = ToolCall {
+            id: "call_1".into(),
+            name: "grep".into(),
+            arguments: "{}".into(),
+            provider_metadata: None,
+        };
+        session.execute_tool_external(&tool_call).await;
+
+        let event = seen_event
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("missing ToolExecutionEnd event");
+        let preview = event.data["output_preview"].as_str().expect("preview");
+        assert!(preview.len() <= 512, "preview must stay bounded");
+        assert!(preview.chars().all(|c| c == '漢'), "no broken characters");
+        assert!(!preview.is_empty());
     }
 
     // Tool whose preflight always returns Confirm and counts how many times
