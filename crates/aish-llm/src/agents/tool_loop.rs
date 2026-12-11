@@ -481,11 +481,20 @@ async fn request_turn(
             if let Some(u) = usage {
                 session.record_usage_public(u);
             }
+            // A gateway can answer a streaming request with one JSON body. Its
+            // finish reason still decides whether the text is an answer or a
+            // prefix: reporting a length-cut reply as complete claims work the
+            // model never finished.
+            let truncated = matches!(
+                json.pointer("/choices/0/finish_reason")
+                    .and_then(|reason| reason.as_str()),
+                Some("length") | Some("max_tokens")
+            );
             Ok(TurnReply {
                 content,
                 reasoning,
                 tool_calls,
-                truncated: false,
+                truncated,
             })
         }
         LlmResponse::Stream(body) => {
@@ -497,6 +506,46 @@ async fn request_turn(
                 ));
             }
             consume_turn_stream(session, body, turn_seq).await
+        }
+    }
+}
+
+/// Append one transport chunk to `text`, holding back an incomplete character.
+///
+/// A chunk boundary is not a character boundary: a CJK filename in a tool
+/// argument can be split across two reads. Decoding each chunk on its own
+/// replaces both halves with U+FFFD, which silently changes which path the
+/// reconstructed call targets.
+fn push_utf8(text: &mut String, pending: &mut Vec<u8>, chunk: &[u8]) {
+    pending.extend_from_slice(chunk);
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                text.push_str(valid);
+                pending.clear();
+                return;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if valid > 0 {
+                    // `valid_up_to` is a character boundary by construction.
+                    text.push_str(std::str::from_utf8(&pending[..valid]).expect("valid prefix"));
+                }
+                match error.error_len() {
+                    Some(len) => {
+                        // A genuinely invalid sequence: keep the replacement
+                        // character the lossy decoder would have produced.
+                        text.push('\u{FFFD}');
+                        pending.drain(..valid + len);
+                    }
+                    None => {
+                        // The tail is an incomplete character; keep it for the
+                        // next chunk.
+                        pending.drain(..valid);
+                        return;
+                    }
+                }
+            }
         }
     }
 }
@@ -524,6 +573,9 @@ async fn consume_turn_stream(
     let mut stream_completed = false;
     let mut finish_reason: Option<String> = None;
     let mut text_buffer = String::with_capacity(4096);
+    // Bytes of a character the transport split across two chunks. Decoding
+    // each chunk on its own would put U+FFFD in a tool argument.
+    let mut pending_utf8: Vec<u8> = Vec::new();
     let mut reasoning_started = false;
     let mut content_preview_started = false;
     let mut usage = TokenUsage::default();
@@ -535,10 +587,17 @@ async fn consume_turn_stream(
 
         match stream.chunk().await {
             Ok(Some(chunk)) => {
-                text_buffer.push_str(&String::from_utf8_lossy(&chunk));
+                push_utf8(&mut text_buffer, &mut pending_utf8, &chunk);
             }
             Ok(None) => {
                 stream_eof = true;
+                if !pending_utf8.is_empty() {
+                    // The transport ended inside a character. A lossy decode is
+                    // the only thing left; it is still better than dropping the
+                    // tail of the frame.
+                    text_buffer.push_str(&String::from_utf8_lossy(&pending_utf8));
+                    pending_utf8.clear();
+                }
                 if !text_buffer.is_empty() {
                     // A stream may end without the blank line that delimits its
                     // last event; flush it so a final finish reason is not lost.
@@ -1098,6 +1157,83 @@ mod tests {
             restored[0].raw(),
             Some("use the staging key"),
             "the producer gets its own text back, not the wire wrapper"
+        );
+    }
+
+    /// A gateway that answers a streaming request with one JSON body still has
+    /// to say whether the text is an answer or a prefix.
+    #[tokio::test]
+    async fn a_json_reply_cut_at_the_token_limit_is_incomplete() {
+        let mut session =
+            test_session_with_responses(vec![Ok(LlmResponse::Json(serde_json::json!({
+                "choices": [{
+                    "message": {"role": "assistant", "content": "half a sentence"},
+                    "finish_reason": "length"
+                }]
+            })))]);
+        session.register_tool(Box::new(MockTool::new("grep", "out")));
+
+        let outcome = run_tool_loop_until_done(
+            &session,
+            &ChatMessage::user("finish the sentence"),
+            &[],
+            &ToolLoopConfig {
+                max_turns: 5,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(outcome.status, LoopStatus::Fatal);
+        assert!(
+            matches!(outcome.error, Some(AishError::IncompleteResponse)),
+            "a length-cut JSON reply is a prefix, not an answer: {:?}",
+            outcome.error
+        );
+    }
+
+    /// A transport chunk can split a multi-byte character inside a tool
+    /// argument; the reconstructed call must target the path the model wrote.
+    #[tokio::test]
+    async fn a_multibyte_character_split_across_chunks_stays_whole() {
+        let frame = |payload: serde_json::Value| format!("data: {payload}\n\n");
+        let whole = [
+            frame(serde_json::json!({
+                "choices": [{"delta": {"content": "漢"}}]
+            })),
+            frame(serde_json::json!({
+                "choices": [{"delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "c1",
+                    "function": {"name": "read_file", "arguments": r#"{"path":"漢.txt"}"#}
+                }]}}]
+            })),
+            frame(serde_json::json!({
+                "choices": [{"delta": {}, "finish_reason": "tool_calls"}]
+            })),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let split = whole.rfind('漢').expect("the tool argument has one") + 1;
+        let (first, second) = whole.as_bytes().split_at(split);
+        let chunks: Vec<Result<bytes::Bytes, AishError>> = vec![
+            Ok(bytes::Bytes::copy_from_slice(first)),
+            Ok(bytes::Bytes::copy_from_slice(second)),
+        ];
+        let session = LlmSession::new("http://localhost", "key", "model", None, None);
+
+        let reply = consume_turn_stream(
+            &session,
+            LlmStream::from_translated(Box::pin(futures::stream::iter(chunks))),
+            1,
+        )
+        .await
+        .expect("the stream decodes");
+
+        assert_eq!(reply.content.as_deref(), Some("漢"));
+        assert_eq!(
+            reply.tool_calls[0].arguments, r#"{"path":"漢.txt"}"#,
+            "the split character is not replaced"
         );
     }
 

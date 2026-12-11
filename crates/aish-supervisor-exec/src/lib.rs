@@ -84,7 +84,16 @@ pub const DEFAULT_WORKER_TURNS: u32 = WORKER_MAX_TURNS;
 /// The loop reserves its last request for the turn's closing report (tools
 /// off), so a budget of one would spend the whole turn saying what it did not
 /// do. One tool step plus the report is the floor that still means "work".
-const MIN_WORKER_TURNS: u32 = 2;
+pub const MIN_WORKER_TURNS: u32 = 2;
+
+/// Raise an explicit turn budget to the smallest one that can still do work.
+///
+/// The closing report consumes the last request, so a budget of one would spend
+/// the whole turn saying what it did not do. Applies to `--exec-turns` as well
+/// as to the config: the flag is the same number by another name.
+pub fn clamp_worker_turns(turns: u32) -> u32 {
+    turns.max(MIN_WORKER_TURNS)
+}
 
 /// The turn budget this config asks for.
 ///
@@ -99,7 +108,7 @@ const MIN_WORKER_TURNS: u32 = 2;
 pub fn worker_turns_from_config(config: &ConfigModel) -> u32 {
     match config.supervisor.max_turns {
         0 => WORKER_MAX_TURNS,
-        turns => turns.max(MIN_WORKER_TURNS),
+        turns => clamp_worker_turns(turns),
     }
 }
 
@@ -1206,7 +1215,7 @@ impl DetachedExecutor {
     pub fn with_max_turns(mut self, max_turns: u32) -> Self {
         self.max_turns = match max_turns {
             0 => WORKER_MAX_TURNS,
-            turns => turns.max(MIN_WORKER_TURNS),
+            turns => clamp_worker_turns(turns),
         };
         self
     }
@@ -2521,6 +2530,9 @@ mod tests {
         let config: ConfigModel =
             serde_yaml::from_str("supervisor:\n  max_turns: 1\n").expect("parse");
         assert_eq!(worker_turns_from_config(&config), MIN_WORKER_TURNS);
+        // The explicit `--exec-turns` value takes the same floor.
+        assert_eq!(clamp_worker_turns(1), MIN_WORKER_TURNS);
+        assert_eq!(clamp_worker_turns(9), 9);
 
         // The executor carries the value, and the same zero/one rules apply.
         let output: WorkerOutput = Arc::new(Mutex::new(HashMap::new()));

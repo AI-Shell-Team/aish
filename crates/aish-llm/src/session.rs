@@ -2929,18 +2929,48 @@ fn trim_messages(
         .max(system_count);
     let recent: Vec<_> = messages[recent_start..].to_vec();
 
+    let middle: Vec<_> = messages[system_count..recent_start].to_vec();
+
+    // The last user message is the request that started this turn: context
+    // messages may precede it, and trailing tool results follow it. It is
+    // reserved before the scan so it is neither dropped nor double-counted, and
+    // it is kept even when it alone exceeds the middle budget — an over-size
+    // task is the caller's problem to bound, and dropping it silently is worse
+    // than a provider refusing an over-long request. A worker whose task fell
+    // out of its own prompt keeps calling tools with no idea what it was asked.
+    let task_index = messages
+        .iter()
+        .rposition(|message| message.role == "user")
+        .and_then(|index| index.checked_sub(system_count))
+        .filter(|index| *index < middle.len());
+    let task = task_index.map(|index| middle[index].clone());
+    let task_tokens = task
+        .as_ref()
+        .map(|message| {
+            let content_len = message.text_byte_len();
+            let reasoning_len = message
+                .reasoning_content
+                .as_ref()
+                .map(|c| c.len())
+                .unwrap_or(0);
+            (content_len + reasoning_len) / 4
+        })
+        .unwrap_or(0);
+
     // Calculate how many middle messages to keep
     let system_tokens = estimate_tokens(&system);
     let recent_tokens = estimate_tokens(&recent);
-    let middle_budget = max_tokens.saturating_sub(system_tokens + recent_tokens);
+    let middle_budget = max_tokens.saturating_sub(system_tokens + recent_tokens + task_tokens);
 
-    let middle: Vec<_> = messages[system_count..recent_start].to_vec();
     let mut kept_middle = Vec::new();
     let mut middle_used = 0usize;
 
-    // Keep newest middle messages that fit
-    let mut task_kept = recent_start <= system_count;
+    // Keep newest middle messages that fit. The task is already reserved above;
+    // it is reinserted first so it stays in front of the history it started.
     for (index, msg) in middle.into_iter().enumerate().rev() {
+        if Some(index) == task_index {
+            continue;
+        }
         let msg_tokens = {
             let content_len = msg.text_byte_len();
             let reasoning_len = msg.reasoning_content.as_ref().map(|c| c.len()).unwrap_or(0);
@@ -2950,24 +2980,12 @@ fn trim_messages(
             break;
         }
         middle_used += msg_tokens;
-        if index == 0 {
-            task_kept = true;
-        }
         kept_middle.push(msg);
     }
     kept_middle.reverse();
 
-    // The first non-system message is the request that started the turn, and
-    // trimming must never take it: a worker whose task fell out of its own
-    // prompt keeps calling tools with no idea what it was asked, and at a tight
-    // window the newest step can end up holding nothing but a notice. It is
-    // kept even when it alone exceeds the middle budget — an over-size task is
-    // the caller's problem to bound, and dropping it silently is worse than a
-    // provider refusing an over-long request.
-    if !task_kept {
-        if let Some(task) = messages.get(system_count) {
-            kept_middle.insert(0, task.clone());
-        }
+    if let Some(task) = task {
+        kept_middle.insert(0, task);
     }
 
     let mut result = system;
@@ -3341,6 +3359,64 @@ mod tests {
         );
         assert!(result.len() < 42, "the rest is still bounded");
         assert_eq!(result[0].role, "system");
+    }
+
+    #[test]
+    fn test_trim_messages_keeps_the_task_when_context_precedes_it() {
+        // The tool loop puts `context_messages` before the task. The first
+        // non-system message is then history, and keeping it would preserve
+        // the wrong message while the task (the last user turn) fell out.
+        let mut msgs = vec![
+            make_msg("system", "sys"),
+            make_msg("user", "earlier conversation"),
+            make_msg("user", "the ticket's task"),
+        ];
+        for i in 0..10 {
+            msgs.push(make_msg("assistant", &format!("step {i}")));
+            msgs.push(make_msg("tool", &"x".repeat(1000)));
+        }
+        let result = trim_messages(msgs, 1000, 6);
+        assert_eq!(
+            result[1].text_content(),
+            Some("the ticket's task"),
+            "the task, not the context, is the message that survives"
+        );
+        assert!(
+            result
+                .iter()
+                .all(|message| message.text_content() != Some("earlier conversation")),
+            "the context is still bounded"
+        );
+        assert_eq!(result[0].role, "system");
+    }
+
+    #[test]
+    fn test_trim_messages_reserves_the_task_budget() {
+        // Task 40 + middle 50 + recent 20 = 110 tokens. The task must be
+        // reserved before the scan, so the 50-token middle is dropped and the
+        // result fits in 100 instead of 110.
+        let task = "t".repeat(160);
+        let mut msgs = vec![
+            make_msg("system", "sys"),
+            make_msg("user", &task),
+            make_msg("assistant", &"m".repeat(200)),
+        ];
+        for _ in 0..5 {
+            msgs.push(make_msg("tool", &"r".repeat(16)));
+        }
+        let result = trim_messages(msgs, 100, 5);
+        let tokens: usize = result.iter().map(|m| m.text_byte_len() / 4).sum();
+        assert!(
+            tokens <= 100,
+            "the reserved task is not added on top of the budget: {tokens}"
+        );
+        assert_eq!(result[1].text_content(), Some(task.as_str()));
+        assert!(
+            !result
+                .iter()
+                .any(|message| message.text_content() == Some("m".repeat(200).as_str())),
+            "the middle message that no longer fits is dropped"
+        );
     }
 
     fn make_tool_call_msg_with_args(id: &str, name: &str, args: &str) -> ChatMessage {
