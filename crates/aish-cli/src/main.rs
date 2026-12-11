@@ -1136,6 +1136,7 @@ fn main() {
         // budget whether a ticket ran here or in a worker child.
         let exec_turns = cli
             .exec_turns
+            .map(aish_supervisor_exec::clamp_worker_turns)
             .unwrap_or_else(|| aish_supervisor_exec::worker_turns_from_config(&config));
         let code = run_exec(
             config,

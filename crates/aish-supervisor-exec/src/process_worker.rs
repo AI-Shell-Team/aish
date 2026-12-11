@@ -236,6 +236,28 @@ impl WorkerControl for ExecWorker {
     fn prompt(&self, text: &str) -> bool {
         self.channel.prompt(text)
     }
+
+    /// Hand the person's message to the running child turn.
+    ///
+    /// The child queues it and sends it to the model at its next step; a write
+    /// that fails means the turn is already over, and the caller then keeps the
+    /// input for the next turn instead of reporting it as delivered.
+    fn steer(&self, id: &str, text: &str) -> bool {
+        self.channel.steer(id, text)
+    }
+
+    /// Input ids the child reported draining in its last `finished` frame.
+    ///
+    /// The write only proves the child has the message; this proves the model
+    /// saw it, which is what lets the host restore the rest.
+    fn delivered(&self) -> Vec<String> {
+        // A question ends the turn without a `finished` report; the question
+        // frame carries the same proof of delivery.
+        if let Some(report) = self.channel.finished() {
+            return report.delivered;
+        }
+        self.channel.question_delivered()
+    }
 }
 
 impl Drop for ExecWorker {
@@ -327,7 +349,7 @@ pub fn spawn_exec_worker(
         // a worker that is already being stopped through the channel.
         .process_group(0);
 
-    let child = command.spawn()?;
+    let child = aish_supervisor::worker_channel::spawn_retrying(&mut command)?;
     let pid = child.id();
     let worker = Arc::new(ExecWorker {
         ticket: ticket.to_string(),
@@ -1114,6 +1136,38 @@ pub fn run_child_turn(
     run_child_turn_with(config, prompt, dir, max_turns, channel_path, ticket, false)
 }
 
+/// The person's mid-turn messages as the child receives them.
+///
+/// Pulled at each step of the child's own tool loop, which is the only place
+/// that knows a step boundary. Empty between messages, so a step nobody
+/// interrupted sends exactly what it would have sent without this source.
+struct ChannelSteers {
+    client: Arc<WorkerClient>,
+}
+
+impl aish_llm::StepNoticeSource for ChannelSteers {
+    fn drain(&self) -> Vec<aish_llm::StepNotice> {
+        self.client
+            .try_steer()
+            .into_iter()
+            .map(|(id, text)| aish_llm::StepNotice::person_with_id(id, text))
+            .collect()
+    }
+
+    /// A request that never reached the model did not deliver the message.
+    ///
+    /// The id was recorded when the step drained it; forget it before the turn
+    /// reports `finished`, or the host would exclude it from recovery and the
+    /// person's correction would be lost with the failed request.
+    fn restore(&self, notices: Vec<aish_llm::StepNotice>) {
+        let ids: Vec<String> = notices
+            .iter()
+            .filter_map(|notice| notice.raw_id().map(str::to_string))
+            .collect();
+        self.client.forget_steered(&ids);
+    }
+}
+
 /// [`run_child_turn`], with a say over whether the child waits for follow-ups.
 ///
 /// `converse` is explicit because the two shapes have different lifetimes: a
@@ -1158,6 +1212,11 @@ pub fn run_child_turn_with(
     {
         session.register_tool(tool);
     }
+    // A person's correction travels over the channel and is handed to the
+    // session at its next step; the loop, not this file, picks the moment.
+    session.set_step_notice_source(Arc::new(ChannelSteers {
+        client: Arc::clone(&client),
+    }));
 
     // Confirmation: the host owns the policy, so the child only transports the
     // question. A missing answer is a refusal — for every tier.
@@ -1300,6 +1359,11 @@ pub fn run_child_turn_with(
         // in-process rung uses, from the same constant.
         system_message: Some(aish_supervisor::card::worker_system_message(&memory)),
         prompt_context: PromptContext::MainChat,
+        // The host paints blocks from the channel as they arrive: a long
+        // model call shows reasoning and prose instead of a silent spinner.
+        // A dead stream is retried once without streaming inside the loop, so
+        // the turn's result does not depend on this.
+        stream: true,
         ..ToolLoopConfig::default()
     };
     let user = crate::worker_user_message(prompt, Some(dir));

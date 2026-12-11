@@ -21,6 +21,7 @@ pub mod langfuse;
 pub mod llm_stream;
 pub mod model_id;
 pub mod models;
+pub mod notice;
 pub mod oauth;
 pub mod openai_sse_bridge;
 pub mod probe;
@@ -54,6 +55,10 @@ pub use model_id::{normalize_model_for_provider, resolve_model_for_api, trim_mod
 pub use models::{
     fetch_models_from_api, fetch_ollama_models, filter_by_tool_support, get_predefined_models,
     model_supports_tools, ModelInfo,
+};
+pub use notice::{
+    loop_notice, person_notice, NoticeQueue, NoticeSource, StepNotice, StepNoticeSource,
+    LAST_STEP_NOTICE, LOOP_NOTICE_AT,
 };
 pub use oauth::{
     exchange_code_for_tokens, generate_pkce, generate_state, load_tokens, login_with_browser,

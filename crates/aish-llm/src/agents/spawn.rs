@@ -29,6 +29,15 @@ pub struct SpawnConfig {
     pub system_message: Option<String>,
     pub prompt_context: PromptContext,
     pub context_messages: Vec<ChatMessage>,
+    /// Consume the provider's SSE stream so a caller can show text and
+    /// reasoning as they arrive.
+    ///
+    /// Off by default: a skill or sub-agent that nobody watches has nothing to
+    /// stream to, and the one-shot JSON request is the cheapest shape. A
+    /// dispatch supervisor turns it on for its workers, whose panel renders the
+    /// deltas; the loop falls back to one non-streaming request if the stream
+    /// dies, so this is a rendering choice, never a reliability one.
+    pub stream: bool,
 }
 
 impl Default for SpawnConfig {
@@ -38,6 +47,7 @@ impl Default for SpawnConfig {
             system_message: None,
             prompt_context: PromptContext::MainChat,
             context_messages: Vec::new(),
+            stream: false,
         }
     }
 }
@@ -103,6 +113,7 @@ where
         max_turns: config.max_turns,
         system_message: config.system_message,
         prompt_context: config.prompt_context,
+        stream: config.stream,
         ..ToolLoopConfig::default()
     };
     let user_msg = ChatMessage::user(prompt);
@@ -192,6 +203,8 @@ where
                 subagent_type: agent_type.clone(),
             },
             context_messages: request.context_messages,
+            // A sub-agent's caller reads a result, not a stream.
+            stream: false,
         },
         |sub| {
             sub.set_tool_execution_policy(tool_execution_policy);
@@ -746,22 +759,80 @@ mod tests {
             },
             |sub| {
                 disable_context_budget(sub);
-                sub.set_test_chat_responses(vec![
-                    Ok(mock_tool_call_response(&[("c1", "grep", "{}")])),
-                    Ok(mock_text_response("should not reach")),
-                ]);
+                // The single request a one-turn budget allows is the closing
+                // one: no tools, and the model's words are the turn's text.
+                sub.set_test_chat_responses(vec![Ok(mock_text_response(
+                    "checked 3 of 5 shards; not done: shards 4-5",
+                ))]);
                 sub.register_tool(Box::new(MockTool::new("grep")));
             },
         )
         .await;
 
         assert_eq!(result.status, LoopStatus::Incomplete);
-        assert_eq!(result.text, "[incomplete: max turns reached]\n");
-        assert_eq!(result.partial_messages.len(), 2);
-        assert!(result
-            .partial_messages
-            .iter()
-            .any(|message| { message.role == "tool" && message.text_content() == Some("ok") }));
+        assert_eq!(
+            result.text,
+            "[incomplete: max turns reached]\nchecked 3 of 5 shards; not done: shards 4-5"
+        );
+        assert!(
+            result.partial_messages.is_empty(),
+            "the closing request runs no tools, so there is no tool evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_streaming_spawn_paints_content_while_it_arrives() {
+        use crate::llm_stream::LlmStream;
+        use futures::stream;
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+
+        let parent = LlmSession::new("http://localhost", "key", "model", None, None);
+        let deltas: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&deltas);
+        let frames: Vec<Result<bytes::Bytes, AishError>> = [
+            r#"{"choices":[{"delta":{"content":"he"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"llo"}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ]
+        .iter()
+        .map(|frame| Ok(bytes::Bytes::from(format!("data: {frame}\n\n"))))
+        .collect();
+
+        let result = spawn(
+            &parent,
+            "say hi",
+            SpawnConfig {
+                // One step may be the closing step of a budget, and then the
+                // turn is Incomplete; two keeps this a plain answered turn.
+                max_turns: 2,
+                stream: true,
+                ..Default::default()
+            },
+            |sub| {
+                disable_context_budget(sub);
+                sub.set_test_chat_responses(vec![Ok(LlmResponse::Stream(
+                    LlmStream::from_translated(Box::pin(stream::iter(frames))),
+                ))]);
+                sub.set_event_callback(Arc::new(move |event| {
+                    if event.event_type == aish_core::LlmEventType::ContentDelta {
+                        if let Some(delta) = event.data.get("delta").and_then(|v| v.as_str()) {
+                            sink.lock().push(delta.to_string());
+                        }
+                    }
+                    None
+                }));
+            },
+        )
+        .await;
+
+        assert_eq!(result.status, LoopStatus::Complete);
+        assert_eq!(result.text, "hello");
+        assert_eq!(
+            deltas.lock().as_slice(),
+            ["he", "llo"],
+            "each fragment reaches the renderer before the turn ends"
+        );
     }
 
     #[tokio::test]

@@ -220,6 +220,13 @@ pub enum WorkerEvent {
         id: u64,
         /// The question, as the worker phrased it.
         text: String,
+        /// Input ids this turn drained before asking.
+        ///
+        /// A question ends the turn without a `finished` report, so this is the
+        /// only place the host learns that the correction it steered was seen.
+        /// Defaulted on the wire so an older child still parses.
+        #[serde(default)]
+        delivered: Vec<String>,
     },
     /// A tool call started.
     ///
@@ -297,7 +304,39 @@ pub enum WorkerEvent {
         /// untouched. Defaulted on the wire so an older child still parses.
         #[serde(default)]
         incomplete: bool,
+        /// Input ids this turn actually drained from the steer channel.
+        ///
+        /// A steer is written before the child reaches its next step; a turn
+        /// that ends first never sees it. The host marks only these read and
+        /// makes the rest unread again, in place. Defaulted on the wire so an
+        /// older child still parses.
+        #[serde(default)]
+        delivered: Vec<String>,
     },
+}
+
+/// Spawn a freshly written executable, retrying Linux's transient `ETXTBSY`.
+///
+/// The kernel returns `Text file busy` while the binary is still open for
+/// writing somewhere in the system: a test harness writes its stub and execs it,
+/// and a self-update does the same. The condition clears on its own, so a short
+/// retry is the difference between a flake and a failure. Anything else is
+/// returned immediately.
+pub fn spawn_retrying(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    const ATTEMPTS: u32 = 20;
+    let mut attempt = 0;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < ATTEMPTS =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// What a host tells its worker child.
@@ -326,6 +365,23 @@ pub enum HostCommand {
     /// worker mid-turn is busy, and a host that wants to interrupt sends
     /// [`HostCommand::Cancel`] instead.
     Prompt {
+        /// The person's message, verbatim.
+        text: String,
+    },
+    /// Hand the person's message to the running turn.
+    ///
+    /// Unlike [`HostCommand::Prompt`], this does not start a turn: the child
+    /// sends it to the model at its next step, so a correction can change what
+    /// an already-running turn does instead of waiting for it to end. The child
+    /// decides the moment (after the current step's tool results), because only
+    /// it knows where a step boundary is.
+    Steer {
+        /// The input the message came from.
+        ///
+        /// The child echoes it back in its `finished` report once it has drained
+        /// the message, which is what lets the host tell a delivered correction
+        /// from one that arrived after the last step.
+        id: String,
         /// The person's message, verbatim.
         text: String,
     },
@@ -392,6 +448,8 @@ pub struct FinishedReport {
     pub text: String,
     /// Whether the loop stopped at its turn budget.
     pub incomplete: bool,
+    /// Input ids this turn drained from the steer channel.
+    pub delivered: Vec<String>,
 }
 
 /// Why a worker channel closed.
@@ -417,6 +475,8 @@ pub struct WorkerChannel {
     stop: Arc<AtomicBool>,
     ended: Arc<Mutex<Option<ChannelEnd>>>,
     question: Arc<Mutex<Option<String>>>,
+    /// Input ids the question-ending turn drained before asking.
+    question_delivered: Arc<Mutex<Vec<String>>>,
     finished: Arc<Mutex<Option<FinishedReport>>>,
     /// How many turns the child has reported finishing.
     ///
@@ -466,6 +526,7 @@ impl WorkerChannel {
             stop: Arc::new(AtomicBool::new(false)),
             ended: Arc::new(Mutex::new(None)),
             question: Arc::new(Mutex::new(None)),
+            question_delivered: Arc::new(Mutex::new(Vec::new())),
             finished: Arc::new(Mutex::new(None)),
             turns: Arc::new(AtomicU64::new(0)),
             thread: Mutex::new(None),
@@ -633,8 +694,11 @@ impl WorkerChannel {
                         approve: outcome.is_approved(),
                     });
                 }
-                WorkerEvent::Question { text, .. } => {
+                WorkerEvent::Question {
+                    text, delivered, ..
+                } => {
                     *self.question.lock() = Some(text.clone());
+                    *self.question_delivered.lock() = delivered;
                     host.question(&text);
                 }
                 WorkerEvent::ToolStart { name, target, at } => {
@@ -663,11 +727,13 @@ impl WorkerChannel {
                     ok,
                     text,
                     incomplete,
+                    delivered,
                 } => {
                     *self.finished.lock() = Some(FinishedReport {
                         ok,
                         text,
                         incomplete,
+                        delivered,
                     });
                     // Record that a turn ended, but keep serving: the child now
                     // waits for a follow-up, and closing the stream here would
@@ -769,6 +835,21 @@ impl WorkerChannel {
         })
     }
 
+    /// Hand the person's message to the turn that is already running.
+    ///
+    /// No handshake wait: the child is connected (it started the turn), and a
+    /// message that cannot be written means the turn is already over — the
+    /// caller then leaves the input queued for the next turn.
+    pub fn steer(&self, id: &str, text: &str) -> bool {
+        if self.stop.load(Ordering::SeqCst) || self.end().is_some() {
+            return false;
+        }
+        self.send(&HostCommand::Steer {
+            id: id.to_string(),
+            text: text.to_string(),
+        })
+    }
+
     /// Whether the child has connected and said `ready`.
     pub fn connected(&self) -> bool {
         self.writer.lock().is_some()
@@ -782,6 +863,11 @@ impl WorkerChannel {
     /// The question the child asked, if any.
     pub fn question(&self) -> Option<String> {
         self.question.lock().clone()
+    }
+
+    /// Input ids the question-ending turn drained before asking.
+    pub fn question_delivered(&self) -> Vec<String> {
+        self.question_delivered.lock().clone()
     }
 
     /// The child's own `finished` line, if it sent one.
@@ -829,6 +915,18 @@ pub struct WorkerClient {
     /// Behind a mutex because a `Receiver` is `Send` but not `Sync`, and the
     /// client is shared with the confirmation callback.
     prompts_rx: Mutex<Receiver<String>>,
+    /// Messages for the turn that is already running, read by [`Self::try_steer`].
+    ///
+    /// A second channel rather than a flag on [`Self::prompts_rx`] because the
+    /// two have different readers: a prompt starts a turn after this one ends,
+    /// a steer changes this one at its next step. Mixing them would make a
+    /// correction arrive as a new turn — the wait the steer exists to remove.
+    steers_rx: Mutex<Receiver<(String, String)>>,
+    /// Input ids this turn has drained, reported to the host when it ends.
+    ///
+    /// A write only proves the child has the message; this proves the model
+    /// saw it. The host restores everything else, in place.
+    delivered: Mutex<Vec<String>>,
     next_id: AtomicU64,
     host_alive: Arc<AtomicBool>,
     cancel: CancelToken,
@@ -863,12 +961,14 @@ impl WorkerClient {
         let reader_stream = stream.try_clone()?;
         let pending: Arc<Mutex<HashMap<u64, Sender<bool>>>> = Arc::new(Mutex::new(HashMap::new()));
         let (prompts_tx, prompts_rx) = mpsc::channel::<String>();
+        let (steers_tx, steers_rx) = mpsc::channel::<(String, String)>();
         let host_alive = Arc::new(AtomicBool::new(true));
         let finished: Arc<Mutex<Option<FinishedReport>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
 
         let thread_pending = Arc::clone(&pending);
         let thread_prompts = prompts_tx.clone();
+        let thread_steers = steers_tx.clone();
         let thread_alive = Arc::clone(&host_alive);
         let thread_cancel = cancel.clone();
         let thread_finished = Arc::clone(&finished);
@@ -921,6 +1021,12 @@ impl WorkerClient {
                         // reader's only job is to not lose the message.
                         let _ = thread_prompts.send(text);
                     }
+                    Ok(HostCommand::Steer { id, text }) => {
+                        // Queued the same way, but read by the running turn at
+                        // its next step. A turn that has already ended leaves it
+                        // here for the next one instead of dropping it.
+                        let _ = thread_steers.send((id, text));
+                    }
                     Ok(HostCommand::Cancel) => thread_cancel.cancel(),
                     Err(_) => continue,
                 }
@@ -945,6 +1051,8 @@ impl WorkerClient {
             writer: Mutex::new(stream),
             pending,
             prompts_rx: Mutex::new(prompts_rx),
+            steers_rx: Mutex::new(steers_rx),
+            delivered: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
             host_alive,
             cancel,
@@ -1009,6 +1117,35 @@ impl WorkerClient {
         self.prompts_rx.lock().recv_timeout(budget).ok()
     }
 
+    /// Everything the host sent for the turn that is already running.
+    ///
+    /// Non-blocking on purpose: it is drained at a step boundary, where the
+    /// model is about to be called and waiting for a message would stall a turn
+    /// nobody has interrupted. An empty result means nothing arrived since the
+    /// last step.
+    pub fn try_steer(&self) -> Vec<(String, String)> {
+        let rx = self.steers_rx.lock();
+        let mut says = Vec::new();
+        while let Ok((id, text)) = rx.try_recv() {
+            // The host needs to know which message the model actually saw, not
+            // just which one the socket accepted.
+            self.delivered.lock().push(id.clone());
+            says.push((id, text));
+        }
+        says
+    }
+
+    /// Forget steers whose request never reached the model.
+    ///
+    /// A drained steer is only "delivered" once its request succeeds. A failed
+    /// turn hands the ids back here, so the `finished` report does not claim
+    /// them and the host restores the inputs.
+    pub fn forget_steered(&self, ids: &[String]) {
+        self.delivered
+            .lock()
+            .retain(|delivered| !ids.contains(delivered));
+    }
+
     /// Whether the host is still reachable.
     ///
     /// Distinct from a prompt that has not arrived yet: a silent host keeps the
@@ -1020,9 +1157,13 @@ impl WorkerClient {
     /// Tell the host the worker needs a person and is ending its turn.
     pub fn question(&self, text: &str) -> std::io::Result<()> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        // A question ends the turn without a `finished` report; the host needs
+        // this turn's drains here, or it restores a correction the model saw.
+        let delivered = std::mem::take(&mut *self.delivered.lock());
         self.send(&WorkerEvent::Question {
             id,
             text: text.to_string(),
+            delivered,
         })
     }
 
@@ -1081,15 +1222,24 @@ impl WorkerClient {
     /// a progress line rather than an answer, and the host must not treat the
     /// turn as delivered work.
     pub fn finished(&self, ok: bool, text: &str, incomplete: bool) -> std::io::Result<()> {
+        // A steer that arrived after the last step was never seen by the model.
+        // Drop the queued copy; the host restores the input by id, and keeping
+        // both would deliver the same correction twice.
+        while self.steers_rx.lock().try_recv().is_ok() {}
+        // This turn's drains are the host's proof of delivery. A steer written
+        // after the last step stays out of the list and is made unread again.
+        let delivered: Vec<String> = std::mem::take(&mut *self.delivered.lock());
         *self.finished.lock() = Some(FinishedReport {
             ok,
             text: text.to_string(),
             incomplete,
+            delivered: delivered.clone(),
         });
         self.send(&WorkerEvent::Finished {
             ok,
             text: text.to_string(),
             incomplete,
+            delivered,
         })
     }
 
@@ -1148,6 +1298,25 @@ pub trait WorkerControl: Send + Sync {
     /// the common case carry a method it never uses.
     fn prompt(&self, _text: &str) -> bool {
         false
+    }
+
+    /// Hand the person's message to the turn that is already running.
+    ///
+    /// `false` means there is nothing to steer — an in-process worker (whose
+    /// own executor polls the supervisor instead) or a worker whose channel is
+    /// gone. The caller then leaves the input queued for the next turn, which
+    /// is what keeps a correction from vanishing.
+    fn steer(&self, _id: &str, _text: &str) -> bool {
+        false
+    }
+
+    /// Input ids the last finished turn actually drained.
+    ///
+    /// The write only proves the child has the message; this is what proves the
+    /// model saw it. Empty for an in-process worker, which reports through its
+    /// own source.
+    fn delivered(&self) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -1277,6 +1446,7 @@ mod tests {
                 ok: true,
                 text: "done".to_string(),
                 incomplete: false,
+                delivered: Vec::new(),
             })
         );
         assert!(
@@ -1317,6 +1487,19 @@ mod tests {
     ///
     /// The caller has to fall back to a new ticket, so it must be able to tell
     /// "delivered" from "nobody was listening".
+    #[test]
+    fn spawn_retrying_starts_a_program_and_reports_a_missing_one() {
+        let mut command = std::process::Command::new("true");
+        let mut child = spawn_retrying(&mut command).expect("true starts");
+        let _ = child.wait();
+
+        let mut missing = std::process::Command::new("/nonexistent/aish-spawn-test");
+        assert!(
+            spawn_retrying(&mut missing).is_err(),
+            "a missing program is an error, not a retry loop"
+        );
+    }
+
     #[test]
     fn a_prompt_to_a_channel_with_no_child_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -1444,6 +1627,19 @@ mod tests {
         let client =
             WorkerClient::connect(channel.path(), Duration::from_secs(5), CancelToken::new())
                 .expect("connect");
+        // The serve thread installs the writer after accepting; steering before
+        // that would be refused for a reason the test does not mean.
+        assert!(
+            wait_until(|| channel.connected(), Duration::from_secs(2)),
+            "the child is connected"
+        );
+        // A correction drained before the question travels with it: the host
+        // must not restore a message the model saw.
+        assert!(channel.steer("say-tk-1", "use the staging key"));
+        assert!(
+            wait_until(|| !client.try_steer().is_empty(), Duration::from_secs(2)),
+            "the steer reaches the child"
+        );
         client.question("which branch?").unwrap();
         assert!(
             wait_until(
@@ -1454,6 +1650,11 @@ mod tests {
             channel.question()
         );
         assert_eq!(host.questions.lock().as_slice(), ["which branch?"]);
+        assert_eq!(
+            channel.question_delivered(),
+            vec!["say-tk-1".to_string()],
+            "the question frame reports this turn's drains"
+        );
         channel.close();
     }
 
@@ -1494,6 +1695,62 @@ mod tests {
                 approve: true
             }
         );
+        let steer: HostCommand = serde_json::from_str(
+            "{\"kind\":\"steer\",\"id\":\"say-tk-1\",\"text\":\"use staging\"}",
+        )
+        .unwrap();
+        assert_eq!(
+            steer,
+            HostCommand::Steer {
+                id: "say-tk-1".into(),
+                text: "use staging".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_steer_reaches_the_child_without_starting_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let channel = channel_at(dir.path());
+        let host = FixedHost::new(ApprovalOutcome::Denied);
+        channel.serve(host);
+        let client =
+            WorkerClient::connect(channel.path(), Duration::from_secs(5), CancelToken::new())
+                .expect("connect");
+        client.ready("tk-1").unwrap();
+        // The serve thread installs the writer after accepting; steering before
+        // that would be refused for a reason the test does not mean.
+        assert!(
+            wait_until(|| channel.connected(), Duration::from_secs(2)),
+            "the child is connected"
+        );
+
+        assert!(channel.steer("say-tk-1", "use the staging key"));
+        assert!(
+            wait_until(
+                || client.try_steer()
+                    == vec![("say-tk-1".to_string(), "use the staging key".to_string())],
+                Duration::from_secs(2)
+            ),
+            "the child's turn finds the correction at its next step"
+        );
+        assert!(
+            client.next_prompt(Duration::from_millis(1)).is_none(),
+            "a steer is not a new turn"
+        );
+        // A request that never reached the model must not be reported as
+        // delivered: the host would exclude it from recovery and lose it.
+        client.forget_steered(&["say-tk-1".to_string()]);
+        client.finished(true, "done", false).unwrap();
+        assert!(
+            wait_until(|| channel.finished().is_some(), Duration::from_secs(2)),
+            "the turn reports its ending"
+        );
+        assert!(
+            channel.finished().unwrap().delivered.is_empty(),
+            "a failed request does not claim delivery"
+        );
+        channel.close();
     }
 
     #[test]

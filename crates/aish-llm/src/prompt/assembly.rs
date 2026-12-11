@@ -22,11 +22,15 @@ impl PromptAssembly {
         let visible_names = ToolVisibilityPolicy::visible_tool_names(session, &context);
         let visible_set: HashSet<&str> = visible_names.iter().map(|s| s.as_str()).collect();
 
-        let tool_specs: Vec<ToolSpec> = session
+        let mut tool_specs: Vec<ToolSpec> = session
             .registered_tools()
             .filter(|tool| visible_set.contains(tool.name()))
             .map(|tool| tool.to_spec())
             .collect();
+        // Tools are a cache-prefix: HashMap iteration order changes between
+        // sessions, so sort by name or the same tool set produces different
+        // request bytes.
+        tool_specs.sort_by(|a, b| a.function.name.cmp(&b.function.name));
 
         let system_message =
             merge_system_with_appendix(base_system, tool_appendix(session, &visible_names));
@@ -148,6 +152,30 @@ mod tests {
         assert!(bundle.system_message.contains("Search logs."));
         assert_eq!(bundle.tool_specs.len(), 1);
         assert_eq!(bundle.tool_specs[0].function.name, "grep");
+    }
+
+    #[test]
+    fn build_sorts_tool_specs_by_name_regardless_of_registration_order() {
+        let mut first = LlmSession::new("http://localhost", "key", "model", None, None);
+        for name in ["grep", "bash", "read_file"] {
+            first.register_tool(Box::new(MockTool::with_prompt(name, "prompt")));
+        }
+
+        let mut second = LlmSession::new("http://localhost", "key", "model", None, None);
+        for name in ["read_file", "bash", "grep"] {
+            second.register_tool(Box::new(MockTool::with_prompt(name, "prompt")));
+        }
+
+        let names = |session: &LlmSession| -> Vec<String> {
+            PromptAssembly::build(session, PromptContext::MainChat, "Oracle.")
+                .tool_specs
+                .into_iter()
+                .map(|spec| spec.function.name)
+                .collect()
+        };
+
+        assert_eq!(names(&first), vec!["bash", "grep", "read_file"]);
+        assert_eq!(names(&first), names(&second));
     }
 
     #[test]

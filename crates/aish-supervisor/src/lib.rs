@@ -901,6 +901,74 @@ impl Supervisor {
             })
     }
 
+    /// Take the person's messages that arrived while this turn was running.
+    ///
+    /// A running worker polls this at each model step and sends what it gets as
+    /// the current turn's tail, so a correction reaches the model where it can
+    /// still act on it instead of waiting for a turn that may run for minutes.
+    /// Only `say-` inputs move: an `answer-`, `retry-` or `relay-` is a *new
+    /// turn's* brief, and folding it into a running turn would make the next
+    /// dispatch find nothing to run.
+    ///
+    /// Taking marks the input read, which is what keeps the message from being
+    /// repeated as the next turn's prompt. A turn that ends before its next step
+    /// never calls this, so the message stays unread and becomes that next
+    /// turn's input — the correction is delivered once, not lost and not
+    /// duplicated.
+    pub fn take_mid_turn_says(&self, ticket_id: &str) -> Vec<(String, String)> {
+        let mut state = self.state.lock();
+        let Some(ticket) = state.tickets.iter_mut().find(|t| t.id == ticket_id) else {
+            return Vec::new();
+        };
+        if ticket.ended {
+            return Vec::new();
+        }
+        let mut says = Vec::new();
+        for input in &mut ticket.inputs {
+            if !input.read && input.trigger_id.starts_with(SAY_PREFIX) {
+                input.read = true;
+                says.push((input.trigger_id.clone(), input.text.clone()));
+            }
+        }
+        says
+    }
+
+    /// Make a running turn's messages unread again, in place.
+    ///
+    /// A steering write marks the input read before the child has necessarily
+    /// drained it. When the turn ends without that delivery, the input goes back
+    /// where the person typed it instead of being appended as a new message:
+    /// order is what makes "actually use production" supersede "use staging".
+    /// An id that no longer exists (the ticket ended) is ignored.
+    pub fn restore_mid_turn_says(&self, ticket_id: &str, input_ids: &[String]) {
+        if input_ids.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock();
+        let restored = {
+            let Some(ticket) = state.tickets.iter_mut().find(|t| t.id == ticket_id) else {
+                return;
+            };
+            if ticket.ended {
+                return;
+            }
+            let mut restored = false;
+            for input in &mut ticket.inputs {
+                if input_ids.iter().any(|id| id == &input.trigger_id) {
+                    input.read = false;
+                    restored = true;
+                }
+            }
+            restored
+        };
+        if restored {
+            // The turn that consumed the input has ended, so the effect that
+            // would dispatch the unread message is gone with it. Queue one, or
+            // the correction sits unread until something else wakes the ticket.
+            deliver_once(&mut state, ticket_id);
+        }
+    }
+
     /// Whether a worker turn for this ticket would have anything to run.
     ///
     /// Unread inputs are the whole prompt a turn gets — taking them marks them
@@ -3668,6 +3736,49 @@ mod tests {
             acceptance: Vec::new(),
             at: 0,
         }
+    }
+
+    #[test]
+    fn a_mid_turn_say_is_taken_once_and_not_repeated_by_the_next_turn() {
+        let supervisor = Supervisor::new();
+        supervisor.receive(&ask("deploy the api", "th1"));
+        let id = supervisor.view().rows()[0].id.clone();
+        // The turn's starting prompt is taken before the worker runs; only what
+        // arrives after that is mid-turn.
+        let _ = supervisor.take_inputs(&id);
+
+        supervisor.say(&id, "use the staging key").expect("said");
+        let says = supervisor.take_mid_turn_says(&id);
+        assert_eq!(says.len(), 1, "the correction reaches the running turn");
+        assert_eq!(says[0].1, "use the staging key");
+        assert!(
+            says[0].0.starts_with(SAY_PREFIX),
+            "the take reports the input id, so a lost write can be put back"
+        );
+        assert!(
+            supervisor.take_mid_turn_says(&id).is_empty(),
+            "one message is delivered to one step, not every step"
+        );
+
+        // A turn that ended before the child drained the message makes it
+        // unread again, in place, and queues the dispatch that the ended turn
+        // consumed with its effect.
+        while supervisor.next_effect().is_some() {}
+        supervisor.restore_mid_turn_says(&id, &[says[0].0.clone()]);
+        let effect = supervisor.next_effect().expect("a deliver is queued");
+        assert!(matches!(
+            effect.effect,
+            crate::engine::Effect::Deliver { .. }
+        ));
+        assert_eq!(
+            supervisor.take_mid_turn_says(&id),
+            vec![(says[0].0.clone(), "use the staging key".to_string())],
+            "an undelivered correction is unread again"
+        );
+        assert!(
+            supervisor.take_inputs(&id).is_empty(),
+            "a message the running turn took must not start another turn"
+        );
     }
 
     #[test]

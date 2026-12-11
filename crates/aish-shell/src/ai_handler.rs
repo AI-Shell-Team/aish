@@ -620,6 +620,9 @@ impl AiHandler {
                 &self.supervisor_memory_block(),
             )),
             prompt_context: PromptContext::MainChat,
+            // `aish --exec` may be watched (the supervisor's panel reads its
+            // blocks and lines), so its turn streams like every other worker.
+            stream: true,
             ..ToolLoopConfig::default()
         };
         // The directory is stated in the prompt rather than set on the session:

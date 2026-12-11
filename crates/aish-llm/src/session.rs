@@ -324,6 +324,15 @@ const MCP_TOOL_PREFIX: &str = "mcp__";
 
 const COMPACT_SUMMARY_SYSTEM_PROMPT: &str = "You summarize old AI Shell context for a shell operations assistant. Respond with TEXT ONLY. Do not call tools. Preserve operational facts, commands, failures, important stderr, environment constraints, plan state, and pending user intent. Output a concise <conversation-summary> block with stable section headings.";
 
+/// One request as the model received it, for tests.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub struct SentRequest {
+    pub messages: Vec<ChatMessage>,
+    /// Tool names offered with this request; `None` means no tools were sent.
+    pub tools: Option<Vec<String>>,
+}
+
 /// Main LLM session that orchestrates the chat loop with tool calling.
 pub struct LlmSession {
     stream_ctx: StreamContext,
@@ -392,9 +401,25 @@ pub struct LlmSession {
     /// `take_last_partial_turn` so the shell layer can persist the
     /// evidence. Empty unless the previous turn failed mid-loop.
     last_partial_turn: parking_lot::Mutex<Vec<ChatMessage>>,
+    /// Notices a producer queued for the next model step.
+    ///
+    /// Drained by the tool loop at a step boundary and sent as the current
+    /// turn's tail only — never replayed, never persisted. See
+    /// [`crate::notice`] for why this is a queue beside the conversation rather
+    /// than a message in it.
+    notice_queue: crate::notice::NoticeQueue,
+    /// A producer polled once per step, for notices it owns rather than queues.
+    ///
+    /// `None` for every session that has no such producer (the main chat, a
+    /// plain sub-agent), which leaves the wire bytes exactly as before.
+    step_notice_source: Option<Arc<dyn crate::notice::StepNoticeSource>>,
     /// Scripted chat completion responses for unit/integration tests (pop in order).
     #[cfg(test)]
     test_chat_responses: Option<Arc<std::sync::Mutex<Vec<Result<LlmResponse, AishError>>>>>,
+    /// Every request sent to the model, for tests that assert what the model
+    /// was shown. `None` unless a test installs it.
+    #[cfg(test)]
+    test_sent_messages: Option<Arc<std::sync::Mutex<Vec<SentRequest>>>>,
 }
 
 impl LlmSession {
@@ -449,9 +474,61 @@ impl LlmSession {
             last_turn_compaction: std::sync::Mutex::new(None),
             tool_execution_policy: crate::tool_context::ToolExecutionPolicy::default(),
             is_sub_agent: false,
+            notice_queue: crate::notice::NoticeQueue::new(),
+            step_notice_source: None,
             rotation: None,
             #[cfg(test)]
             test_chat_responses: None,
+            #[cfg(test)]
+            test_sent_messages: None,
+        }
+    }
+
+    /// A handle on this session's notice queue.
+    ///
+    /// Cloning shares it, so a producer on another thread (a worker's control
+    /// channel reader) can queue a notice for the running turn.
+    pub fn notices(&self) -> crate::notice::NoticeQueue {
+        self.notice_queue.clone()
+    }
+
+    /// Install the producer polled at each step boundary.
+    ///
+    /// Set on a worker's sub-session before its turn starts; the loop calls
+    /// [`crate::notice::StepNoticeSource::drain`] once per step and sends what
+    /// comes back as the turn's tail.
+    pub fn set_step_notice_source(&mut self, source: Arc<dyn crate::notice::StepNoticeSource>) {
+        self.step_notice_source = Some(source);
+    }
+
+    /// Everything waiting for the next model step: queued first, then polled.
+    ///
+    /// Both are drained at the same point so ordering between the two is fixed
+    /// (queued notices are older), and a notice is sent exactly once.
+    pub fn drain_step_notices(&self) -> Vec<crate::notice::StepNotice> {
+        let mut notices = self.notice_queue.drain();
+        if let Some(source) = &self.step_notice_source {
+            notices.extend(source.drain());
+        }
+        notices
+    }
+
+    /// Hand person notices back when the request they rode never completed.
+    ///
+    /// Only the source can put a message back: the queue's producers have no
+    /// way to make it unread, and the loop notices are derived from the turn
+    /// itself. A failed request therefore restores exactly the notices whose
+    /// delivery the producer can still take back.
+    pub fn restore_step_notices(&self, notices: Vec<crate::notice::StepNotice>) {
+        let person: Vec<_> = notices
+            .into_iter()
+            .filter(|notice| notice.source == crate::notice::NoticeSource::Person)
+            .collect();
+        if person.is_empty() {
+            return;
+        }
+        if let Some(source) = &self.step_notice_source {
+            source.restore(person);
         }
     }
 
@@ -674,6 +751,18 @@ impl LlmSession {
         self.test_chat_responses = Some(Arc::new(std::sync::Mutex::new(responses)));
     }
 
+    /// Record every request sent to the model, for tests that assert what the
+    /// model was shown rather than only what it answered.
+    ///
+    /// Returns the shared sink. `None` in production: the field does not exist
+    /// outside `cfg(test)`.
+    #[cfg(test)]
+    pub fn capture_sent_messages(&mut self) -> Arc<std::sync::Mutex<Vec<SentRequest>>> {
+        let sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        self.test_sent_messages = Some(Arc::clone(&sink));
+        sink
+    }
+
     /// Set the maximum context token budget for message trimming.
     pub fn set_max_context_tokens(&mut self, max: usize) {
         self.max_context_tokens = max;
@@ -872,6 +961,21 @@ impl LlmSession {
         max_tokens: Option<u32>,
         reasoning: ReasoningEffort,
     ) -> Result<LlmResponse, AishError> {
+        #[cfg(test)]
+        if let Some(sink) = &self.test_sent_messages {
+            sink.lock()
+                .expect("sent-message sink poisoned")
+                .push(SentRequest {
+                    messages: messages.to_vec(),
+                    tools: tools.map(|specs| {
+                        specs
+                            .iter()
+                            .map(|spec| spec.function.name.clone())
+                            .collect()
+                    }),
+                });
+        }
+
         #[cfg(test)]
         if let Some(ref queue) = self.test_chat_responses {
             let mut q = queue.lock().expect("test chat response queue poisoned");
@@ -1845,7 +1949,7 @@ impl LlmSession {
             // as worth showing as a shell command's output. Offloaded output
             // stays truncated at the tool's own preview, so a 100 MB read does
             // not become an event.
-            let (output_preview, total_lines) = {
+            let (output_preview, total_lines, preview_truncated) = {
                 let s = &result.output;
                 // Use the raw line count the bash tool stored in meta: the
                 // tagged output here may already be truncated by offload.
@@ -1862,7 +1966,11 @@ impl LlmSession {
                 while end > 0 && end < s.len() && !s.is_char_boundary(end) {
                     end -= 1;
                 }
-                (Some(s[..end].to_string()), total)
+                // A card that shows this preview must know the preview itself
+                // dropped content: a long one- or two-line result has no extra
+                // line to count, so the line count alone cannot signal that
+                // the tail is missing.
+                (Some(s[..end].to_string()), total, end < s.len())
             };
 
             let mut event_data = serde_json::json!({
@@ -1877,6 +1985,9 @@ impl LlmSession {
             if total_lines > 0 {
                 event_data["output_total_lines"] =
                     serde_json::Value::Number(serde_json::Number::from(total_lines));
+            }
+            if preview_truncated {
+                event_data["output_preview_truncated"] = serde_json::Value::Bool(true);
             }
             if tool_call.name == "bash" {
                 // Pass full output for Ctrl+O expand panel display.
@@ -2252,8 +2363,15 @@ impl LlmSession {
             last_turn_compaction: std::sync::Mutex::new(None),
             tool_execution_policy: self.tool_execution_policy,
             is_sub_agent: true,
+            // A sub-session starts with an empty queue and no producer: a
+            // turn's notices belong to that turn, and the caller installs its
+            // own source when it has one.
+            notice_queue: crate::notice::NoticeQueue::new(),
+            step_notice_source: None,
             #[cfg(test)]
             test_chat_responses: None,
+            #[cfg(test)]
+            test_sent_messages: None,
         }
     }
 
@@ -2818,17 +2936,50 @@ fn trim_messages(
         .max(system_count);
     let recent: Vec<_> = messages[recent_start..].to_vec();
 
+    let middle: Vec<_> = messages[system_count..recent_start].to_vec();
+
+    // The last user message is the request that started this turn: context
+    // messages may precede it, and trailing tool results follow it. It is
+    // reserved before the scan so it is neither dropped nor double-counted, and
+    // it is kept even when it alone exceeds the middle budget — an over-size
+    // task is the caller's problem to bound, and dropping it silently is worse
+    // than a provider refusing an over-long request. A worker whose task fell
+    // out of its own prompt keeps calling tools with no idea what it was asked.
+    let task_index = messages
+        .iter()
+        .rposition(|message| message.role == "user")
+        .and_then(|index| index.checked_sub(system_count))
+        .filter(|index| *index < middle.len());
+    let task = task_index.map(|index| middle[index].clone());
+    let task_tokens = task
+        .as_ref()
+        .map(|message| {
+            let content_len = message.text_byte_len();
+            let reasoning_len = message
+                .reasoning_content
+                .as_ref()
+                .map(|c| c.len())
+                .unwrap_or(0);
+            (content_len + reasoning_len) / 4
+        })
+        .unwrap_or(0);
+
     // Calculate how many middle messages to keep
     let system_tokens = estimate_tokens(&system);
     let recent_tokens = estimate_tokens(&recent);
-    let middle_budget = max_tokens.saturating_sub(system_tokens + recent_tokens);
+    let middle_budget = max_tokens.saturating_sub(system_tokens + recent_tokens + task_tokens);
 
-    let middle: Vec<_> = messages[system_count..recent_start].to_vec();
-    let mut kept_middle = Vec::new();
+    let mut kept_middle: Vec<(usize, ChatMessage)> = Vec::new();
     let mut middle_used = 0usize;
 
-    // Keep newest middle messages that fit
-    for msg in middle.into_iter().rev() {
+    // Keep newest middle messages that fit. The task is already reserved above;
+    // it is reinserted at its original position so an earlier user message that
+    // also fits stays before it. Reversing the order would make the next trim's
+    // `rposition` mistake that history for the task.
+    for (index, msg) in middle.into_iter().enumerate().rev() {
+        if Some(index) == task_index {
+            continue;
+        }
         let msg_tokens = {
             let content_len = msg.text_byte_len();
             let reasoning_len = msg.reasoning_content.as_ref().map(|c| c.len()).unwrap_or(0);
@@ -2838,12 +2989,20 @@ fn trim_messages(
             break;
         }
         middle_used += msg_tokens;
-        kept_middle.push(msg);
+        kept_middle.push((index, msg));
     }
     kept_middle.reverse();
 
+    if let (Some(task_index), Some(task)) = (task_index, task) {
+        let position = kept_middle
+            .iter()
+            .position(|(index, _)| *index > task_index)
+            .unwrap_or(kept_middle.len());
+        kept_middle.insert(position, (task_index, task));
+    }
+
     let mut result = system;
-    result.extend(kept_middle);
+    result.extend(kept_middle.into_iter().map(|(_, message)| message));
     result.extend(recent);
     result
 }
@@ -3188,6 +3347,124 @@ mod tests {
         assert_eq!(
             result.last().unwrap().text_content(),
             Some("message number 19 with padding content here")
+        );
+    }
+
+    #[test]
+    fn test_trim_messages_keeps_the_request_that_started_the_turn() {
+        // Observed on a 60-step worker with a 16k window: trimming dropped the
+        // ticket's task, and the last request held nothing but the budget
+        // notice, so the model was asked to "answer from what you have" with
+        // no idea what it had been asked.
+        let mut msgs = vec![
+            make_msg("system", "sys"),
+            make_msg("user", "build the weekly report from the logs"),
+        ];
+        for i in 0..40 {
+            msgs.push(make_msg("assistant", &format!("step {i}")));
+            msgs.push(make_msg("tool", &"x".repeat(4000)));
+        }
+        let result = trim_messages(msgs, 2000, 6);
+        assert_eq!(
+            result[1].text_content(),
+            Some("build the weekly report from the logs"),
+            "the turn's request survives every trim"
+        );
+        assert!(result.len() < 42, "the rest is still bounded");
+        assert_eq!(result[0].role, "system");
+    }
+
+    #[test]
+    fn test_trim_messages_keeps_the_task_when_context_precedes_it() {
+        // The tool loop puts `context_messages` before the task. The first
+        // non-system message is then history, and keeping it would preserve
+        // the wrong message while the task (the last user turn) fell out.
+        let mut msgs = vec![
+            make_msg("system", "sys"),
+            make_msg("user", "earlier conversation"),
+            make_msg("user", "the ticket's task"),
+        ];
+        for i in 0..10 {
+            msgs.push(make_msg("assistant", &format!("step {i}")));
+            msgs.push(make_msg("tool", &"x".repeat(1000)));
+        }
+        let result = trim_messages(msgs, 1000, 6);
+        assert_eq!(
+            result[1].text_content(),
+            Some("the ticket's task"),
+            "the task, not the context, is the message that survives"
+        );
+        assert!(
+            result
+                .iter()
+                .all(|message| message.text_content() != Some("earlier conversation")),
+            "the context is still bounded"
+        );
+        assert_eq!(result[0].role, "system");
+    }
+
+    #[test]
+    fn test_trim_messages_keeps_the_task_across_two_trims() {
+        // The insertion has to keep the task where the person typed it. If it
+        // moves the task in front of older user history, the next trim's
+        // `rposition` picks that history and drops the task.
+        let mut msgs = vec![
+            make_msg("system", "sys"),
+            make_msg("user", "earlier history"),
+            make_msg("user", "the ticket's task"),
+        ];
+        for i in 0..20 {
+            msgs.push(make_msg("assistant", &format!("step {i}")));
+            msgs.push(make_msg("tool", &"x".repeat(100)));
+        }
+
+        let first = trim_messages(msgs, 200, 6);
+        assert_eq!(
+            first
+                .iter()
+                .rposition(|message| message.role == "user")
+                .and_then(|index| first[index].text_content()),
+            Some("the ticket's task"),
+            "the task is the last user message after a trim"
+        );
+
+        let second = trim_messages(first, 200, 6);
+        assert_eq!(
+            second
+                .iter()
+                .rposition(|message| message.role == "user")
+                .and_then(|index| second[index].text_content()),
+            Some("the ticket's task"),
+            "a second trim still finds the task"
+        );
+    }
+
+    #[test]
+    fn test_trim_messages_reserves_the_task_budget() {
+        // Task 40 + middle 50 + recent 20 = 110 tokens. The task must be
+        // reserved before the scan, so the 50-token middle is dropped and the
+        // result fits in 100 instead of 110.
+        let task = "t".repeat(160);
+        let mut msgs = vec![
+            make_msg("system", "sys"),
+            make_msg("user", &task),
+            make_msg("assistant", &"m".repeat(200)),
+        ];
+        for _ in 0..5 {
+            msgs.push(make_msg("tool", &"r".repeat(16)));
+        }
+        let result = trim_messages(msgs, 100, 5);
+        let tokens: usize = result.iter().map(|m| m.text_byte_len() / 4).sum();
+        assert!(
+            tokens <= 100,
+            "the reserved task is not added on top of the budget: {tokens}"
+        );
+        assert_eq!(result[1].text_content(), Some(task.as_str()));
+        assert!(
+            !result
+                .iter()
+                .any(|message| message.text_content() == Some("m".repeat(200).as_str())),
+            "the middle message that no longer fits is dropped"
         );
     }
 
