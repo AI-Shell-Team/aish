@@ -308,6 +308,30 @@ pub enum WorkerEvent {
     },
 }
 
+/// Spawn a freshly written executable, retrying Linux's transient `ETXTBSY`.
+///
+/// The kernel returns `Text file busy` while the binary is still open for
+/// writing somewhere in the system: a test harness writes its stub and execs it,
+/// and a self-update does the same. The condition clears on its own, so a short
+/// retry is the difference between a flake and a failure. Anything else is
+/// returned immediately.
+pub fn spawn_retrying(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    const ATTEMPTS: u32 = 20;
+    let mut attempt = 0;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < ATTEMPTS =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// What a host tells its worker child.
 ///
 /// Not `Copy`: a follow-up prompt carries text. Every existing use borrows the
@@ -1437,6 +1461,19 @@ mod tests {
     ///
     /// The caller has to fall back to a new ticket, so it must be able to tell
     /// "delivered" from "nobody was listening".
+    #[test]
+    fn spawn_retrying_starts_a_program_and_reports_a_missing_one() {
+        let mut command = std::process::Command::new("true");
+        let mut child = spawn_retrying(&mut command).expect("true starts");
+        let _ = child.wait();
+
+        let mut missing = std::process::Command::new("/nonexistent/aish-spawn-test");
+        assert!(
+            spawn_retrying(&mut missing).is_err(),
+            "a missing program is an error, not a retry loop"
+        );
+    }
+
     #[test]
     fn a_prompt_to_a_channel_with_no_child_is_refused() {
         let dir = tempfile::tempdir().unwrap();

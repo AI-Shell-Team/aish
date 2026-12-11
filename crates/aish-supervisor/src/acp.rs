@@ -416,7 +416,8 @@ impl AcpSession {
         argv: &[String],
         dir: &std::path::Path,
     ) -> Result<Self, String> {
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(argv)
             .current_dir(dir)
             // The agent must not inherit aish's own markers; one that thinks it
@@ -425,8 +426,8 @@ impl AcpSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
+            .process_group(0);
+        let mut child = crate::worker_channel::spawn_retrying(&mut command)
             .map_err(|err| format!("acp agent could not start: {err}"))?;
         let pid = child.id();
         let stdin = child

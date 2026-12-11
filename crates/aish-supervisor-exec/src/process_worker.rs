@@ -347,7 +347,7 @@ pub fn spawn_exec_worker(
         // a worker that is already being stopped through the channel.
         .process_group(0);
 
-    let child = command.spawn()?;
+    let child = aish_supervisor::worker_channel::spawn_retrying(&mut command)?;
     let pid = child.id();
     let worker = Arc::new(ExecWorker {
         ticket: ticket.to_string(),
