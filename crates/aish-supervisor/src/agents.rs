@@ -168,6 +168,7 @@ impl Agent {
                 match consent {
                     Consent::ReadOnly => "plan",
                     Consent::Workspace => "acceptEdits",
+                    Consent::Exec => "bypassPermissions",
                 }
                 .into(),
                 "--".into(),
@@ -184,6 +185,7 @@ impl Agent {
                 match consent {
                     Consent::ReadOnly => "read-only",
                     Consent::Workspace => "workspace-write",
+                    Consent::Exec => "danger-full-access",
                 }
                 .into(),
                 "--".into(),
@@ -208,6 +210,7 @@ impl Agent {
                     match consent {
                         Consent::ReadOnly => "always-ask",
                         Consent::Workspace => "write",
+                        Consent::Exec => "yolo",
                     }
                     .into(),
                 );
@@ -320,6 +323,7 @@ impl Agent {
                     match consent {
                         Consent::ReadOnly => "always-ask",
                         Consent::Workspace => "write",
+                        Consent::Exec => "yolo",
                     }
                     .into(),
                 );
@@ -349,8 +353,10 @@ impl Agent {
     pub fn support(self, _consent: Consent) -> bool {
         match self {
             Agent::Aish | Agent::AishExec => true,
-            // Documented permission modes cover both levels, so the level does
-            // not change the answer for these three.
+            // Documented permission modes cover all three levels, so the level
+            // does not change the answer for these three: `acceptEdits` /
+            // `workspace-write` / `write` for workspaces, and `bypassPermissions`
+            // / `danger-full-access` / `yolo` for exec.
             Agent::Claude | Agent::Codex | Agent::Omp => true,
             // `opencode run` has no read-only switch, and its only
             // non-interactive permission flag (`--auto`) is documented as
@@ -383,27 +389,35 @@ impl Agent {
 
 /// How much an external agent may do without asking a person.
 ///
-/// Derived from `supervisor.autonomy`, because the two must mean the same
-/// thing: a worker started by a run that auto-approves LOW/MEDIUM may write in
-/// its own ticket directory, and one started by `ask` or `off` may not. The
-/// middle of the ladder (running commands) is never granted here — an external
-/// agent's exec cannot be judged against the ticket's mandate the way the
-/// built-in gate judges a tool call, so it is refused, and the ticket escalates
-/// to a rung that can ask.
+/// Derived from `supervisor.autonomy` plus `supervisor.worker_exec`, because
+/// the two must mean the same thing: a worker started by a run that
+/// auto-approves LOW/MEDIUM may act on its own, and one started by `ask` or
+/// `off` may not. An external CLI has no channel back to the approval gate, so
+/// its level is decided in argv before the process starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Consent {
     /// Look, do not touch: reads are approved, writes and commands are refused.
     ReadOnly,
     /// Read and write inside the ticket directory; commands still refuse.
     Workspace,
+    /// Read, write and run the agent's executable tools (`task`, `bash`,
+    /// `eval`). The agent's own subagents inherit the same freedom, so allowing
+    /// `task` is this level by proxy: there is no per-call gate behind it.
+    Exec,
 }
 
 impl Consent {
     /// The consent `supervisor.autonomy` grants an external worker.
-    pub fn from_autonomy(mode: crate::decision::AutonomyMode) -> Self {
-        match mode {
-            crate::decision::AutonomyMode::Auto => Consent::Workspace,
-            crate::decision::AutonomyMode::Ask | crate::decision::AutonomyMode::Off => {
+    ///
+    /// `worker_exec` is what separates "a crippled worker that cannot run the
+    /// tool its own prompt asks for" from "a worker as capable as one a person
+    /// opens in a terminal". Only `auto` consults it: `ask` and `off` never
+    /// grant commands, because nobody agreed to them.
+    pub fn from_autonomy(mode: crate::decision::AutonomyMode, worker_exec: bool) -> Self {
+        match (mode, worker_exec) {
+            (crate::decision::AutonomyMode::Auto, true) => Consent::Exec,
+            (crate::decision::AutonomyMode::Auto, false) => Consent::Workspace,
+            (crate::decision::AutonomyMode::Ask | crate::decision::AutonomyMode::Off, _) => {
                 Consent::ReadOnly
             }
         }
@@ -1675,6 +1689,7 @@ mod tests {
         for (consent, expected) in [
             (Consent::ReadOnly, "always-ask"),
             (Consent::Workspace, "write"),
+            (Consent::Exec, "yolo"),
         ] {
             let argv = Agent::Omp.acp_argv(consent).expect("omp has an ACP mode");
             assert_eq!(argv[0], "acp", "it is a subcommand: {argv:?}");
@@ -1772,13 +1787,17 @@ mod tests {
         assert!(flags(Agent::Claude, Consent::Workspace).contains(&"acceptEdits".to_string()));
         assert!(flags(Agent::Codex, Consent::Workspace).contains(&"workspace-write".to_string()));
         assert!(flags(Agent::Omp, Consent::Workspace).contains(&"write".to_string()));
-        // `yolo` is never in the argv: it would auto-approve command execution,
-        // which no configuration here grants to an unaccountable process.
+        // The exec level is the one a supervisor dispatch uses by default: the
+        // worker gets the same tools a person would by opening the agent.
+        assert!(flags(Agent::Claude, Consent::Exec).contains(&"bypassPermissions".to_string()));
+        assert!(flags(Agent::Codex, Consent::Exec).contains(&"danger-full-access".to_string()));
+        assert!(flags(Agent::Omp, Consent::Exec).contains(&"yolo".to_string()));
+        // Only the exec level may say yolo; read/write tickets stay gated.
         for consent in [Consent::ReadOnly, Consent::Workspace] {
             for agent in Agent::EXTERNAL {
                 assert!(
                     !agent.argv("p", dir, consent).iter().any(|a| a == "yolo"),
-                    "{agent:?} must never run in yolo"
+                    "{agent:?} must not run in yolo at {consent:?}"
                 );
             }
         }

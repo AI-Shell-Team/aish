@@ -445,7 +445,13 @@ fn a_daemon_discovers_a_stub_agent_and_says_why_it_dispatched_to_it() {
     let bin = root.join("agents-bin");
     std::fs::create_dir_all(&bin).expect("agents bin");
     let stub = bin.join("omp");
-    std::fs::write(&stub, "#!/bin/sh\necho READY\n").expect("stub");
+    // Record the argv the daemon actually used: the consent level is decided in
+    // argv, so this is the only place the end-to-end contract can be checked.
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/omp-argv.txt\"\necho READY\n",
+    )
+    .expect("stub");
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let path = format!("{}:/usr/local/bin:/usr/bin:/bin", bin.display());
@@ -491,6 +497,25 @@ fn a_daemon_discovers_a_stub_agent_and_says_why_it_dispatched_to_it() {
         dispatch.contains("names omp"),
         "the line must say why omp was chosen: {dispatch}"
     );
+    // The default dispatch grants the agent's exec tools: a stub that cannot
+    // use `task`/`bash` is the defect this whole path exists to avoid.
+    let argv_path = bin.join("omp-argv.txt");
+    assert!(
+        wait_for(|| argv_path.exists(), Duration::from_secs(20)),
+        "the dispatched stub never recorded its argv"
+    );
+    let recorded = std::fs::read_to_string(&argv_path).expect("argv file");
+    let args: Vec<&str> = recorded.lines().collect();
+    let at = args
+        .iter()
+        .position(|arg| *arg == "--approval-mode")
+        .unwrap_or_else(|| panic!("no approval mode in argv: {args:?}"));
+    assert_eq!(
+        args.get(at + 1).copied(),
+        Some("yolo"),
+        "the default worker_exec must reach the child as full authority: {args:?}"
+    );
+    assert!(args.contains(&"-p"), "still a headless run: {args:?}");
     // "Not installed" is not a cosmetic detail: it is what a person acts on.
     assert!(
         !lines.iter().any(|line| line.contains("claude")),

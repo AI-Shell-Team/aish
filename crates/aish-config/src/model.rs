@@ -559,6 +559,17 @@ pub struct SupervisorConfig {
     /// Who approves a worker's risky tool calls. HIGH is always a person's.
     #[serde(default)]
     pub autonomy: SupervisorAutonomy,
+    /// Whether an external coding agent may run its own executable tools
+    /// (`task`, `bash`, `eval`). Default: true.
+    ///
+    /// These processes have no channel back to the approval gate, so their
+    /// authority is decided in argv before they start. `true` launches them
+    /// with the same toolset a person gets by opening the agent themselves
+    /// (omp: `--approval-mode yolo`, claude: bypass, codex: full access);
+    /// `false` keeps them to read/write and refuses commands. Only
+    /// `supervisor.autonomy: auto` consults this key.
+    #[serde(default = "default_true")]
+    pub worker_exec: bool,
     /// Edits to the monitors the daemon samples (the `supervisor.watch`
     /// section). Empty keeps the shipped signals exactly as they are.
     ///
@@ -715,6 +726,7 @@ impl Default for SupervisorConfig {
             max_turns: default_max_turns(),
             explore: SupervisorExploreConfig::default(),
             autonomy: SupervisorAutonomy::default(),
+            worker_exec: true,
             watch: SupervisorWatchConfig::default(),
             auto_review: true,
         }
@@ -1494,6 +1506,17 @@ api_key: sk-test
         }
         assert!(serde_yaml::from_str::<ConfigModel>("supervisor:\n  autonomy: maybe\n").is_err());
         assert!("MAYBE".parse::<SupervisorAutonomy>().is_err());
+    }
+
+    #[test]
+    fn the_worker_exec_key_defaults_to_on_and_can_be_turned_off() {
+        // A dispatched worker is as capable as one a person opens themselves
+        // unless the file says otherwise.
+        let config: ConfigModel = serde_yaml::from_str("model: gpt-4").expect("parses");
+        assert!(config.supervisor.worker_exec);
+        let config: ConfigModel =
+            serde_yaml::from_str("supervisor:\n  worker_exec: false\n").expect("parses");
+        assert!(!config.supervisor.worker_exec);
     }
 
     #[test]

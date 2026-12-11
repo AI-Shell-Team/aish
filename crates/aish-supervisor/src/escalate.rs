@@ -600,6 +600,7 @@ fn consent_code(consent: Consent) -> u8 {
     match consent {
         Consent::ReadOnly => 0,
         Consent::Workspace => 1,
+        Consent::Exec => 2,
     }
 }
 
@@ -608,6 +609,7 @@ fn consent_code(consent: Consent) -> u8 {
 fn consent_of(code: u8) -> Consent {
     match code {
         1 => Consent::Workspace,
+        2 => Consent::Exec,
         _ => Consent::ReadOnly,
     }
 }
@@ -1320,16 +1322,35 @@ mod tests {
     }
 
     #[test]
-    fn the_consent_is_the_autonomy_setting() {
+    fn the_consent_is_the_autonomy_setting_and_the_exec_opt_in() {
         use crate::decision::AutonomyMode;
-        // `auto` may let an unsupervised worker write inside its ticket; `ask`
-        // and `off` may not, because nobody agreed to it.
+        // `auto` lets an unsupervised worker act; `worker_exec` decides whether
+        // that includes commands. Off keeps the old write-only level; ask/off
+        // never grant commands because nobody agreed to them.
         assert_eq!(
-            Consent::from_autonomy(AutonomyMode::Auto),
+            Consent::from_autonomy(AutonomyMode::Auto, true),
+            Consent::Exec
+        );
+        assert_eq!(
+            Consent::from_autonomy(AutonomyMode::Auto, false),
             Consent::Workspace
         );
-        assert_eq!(Consent::from_autonomy(AutonomyMode::Ask), Consent::ReadOnly);
-        assert_eq!(Consent::from_autonomy(AutonomyMode::Off), Consent::ReadOnly);
+        assert_eq!(
+            Consent::from_autonomy(AutonomyMode::Ask, true),
+            Consent::ReadOnly
+        );
+        assert_eq!(
+            Consent::from_autonomy(AutonomyMode::Ask, false),
+            Consent::ReadOnly
+        );
+        assert_eq!(
+            Consent::from_autonomy(AutonomyMode::Off, true),
+            Consent::ReadOnly
+        );
+        assert_eq!(
+            Consent::from_autonomy(AutonomyMode::Off, false),
+            Consent::ReadOnly
+        );
     }
 
     #[test]

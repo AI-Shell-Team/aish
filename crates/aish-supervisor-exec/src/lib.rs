@@ -680,13 +680,17 @@ pub fn apply_autonomy(
 /// so its permission level has to be decided before it starts. Both derive from
 /// the same `supervisor.autonomy`, which is the point: one setting must not mean
 /// "aish asks before writing" inside the process and "omp writes freely" one
-/// rung later.
+/// rung later. `supervisor.worker_exec` decides whether that level includes the
+/// agent's own exec tools (`task`, `bash`, `eval`); it defaults on so a
+/// dispatched worker can finish what its prompt asks instead of reporting that
+/// the tool was refused.
 pub fn apply_agent_consent(
     agents: &aish_supervisor::escalate::EscalatingExecutor,
     config: &ConfigModel,
 ) {
     agents.set_consent(aish_supervisor::Consent::from_autonomy(
         autonomy_mode_from_config(config),
+        config.supervisor.worker_exec,
     ));
 }
 
@@ -2406,6 +2410,31 @@ mod tests {
         assert!(needs_own_pty("bash", true));
         assert!(!needs_own_pty("bash", false));
         assert!(!needs_own_pty("read_file", true));
+    }
+
+    /// `supervisor.worker_exec` decides whether an external worker may run its
+    /// own commands, and `autonomy: ask` overrides it back to read-only.
+    #[test]
+    fn worker_exec_decides_whether_external_workers_may_run_commands() {
+        let agents =
+            aish_supervisor::escalate::EscalatingExecutor::with_installed(Vec::new(), None);
+
+        // Default: auto + exec on, so a dispatched omp can use task/bash.
+        let config: ConfigModel = serde_yaml::from_str("model: gpt-4").expect("parse");
+        apply_agent_consent(&agents, &config);
+        assert_eq!(agents.consent(), aish_supervisor::Consent::Exec);
+
+        // Off keeps the old write-only worker.
+        let config: ConfigModel =
+            serde_yaml::from_str("supervisor:\n  worker_exec: false\n").expect("parse");
+        apply_agent_consent(&agents, &config);
+        assert_eq!(agents.consent(), aish_supervisor::Consent::Workspace);
+
+        // A person asking for every risky call never gets commands anyway.
+        let config: ConfigModel =
+            serde_yaml::from_str("supervisor:\n  autonomy: ask\n").expect("parse");
+        apply_agent_consent(&agents, &config);
+        assert_eq!(agents.consent(), aish_supervisor::Consent::ReadOnly);
     }
 
     /// `supervisor.max_turns` is the one budget every worker rung reads, and a
