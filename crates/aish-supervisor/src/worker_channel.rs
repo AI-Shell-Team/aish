@@ -1627,6 +1627,12 @@ mod tests {
         let client =
             WorkerClient::connect(channel.path(), Duration::from_secs(5), CancelToken::new())
                 .expect("connect");
+        // The serve thread installs the writer after accepting; steering before
+        // that would be refused for a reason the test does not mean.
+        assert!(
+            wait_until(|| channel.connected(), Duration::from_secs(2)),
+            "the child is connected"
+        );
         // A correction drained before the question travels with it: the host
         // must not restore a message the model saw.
         assert!(channel.steer("say-tk-1", "use the staging key"));
