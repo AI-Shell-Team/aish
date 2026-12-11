@@ -945,13 +945,27 @@ impl Supervisor {
             return;
         }
         let mut state = self.state.lock();
-        let Some(ticket) = state.tickets.iter_mut().find(|t| t.id == ticket_id) else {
-            return;
-        };
-        for input in &mut ticket.inputs {
-            if input_ids.iter().any(|id| id == &input.trigger_id) {
-                input.read = false;
+        let restored = {
+            let Some(ticket) = state.tickets.iter_mut().find(|t| t.id == ticket_id) else {
+                return;
+            };
+            if ticket.ended {
+                return;
             }
+            let mut restored = false;
+            for input in &mut ticket.inputs {
+                if input_ids.iter().any(|id| id == &input.trigger_id) {
+                    input.read = false;
+                    restored = true;
+                }
+            }
+            restored
+        };
+        if restored {
+            // The turn that consumed the input has ended, so the effect that
+            // would dispatch the unread message is gone with it. Queue one, or
+            // the correction sits unread until something else wakes the ticket.
+            deliver_once(&mut state, ticket_id);
         }
     }
 
@@ -3747,8 +3761,15 @@ mod tests {
         );
 
         // A turn that ended before the child drained the message makes it
-        // unread again, in place.
+        // unread again, in place, and queues the dispatch that the ended turn
+        // consumed with its effect.
+        while supervisor.next_effect().is_some() {}
         supervisor.restore_mid_turn_says(&id, &[says[0].0.clone()]);
+        let effect = supervisor.next_effect().expect("a deliver is queued");
+        assert!(matches!(
+            effect.effect,
+            crate::engine::Effect::Deliver { .. }
+        ));
         assert_eq!(
             supervisor.take_mid_turn_says(&id),
             vec![(says[0].0.clone(), "use the staging key".to_string())],

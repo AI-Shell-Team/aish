@@ -1152,9 +1152,18 @@ impl aish_llm::StepNoticeSource for ChannelSteers {
             .collect()
     }
 
-    // No `restore`: the channel is host-to-child only. A child turn that fails
-    // leaves the host's recovery table (`Runtime::recover_steers`) to make the
-    // message unread again, so the next dispatch carries it as ordinary input.
+    /// A request that never reached the model did not deliver the message.
+    ///
+    /// The id was recorded when the step drained it; forget it before the turn
+    /// reports `finished`, or the host would exclude it from recovery and the
+    /// person's correction would be lost with the failed request.
+    fn restore(&self, notices: Vec<aish_llm::StepNotice>) {
+        let ids: Vec<String> = notices
+            .iter()
+            .filter_map(|notice| notice.raw_id().map(str::to_string))
+            .collect();
+        self.client.forget_steered(&ids);
+    }
 }
 
 /// [`run_child_turn`], with a say over whether the child waits for follow-ups.

@@ -1093,6 +1093,17 @@ impl WorkerClient {
         says
     }
 
+    /// Forget steers whose request never reached the model.
+    ///
+    /// A drained steer is only "delivered" once its request succeeds. A failed
+    /// turn hands the ids back here, so the `finished` report does not claim
+    /// them and the host restores the inputs.
+    pub fn forget_steered(&self, ids: &[String]) {
+        self.delivered
+            .lock()
+            .retain(|delivered| !ids.contains(delivered));
+    }
+
     /// Whether the host is still reachable.
     ///
     /// Distinct from a prompt that has not arrived yet: a silent host keeps the
@@ -1645,6 +1656,18 @@ mod tests {
         assert!(
             client.next_prompt(Duration::from_millis(1)).is_none(),
             "a steer is not a new turn"
+        );
+        // A request that never reached the model must not be reported as
+        // delivered: the host would exclude it from recovery and lose it.
+        client.forget_steered(&["say-tk-1".to_string()]);
+        client.finished(true, "done", false).unwrap();
+        assert!(
+            wait_until(|| channel.finished().is_some(), Duration::from_secs(2)),
+            "the turn reports its ending"
+        );
+        assert!(
+            channel.finished().unwrap().delivered.is_empty(),
+            "a failed request does not claim delivery"
         );
         channel.close();
     }

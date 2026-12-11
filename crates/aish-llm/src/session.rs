@@ -1949,7 +1949,7 @@ impl LlmSession {
             // as worth showing as a shell command's output. Offloaded output
             // stays truncated at the tool's own preview, so a 100 MB read does
             // not become an event.
-            let (output_preview, total_lines) = {
+            let (output_preview, total_lines, preview_truncated) = {
                 let s = &result.output;
                 // Use the raw line count the bash tool stored in meta: the
                 // tagged output here may already be truncated by offload.
@@ -1966,7 +1966,11 @@ impl LlmSession {
                 while end > 0 && end < s.len() && !s.is_char_boundary(end) {
                     end -= 1;
                 }
-                (Some(s[..end].to_string()), total)
+                // A card that shows this preview must know the preview itself
+                // dropped content: a long one- or two-line result has no extra
+                // line to count, so the line count alone cannot signal that
+                // the tail is missing.
+                (Some(s[..end].to_string()), total, end < s.len())
             };
 
             let mut event_data = serde_json::json!({
@@ -1981,6 +1985,9 @@ impl LlmSession {
             if total_lines > 0 {
                 event_data["output_total_lines"] =
                     serde_json::Value::Number(serde_json::Number::from(total_lines));
+            }
+            if preview_truncated {
+                event_data["output_preview_truncated"] = serde_json::Value::Bool(true);
             }
             if tool_call.name == "bash" {
                 // Pass full output for Ctrl+O expand panel display.
@@ -2962,11 +2969,13 @@ fn trim_messages(
     let recent_tokens = estimate_tokens(&recent);
     let middle_budget = max_tokens.saturating_sub(system_tokens + recent_tokens + task_tokens);
 
-    let mut kept_middle = Vec::new();
+    let mut kept_middle: Vec<(usize, ChatMessage)> = Vec::new();
     let mut middle_used = 0usize;
 
     // Keep newest middle messages that fit. The task is already reserved above;
-    // it is reinserted first so it stays in front of the history it started.
+    // it is reinserted at its original position so an earlier user message that
+    // also fits stays before it. Reversing the order would make the next trim's
+    // `rposition` mistake that history for the task.
     for (index, msg) in middle.into_iter().enumerate().rev() {
         if Some(index) == task_index {
             continue;
@@ -2980,16 +2989,20 @@ fn trim_messages(
             break;
         }
         middle_used += msg_tokens;
-        kept_middle.push(msg);
+        kept_middle.push((index, msg));
     }
     kept_middle.reverse();
 
-    if let Some(task) = task {
-        kept_middle.insert(0, task);
+    if let (Some(task_index), Some(task)) = (task_index, task) {
+        let position = kept_middle
+            .iter()
+            .position(|(index, _)| *index > task_index)
+            .unwrap_or(kept_middle.len());
+        kept_middle.insert(position, (task_index, task));
     }
 
     let mut result = system;
-    result.extend(kept_middle);
+    result.extend(kept_middle.into_iter().map(|(_, message)| message));
     result.extend(recent);
     result
 }
@@ -3388,6 +3401,42 @@ mod tests {
             "the context is still bounded"
         );
         assert_eq!(result[0].role, "system");
+    }
+
+    #[test]
+    fn test_trim_messages_keeps_the_task_across_two_trims() {
+        // The insertion has to keep the task where the person typed it. If it
+        // moves the task in front of older user history, the next trim's
+        // `rposition` picks that history and drops the task.
+        let mut msgs = vec![
+            make_msg("system", "sys"),
+            make_msg("user", "earlier history"),
+            make_msg("user", "the ticket's task"),
+        ];
+        for i in 0..20 {
+            msgs.push(make_msg("assistant", &format!("step {i}")));
+            msgs.push(make_msg("tool", &"x".repeat(100)));
+        }
+
+        let first = trim_messages(msgs, 200, 6);
+        assert_eq!(
+            first
+                .iter()
+                .rposition(|message| message.role == "user")
+                .and_then(|index| first[index].text_content()),
+            Some("the ticket's task"),
+            "the task is the last user message after a trim"
+        );
+
+        let second = trim_messages(first, 200, 6);
+        assert_eq!(
+            second
+                .iter()
+                .rposition(|message| message.role == "user")
+                .and_then(|index| second[index].text_content()),
+            Some("the ticket's task"),
+            "a second trim still finds the task"
+        );
     }
 
     #[test]
