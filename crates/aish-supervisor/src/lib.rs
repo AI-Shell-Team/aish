@@ -901,6 +901,38 @@ impl Supervisor {
             })
     }
 
+    /// Take the person's messages that arrived while this turn was running.
+    ///
+    /// A running worker polls this at each model step and sends what it gets as
+    /// the current turn's tail, so a correction reaches the model where it can
+    /// still act on it instead of waiting for a turn that may run for minutes.
+    /// Only `say-` inputs move: an `answer-`, `retry-` or `relay-` is a *new
+    /// turn's* brief, and folding it into a running turn would make the next
+    /// dispatch find nothing to run.
+    ///
+    /// Taking marks the input read, which is what keeps the message from being
+    /// repeated as the next turn's prompt. A turn that ends before its next step
+    /// never calls this, so the message stays unread and becomes that next
+    /// turn's input — the correction is delivered once, not lost and not
+    /// duplicated.
+    pub fn take_mid_turn_says(&self, ticket_id: &str) -> Vec<String> {
+        let mut state = self.state.lock();
+        let Some(ticket) = state.tickets.iter_mut().find(|t| t.id == ticket_id) else {
+            return Vec::new();
+        };
+        if ticket.ended {
+            return Vec::new();
+        }
+        let mut texts = Vec::new();
+        for input in &mut ticket.inputs {
+            if !input.read && input.trigger_id.starts_with(SAY_PREFIX) {
+                input.read = true;
+                texts.push(input.text.clone());
+            }
+        }
+        texts
+    }
+
     /// Whether a worker turn for this ticket would have anything to run.
     ///
     /// Unread inputs are the whole prompt a turn gets — taking them marks them
@@ -3668,6 +3700,31 @@ mod tests {
             acceptance: Vec::new(),
             at: 0,
         }
+    }
+
+    #[test]
+    fn a_mid_turn_say_is_taken_once_and_not_repeated_by_the_next_turn() {
+        let supervisor = Supervisor::new();
+        supervisor.receive(&ask("deploy the api", "th1"));
+        let id = supervisor.view().rows()[0].id.clone();
+        // The turn's starting prompt is taken before the worker runs; only what
+        // arrives after that is mid-turn.
+        let _ = supervisor.take_inputs(&id);
+
+        supervisor.say(&id, "use the staging key").expect("said");
+        assert_eq!(
+            supervisor.take_mid_turn_says(&id),
+            vec!["use the staging key".to_string()],
+            "the correction reaches the running turn"
+        );
+        assert!(
+            supervisor.take_mid_turn_says(&id).is_empty(),
+            "one message is delivered to one step, not every step"
+        );
+        assert!(
+            supervisor.take_inputs(&id).is_empty(),
+            "a message the running turn took must not start another turn"
+        );
     }
 
     #[test]

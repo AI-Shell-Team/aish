@@ -266,13 +266,31 @@ impl LlmClient {
 
             let status = resp.status();
             if status.is_success() {
-                if stream {
+                // A request that asked to stream is not a promise that the
+                // provider streams: gateways in front of a model sometimes
+                // answer with one JSON body anyway. Reading that body as SSE
+                // produced an empty turn, which the loop reports as a truncated
+                // reply and a failed ticket — observed when worker turns were
+                // switched to streaming. So the content type decides, and an
+                // unlabelled SSE body is recognised by its first frame.
+                let labelled_sse = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
+                if stream && labelled_sse {
                     return Ok(LlmResponse::Stream(LlmStream::from_http(resp)));
                 }
                 let text = resp
                     .text()
                     .await
                     .map_err(|e| AishError::Llm(e.to_string()))?;
+                if stream && text.trim_start().starts_with("data:") {
+                    let body = bytes::Bytes::from(text);
+                    return Ok(LlmResponse::Stream(LlmStream::from_translated(Box::pin(
+                        futures::stream::iter(vec![Ok::<_, AishError>(body)]),
+                    ))));
+                }
                 let json: serde_json::Value = serde_json::from_str(&text)
                     .map_err(|e| AishError::Llm(format!("JSON parse error: {}", e)))?;
                 return Ok(LlmResponse::Json(json));
@@ -537,6 +555,40 @@ mod tests {
             .to_str()
             .unwrap()
             .starts_with("aish/"));
+    }
+
+    #[tokio::test]
+    async fn a_json_body_answers_a_stream_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            request
+        });
+
+        // A gateway that ignores `stream` answers one JSON body. Reading it as
+        // SSE produced an empty turn, so this pins the content-type decision.
+        let client = LlmClient::new(&format!("http://{addr}/v1"), "sk-test", "test-model");
+        let response = client
+            .chat_completion(&[ChatMessage::user("hi")], None, true, None, None)
+            .await
+            .unwrap();
+        assert!(matches!(response, LlmResponse::Json(_)));
+
+        let request = server.await.unwrap().to_ascii_lowercase();
+        assert!(request.contains(r#""stream":true"#), "{request}");
     }
 
     #[tokio::test]

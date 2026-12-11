@@ -236,6 +236,15 @@ impl WorkerControl for ExecWorker {
     fn prompt(&self, text: &str) -> bool {
         self.channel.prompt(text)
     }
+
+    /// Hand the person's message to the running child turn.
+    ///
+    /// The child queues it and sends it to the model at its next step; a write
+    /// that fails means the turn is already over, and the caller then keeps the
+    /// input for the next turn instead of reporting it as delivered.
+    fn steer(&self, text: &str) -> bool {
+        self.channel.steer(text)
+    }
 }
 
 impl Drop for ExecWorker {
@@ -1114,6 +1123,29 @@ pub fn run_child_turn(
     run_child_turn_with(config, prompt, dir, max_turns, channel_path, ticket, false)
 }
 
+/// The person's mid-turn messages as the child receives them.
+///
+/// Pulled at each step of the child's own tool loop, which is the only place
+/// that knows a step boundary. Empty between messages, so a step nobody
+/// interrupted sends exactly what it would have sent without this source.
+struct ChannelSteers {
+    client: Arc<WorkerClient>,
+}
+
+impl aish_llm::StepNoticeSource for ChannelSteers {
+    fn drain(&self) -> Vec<aish_llm::StepNotice> {
+        self.client
+            .try_steer()
+            .into_iter()
+            .map(aish_llm::StepNotice::person)
+            .collect()
+    }
+
+    // No `restore`: the channel is host-to-child only. A child turn that fails
+    // leaves the host's recovery table (`Runtime::recover_steers`) to make the
+    // message unread again, so the next dispatch carries it as ordinary input.
+}
+
 /// [`run_child_turn`], with a say over whether the child waits for follow-ups.
 ///
 /// `converse` is explicit because the two shapes have different lifetimes: a
@@ -1158,6 +1190,11 @@ pub fn run_child_turn_with(
     {
         session.register_tool(tool);
     }
+    // A person's correction travels over the channel and is handed to the
+    // session at its next step; the loop, not this file, picks the moment.
+    session.set_step_notice_source(Arc::new(ChannelSteers {
+        client: Arc::clone(&client),
+    }));
 
     // Confirmation: the host owns the policy, so the child only transports the
     // question. A missing answer is a refusal — for every tier.
@@ -1300,6 +1337,11 @@ pub fn run_child_turn_with(
         // in-process rung uses, from the same constant.
         system_message: Some(aish_supervisor::card::worker_system_message(&memory)),
         prompt_context: PromptContext::MainChat,
+        // The host paints blocks from the channel as they arrive: a long
+        // model call shows reasoning and prose instead of a silent spinner.
+        // A dead stream is retried once without streaming inside the loop, so
+        // the turn's result does not depend on this.
+        stream: true,
         ..ToolLoopConfig::default()
     };
     let user = crate::worker_user_message(prompt, Some(dir));

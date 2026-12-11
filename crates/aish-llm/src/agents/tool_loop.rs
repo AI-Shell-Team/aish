@@ -6,6 +6,7 @@ use aish_core::{LlmEvent, LlmEventType};
 
 use crate::client::LlmResponse;
 use crate::llm_stream::LlmStream;
+use crate::notice::{NoticeSource, StepNotice, LAST_STEP_NOTICE, LOOP_NOTICE_AT};
 use crate::prompt::{PromptAssembly, PromptContext};
 use crate::session::LlmSession;
 use crate::streaming::{SseEvent, StreamParser};
@@ -129,6 +130,12 @@ pub async fn run_tool_loop_until_done(
     let mut iterations = 0u32;
     let mut last_assistant_text = String::new();
     let mut loop_messages: Vec<ChatMessage> = Vec::new();
+    // Notices waiting for the next model step, and the ones the current
+    // request carries (always one block, or none). The second list is what a
+    // failed request hands back to its producer.
+    let mut pending: Vec<StepNotice> = Vec::new();
+    let mut injected: Vec<StepNotice> = Vec::new();
+    let mut repeat = RepeatTrack::default();
 
     loop {
         if session.cancellation_token().is_cancelled() {
@@ -145,8 +152,31 @@ pub async fn run_tool_loop_until_done(
             return LoopOutcome::from_spawn_outcome(outcome, loop_messages, None);
         }
         iterations += 1;
+        // This request is the last the budget allows: the turn's closing
+        // request, sent with the budget notice and no tools.
+        let final_step = iterations >= config.max_turns;
+        if final_step {
+            pending.push(StepNotice::new(NoticeSource::Budget, LAST_STEP_NOTICE));
+        }
+
+        // Last step's notice left the wire the moment its answer was read:
+        // it is stripped right after that request, so nothing is left to do
+        // here but take whatever the producers queued since.
+        pending.extend(session.drain_step_notices());
 
         messages = session.prepare_messages_for_send(messages).await;
+        // A notice is the current turn's tail: it rides after the step's tool
+        // results and never enters `loop_messages`, so it is never replayed,
+        // persisted, or counted as the model's own words.
+        if !pending.is_empty() {
+            let text = pending
+                .iter()
+                .map(StepNotice::render)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            messages.push(ChatMessage::user(text));
+            injected = std::mem::take(&mut pending);
+        }
 
         // Record the prompt depth before the request, the same way the main
         // chat path does: the context meter on a worker's card reads this.
@@ -162,7 +192,11 @@ pub async fn run_tool_loop_until_done(
         let requested_turn = request_turn(
             session,
             &messages,
-            if has_tools { Some(&tool_specs) } else { None },
+            if has_tools && !final_step {
+                Some(&tool_specs)
+            } else {
+                None
+            },
             config.stream,
             iterations,
         )
@@ -174,9 +208,14 @@ pub async fn run_tool_loop_until_done(
         // is fatal. The retry stays inside the generation span opened above —
         // it is the same generation, asked twice — so no second
         // `GenerationStart` is emitted.
+        // A request that never completed did not deliver the notice it carried:
+        // the producer already marked the message read, so the only way back is
+        // to hand it over again. The retry below reuses the same `messages`,
+        // so it counts as the same delivery; only the terminal paths restore.
         let reply = match requested_turn {
             Ok(reply) => reply,
             Err(AishError::Cancelled) => {
+                session.restore_step_notices(std::mem::take(&mut injected));
                 emit_generation_end(session);
                 return LoopOutcome::cancelled();
             }
@@ -188,7 +227,11 @@ pub async fn run_tool_loop_until_done(
                 match request_turn(
                     session,
                     &messages,
-                    if has_tools { Some(&tool_specs) } else { None },
+                    if has_tools && !final_step {
+                        Some(&tool_specs)
+                    } else {
+                        None
+                    },
                     false,
                     iterations,
                 )
@@ -196,20 +239,32 @@ pub async fn run_tool_loop_until_done(
                 {
                     Ok(reply) => reply,
                     Err(AishError::Cancelled) => {
+                        session.restore_step_notices(std::mem::take(&mut injected));
                         emit_generation_end(session);
                         return LoopOutcome::cancelled();
                     }
                     Err(second) => {
+                        session.restore_step_notices(std::mem::take(&mut injected));
                         emit_generation_end(session);
                         return LoopOutcome::fatal_with_messages(second, loop_messages);
                     }
                 }
             }
             Err(e) => {
+                session.restore_step_notices(std::mem::take(&mut injected));
                 emit_generation_end(session);
                 return LoopOutcome::fatal_with_messages(e, loop_messages);
             }
         };
+
+        // The notice was this request's tail only. It comes off the message
+        // list the moment the answer is in, before the assistant turn and its
+        // tool results are appended, so the next request carries neither it nor
+        // a gap where it used to be.
+        if !injected.is_empty() {
+            messages.pop();
+            injected.clear();
+        }
 
         session.emit_event(LlmEvent {
             event_type: LlmEventType::GenerationEnd,
@@ -222,6 +277,25 @@ pub async fn run_tool_loop_until_done(
             // The provider stopped at the token limit. Reporting the prefix as
             // an answer would claim work the model never finished.
             return LoopOutcome::fatal_with_messages(AishError::IncompleteResponse, loop_messages);
+        }
+
+        // The budget's last request is the turn's closing report, even though
+        // it answered with words: the turn is still Incomplete, because the work
+        // stopped at a budget and not at an ending. Keeping the text gives the
+        // ticket's card (and the reviewer's narrowed hand-back) the model's own
+        // closing line instead of a machine marker alone. Tool calls the model
+        // made anyway are not run: the step exists to say how far the work got.
+        if final_step {
+            if let Some(text) = reply.content.filter(|text| !text.trim().is_empty()) {
+                last_assistant_text = text;
+            }
+            let outcome = extract_spawn_outcome(
+                TerminationKind::MaxTurnsReached {
+                    last_assistant_text,
+                },
+                &config.outcome_config(),
+            );
+            return LoopOutcome::from_spawn_outcome(outcome, loop_messages, None);
         }
 
         if reply.tool_calls.is_empty() {
@@ -272,6 +346,15 @@ pub async fn run_tool_loop_until_done(
             } else {
                 session.execute_tool_external(tc).await
             };
+            // One rule, two readers: the supervisor's watchdog warns the person
+            // at the same count and ends the ticket at twice it. This is the
+            // half that lets the model change course before that happens.
+            if let Some(run) = repeat.observe(&tc.name, &tc.arguments) {
+                pending.push(StepNotice::new(
+                    NoticeSource::Loop,
+                    crate::notice::loop_notice(&tc.name, run),
+                ));
+            }
             // Read before the result is moved into the message below: the flag
             // decides whether there is another round at all.
             let end_turn = result.ends_turn();
@@ -308,6 +391,42 @@ pub async fn run_tool_loop_until_done(
                 );
                 return LoopOutcome::from_spawn_outcome(outcome, loop_messages, None);
             }
+        }
+    }
+}
+
+/// The trailing run of identical tool calls in one turn, as the loop sees it.
+///
+/// Counted from the calls this loop actually dispatched (name and arguments),
+/// not from a rendered block stream: the loop is the only reader that needs no
+/// interpretation, and it is the only producer that can reach the model.
+#[derive(Default)]
+struct RepeatTrack {
+    subject: Option<(String, String)>,
+    run: u32,
+    warned: bool,
+}
+
+impl RepeatTrack {
+    /// Record one call; `Some(run)` exactly once when this call reaches
+    /// [`LOOP_NOTICE_AT`] and the model has not been told about this run yet.
+    fn observe(&mut self, tool: &str, arguments: &str) -> Option<u32> {
+        let same = self
+            .subject
+            .as_ref()
+            .is_some_and(|(seen_tool, seen_args)| seen_tool == tool && seen_args == arguments);
+        if same {
+            self.run += 1;
+        } else {
+            self.subject = Some((tool.to_string(), arguments.to_string()));
+            self.run = 1;
+            self.warned = false;
+        }
+        if self.run == LOOP_NOTICE_AT && !self.warned {
+            self.warned = true;
+            Some(self.run)
+        } else {
+            None
         }
     }
 }
@@ -386,10 +505,9 @@ async fn request_turn(
 ///
 /// The accumulation shape mirrors the main chat path (`session.rs`): content and
 /// reasoning deltas are appended, tool-call deltas are keyed by `index` and
-/// assembled in index order. `tool_calls_seen` / `frame_has_tool_call` gate the
-/// content preview the same way the main path does — a plain conversation's
-/// text is rendered by the caller once the turn completes, so re-emitting it as
-/// deltas would duplicate it.
+/// assembled in index order. Every content delta is emitted: this loop only
+/// serves a dispatched turn the person is watching, so text that is meant to be
+/// read is not held back until the turn ends.
 async fn consume_turn_stream(
     session: &LlmSession,
     mut stream: LlmStream,
@@ -407,7 +525,6 @@ async fn consume_turn_stream(
     let mut finish_reason: Option<String> = None;
     let mut text_buffer = String::with_capacity(4096);
     let mut reasoning_started = false;
-    let mut tool_calls_seen = false;
     let mut content_preview_started = false;
     let mut usage = TokenUsage::default();
 
@@ -452,23 +569,21 @@ async fn consume_turn_stream(
                     // instead of accumulating.
                     usage = u;
                 }
-                // Content is parsed before the tool call in the same frame, so
-                // a frame that introduces the first tool call must still
-                // preview the text that came with it.
-                let frame_has_tool_call = events
-                    .iter()
-                    .any(|event| matches!(event, SseEvent::ToolCallDelta { .. }));
+                // Content is parsed before the tool call in the same frame, and
+                // the frame's tool call does not change what this text is: the
+                // person watching a worker sees it as it is written.
                 for event in events {
                     match event {
                         SseEvent::ContentDelta(delta) => {
                             accumulated.push_str(&delta);
-                            if tool_calls_seen || frame_has_tool_call {
-                                if !content_preview_started {
-                                    content_preview_started = true;
-                                    session.emit_content_delta(&accumulated, &accumulated);
-                                } else {
-                                    session.emit_content_delta(&delta, &accumulated);
-                                }
+                            // The first delta carries everything before it so a
+                            // renderer that opens a new block starts complete;
+                            // later ones carry only their own increment.
+                            if !content_preview_started {
+                                content_preview_started = true;
+                                session.emit_content_delta(&accumulated, &accumulated);
+                            } else {
+                                session.emit_content_delta(&delta, &accumulated);
                             }
                         }
                         SseEvent::ReasoningDelta(delta) => {
@@ -496,7 +611,6 @@ async fn consume_turn_stream(
                             arguments,
                             provider_metadata,
                         } => {
-                            tool_calls_seen = true;
                             let entry = tool_calls_accum.entry(index).or_insert_with(|| {
                                 (String::new(), String::new(), String::new(), None)
                             });
@@ -636,6 +750,7 @@ mod tests {
     use crate::types::Tool;
     use aish_context::ContextBudgetPolicy;
     use aish_core::AishError;
+    use std::sync::Arc;
 
     fn disable_context_budget(session: &mut LlmSession) {
         session.set_context_budget_policy(ContextBudgetPolicy {
@@ -755,6 +870,235 @@ mod tests {
 
         assert_eq!(outcome.status, LoopStatus::Incomplete);
         assert!(outcome.text.starts_with("[incomplete: max turns reached]"));
+    }
+
+    /// Whether one request carried a notice of `source`.
+    fn carries_notice(request: &crate::session::SentRequest, source: &str) -> bool {
+        let marker = format!("<notice source=\"{source}\">");
+        request.messages.iter().any(|message| {
+            message.role == "user"
+                && message
+                    .text_content()
+                    .is_some_and(|text| text.contains(&marker))
+        })
+    }
+
+    /// The same call five times earns one line in the next request, and the
+    /// line leaves the wire again as soon as that request is answered: the
+    /// conversation the loop hands back must not contain it either.
+    #[tokio::test]
+    async fn a_repeated_call_is_warned_once_and_the_warning_is_not_replayed() {
+        let same = ("grep", r#"{"pattern":"nginx"}"#);
+        let mut responses = Vec::new();
+        for index in 0..5 {
+            responses.push(Ok(mock_tool_call_response(&[(
+                &format!("c{index}"),
+                same.0,
+                same.1,
+            )])));
+        }
+        responses.push(Ok(mock_tool_call_response(&[(
+            "c5",
+            "read_file",
+            r#"{"path":"/tmp/x"}"#,
+        )])));
+        responses.push(Ok(mock_text_response("done")));
+
+        let mut session = test_session_with_responses(responses);
+        let sent = session.capture_sent_messages();
+        session.register_tool(Box::new(MockTool::new("grep", "same output")));
+        session.register_tool(Box::new(MockTool::new("read_file", "file")));
+
+        let outcome = run_tool_loop_until_done(
+            &session,
+            &ChatMessage::user("find nginx"),
+            &[],
+            &ToolLoopConfig {
+                max_turns: 20,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(outcome.status, LoopStatus::Complete);
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 7, "one request per step");
+        assert!(
+            !carries_notice(&sent[3], "loop"),
+            "four identical calls are not a loop yet"
+        );
+        assert!(
+            carries_notice(&sent[5], "loop"),
+            "the request after the fifth identical call is told why"
+        );
+        assert!(
+            !carries_notice(&sent[6], "loop"),
+            "the warning is one turn only, not replayed"
+        );
+        assert_eq!(
+            sent.iter()
+                .filter(|req| carries_notice(req, "loop"))
+                .count(),
+            1,
+            "one warning per stretch"
+        );
+        assert!(
+            !outcome.new_messages.iter().any(|message| message
+                .text_content()
+                .is_some_and(|text| text.contains("<notice"))),
+            "a notice is never part of the turn's evidence"
+        );
+    }
+
+    /// The last request of a budget is the turn's closing report: the notice is
+    /// there, the tools are gone, and the model's words survive into the
+    /// incomplete text instead of being replaced by a machine marker.
+    #[tokio::test]
+    async fn the_last_step_asks_for_a_report_without_tools() {
+        let mut session = test_session_with_responses(vec![
+            Ok(mock_tool_call_response(&[("c1", "grep", "{}")])),
+            Ok(mock_text_response("wrote report.md; not done: the index")),
+        ]);
+        let sent = session.capture_sent_messages();
+        session.register_tool(Box::new(MockTool::new("grep", "out")));
+
+        let outcome = run_tool_loop_until_done(
+            &session,
+            &ChatMessage::user("index the tree"),
+            &[],
+            &ToolLoopConfig {
+                max_turns: 2,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(outcome.status, LoopStatus::Incomplete);
+        assert!(
+            outcome.text.contains("not done: the index"),
+            "the closing words are kept for the card: {}",
+            outcome.text
+        );
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(
+            sent[0]
+                .tools
+                .as_ref()
+                .is_some_and(|tools| !tools.is_empty()),
+            "the first step still has tools"
+        );
+        assert_eq!(sent[1].tools, None, "the closing step sends no tools");
+        assert!(
+            carries_notice(&sent[1], "budget"),
+            "the closing step says why its tools are gone"
+        );
+    }
+
+    /// A source polled at the step boundary reaches the model mid-turn, once.
+    #[tokio::test]
+    async fn a_step_notice_source_reaches_the_next_request_only() {
+        struct Once(std::sync::Mutex<usize>);
+
+        impl crate::notice::StepNoticeSource for Once {
+            fn drain(&self) -> Vec<StepNotice> {
+                let mut calls = self.0.lock().unwrap();
+                *calls += 1;
+                if *calls == 2 {
+                    vec![StepNotice::new(
+                        NoticeSource::Person,
+                        crate::notice::person_notice("use the staging key"),
+                    )]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+
+        let mut session = test_session_with_responses(vec![
+            Ok(mock_tool_call_response(&[("c1", "grep", "{}")])),
+            Ok(mock_text_response("used the staging key")),
+        ]);
+        let sent = session.capture_sent_messages();
+        session.register_tool(Box::new(MockTool::new("grep", "out")));
+        session.set_step_notice_source(Arc::new(Once(std::sync::Mutex::new(0))));
+
+        let outcome = run_tool_loop_until_done(
+            &session,
+            &ChatMessage::user("deploy"),
+            &[],
+            &ToolLoopConfig {
+                max_turns: 5,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(outcome.status, LoopStatus::Complete);
+        let sent = sent.lock().unwrap();
+        assert!(!carries_notice(&sent[0], "person"));
+        assert!(carries_notice(&sent[1], "person"));
+        assert!(
+            sent[1].messages.iter().any(|message| message
+                .text_content()
+                .is_some_and(|text| text.contains("use the staging key"))),
+            "the person's own words are inside the notice"
+        );
+    }
+
+    /// A request that never completed did not deliver its notice: the source
+    /// gets the person's message back, raw, so the next turn can carry it.
+    #[tokio::test]
+    async fn a_failed_request_restores_the_person_notice_to_its_source() {
+        struct RestoringSource {
+            drained: std::sync::Mutex<usize>,
+            restored: std::sync::Mutex<Vec<StepNotice>>,
+        }
+
+        impl crate::notice::StepNoticeSource for RestoringSource {
+            fn drain(&self) -> Vec<StepNotice> {
+                let mut calls = self.drained.lock().unwrap();
+                *calls += 1;
+                if *calls == 1 {
+                    vec![StepNotice::person("use the staging key")]
+                } else {
+                    Vec::new()
+                }
+            }
+
+            fn restore(&self, notices: Vec<StepNotice>) {
+                self.restored.lock().unwrap().extend(notices);
+            }
+        }
+
+        let mut session =
+            test_session_with_responses(vec![Err(AishError::Llm("rate limited".into()))]);
+        session.register_tool(Box::new(MockTool::new("grep", "out")));
+        let source = Arc::new(RestoringSource {
+            drained: std::sync::Mutex::new(0),
+            restored: std::sync::Mutex::new(Vec::new()),
+        });
+        session.set_step_notice_source(source.clone());
+
+        let outcome = run_tool_loop_until_done(
+            &session,
+            &ChatMessage::user("deploy"),
+            &[],
+            &ToolLoopConfig {
+                max_turns: 5,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(outcome.status, LoopStatus::Fatal);
+        let restored = source.restored.lock().unwrap();
+        assert_eq!(restored.len(), 1, "one notice went back");
+        assert_eq!(
+            restored[0].raw(),
+            Some("use the staging key"),
+            "the producer gets its own text back, not the wire wrapper"
+        );
     }
 
     #[tokio::test]
@@ -1214,12 +1558,12 @@ mod tests {
 
             let events = events.lock();
             let deltas = content_deltas(&events);
-            // Text parsed before the first tool call was not emitted on its
-            // own (a plain conversation's prose is rendered once the turn
-            // completes). The first emission therefore repeats everything
-            // accumulated so far — the main chat path's preview shape — and
-            // each delta after it is incremental.
-            assert_eq!(deltas, vec!["reading the ", "file"]);
+            // Every fragment is emitted: this loop serves a dispatched turn the
+            // person is watching, so prose is painted as it is written, before
+            // the tool call and after it. The first emission repeats everything
+            // accumulated so far — the shape a renderer expects when it opens a
+            // block — and each delta after it is incremental.
+            assert_eq!(deltas, vec!["reading ", "the ", "file", "done"]);
             assert!(
                 events
                     .iter()

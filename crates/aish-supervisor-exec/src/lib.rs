@@ -79,6 +79,13 @@ pub const WORKER_MAX_TURNS: u32 = aish_config::DEFAULT_SUPERVISOR_MAX_TURNS;
 /// instead of restated at each call site.
 pub const DEFAULT_WORKER_TURNS: u32 = WORKER_MAX_TURNS;
 
+/// The smallest budget that still leaves one tool step before the closing one.
+///
+/// The loop reserves its last request for the turn's closing report (tools
+/// off), so a budget of one would spend the whole turn saying what it did not
+/// do. One tool step plus the report is the floor that still means "work".
+const MIN_WORKER_TURNS: u32 = 2;
+
 /// The turn budget this config asks for.
 ///
 /// `supervisor.max_turns` is the single number every worker rung reads, so a
@@ -86,11 +93,13 @@ pub const DEFAULT_WORKER_TURNS: u32 = WORKER_MAX_TURNS;
 /// in-process loop and the CLI's `--exec` default. A configured `0` falls back
 /// to [`WORKER_MAX_TURNS`]: a zero-turn worker could never run, which is not a
 /// policy anyone means, and refusing the whole turn would be worse than
-/// ignoring a nonsense number.
+/// ignoring a nonsense number. A configured `1` is raised to
+/// [`MIN_WORKER_TURNS`] for the same reason: the closing request would leave
+/// no step in which the worker could use a tool.
 pub fn worker_turns_from_config(config: &ConfigModel) -> u32 {
     match config.supervisor.max_turns {
         0 => WORKER_MAX_TURNS,
-        turns => turns,
+        turns => turns.max(MIN_WORKER_TURNS),
     }
 }
 
@@ -999,6 +1008,39 @@ impl Drop for SessionGuard {
     }
 }
 
+/// The person's mid-turn messages, pulled once per model step of an in-process
+/// worker turn.
+///
+/// Behind an [`aish_llm::StepNoticeSource`] because the worker does not own the
+/// input table: the supervisor does, and taking a message is what marks it read.
+/// A turn that ends before its next step never polls, so the message is still
+/// unread and becomes the next turn's prompt.
+struct LivePersonSays {
+    supervisor: Arc<aish_supervisor::Supervisor>,
+    ticket: String,
+}
+
+impl aish_llm::StepNoticeSource for LivePersonSays {
+    fn drain(&self) -> Vec<aish_llm::StepNotice> {
+        self.supervisor
+            .take_mid_turn_says(&self.ticket)
+            .into_iter()
+            .map(aish_llm::StepNotice::person)
+            .collect()
+    }
+
+    /// A request that failed did not deliver the message: make it unread again
+    /// so the next turn carries it as the person's input. The supervisor owns
+    /// the input table, which is why this is the only side that can put it back.
+    fn restore(&self, notices: Vec<aish_llm::StepNotice>) {
+        for notice in notices {
+            if let Some(text) = notice.raw() {
+                let _ = self.supervisor.say(&self.ticket, text);
+            }
+        }
+    }
+}
+
 /// Runs detached workers: each call gets its own session, on its own thread.
 ///
 /// Built once per daemon (or per panel session). `tools` is the main session's
@@ -1158,11 +1200,13 @@ impl DetachedExecutor {
     /// resolved once at construction (see [`worker_turns_from_config`]) so
     /// every rung reads the same number. Zero is treated as "use the default"
     /// for the same reason the config does: a worker with no turns can never
-    /// run, which is not a policy anyone means.
+    /// run, which is not a policy anyone means. One is raised to
+    /// [`MIN_WORKER_TURNS`] because the last request is the closing report,
+    /// which leaves no step in which the worker could use a tool.
     pub fn with_max_turns(mut self, max_turns: u32) -> Self {
         self.max_turns = match max_turns {
             0 => WORKER_MAX_TURNS,
-            turns => turns,
+            turns => turns.max(MIN_WORKER_TURNS),
         };
         self
     }
@@ -1462,6 +1506,12 @@ impl aish_supervisor::Executor for DetachedExecutor {
             )),
             prompt_context: PromptContext::MainChat,
             context_messages: Vec::new(),
+            // The panel renders this turn as it happens: reasoning, prose and
+            // tool cards arrive while the model works instead of after the
+            // call returns. `run_tool_loop_until_done` falls back to one
+            // non-streaming request if the stream dies, so this only changes
+            // what the person sees.
+            stream: true,
         };
         let tools = Arc::clone(&self.tools);
         // The question box is per turn: a worker that asks is waiting for one
@@ -1586,6 +1636,17 @@ impl aish_supervisor::Executor for DetachedExecutor {
                 sub.register_shared_tool(Arc::new(
                     aish_tools::ask_supervisor::AskSupervisorTool::new(questions.clone()),
                 ));
+                // A person's correction that arrives while this turn runs
+                // reaches the model at the next step instead of waiting for a
+                // turn that may run for minutes. Pulled, not pushed: taking an
+                // input marks it read, so a turn that ends before its next step
+                // leaves it unread for the next dispatch instead of dropping it.
+                if let Some(runtime) = &self.supervisor_runtime {
+                    sub.set_step_notice_source(Arc::new(LivePersonSays {
+                        supervisor: Arc::clone(runtime.supervisor()),
+                        ticket: ticket_id.to_string(),
+                    }));
+                }
             })
             .await
         });
@@ -2335,6 +2396,8 @@ impl DetachedExecutor {
             system_message: Some(String::new()),
             prompt_context: aish_llm::PromptContext::MainChat,
             context_messages: Vec::new(),
+            // A check is a yes/no verdict with no session row to paint.
+            stream: false,
         };
         let supervisor_cancel = cancel.clone();
         let outcome = self.runtime.block_on(async {
@@ -2454,7 +2517,12 @@ mod tests {
             serde_yaml::from_str("supervisor:\n  max_turns: 0\n").expect("parse");
         assert_eq!(worker_turns_from_config(&config), WORKER_MAX_TURNS);
 
-        // The executor carries the value, and the same zero rule applies.
+        // One turn is the closing report, which leaves no step for a tool.
+        let config: ConfigModel =
+            serde_yaml::from_str("supervisor:\n  max_turns: 1\n").expect("parse");
+        assert_eq!(worker_turns_from_config(&config), MIN_WORKER_TURNS);
+
+        // The executor carries the value, and the same zero/one rules apply.
         let output: WorkerOutput = Arc::new(Mutex::new(HashMap::new()));
         let executor = minimal_executor(output);
         assert_eq!(executor.max_turns(), WORKER_MAX_TURNS);
@@ -2462,6 +2530,8 @@ mod tests {
         assert_eq!(executor.max_turns(), 9);
         let executor = executor.with_max_turns(0);
         assert_eq!(executor.max_turns(), WORKER_MAX_TURNS);
+        let executor = executor.with_max_turns(1);
+        assert_eq!(executor.max_turns(), MIN_WORKER_TURNS);
     }
 
     /// A loopback provider that answers every request with one canned text

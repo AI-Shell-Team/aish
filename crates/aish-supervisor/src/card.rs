@@ -121,6 +121,11 @@ The acceptance criteria listed in the ticket are what you are judged on. Satisfy
 exactly those, and stop as soon as they are satisfied: do not add self-verification \
 the ticket did not ask for.
 
+A constraint the ticket states explicitly wins over this contract's guidance. When \
+it says not to call a tool — no command, no file write, no network — obey it and \
+answer in your reply instead of saving evidence to a file, even if that makes the \
+reply longer than a card; say in one line that the constraint is why.
+
 When a criterion asks for evidence that would not fit the card, save that evidence \
 to the report file and quote the decisive lines beside its path in your reply.
 
@@ -796,6 +801,16 @@ pub fn relay_due(ctx_percent: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ticket that forbids tools outranks the contract's evidence-file
+    /// guidance: observed live, an "do not call any tools" ticket still got
+    /// bash/read_file/write_file calls because the contract pushes hard for a
+    /// report file.
+    #[test]
+    fn the_worker_contract_lets_an_explicit_ticket_constraint_win() {
+        assert!(WORKER_SYSTEM.contains("wins over this contract's guidance"));
+        assert!(WORKER_SYSTEM.contains("obey it and answer in your reply"));
+    }
 
     /// The budget is a display bound: a missing, malformed or zero value falls
     /// back to the documented default instead of refusing to start.

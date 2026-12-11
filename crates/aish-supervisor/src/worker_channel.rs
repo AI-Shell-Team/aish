@@ -329,6 +329,17 @@ pub enum HostCommand {
         /// The person's message, verbatim.
         text: String,
     },
+    /// Hand the person's message to the running turn.
+    ///
+    /// Unlike [`HostCommand::Prompt`], this does not start a turn: the child
+    /// sends it to the model at its next step, so a correction can change what
+    /// an already-running turn does instead of waiting for it to end. The child
+    /// decides the moment (after the current step's tool results), because only
+    /// it knows where a step boundary is.
+    Steer {
+        /// The person's message, verbatim.
+        text: String,
+    },
     /// Stop the turn: the ticket is over.
     Cancel,
 }
@@ -769,6 +780,20 @@ impl WorkerChannel {
         })
     }
 
+    /// Hand the person's message to the turn that is already running.
+    ///
+    /// No handshake wait: the child is connected (it started the turn), and a
+    /// message that cannot be written means the turn is already over — the
+    /// caller then leaves the input queued for the next turn.
+    pub fn steer(&self, text: &str) -> bool {
+        if self.stop.load(Ordering::SeqCst) || self.end().is_some() {
+            return false;
+        }
+        self.send(&HostCommand::Steer {
+            text: text.to_string(),
+        })
+    }
+
     /// Whether the child has connected and said `ready`.
     pub fn connected(&self) -> bool {
         self.writer.lock().is_some()
@@ -829,6 +854,13 @@ pub struct WorkerClient {
     /// Behind a mutex because a `Receiver` is `Send` but not `Sync`, and the
     /// client is shared with the confirmation callback.
     prompts_rx: Mutex<Receiver<String>>,
+    /// Messages for the turn that is already running, read by [`Self::try_steer`].
+    ///
+    /// A second channel rather than a flag on [`Self::prompts_rx`] because the
+    /// two have different readers: a prompt starts a turn after this one ends,
+    /// a steer changes this one at its next step. Mixing them would make a
+    /// correction arrive as a new turn — the wait the steer exists to remove.
+    steers_rx: Mutex<Receiver<String>>,
     next_id: AtomicU64,
     host_alive: Arc<AtomicBool>,
     cancel: CancelToken,
@@ -863,12 +895,14 @@ impl WorkerClient {
         let reader_stream = stream.try_clone()?;
         let pending: Arc<Mutex<HashMap<u64, Sender<bool>>>> = Arc::new(Mutex::new(HashMap::new()));
         let (prompts_tx, prompts_rx) = mpsc::channel::<String>();
+        let (steers_tx, steers_rx) = mpsc::channel::<String>();
         let host_alive = Arc::new(AtomicBool::new(true));
         let finished: Arc<Mutex<Option<FinishedReport>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
 
         let thread_pending = Arc::clone(&pending);
         let thread_prompts = prompts_tx.clone();
+        let thread_steers = steers_tx.clone();
         let thread_alive = Arc::clone(&host_alive);
         let thread_cancel = cancel.clone();
         let thread_finished = Arc::clone(&finished);
@@ -921,6 +955,12 @@ impl WorkerClient {
                         // reader's only job is to not lose the message.
                         let _ = thread_prompts.send(text);
                     }
+                    Ok(HostCommand::Steer { text }) => {
+                        // Queued the same way, but read by the running turn at
+                        // its next step. A turn that has already ended leaves it
+                        // here for the next one instead of dropping it.
+                        let _ = thread_steers.send(text);
+                    }
                     Ok(HostCommand::Cancel) => thread_cancel.cancel(),
                     Err(_) => continue,
                 }
@@ -945,6 +985,7 @@ impl WorkerClient {
             writer: Mutex::new(stream),
             pending,
             prompts_rx: Mutex::new(prompts_rx),
+            steers_rx: Mutex::new(steers_rx),
             next_id: AtomicU64::new(1),
             host_alive,
             cancel,
@@ -1007,6 +1048,21 @@ impl WorkerClient {
     /// this immediately rather than waiting out `budget`.
     pub fn next_prompt(&self, budget: Duration) -> Option<String> {
         self.prompts_rx.lock().recv_timeout(budget).ok()
+    }
+
+    /// Everything the host sent for the turn that is already running.
+    ///
+    /// Non-blocking on purpose: it is drained at a step boundary, where the
+    /// model is about to be called and waiting for a message would stall a turn
+    /// nobody has interrupted. An empty result means nothing arrived since the
+    /// last step.
+    pub fn try_steer(&self) -> Vec<String> {
+        let rx = self.steers_rx.lock();
+        let mut texts = Vec::new();
+        while let Ok(text) = rx.try_recv() {
+            texts.push(text);
+        }
+        texts
     }
 
     /// Whether the host is still reachable.
@@ -1147,6 +1203,16 @@ pub trait WorkerControl: Send + Sync {
     /// that cannot converse, and forcing every implementor to say so would make
     /// the common case carry a method it never uses.
     fn prompt(&self, _text: &str) -> bool {
+        false
+    }
+
+    /// Hand the person's message to the turn that is already running.
+    ///
+    /// `false` means there is nothing to steer — an in-process worker (whose
+    /// own executor polls the supervisor instead) or a worker whose channel is
+    /// gone. The caller then leaves the input queued for the next turn, which
+    /// is what keeps a correction from vanishing.
+    fn steer(&self, _text: &str) -> bool {
         false
     }
 }
@@ -1494,6 +1560,40 @@ mod tests {
                 approve: true
             }
         );
+        let steer: HostCommand =
+            serde_json::from_str("{\"kind\":\"steer\",\"text\":\"use staging\"}").unwrap();
+        assert_eq!(
+            steer,
+            HostCommand::Steer {
+                text: "use staging".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_steer_reaches_the_child_without_starting_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let channel = channel_at(dir.path());
+        let host = FixedHost::new(ApprovalOutcome::Denied);
+        channel.serve(host);
+        let client =
+            WorkerClient::connect(channel.path(), Duration::from_secs(5), CancelToken::new())
+                .expect("connect");
+        client.ready("tk-1").unwrap();
+
+        assert!(channel.steer("use the staging key"));
+        assert!(
+            wait_until(
+                || client.try_steer() == vec!["use the staging key".to_string()],
+                Duration::from_secs(2)
+            ),
+            "the child's turn finds the correction at its next step"
+        );
+        assert!(
+            client.next_prompt(Duration::from_millis(1)).is_none(),
+            "a steer is not a new turn"
+        );
+        channel.close();
     }
 
     #[test]
