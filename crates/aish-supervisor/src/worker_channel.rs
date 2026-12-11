@@ -220,6 +220,13 @@ pub enum WorkerEvent {
         id: u64,
         /// The question, as the worker phrased it.
         text: String,
+        /// Input ids this turn drained before asking.
+        ///
+        /// A question ends the turn without a `finished` report, so this is the
+        /// only place the host learns that the correction it steered was seen.
+        /// Defaulted on the wire so an older child still parses.
+        #[serde(default)]
+        delivered: Vec<String>,
     },
     /// A tool call started.
     ///
@@ -468,6 +475,8 @@ pub struct WorkerChannel {
     stop: Arc<AtomicBool>,
     ended: Arc<Mutex<Option<ChannelEnd>>>,
     question: Arc<Mutex<Option<String>>>,
+    /// Input ids the question-ending turn drained before asking.
+    question_delivered: Arc<Mutex<Vec<String>>>,
     finished: Arc<Mutex<Option<FinishedReport>>>,
     /// How many turns the child has reported finishing.
     ///
@@ -517,6 +526,7 @@ impl WorkerChannel {
             stop: Arc::new(AtomicBool::new(false)),
             ended: Arc::new(Mutex::new(None)),
             question: Arc::new(Mutex::new(None)),
+            question_delivered: Arc::new(Mutex::new(Vec::new())),
             finished: Arc::new(Mutex::new(None)),
             turns: Arc::new(AtomicU64::new(0)),
             thread: Mutex::new(None),
@@ -684,8 +694,11 @@ impl WorkerChannel {
                         approve: outcome.is_approved(),
                     });
                 }
-                WorkerEvent::Question { text, .. } => {
+                WorkerEvent::Question {
+                    text, delivered, ..
+                } => {
                     *self.question.lock() = Some(text.clone());
+                    *self.question_delivered.lock() = delivered;
                     host.question(&text);
                 }
                 WorkerEvent::ToolStart { name, target, at } => {
@@ -850,6 +863,11 @@ impl WorkerChannel {
     /// The question the child asked, if any.
     pub fn question(&self) -> Option<String> {
         self.question.lock().clone()
+    }
+
+    /// Input ids the question-ending turn drained before asking.
+    pub fn question_delivered(&self) -> Vec<String> {
+        self.question_delivered.lock().clone()
     }
 
     /// The child's own `finished` line, if it sent one.
@@ -1139,9 +1157,13 @@ impl WorkerClient {
     /// Tell the host the worker needs a person and is ending its turn.
     pub fn question(&self, text: &str) -> std::io::Result<()> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        // A question ends the turn without a `finished` report; the host needs
+        // this turn's drains here, or it restores a correction the model saw.
+        let delivered = std::mem::take(&mut *self.delivered.lock());
         self.send(&WorkerEvent::Question {
             id,
             text: text.to_string(),
+            delivered,
         })
     }
 
@@ -1200,6 +1222,10 @@ impl WorkerClient {
     /// a progress line rather than an answer, and the host must not treat the
     /// turn as delivered work.
     pub fn finished(&self, ok: bool, text: &str, incomplete: bool) -> std::io::Result<()> {
+        // A steer that arrived after the last step was never seen by the model.
+        // Drop the queued copy; the host restores the input by id, and keeping
+        // both would deliver the same correction twice.
+        while self.steers_rx.lock().try_recv().is_ok() {}
         // This turn's drains are the host's proof of delivery. A steer written
         // after the last step stays out of the list and is made unread again.
         let delivered: Vec<String> = std::mem::take(&mut *self.delivered.lock());
@@ -1601,6 +1627,13 @@ mod tests {
         let client =
             WorkerClient::connect(channel.path(), Duration::from_secs(5), CancelToken::new())
                 .expect("connect");
+        // A correction drained before the question travels with it: the host
+        // must not restore a message the model saw.
+        assert!(channel.steer("say-tk-1", "use the staging key"));
+        assert!(
+            wait_until(|| !client.try_steer().is_empty(), Duration::from_secs(2)),
+            "the steer reaches the child"
+        );
         client.question("which branch?").unwrap();
         assert!(
             wait_until(
@@ -1611,6 +1644,11 @@ mod tests {
             channel.question()
         );
         assert_eq!(host.questions.lock().as_slice(), ["which branch?"]);
+        assert_eq!(
+            channel.question_delivered(),
+            vec!["say-tk-1".to_string()],
+            "the question frame reports this turn's drains"
+        );
         channel.close();
     }
 

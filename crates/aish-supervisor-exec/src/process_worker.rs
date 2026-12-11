@@ -251,10 +251,12 @@ impl WorkerControl for ExecWorker {
     /// The write only proves the child has the message; this proves the model
     /// saw it, which is what lets the host restore the rest.
     fn delivered(&self) -> Vec<String> {
-        self.channel
-            .finished()
-            .map(|report| report.delivered)
-            .unwrap_or_default()
+        // A question ends the turn without a `finished` report; the question
+        // frame carries the same proof of delivery.
+        if let Some(report) = self.channel.finished() {
+            return report.delivered;
+        }
+        self.channel.question_delivered()
     }
 }
 
