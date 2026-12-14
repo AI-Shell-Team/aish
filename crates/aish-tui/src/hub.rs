@@ -2549,7 +2549,6 @@ mod tests {
             truncated: true,
             total_lines: Some(1),
             offload_paths: vec!["/tmp/out.txt".to_string()],
-            ..Default::default()
         };
         let blocks = vec![block.clone()];
         let folded = output_rows(&blocks, 60, &[]);
@@ -2591,7 +2590,6 @@ mod tests {
             truncated: false,
             total_lines: Some(5),
             offload_paths: Vec::new(),
-            ..Default::default()
         };
         let folded = output_rows(&[block], 60, &[]);
         let folded_text: Vec<String> = folded.iter().map(InspectorRow::text).collect();
@@ -2621,7 +2619,6 @@ mod tests {
             truncated: true,
             total_lines: Some(100),
             offload_paths: Vec::new(),
-            ..Default::default()
         };
         let folded = output_rows(&[block], 60, &[]);
         let folded_text: Vec<String> = folded.iter().map(InspectorRow::text).collect();
