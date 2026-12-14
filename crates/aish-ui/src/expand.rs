@@ -14,7 +14,7 @@ use crate::{PanelComponent, PanelEvent};
 /// A scrollable text viewer panel for displaying collapsed/expanded output.
 pub struct ExpandPanel {
     lines: Vec<String>,
-    scroll_offset: u16,
+    scroll_offset: Cell<u16>,
     title: String,
     footer_hint: String,
     /// Inner area height saved during the last render, used for scroll clamping.
@@ -40,7 +40,7 @@ impl ExpandPanel {
         let lines = content.lines().map(str::to_owned).collect();
         Self {
             lines,
-            scroll_offset: 0,
+            scroll_offset: Cell::new(0),
             title: title.into(),
             footer_hint: footer_hint.into(),
             last_visible_height: Cell::new(1),
@@ -134,8 +134,12 @@ impl PanelComponent for ExpandPanel {
 
         let rows = self.display_rows(inner.width);
         self.last_wrapped_lines.set(rows.len());
+        // Rewrapping on resize can leave the retained offset past the last
+        // row; clamp it so the panel never renders a blank page.
+        let offset = self.scroll_offset.get().min(self.max_scroll(inner.height));
+        self.scroll_offset.set(offset);
         let paragraph = Paragraph::new(rows.into_iter().map(Line::from).collect::<Vec<_>>())
-            .scroll((self.scroll_offset, 0));
+            .scroll((offset, 0));
         frame.render_widget(paragraph, inner);
         frame.render_widget(block, area);
     }
@@ -154,35 +158,42 @@ impl PanelComponent for ExpandPanel {
             }
             KeyCode::Esc => PanelEvent::Cancel,
             KeyCode::Up => {
-                self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                self.scroll_offset
+                    .set(self.scroll_offset.get().saturating_sub(1));
                 PanelEvent::Continue
             }
             KeyCode::Down => {
-                self.scroll_offset = self
-                    .scroll_offset
-                    .saturating_add(1)
-                    .min(self.max_scroll(self.last_visible_height.get()));
+                self.scroll_offset.set(
+                    self.scroll_offset
+                        .get()
+                        .saturating_add(1)
+                        .min(self.max_scroll(self.last_visible_height.get())),
+                );
                 PanelEvent::Continue
             }
             KeyCode::PageUp => {
                 let step = self.last_visible_height.get().max(1);
-                self.scroll_offset = self.scroll_offset.saturating_sub(step);
+                self.scroll_offset
+                    .set(self.scroll_offset.get().saturating_sub(step));
                 PanelEvent::Continue
             }
             KeyCode::PageDown => {
                 let step = self.last_visible_height.get().max(1);
-                self.scroll_offset = self
-                    .scroll_offset
-                    .saturating_add(step)
-                    .min(self.max_scroll(self.last_visible_height.get()));
+                self.scroll_offset.set(
+                    self.scroll_offset
+                        .get()
+                        .saturating_add(step)
+                        .min(self.max_scroll(self.last_visible_height.get())),
+                );
                 PanelEvent::Continue
             }
             KeyCode::Home => {
-                self.scroll_offset = 0;
+                self.scroll_offset.set(0);
                 PanelEvent::Continue
             }
             KeyCode::End => {
-                self.scroll_offset = self.max_scroll(self.last_visible_height.get());
+                self.scroll_offset
+                    .set(self.max_scroll(self.last_visible_height.get()));
                 PanelEvent::Continue
             }
             _ => PanelEvent::Continue,
@@ -218,7 +229,7 @@ mod tests {
         let mut panel = ExpandPanel::new("Test", "a\nb\nc\nd\ne");
         let down = Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(panel.handle_event(down), PanelEvent::Continue);
-        assert_eq!(panel.scroll_offset, 1);
+        assert_eq!(panel.scroll_offset.get(), 1);
     }
 
     fn render_text(panel: &ExpandPanel, width: u16, height: u16) -> String {
@@ -252,5 +263,21 @@ mod tests {
         // Wrapping may split the marker across two rows; its head is enough
         // to prove End reached the tail.
         assert!(after.contains("TAIL_"), "End must reach the tail");
+    }
+
+    #[test]
+    fn widening_the_panel_clamps_an_end_scroll_instead_of_blanking() {
+        let content = "x".repeat(300) + "TAIL_MARKER";
+        let mut panel = ExpandPanel::new("Test", &content);
+        render_text(&panel, 20, 6);
+        let end = Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        panel.handle_event(end);
+        assert!(panel.scroll_offset.get() > 0);
+
+        // At the wider width the content now fits; the stale offset would
+        // skip past every row and paint an empty panel.
+        let wide = render_text(&panel, 120, 6);
+        assert_eq!(panel.scroll_offset.get(), 0);
+        assert!(wide.contains('x'), "content must not disappear: {wide}");
     }
 }

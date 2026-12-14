@@ -7065,10 +7065,22 @@ impl AishShell {
                                             .unwrap_or("bash")
                                             .to_string();
                                         let full_output = full_output.unwrap_or(content);
-                                        expand_history_ref
-                                            .lock()
-                                            .unwrap()
-                                            .add(command, full_output);
+                                        let offload_paths = event
+                                            .data
+                                            .get("output_offload_paths")
+                                            .and_then(|v| v.as_array())
+                                            .map(|paths| {
+                                                paths
+                                                    .iter()
+                                                    .filter_map(|p| p.as_str().map(str::to_owned))
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        expand_history_ref.lock().unwrap().add(
+                                            command,
+                                            full_output,
+                                            offload_paths,
+                                        );
                                     }
                                 }
                             }
@@ -7400,20 +7412,22 @@ impl AishShell {
         // when the welcome panel truncates them with "and N more".
         if let Some((_, ref plain, ref prev, _)) = upgrade_summary {
             let cl_title = range_title(prev);
-            expand_history
-                .lock()
-                .unwrap()
-                .add(format!("[changelog] {cl_title}"), plain.clone());
+            expand_history.lock().unwrap().add(
+                format!("[changelog] {cl_title}"),
+                plain.clone(),
+                Vec::new(),
+            );
         } else if !changelog.is_empty() {
             // Even when there are ≤2 entries, each one is likely truncated
             // in the panel (inner_width ≈ 56 chars). Store the full text so
             // Ctrl+O can expand it.
             let full_text = prompt::format_changelog_full(&version, &changelog);
             let cl_title = prompt::changelog_title(&version);
-            expand_history
-                .lock()
-                .unwrap()
-                .add(format!("[changelog] {}", cl_title), full_text);
+            expand_history.lock().unwrap().add(
+                format!("[changelog] {}", cl_title),
+                full_text,
+                Vec::new(),
+            );
         }
 
         // The marker advances on the first real user command (see run loop),
@@ -19051,6 +19065,19 @@ fn strip_tool_output_xml(output: &str) -> String {
         }
         cleaned = next.trim_end().to_string();
     }
+    // A truncated preview can end inside a metadata body, leaving its value
+    // (e.g. the "0" of return_code) with no closing tag. Drop that incomplete
+    // block so it is not mistaken for command output.
+    for tag in ["offload", "return_code", "exit-code"] {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        if let Some(start) = cleaned.rfind(&open) {
+            if !cleaned[start..].contains(&close) {
+                cleaned.truncate(start);
+                cleaned = cleaned.trim_end().to_string();
+            }
+        }
+    }
     // Remove incomplete tags (e.g. "<stdo" from truncation)
     let re_incomplete =
         TOOL_XML_INCOMPLETE_RE.get_or_init(|| regex::Regex::new(r"<[^>]*$").unwrap());
@@ -19255,6 +19282,27 @@ mod collapsing_tests {
         let stripped_preview = strip_tool_output_xml(&tagged_preview);
         let full = format!("<stdout>\n{content}\n</stdout>\n<return_code>\n0\n</return_code>");
         let stripped_full = strip_tool_output_xml(&full);
+        assert_eq!(stripped_preview, stripped_full);
+        assert!(!preview_dropped_output(
+            Some(&stripped_full),
+            &stripped_preview,
+            true
+        ));
+    }
+
+    #[test]
+    fn a_cut_inside_the_return_code_body_is_not_reported_as_truncated() {
+        // 477 x's fill the preview to the "0" of <return_code>; the stdout is
+        // complete and the leftover value must not look like lost output.
+        let raw = format!(
+            "<stdout>\n{}\n</stdout>\n<return_code>\n0\n</return_code>",
+            "x".repeat(477)
+        );
+        let preview = &raw[..512];
+        assert!(preview.ends_with("<return_code>\n0"));
+        let stripped_preview = strip_tool_output_xml(preview);
+        let stripped_full = strip_tool_output_xml(&raw);
+        assert_eq!(stripped_preview, "x".repeat(477));
         assert_eq!(stripped_preview, stripped_full);
         assert!(!preview_dropped_output(
             Some(&stripped_full),
