@@ -269,7 +269,9 @@ pub fn apply_event(
                 .get("output_preview")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            let uncapped = aish_core::clean_tool_output(preview, usize::MAX);
             let text = aish_core::clean_tool_output(preview, aish_core::TOOL_RESULT_LINES);
+            let line_capped = uncapped.lines().count() > aish_core::TOOL_RESULT_LINES;
             let total_lines = event
                 .data
                 .get("output_total_lines")
@@ -278,8 +280,7 @@ pub fn apply_event(
                 .filter(|&n| n > 0);
             // The 512-byte flag can fire when only the trailing wrapper was
             // cut. Compare the cleaned full output when the producer sent one;
-            // a result with more raw lines than the block stores is truncated
-            // regardless.
+            // more cleaned lines than the block stores is truncated regardless.
             let mut truncated = event
                 .data
                 .get("output_preview_truncated")
@@ -293,7 +294,7 @@ pub fn apply_event(
                     .map(|full| aish_core::clean_tool_output(full, usize::MAX));
                 truncated = aish_core::preview_dropped_output(full.as_deref(), &text, true);
             }
-            truncated |= total_lines.is_some_and(|total| total > aish_core::TOOL_RESULT_LINES);
+            truncated |= line_capped;
             let offload_paths = event
                 .data
                 .get("output_offload_paths")
@@ -731,6 +732,37 @@ mod tests {
             BlockAction::Block(block) => {
                 assert_eq!(block.text, stdout);
                 assert!(!block.truncated, "only the wrapper was cut");
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    /// Noise lines must not turn a complete 23-line result into a cap.
+    #[test]
+    fn noise_lines_do_not_trigger_the_line_cap() {
+        use aish_core::LlmEventType;
+        let mut lines: Vec<String> = (0..23).map(|n| format!("line {n}")).collect();
+        lines.push("bash: warning: setlocale: LC_ALL: cannot change locale".into());
+        lines.push("bash: warning: setlocale: LC_ALL: cannot change locale".into());
+        let mut stream = BlockStream::new();
+        let actions = apply_event(
+            &mut stream,
+            &event(
+                LlmEventType::ToolExecutionEnd,
+                serde_json::json!({
+                    "tool_name": "bash",
+                    "ok": true,
+                    "output_preview": lines.join("\n"),
+                    "output_total_lines": 25,
+                }),
+                15,
+            ),
+            Instant::now(),
+        );
+        match &actions[0] {
+            BlockAction::Block(block) => {
+                assert_eq!(block.text.lines().count(), 23);
+                assert!(!block.truncated, "the 23 result lines all fit");
             }
             other => panic!("expected a tool result, got {other:?}"),
         }
