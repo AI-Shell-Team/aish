@@ -7008,7 +7008,7 @@ impl AishShell {
                                         None
                                     };
                                     if preview_truncated {
-                                        preview_truncated = preview_dropped_output(
+                                        preview_truncated = aish_core::preview_dropped_output(
                                             full_output.as_deref(),
                                             &content,
                                             true,
@@ -19140,22 +19140,6 @@ fn bash_fold_hint(total_lines: usize, preview_truncated: bool) -> Option<String>
     }
 }
 
-/// Whether the stripped preview lost output the full result still has.
-///
-/// The event's 512-byte limit applies to the raw tagged result, so it can cut
-/// only the trailing `<stdout>`/`<return_code>` wrapper; stripping then makes
-/// the preview equal to the full output. A non-prefix or shorter full result
-/// (offloaded stdout without stderr) cannot prove the preview complete, so the
-/// event's own flag wins.
-fn preview_dropped_output(full: Option<&str>, preview: &str, flagged: bool) -> bool {
-    match full {
-        Some(full) if full.starts_with(preview) && full.len() >= preview.len() => {
-            full.len() > preview.len()
-        }
-        _ => flagged,
-    }
-}
-
 /// Collapse output to first N lines for terminal display, matching Python's
 /// `_collapse_output_lines` behavior: show first `max_lines` lines and append
 /// " ..." if truncated.
@@ -19246,6 +19230,7 @@ mod submitted_line_tests {
 #[cfg(test)]
 mod collapsing_tests {
     use super::*;
+    use aish_core::preview_dropped_output;
 
     #[test]
     fn test_strip_tool_output_xml_removes_return_code_block() {

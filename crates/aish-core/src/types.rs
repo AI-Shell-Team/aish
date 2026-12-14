@@ -136,6 +136,21 @@ pub const TOOL_RESULT_LINES_SHOWN: usize = 2;
 /// two wrapped rows, and an `ssh …` invocation is rarely shorter.
 pub const TOOL_TARGET_CHARS: usize = 200;
 
+/// Whether the stripped preview lost output the full result still has.
+///
+/// The event preview is a byte-capped prefix of the tagged result; comparing
+/// the stripped forms avoids calling a cut that removed only the wrapper
+/// "truncation". A non-prefix or shorter full result cannot prove the preview
+/// complete, so the event's own flag wins.
+pub fn preview_dropped_output(full: Option<&str>, preview: &str, flagged: bool) -> bool {
+    match full {
+        Some(full) if full.starts_with(preview) && full.len() >= preview.len() => {
+            full.len() > preview.len()
+        }
+        _ => flagged,
+    }
+}
+
 /// `text` collapsed onto one line of at most `max_chars` characters.
 ///
 /// Whitespace runs become single spaces because a command's newlines would
@@ -221,6 +236,9 @@ pub fn clean_tool_output(text: &str, max_lines: usize) -> String {
 /// is command output, so only an opener after `</stdout>` / `</stderr>` — or
 /// a result with no stream wrapper at all — starts the metadata region.
 fn metadata_start(lines: &[&str]) -> Option<usize> {
+    let wrapped = lines
+        .iter()
+        .any(|line| matches!(line.trim(), "<stdout>" | "<stderr>"));
     let close = lines
         .iter()
         .rposition(|line| matches!(line.trim(), "</stdout>" | "</stderr>"));
@@ -228,15 +246,24 @@ fn metadata_start(lines: &[&str]) -> Option<usize> {
         Some(i) => (i + 1, &lines[i + 1..]),
         // The preview stopped inside a stream: any opener-shaped text here is
         // command output, not a wrapper.
-        None if lines
-            .iter()
-            .any(|line| matches!(line.trim(), "<stdout>" | "<stderr>")) =>
-        {
-            return None;
-        }
+        None if wrapped => return None,
         None => (0, lines),
     };
-    trailing_metadata_start(rest).map(|offset| base + offset)
+    let offset = trailing_metadata_start(rest)?;
+    let tail = &rest[offset..];
+    // The formatter's metadata always carries a return code. Requiring it
+    // keeps a literal `</stdout>` printed by the command from becoming the
+    // wrapper boundary when the real closer is outside the preview.
+    if !tail.iter().any(|line| is_return_opener(line)) {
+        return None;
+    }
+    Some(base + offset)
+}
+
+/// A return-code/exit-code opener, complete or cut by the preview cap.
+fn is_return_opener(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("<return_code") || trimmed.starts_with("<exit-code")
 }
 
 /// The first line of a metadata-only tail, if `lines` ends in metadata.
@@ -247,12 +274,16 @@ fn metadata_start(lines: &[&str]) -> Option<usize> {
 fn trailing_metadata_start(lines: &[&str]) -> Option<usize> {
     fn opener(line: &str) -> Option<&'static str> {
         let trimmed = line.trim();
-        if trimmed.starts_with("<offload>") {
+        // The preview cap can end in the middle of an opener (`<return_code`);
+        // after a verified wrapper boundary that is still metadata.
+        if trimmed.starts_with("<offload>") || trimmed == "<offload" {
             Some("</offload>")
-        } else if trimmed.starts_with("<return_code>") {
-            Some("</return_code>")
-        } else if trimmed.starts_with("<exit-code>") {
-            Some("</exit-code>")
+        } else if is_return_opener(trimmed) {
+            if trimmed.starts_with("<exit-code") {
+                Some("</exit-code>")
+            } else {
+                Some("</return_code>")
+            }
         } else {
             None
         }
@@ -785,6 +816,36 @@ mod tool_output_tests {
     fn incomplete_trailing_metadata_is_dropped() {
         let raw = "<stdout>\nSHORT_OK\n</stdout>\n<return_code>\n0";
         assert_eq!(clean_tool_output(raw, TOOL_RESULT_LINES), "SHORT_OK");
+    }
+
+    /// A literal closer inside stdout is not the wrapper boundary when the
+    /// real closer is outside the preview.
+    #[test]
+    fn a_literal_stream_closer_does_not_start_metadata() {
+        let raw = format!(
+            "<stdout>\nhead\n</stdout>\n<offload>\n{}\n",
+            "x".repeat(600)
+        );
+        let out = clean_tool_output(&raw, TOOL_RESULT_LINES);
+        assert!(out.contains("head"), "head kept: {out}");
+        assert!(
+            out.contains(&"x".repeat(600)),
+            "stdout after the literal closer kept"
+        );
+    }
+
+    /// An unwrapped result whose body looks like metadata is still output.
+    #[test]
+    fn an_unwrapped_metadata_looking_result_is_kept() {
+        let raw = "<offload>data</offload>";
+        assert_eq!(clean_tool_output(raw, TOOL_RESULT_LINES), raw);
+    }
+
+    /// A preview cut in the middle of a return-code opener drops the fragment.
+    #[test]
+    fn an_incomplete_return_code_opener_after_the_wrapper_is_dropped() {
+        let raw = format!("<stdout>\n{}\n</stdout>\n<return_code", "x".repeat(480));
+        assert_eq!(clean_tool_output(&raw, TOOL_RESULT_LINES), "x".repeat(480));
     }
 
     /// Only the known tags: a result that is itself XML must survive.

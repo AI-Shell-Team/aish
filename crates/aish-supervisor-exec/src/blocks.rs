@@ -276,17 +276,24 @@ pub fn apply_event(
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize)
                 .filter(|&n| n > 0);
-            // The preview cap can cut a one/two-line result without exceeding
-            // TOOL_RESULT_LINES, so the event flag is the primary signal; a
-            // result with more raw lines than the block stores is the other.
-            // (`clean_tool_output` also filters noise lines, which is not
-            // truncation.)
-            let truncated = event
+            // The 512-byte flag can fire when only the trailing wrapper was
+            // cut. Compare the cleaned full output when the producer sent one;
+            // a result with more raw lines than the block stores is truncated
+            // regardless.
+            let mut truncated = event
                 .data
                 .get("output_preview_truncated")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-                || total_lines.is_some_and(|total| total > aish_core::TOOL_RESULT_LINES);
+                .unwrap_or(false);
+            if truncated {
+                let full = event
+                    .data
+                    .get("output_full")
+                    .and_then(|v| v.as_str())
+                    .map(|full| aish_core::clean_tool_output(full, usize::MAX));
+                truncated = aish_core::preview_dropped_output(full.as_deref(), &text, true);
+            }
+            truncated |= total_lines.is_some_and(|total| total > aish_core::TOOL_RESULT_LINES);
             let offload_paths = event
                 .data
                 .get("output_offload_paths")
@@ -687,6 +694,43 @@ mod tests {
             BlockAction::Block(block) => {
                 assert!(block.truncated);
                 assert_eq!(block.total_lines, Some(100));
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    /// A preview cut that only removed wrapper bytes is not truncation.
+    #[test]
+    fn a_metadata_only_cut_does_not_mark_the_result_truncated() {
+        use aish_core::LlmEventType;
+        let stdout = "x".repeat(450);
+        let full = format!(
+            "<stdout>\n{stdout}\n</stdout>\n<return_code>\n0\n</return_code>\n\
+             <offload>\n{{\"reason\":\"below_threshold\"}}\n</offload>"
+        );
+        // 512 bytes cuts the tagged result inside the metadata tail.
+        let preview = &full[..512];
+        let mut stream = BlockStream::new();
+        let actions = apply_event(
+            &mut stream,
+            &event(
+                LlmEventType::ToolExecutionEnd,
+                serde_json::json!({
+                    "tool_name": "bash",
+                    "ok": true,
+                    "output_preview": preview,
+                    "output_full": full,
+                    "output_total_lines": 1,
+                    "output_preview_truncated": true,
+                }),
+                14,
+            ),
+            Instant::now(),
+        );
+        match &actions[0] {
+            BlockAction::Block(block) => {
+                assert_eq!(block.text, stdout);
+                assert!(!block.truncated, "only the wrapper was cut");
             }
             other => panic!("expected a tool result, got {other:?}"),
         }
