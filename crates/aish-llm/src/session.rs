@@ -1995,14 +1995,50 @@ impl LlmSession {
                 // (result.output only contains a 1 KB preview in that case).
                 // Cap at 256 KB to avoid passing huge data through events.
                 const MAX_FULL_OUTPUT: usize = 256 * 1024;
-                let full = result
-                    .meta
-                    .as_ref()
-                    .and_then(|m| m.get("offload"))
-                    .and_then(|o| o.get("stdout_path"))
-                    .and_then(|p| p.as_str())
-                    .and_then(|path| std::fs::read_to_string(path).ok())
-                    .unwrap_or_else(|| result.output.clone());
+                // Offloaded output keeps the complete stdout and stderr on
+                // disk. Read both (a stderr-only result would otherwise look
+                // empty) and pass the paths so the Ctrl+O panel can point at
+                // the full output when the event cap truncates this copy.
+                let mut offload_paths = Vec::new();
+                let mut offloaded = String::new();
+                let mut read_failed = false;
+                if let Some(offload) = result.meta.as_ref().and_then(|m| m.get("offload")) {
+                    for key in ["stdout_path", "stderr_path"] {
+                        let Some(path) = offload.get(key).and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        if path.is_empty() {
+                            continue;
+                        }
+                        offload_paths.push(path.to_string());
+                        match std::fs::read_to_string(path) {
+                            Ok(text) => {
+                                if !offloaded.is_empty()
+                                    && !text.is_empty()
+                                    && !offloaded.ends_with('\n')
+                                {
+                                    offloaded.push('\n');
+                                }
+                                offloaded.push_str(&text);
+                            }
+                            Err(_) => read_failed = true,
+                        }
+                    }
+                }
+                if !offload_paths.is_empty() {
+                    event_data["output_offload_paths"] = serde_json::json!(offload_paths);
+                }
+                // A failed read must not silently drop the other stream: fall
+                // back to the preview (which carries both) and say why the
+                // full copy is missing.
+                let mut full = if read_failed || offloaded.is_empty() {
+                    result.output.clone()
+                } else {
+                    offloaded
+                };
+                if read_failed {
+                    full.push_str("\n... (full offload output could not be read)");
+                }
                 let full = if full.len() > MAX_FULL_OUTPUT {
                     let mut end = MAX_FULL_OUTPUT;
                     while end > 0 && !full.is_char_boundary(end) {
@@ -4526,6 +4562,8 @@ mod tests {
             Some("line one\nline two\nline three")
         );
         assert_eq!(event.data["output_total_lines"].as_u64(), Some(3));
+        // A preview that fits is not flagged as cut.
+        assert!(event.data.get("output_preview_truncated").is_none());
         // The bash-only full-output path stays bash-only.
         assert!(event.data.get("output_full").is_none());
     }
@@ -4581,6 +4619,158 @@ mod tests {
         assert!(preview.len() <= 512, "preview must stay bounded");
         assert!(preview.chars().all(|c| c == '漢'), "no broken characters");
         assert!(!preview.is_empty());
+        // One long line: the line count cannot reveal the cut, so the event
+        // must say the preview itself dropped the tail.
+        assert_eq!(event.data["output_total_lines"].as_u64(), Some(1));
+        assert_eq!(event.data["output_preview_truncated"].as_bool(), Some(true));
+    }
+
+    /// Offloaded output keeps the complete streams on disk. The event must
+    /// read both (stderr-only output is not empty) and carry the paths so a
+    /// capped Ctrl+O record can still point at the full result.
+    #[tokio::test]
+    async fn tool_execution_end_reads_both_offload_streams_and_reports_paths() {
+        struct OffloadTool {
+            stdout_path: std::path::PathBuf,
+            stderr_path: std::path::PathBuf,
+        }
+
+        impl Tool for OffloadTool {
+            fn name(&self) -> &str {
+                "bash"
+            }
+            fn description(&self) -> &str {
+                "offloads"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            fn execute(&self, _args: serde_json::Value) -> crate::types::ToolResult {
+                let mut result = crate::types::ToolResult::success("preview");
+                result.meta = Some(serde_json::json!({
+                    "offload": {
+                        "stdout_path": self.stdout_path,
+                        "stderr_path": self.stderr_path,
+                    }
+                }));
+                result
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let stdout_path = dir.path().join("stdout.txt");
+        let stderr_path = dir.path().join("stderr.txt");
+        std::fs::write(&stdout_path, "out\n").unwrap();
+        std::fs::write(&stderr_path, "err\n").unwrap();
+
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.register_tool(Box::new(OffloadTool {
+            stdout_path: stdout_path.clone(),
+            stderr_path: stderr_path.clone(),
+        }));
+
+        let seen_event = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_event_cb = seen_event.clone();
+        session.set_event_callback(std::sync::Arc::new(move |event| {
+            if matches!(event.event_type, aish_core::LlmEventType::ToolExecutionEnd) {
+                *seen_event_cb.lock().unwrap() = Some(event);
+            }
+            None
+        }));
+
+        let tool_call = ToolCall {
+            id: "call_1".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+            provider_metadata: None,
+        };
+        session.execute_tool_external(&tool_call).await;
+
+        let event = seen_event
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("missing ToolExecutionEnd event");
+        assert_eq!(event.data["output_full"].as_str(), Some("out\nerr\n"));
+        let paths: Vec<&str> = event.data["output_offload_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![stdout_path.to_str().unwrap(), stderr_path.to_str().unwrap()]
+        );
+    }
+
+    /// A failed offload read must keep the preview (both streams) instead of
+    /// silently returning only the stream whose file was readable.
+    #[tokio::test]
+    async fn tool_execution_end_keeps_the_preview_when_an_offload_read_fails() {
+        struct OffloadTool {
+            stdout_path: std::path::PathBuf,
+            stderr_path: std::path::PathBuf,
+        }
+
+        impl Tool for OffloadTool {
+            fn name(&self) -> &str {
+                "bash"
+            }
+            fn description(&self) -> &str {
+                "offloads"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            fn execute(&self, _args: serde_json::Value) -> crate::types::ToolResult {
+                let mut result = crate::types::ToolResult::success("preview");
+                result.meta = Some(serde_json::json!({
+                    "offload": {
+                        "stdout_path": self.stdout_path,
+                        "stderr_path": self.stderr_path,
+                    }
+                }));
+                result
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let stdout_path = dir.path().join("missing.txt");
+        let stderr_path = dir.path().join("stderr.txt");
+        std::fs::write(&stderr_path, "err\n").unwrap();
+
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.register_tool(Box::new(OffloadTool {
+            stdout_path,
+            stderr_path,
+        }));
+
+        let seen_event = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_event_cb = seen_event.clone();
+        session.set_event_callback(std::sync::Arc::new(move |event| {
+            if matches!(event.event_type, aish_core::LlmEventType::ToolExecutionEnd) {
+                *seen_event_cb.lock().unwrap() = Some(event);
+            }
+            None
+        }));
+
+        let tool_call = ToolCall {
+            id: "call_1".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+            provider_metadata: None,
+        };
+        session.execute_tool_external(&tool_call).await;
+
+        let event = seen_event
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("missing ToolExecutionEnd event");
+        let full = event.data["output_full"].as_str().unwrap();
+        assert!(full.starts_with("preview"), "preview kept: {full}");
+        assert!(full.contains("could not be read"));
     }
 
     // Tool whose preflight always returns Confirm and counts how many times

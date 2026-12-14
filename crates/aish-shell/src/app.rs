@@ -6987,6 +6987,45 @@ impl AishShell {
                                         .and_then(|v| v.as_u64())
                                         .unwrap_or_else(|| content.lines().count() as u64)
                                         as usize;
+                                    let mut preview_truncated = event
+                                        .data
+                                        .get("output_preview_truncated")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false);
+                                    // The 512-byte preview may cut only the
+                                    // trailing XML wrapper, which stripping
+                                    // removes: the preview then holds the whole
+                                    // result and must not claim truncation.
+                                    let full_output = if preview_truncated
+                                        || total_lines > aish_core::TOOL_RESULT_LINES_SHOWN
+                                    {
+                                        event
+                                            .data
+                                            .get("output_full")
+                                            .and_then(|v| v.as_str())
+                                            .map(strip_tool_output_xml)
+                                    } else {
+                                        None
+                                    };
+                                    if preview_truncated {
+                                        preview_truncated = preview_dropped_output(
+                                            full_output.as_deref(),
+                                            &content,
+                                            true,
+                                        );
+                                    }
+                                    let fold_hint = bash_fold_hint(total_lines, preview_truncated);
+                                    let offload_paths: Vec<String> = event
+                                        .data
+                                        .get("output_offload_paths")
+                                        .and_then(|v| v.as_array())
+                                        .map(|paths| {
+                                            paths
+                                                .iter()
+                                                .filter_map(|p| p.as_str().map(str::to_owned))
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
                                     let rail = theme::dim(theme::TOOL_BOX_MID);
                                     let collapsed = collapse_display_lines(
                                         &content,
@@ -6997,18 +7036,31 @@ impl AishShell {
                                         .map(|l| format!("{}   {}", rail, theme::dim(l)))
                                         .collect::<Vec<_>>()
                                         .join("\n");
-                                    if total_lines > aish_core::TOOL_RESULT_LINES_SHOWN {
-                                        let hidden =
-                                            total_lines - aish_core::TOOL_RESULT_LINES_SHOWN;
-                                        let ctrl_o = theme::bold(&theme::accent("Ctrl+O"));
+                                    let ctrl_o = theme::bold(&theme::accent("Ctrl+O"));
+                                    if let Some(hint) = &fold_hint {
                                         preview_ansi.push_str(&format!(
-                                            "\n{}   {}{} lines hidden ─── {}{}",
+                                            "\n{}   {}{} ─── {}{}",
                                             rail,
                                             theme::dim("... "),
-                                            hidden,
+                                            theme::dim(hint),
                                             ctrl_o,
                                             theme::dim(" to expand ...")
                                         ));
+                                        // Ctrl+O keeps 64 KiB; name the file
+                                        // holding the complete output when the
+                                        // record will be capped.
+                                        if !offload_paths.is_empty()
+                                            && full_output.as_ref().is_some_and(|full| {
+                                                full.len() > crate::expand_history::MAX_OUTPUT_BYTES
+                                            })
+                                        {
+                                            preview_ansi.push_str(&format!(
+                                                "\n{}   {}{}",
+                                                rail,
+                                                theme::dim("full output: "),
+                                                theme::dim(&offload_paths.join(", "))
+                                            ));
+                                        }
                                     }
                                     preview_ansi.push('\n');
                                     if let Some(ctx) =
@@ -7027,9 +7079,10 @@ impl AishShell {
                                     );
                                     print!("{}", preview_ansi);
                                     let _ = io::stdout().flush();
-                                    // Only record to expand history when output is
-                                    // actually collapsed (total_lines > 2).
-                                    if total_lines > 2 {
+                                    // Only record to expand history when output
+                                    // is actually collapsed: whole lines over
+                                    // the card height, or a truncated preview.
+                                    if fold_hint.is_some() {
                                         let command = event
                                             .data
                                             .get("tool_args")
@@ -7037,16 +7090,12 @@ impl AishShell {
                                             .and_then(|c| c.as_str())
                                             .unwrap_or("bash")
                                             .to_string();
-                                        let full_output = event
-                                            .data
-                                            .get("output_full")
-                                            .and_then(|v| v.as_str())
-                                            .map(|s| strip_tool_output_xml(s))
-                                            .unwrap_or(content);
-                                        expand_history_ref
-                                            .lock()
-                                            .unwrap()
-                                            .add(command, full_output);
+                                        let full_output = full_output.unwrap_or(content);
+                                        expand_history_ref.lock().unwrap().add(
+                                            command,
+                                            full_output,
+                                            offload_paths,
+                                        );
                                     }
                                 }
                             }
@@ -7378,20 +7427,22 @@ impl AishShell {
         // when the welcome panel truncates them with "and N more".
         if let Some((_, ref plain, ref prev, _)) = upgrade_summary {
             let cl_title = range_title(prev);
-            expand_history
-                .lock()
-                .unwrap()
-                .add(format!("[changelog] {cl_title}"), plain.clone());
+            expand_history.lock().unwrap().add(
+                format!("[changelog] {cl_title}"),
+                plain.clone(),
+                Vec::new(),
+            );
         } else if !changelog.is_empty() {
             // Even when there are ≤2 entries, each one is likely truncated
             // in the panel (inner_width ≈ 56 chars). Store the full text so
             // Ctrl+O can expand it.
             let full_text = prompt::format_changelog_full(&version, &changelog);
             let cl_title = prompt::changelog_title(&version);
-            expand_history
-                .lock()
-                .unwrap()
-                .add(format!("[changelog] {}", cl_title), full_text);
+            expand_history.lock().unwrap().add(
+                format!("[changelog] {}", cl_title),
+                full_text,
+                Vec::new(),
+            );
         }
 
         // The marker advances on the first real user command (see run loop),
@@ -19029,6 +19080,33 @@ fn strip_tool_output_xml(output: &str) -> String {
         }
         cleaned = next.trim_end().to_string();
     }
+    // A truncated preview can end inside a metadata body, leaving its value
+    // (e.g. the "0" of return_code) with no closing tag. Drop that incomplete
+    // block so it is not mistaken for command output. Metadata follows the
+    // stream wrappers: a literal opener inside stdout/stderr is command
+    // output and must stay.
+    let stream_close = [cleaned.rfind("</stdout>"), cleaned.rfind("</stderr>")]
+        .into_iter()
+        .flatten()
+        .max();
+    let metadata_start = match stream_close {
+        Some(end) => end + "</stdout>".len(),
+        // The preview stopped inside a stream, so no metadata block follows
+        // it; anything opener-shaped before the end is literal output.
+        None if cleaned.contains("<stdout>") || cleaned.contains("<stderr>") => cleaned.len(),
+        None => 0,
+    };
+    for tag in ["offload", "return_code", "exit-code"] {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let rest = &cleaned[metadata_start..];
+        if let Some(rel) = rest.rfind(&open) {
+            if !rest[rel..].contains(&close) {
+                cleaned.truncate(metadata_start + rel);
+                cleaned = cleaned.trim_end().to_string();
+            }
+        }
+    }
     // Remove incomplete tags (e.g. "<stdo" from truncation)
     let re_incomplete =
         TOOL_XML_INCOMPLETE_RE.get_or_init(|| regex::Regex::new(r"<[^>]*$").unwrap());
@@ -19041,6 +19119,41 @@ fn strip_tool_output_xml(output: &str) -> String {
     // Trim leading/trailing whitespace but preserve blank lines
     // (they are part of the original output, e.g. YAML section breaks)
     cleaned.trim().to_string()
+}
+
+/// The fold line a bash card draws under its preview, if any.
+///
+/// The card shows the first [`aish_core::TOOL_RESULT_LINES_SHOWN`] preview
+/// lines. Output is folded when whole lines overflow that height, and also
+/// when the byte-limited preview dropped content: a long one- or two-line
+/// result has no extra line to count, yet still loses its tail.
+fn bash_fold_hint(total_lines: usize, preview_truncated: bool) -> Option<String> {
+    if total_lines > aish_core::TOOL_RESULT_LINES_SHOWN {
+        Some(format!(
+            "{} lines hidden",
+            total_lines - aish_core::TOOL_RESULT_LINES_SHOWN
+        ))
+    } else if preview_truncated {
+        Some("output truncated".to_string())
+    } else {
+        None
+    }
+}
+
+/// Whether the stripped preview lost output the full result still has.
+///
+/// The event's 512-byte limit applies to the raw tagged result, so it can cut
+/// only the trailing `<stdout>`/`<return_code>` wrapper; stripping then makes
+/// the preview equal to the full output. A non-prefix or shorter full result
+/// (offloaded stdout without stderr) cannot prove the preview complete, so the
+/// event's own flag wins.
+fn preview_dropped_output(full: Option<&str>, preview: &str, flagged: bool) -> bool {
+    match full {
+        Some(full) if full.starts_with(preview) && full.len() >= preview.len() => {
+            full.len() > preview.len()
+        }
+        _ => flagged,
+    }
 }
 
 /// Collapse output to first N lines for terminal display, matching Python's
@@ -19170,6 +19283,91 @@ mod collapsing_tests {
         let output = lines.join("\n");
         let result = collapse_output(&output, Some("/tmp/offload.raw"), 20, 5);
         assert!(result.contains("/tmp/offload.raw"));
+    }
+
+    #[test]
+    fn long_one_or_two_line_output_gets_a_truncation_hint() {
+        // The event preview is cut at 512 bytes. With one or two lines there
+        // is no hidden line to count, but the card still lost the tail, so it
+        // must say so and offer Ctrl+O.
+        assert_eq!(bash_fold_hint(1, true).as_deref(), Some("output truncated"));
+        assert_eq!(bash_fold_hint(2, true).as_deref(), Some("output truncated"));
+    }
+
+    #[test]
+    fn short_output_with_a_complete_preview_has_no_fold_hint() {
+        // A short single line reads directly; three lines fold by line count.
+        assert_eq!(bash_fold_hint(1, false), None);
+        assert_eq!(bash_fold_hint(2, false), None);
+        assert_eq!(bash_fold_hint(3, false).as_deref(), Some("1 lines hidden"));
+    }
+
+    #[test]
+    fn a_preview_cut_only_inside_the_xml_wrapper_is_not_reported_as_truncated() {
+        // 500 bytes of stdout plus the bash wrapper crosses 512 bytes, so the
+        // raw preview is cut; stripping leaves the complete 500-byte output.
+        let content = "x".repeat(500);
+        let tagged_preview = format!("<stdout>\n{content}\n</stdout>\n<retur");
+        let stripped_preview = strip_tool_output_xml(&tagged_preview);
+        let full = format!("<stdout>\n{content}\n</stdout>\n<return_code>\n0\n</return_code>");
+        let stripped_full = strip_tool_output_xml(&full);
+        assert_eq!(stripped_preview, stripped_full);
+        assert!(!preview_dropped_output(
+            Some(&stripped_full),
+            &stripped_preview,
+            true
+        ));
+    }
+
+    #[test]
+    fn a_literal_metadata_opener_inside_stdout_is_kept() {
+        // The command itself printed "<offload>TAIL"; it is not wrapper
+        // metadata and must not truncate the result.
+        let raw = "<stdout>\nhead\nliteral <offload>TAIL\nend\n</stdout>\n<return_code>\n0\n</return_code>";
+        assert_eq!(
+            strip_tool_output_xml(raw),
+            "head\nliteral <offload>TAIL\nend"
+        );
+    }
+
+    #[test]
+    fn a_cut_inside_the_return_code_body_is_not_reported_as_truncated() {
+        // 477 x's fill the preview to the "0" of <return_code>; the stdout is
+        // complete and the leftover value must not look like lost output.
+        let raw = format!(
+            "<stdout>\n{}\n</stdout>\n<return_code>\n0\n</return_code>",
+            "x".repeat(477)
+        );
+        let preview = &raw[..512];
+        assert!(preview.ends_with("<return_code>\n0"));
+        let stripped_preview = strip_tool_output_xml(preview);
+        let stripped_full = strip_tool_output_xml(&raw);
+        assert_eq!(stripped_preview, "x".repeat(477));
+        assert_eq!(stripped_preview, stripped_full);
+        assert!(!preview_dropped_output(
+            Some(&stripped_full),
+            &stripped_preview,
+            true
+        ));
+    }
+
+    #[test]
+    fn a_preview_short_of_the_full_output_is_reported_as_truncated() {
+        let full = "x".repeat(600);
+        let preview = &full[..503];
+        assert!(preview_dropped_output(Some(&full), preview, true));
+    }
+
+    #[test]
+    fn an_incomparable_full_output_keeps_the_event_flag() {
+        // Offloaded stdout can be shorter than a preview that also holds
+        // stderr; the comparison cannot prove completeness.
+        assert!(preview_dropped_output(
+            Some("stdout only"),
+            "stdout and more",
+            true
+        ));
+        assert!(preview_dropped_output(None, "preview", true));
     }
 }
 
