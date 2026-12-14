@@ -7,17 +7,23 @@ use ratatui::{
     text::Line,
     widgets::{Block, Borders, Paragraph},
 };
+use unicode_width::UnicodeWidthChar;
 
 use crate::{PanelComponent, PanelEvent};
 
 /// A scrollable text viewer panel for displaying collapsed/expanded output.
 pub struct ExpandPanel {
-    lines: Vec<Line<'static>>,
+    lines: Vec<String>,
     scroll_offset: u16,
     title: String,
     footer_hint: String,
     /// Inner area height saved during the last render, used for scroll clamping.
     last_visible_height: Cell<u16>,
+    /// Wrapped row count saved during the last render.
+    ///
+    /// A long single line occupies several rows once wrapped; scrolling must
+    /// count those rows, not the logical lines, or the tail stays clipped.
+    last_wrapped_lines: Cell<usize>,
 }
 
 impl ExpandPanel {
@@ -31,39 +37,75 @@ impl ExpandPanel {
         content: &str,
         footer_hint: impl Into<String>,
     ) -> Self {
-        let lines = content.lines().map(|l| Line::from(l.to_owned())).collect();
+        let lines = content.lines().map(str::to_owned).collect();
         Self {
             lines,
             scroll_offset: 0,
             title: title.into(),
             footer_hint: footer_hint.into(),
             last_visible_height: Cell::new(1),
+            last_wrapped_lines: Cell::new(0),
         }
     }
 
     fn max_scroll(&self, visible_height: u16) -> u16 {
-        let total = self.lines.len();
+        // Fall back to logical lines before the first render has measured the
+        // wrapped height.
+        let total = self.last_wrapped_lines.get().max(self.lines.len());
         let visible = visible_height as usize;
         let max = total.saturating_sub(visible);
         max.min(u16::MAX as usize) as u16
+    }
+
+    /// Rows the content occupies once hard-wrapped to `width` display cells.
+    ///
+    /// Panels open on a source line per row, but a long output line is far
+    /// wider than the panel. Wrapping here (rather than clipping) is what
+    /// makes the tail of such a line reachable with `End`/`PageDown`.
+    fn display_rows(&self, width: u16) -> Vec<String> {
+        let width = width.max(1) as usize;
+        let mut rows = Vec::new();
+        for line in &self.lines {
+            if line.is_empty() {
+                rows.push(String::new());
+                continue;
+            }
+            let mut row = String::new();
+            let mut row_width = 0;
+            for ch in line.chars() {
+                let ch_width = ch.width().unwrap_or(0);
+                if row_width + ch_width > width && !row.is_empty() {
+                    rows.push(std::mem::take(&mut row));
+                    row_width = 0;
+                }
+                row.push(ch);
+                row_width += ch_width;
+            }
+            rows.push(row);
+        }
+        if rows.is_empty() {
+            rows.push(String::new());
+        }
+        rows
     }
 }
 
 impl PanelComponent for ExpandPanel {
     type Output = ();
 
-    fn desired_height(&self, _terminal_width: u16, terminal_height: u16) -> u16 {
+    fn desired_height(&self, terminal_width: u16, terminal_height: u16) -> u16 {
+        // Wrapped rows, not logical lines: a long single line still needs room
+        // to show its tail.
+        let wrapped = self.display_rows(terminal_width.saturating_sub(2)).len();
         // +2 for top/bottom borders; leave 3 rows for the shell prompt
-        let needed = self.lines.len().saturating_add(2).min(u16::MAX as usize) as u16;
+        let needed = wrapped.saturating_add(2).min(u16::MAX as usize) as u16;
         let available = terminal_height.saturating_sub(3);
         let desired = needed.min(available);
         // When content would fill the panel exactly (max_scroll=0), the user
         // sees arrow-key scrolling as "not working".  Shrink the panel so at
         // least 3 content lines remain below the fold.
-        if self.lines.len() > 5 {
-            let max_with_scroll = self
-                .lines
-                .len()
+        if wrapped > 5 {
+            let max_with_scroll = wrapped
                 .saturating_sub(3)
                 .saturating_add(2)
                 .min(u16::MAX as usize) as u16;
@@ -90,7 +132,10 @@ impl PanelComponent for ExpandPanel {
         let inner = block.inner(area);
         self.last_visible_height.set(inner.height);
 
-        let paragraph = Paragraph::new(self.lines.clone()).scroll((self.scroll_offset, 0));
+        let rows = self.display_rows(inner.width);
+        self.last_wrapped_lines.set(rows.len());
+        let paragraph = Paragraph::new(rows.into_iter().map(Line::from).collect::<Vec<_>>())
+            .scroll((self.scroll_offset, 0));
         frame.render_widget(paragraph, inner);
         frame.render_widget(block, area);
     }
@@ -174,5 +219,38 @@ mod tests {
         let down = Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(panel.handle_event(down), PanelEvent::Continue);
         assert_eq!(panel.scroll_offset, 1);
+    }
+
+    fn render_text(panel: &ExpandPanel, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| panel.render(frame, frame.area()))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn a_long_line_wraps_so_end_reveals_its_tail() {
+        // One 512-byte preview line is far wider than the panel. Without
+        // wrapping, the tail is clipped and Ctrl+O cannot show it at all.
+        let content = "x".repeat(300) + "TAIL_MARKER";
+        let mut panel = ExpandPanel::new("Test", &content);
+
+        let before = render_text(&panel, 20, 6);
+        assert!(!before.contains("TAIL_"), "tail starts off-screen");
+
+        let end = Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        panel.handle_event(end);
+        let after = render_text(&panel, 20, 6);
+        // Wrapping may split the marker across two rows; its head is enough
+        // to prove End reached the tail.
+        assert!(after.contains("TAIL_"), "End must reach the tail");
     }
 }

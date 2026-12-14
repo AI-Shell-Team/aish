@@ -4526,6 +4526,8 @@ mod tests {
             Some("line one\nline two\nline three")
         );
         assert_eq!(event.data["output_total_lines"].as_u64(), Some(3));
+        // A preview that fits is not flagged as cut.
+        assert!(event.data.get("output_preview_truncated").is_none());
         // The bash-only full-output path stays bash-only.
         assert!(event.data.get("output_full").is_none());
     }
@@ -4581,6 +4583,10 @@ mod tests {
         assert!(preview.len() <= 512, "preview must stay bounded");
         assert!(preview.chars().all(|c| c == '漢'), "no broken characters");
         assert!(!preview.is_empty());
+        // One long line: the line count cannot reveal the cut, so the event
+        // must say the preview itself dropped the tail.
+        assert_eq!(event.data["output_total_lines"].as_u64(), Some(1));
+        assert_eq!(event.data["output_preview_truncated"].as_bool(), Some(true));
     }
 
     // Tool whose preflight always returns Confirm and counts how many times
