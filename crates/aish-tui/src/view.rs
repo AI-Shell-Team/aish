@@ -5294,6 +5294,7 @@ mod tests {
             tool: String::new(),
             ok: None,
             at: 0,
+            ..Default::default()
         }
     }
 
@@ -5304,6 +5305,7 @@ mod tests {
             tool: tool.to_string(),
             ok,
             at: 0,
+            ..Default::default()
         }
     }
 

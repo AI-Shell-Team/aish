@@ -239,6 +239,8 @@ shell:
     output_hidden_prefix: "... "
     output_hidden_lines: "行は非表示"
     output_expand_hint: "で展開 ..."
+    output_truncated: "出力を切り詰めました"
+    output_full: "完全な出力"
     tool_done: "完了"
     tool_failed: "失敗"
     tool_ended: "終了"

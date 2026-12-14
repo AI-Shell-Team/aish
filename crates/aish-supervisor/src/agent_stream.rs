@@ -414,6 +414,8 @@ impl BlockTap {
                 tool: tool.to_string(),
                 ok,
                 at: unix_secs(),
+
+                ..Default::default()
             },
         );
     }

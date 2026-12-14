@@ -2038,6 +2038,8 @@ mod tests {
                     tool: String::new(),
                     ok: None,
                     at: i as u64,
+
+                    ..Default::default()
                 },
             );
         }
@@ -2074,6 +2076,8 @@ mod tests {
                         tool: String::new(),
                         ok: None,
                         at: i as u64,
+
+                        ..Default::default()
                     },
                 );
             }

@@ -419,6 +419,8 @@ shell:
     output_hidden_prefix: "... "
     output_hidden_lines: "lines hidden"
     output_expand_hint: "to expand ..."
+    output_truncated: "output truncated"
+    output_full: "full output"
     tool_done: "done"
     tool_failed: "failed"
     tool_ended: "ended"

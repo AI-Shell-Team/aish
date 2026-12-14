@@ -419,6 +419,8 @@ shell:
     output_hidden_prefix: "... "
     output_hidden_lines: "行已隐藏"
     output_expand_hint: "展开 ..."
+    output_truncated: "输出已截断"
+    output_full: "完整输出"
     tool_done: "完成"
     tool_failed: "失败"
     tool_ended: "结束"

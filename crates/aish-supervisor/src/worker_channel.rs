@@ -1761,6 +1761,8 @@ mod tests {
             tool: "grep".into(),
             ok: Some(false),
             at: 42,
+
+            ..Default::default()
         };
         let line = serde_json::to_string(&WorkerEvent::Block {
             block: block.clone(),
@@ -1826,6 +1828,8 @@ mod tests {
                 tool: String::new(),
                 ok: None,
                 at: 7,
+
+                ..Default::default()
             })
             .unwrap();
         client
@@ -1835,6 +1839,8 @@ mod tests {
                 tool: "bash".into(),
                 ok: None,
                 at: 8,
+
+                ..Default::default()
             })
             .unwrap();
         assert!(

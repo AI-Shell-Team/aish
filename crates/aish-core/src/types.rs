@@ -79,6 +79,37 @@ pub struct OutputBlock {
     /// Unix seconds when the block was opened.
     #[serde(default)]
     pub at: u64,
+    /// Whether the stored text is shorter than the tool's full result.
+    ///
+    /// The preview is capped at 512 bytes, so a one- or two-line result can
+    /// lose its tail without exceeding [`TOOL_RESULT_LINES`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    /// Raw line count of the full result, when the tool reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
+    /// Files holding the complete output when the stored text is capped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offload_paths: Vec<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl Default for OutputBlock {
+    fn default() -> Self {
+        Self {
+            kind: BlockKind::Text,
+            text: String::new(),
+            tool: String::new(),
+            ok: None,
+            at: 0,
+            truncated: false,
+            total_lines: None,
+            offload_paths: Vec::new(),
+        }
+    }
 }
 
 /// Result lines a tool card stores.
@@ -167,9 +198,14 @@ fn environment_noise(line: &str) -> bool {
 /// nothing informative is left, which the caller renders as "no output" rather
 /// than as a blank card.
 pub fn clean_tool_output(text: &str, max_lines: usize) -> String {
-    let mut kept: Vec<&str> = text
-        .lines()
-        .map(str::trim_end)
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    // Trailing wrapper metadata is not result text: a 1-line command would
+    // otherwise arrive as "output", a blank line, the return-code value and
+    // an offload JSON body, and the card would fold away work nobody did.
+    let end = metadata_start(&lines).unwrap_or(lines.len());
+    let mut kept: Vec<&str> = lines[..end]
+        .iter()
+        .copied()
         .filter(|line| !framing_only(line) && !environment_noise(line))
         .take(max_lines)
         .collect();
@@ -177,6 +213,77 @@ pub fn clean_tool_output(text: &str, max_lines: usize) -> String {
         kept.remove(0);
     }
     kept.join("\n").trim_end().to_string()
+}
+
+/// Where trailing wrapper metadata begins, if the result carries any.
+///
+/// Metadata follows the stream wrappers. A literal `<offload>` inside stdout
+/// is command output, so only an opener after `</stdout>` / `</stderr>` — or
+/// a result with no stream wrapper at all — starts the metadata region.
+fn metadata_start(lines: &[&str]) -> Option<usize> {
+    let close = lines
+        .iter()
+        .rposition(|line| matches!(line.trim(), "</stdout>" | "</stderr>"));
+    let (base, rest) = match close {
+        Some(i) => (i + 1, &lines[i + 1..]),
+        // The preview stopped inside a stream: any opener-shaped text here is
+        // command output, not a wrapper.
+        None if lines
+            .iter()
+            .any(|line| matches!(line.trim(), "<stdout>" | "<stderr>")) =>
+        {
+            return None;
+        }
+        None => (0, lines),
+    };
+    trailing_metadata_start(rest).map(|offset| base + offset)
+}
+
+/// The first line of a metadata-only tail, if `lines` ends in metadata.
+///
+/// A leading metadata block followed by real output is not a tail; for example
+/// `<return_code>1</return_code>\nreal output` keeps the output line. The scan
+/// only commits once every remaining block is metadata.
+fn trailing_metadata_start(lines: &[&str]) -> Option<usize> {
+    fn opener(line: &str) -> Option<&'static str> {
+        let trimmed = line.trim();
+        if trimmed.starts_with("<offload>") {
+            Some("</offload>")
+        } else if trimmed.starts_with("<return_code>") {
+            Some("</return_code>")
+        } else if trimmed.starts_with("<exit-code>") {
+            Some("</exit-code>")
+        } else {
+            None
+        }
+    }
+
+    let mut start = None;
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        let Some(close) = opener(lines[i]) else {
+            start = None;
+            i += 1;
+            continue;
+        };
+        start.get_or_insert(i);
+        if lines[i].contains(close) {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        while i < lines.len() && !lines[i].contains(close) {
+            i += 1;
+        }
+        if i < lines.len() {
+            i += 1;
+        }
+    }
+    start
 }
 
 /// Recent worker blocks per ticket, newest last.
@@ -251,6 +358,8 @@ pub fn record_delta(out: &WorkerBlocks, ticket: &str, kind: BlockKind, replace: 
         tool: String::new(),
         ok: None,
         at: unix_secs(),
+
+        ..Default::default()
     });
     while ring.len() > WORKER_BLOCK_LINES {
         ring.pop_front();
@@ -541,6 +650,7 @@ mod block_ring_tests {
             tool: String::new(),
             ok: None,
             at: 0,
+            ..Default::default()
         }
     }
 
@@ -616,6 +726,8 @@ mod block_ring_tests {
             tool: "bash".into(),
             ok: Some(true),
             at: 3,
+
+            ..Default::default()
         };
         let line = serde_json::to_string(&block).unwrap();
         assert_eq!(
@@ -646,6 +758,33 @@ mod tool_output_tests {
     fn a_tag_with_its_value_on_one_line_is_framing_too() {
         let raw = "<return_code>1</return_code>\nreal output";
         assert_eq!(clean_tool_output(raw, TOOL_RESULT_LINES), "real output");
+    }
+
+    /// Trailing wrapper metadata is not result text, even when the command
+    /// output itself is one short line.
+    #[test]
+    fn return_code_and_offload_metadata_are_not_result_lines() {
+        let raw = "<stdout>\nSHORT_OK\n</stdout>\n<return_code>\n0\n</return_code>\n\
+                   <offload>\n{\"reason\":\"below_threshold\",\"status\":\"inline\"}\n</offload>";
+        assert_eq!(clean_tool_output(raw, TOOL_RESULT_LINES), "SHORT_OK");
+    }
+
+    /// A literal metadata opener inside stdout is command output.
+    #[test]
+    fn a_literal_offload_opener_inside_stdout_is_kept() {
+        let raw = "<stdout>\nhead\nliteral <offload>TAIL\nend\n</stdout>\n\
+                   <return_code>\n0\n</return_code>";
+        assert_eq!(
+            clean_tool_output(raw, TOOL_RESULT_LINES),
+            "head\nliteral <offload>TAIL\nend"
+        );
+    }
+
+    /// A preview cut inside the trailing metadata still drops that metadata.
+    #[test]
+    fn incomplete_trailing_metadata_is_dropped() {
+        let raw = "<stdout>\nSHORT_OK\n</stdout>\n<return_code>\n0";
+        assert_eq!(clean_tool_output(raw, TOOL_RESULT_LINES), "SHORT_OK");
     }
 
     /// Only the known tags: a result that is itself XML must survive.

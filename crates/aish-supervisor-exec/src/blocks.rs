@@ -158,6 +158,8 @@ impl BlockStream {
             tool: String::new(),
             ok: None,
             at: unix_secs(),
+
+            ..Default::default()
         })
     }
 }
@@ -246,6 +248,8 @@ pub fn apply_event(
                 tool: name.to_string(),
                 ok: None,
                 at: event.timestamp as u64,
+
+                ..Default::default()
             }));
         }
         LlmEventType::ToolExecutionEnd => {
@@ -265,12 +269,44 @@ pub fn apply_event(
                 .get("output_preview")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            let text = aish_core::clean_tool_output(preview, aish_core::TOOL_RESULT_LINES);
+            let total_lines = event
+                .data
+                .get("output_total_lines")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .filter(|&n| n > 0);
+            // The preview cap can cut a one/two-line result without exceeding
+            // TOOL_RESULT_LINES, so the event flag is the primary signal; a
+            // result with more raw lines than the block stores is the other.
+            // (`clean_tool_output` also filters noise lines, which is not
+            // truncation.)
+            let truncated = event
+                .data
+                .get("output_preview_truncated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || total_lines.is_some_and(|total| total > aish_core::TOOL_RESULT_LINES);
+            let offload_paths = event
+                .data
+                .get("output_offload_paths")
+                .and_then(|v| v.as_array())
+                .map(|paths| {
+                    paths
+                        .iter()
+                        .filter_map(|p| p.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
             out.push(BlockAction::Block(OutputBlock {
                 kind: BlockKind::ToolResult,
-                text: aish_core::clean_tool_output(preview, aish_core::TOOL_RESULT_LINES),
+                text,
                 tool: name.to_string(),
                 ok: Some(ok),
                 at: event.timestamp as u64,
+                truncated,
+                total_lines,
+                offload_paths,
             }));
         }
         _ => {}
@@ -583,6 +619,103 @@ mod tests {
                     aish_core::TOOL_RESULT_LINES,
                     "the stored head is capped"
                 );
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    /// A one-line result cut by the preview cap must carry the truncation
+    /// state, the raw line count, and a reference to the complete output.
+    #[test]
+    fn a_truncated_result_carries_its_state_and_recovery_paths() {
+        use aish_core::LlmEventType;
+        let mut stream = BlockStream::new();
+        let actions = apply_event(
+            &mut stream,
+            &event(
+                LlmEventType::ToolExecutionEnd,
+                serde_json::json!({
+                    "tool_name": "bash",
+                    "ok": true,
+                    "output_preview": "x".repeat(512),
+                    "output_total_lines": 1,
+                    "output_preview_truncated": true,
+                    "output_offload_paths": ["/tmp/stdout.txt", "/tmp/stderr.txt"],
+                }),
+                11,
+            ),
+            Instant::now(),
+        );
+        match &actions[0] {
+            BlockAction::Block(block) => {
+                assert!(block.truncated);
+                assert_eq!(block.total_lines, Some(1));
+                assert_eq!(
+                    block.offload_paths,
+                    vec!["/tmp/stdout.txt", "/tmp/stderr.txt"]
+                );
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    /// Lines the stored head drops are truncation even when the byte preview
+    /// fits.
+    #[test]
+    fn a_result_with_more_raw_lines_than_stored_is_truncated() {
+        use aish_core::LlmEventType;
+        let mut stream = BlockStream::new();
+        let output = (0..30)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let actions = apply_event(
+            &mut stream,
+            &event(
+                LlmEventType::ToolExecutionEnd,
+                serde_json::json!({
+                    "tool_name": "bash",
+                    "ok": true,
+                    "output_preview": output,
+                    "output_total_lines": 100,
+                }),
+                12,
+            ),
+            Instant::now(),
+        );
+        match &actions[0] {
+            BlockAction::Block(block) => {
+                assert!(block.truncated);
+                assert_eq!(block.total_lines, Some(100));
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    /// Filtering an environment-noise line is not truncation.
+    #[test]
+    fn a_filtered_noise_line_does_not_mark_the_result_truncated() {
+        use aish_core::LlmEventType;
+        let mut stream = BlockStream::new();
+        let actions = apply_event(
+            &mut stream,
+            &event(
+                LlmEventType::ToolExecutionEnd,
+                serde_json::json!({
+                    "tool_name": "bash",
+                    "ok": true,
+                    "output_preview": "real output\nbash: warning: setlocale: LC_ALL: cannot change locale\n",
+                    "output_total_lines": 2,
+                }),
+                13,
+            ),
+            Instant::now(),
+        );
+        match &actions[0] {
+            BlockAction::Block(block) => {
+                assert_eq!(block.text, "real output");
+                assert!(!block.truncated);
+                assert_eq!(block.total_lines, Some(2));
             }
             other => panic!("expected a tool result, got {other:?}"),
         }
