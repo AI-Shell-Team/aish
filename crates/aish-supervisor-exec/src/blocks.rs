@@ -271,7 +271,7 @@ pub fn apply_event(
                 .unwrap_or("");
             let uncapped = aish_core::clean_tool_output(preview, usize::MAX);
             let text = aish_core::clean_tool_output(preview, aish_core::TOOL_RESULT_LINES);
-            let line_capped = uncapped.lines().count() > aish_core::TOOL_RESULT_LINES;
+            let line_capped = text != uncapped;
             let total_lines = event
                 .data
                 .get("output_total_lines")
@@ -763,6 +763,38 @@ mod tests {
             BlockAction::Block(block) => {
                 assert_eq!(block.text.lines().count(), 23);
                 assert!(!block.truncated, "the 23 result lines all fit");
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    /// Leading blank lines must not spend the 24-line budget and hide output.
+    #[test]
+    fn leading_blanks_do_not_hide_result_lines() {
+        use aish_core::LlmEventType;
+        let preview = format!(
+            "<stdout>\n{}first\nsecond\n</stdout>\n<return_code>\n0\n</return_code>",
+            "\n".repeat(23)
+        );
+        let mut stream = BlockStream::new();
+        let actions = apply_event(
+            &mut stream,
+            &event(
+                LlmEventType::ToolExecutionEnd,
+                serde_json::json!({
+                    "tool_name": "bash",
+                    "ok": true,
+                    "output_preview": preview,
+                    "output_total_lines": 25,
+                }),
+                16,
+            ),
+            Instant::now(),
+        );
+        match &actions[0] {
+            BlockAction::Block(block) => {
+                assert_eq!(block.text, "first\nsecond");
+                assert!(!block.truncated);
             }
             other => panic!("expected a tool result, got {other:?}"),
         }

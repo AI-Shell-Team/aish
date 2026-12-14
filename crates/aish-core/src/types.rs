@@ -218,15 +218,16 @@ pub fn clean_tool_output(text: &str, max_lines: usize) -> String {
     // otherwise arrive as "output", a blank line, the return-code value and
     // an offload JSON body, and the card would fold away work nobody did.
     let end = metadata_start(&lines).unwrap_or(lines.len());
-    let mut kept: Vec<&str> = lines[..end]
+    let informative = lines[..end]
         .iter()
         .copied()
-        .filter(|line| !framing_only(line) && !environment_noise(line))
+        .filter(|line| !framing_only(line) && !environment_noise(line));
+    // Leading blanks are not result lines; skipping them before the budget
+    // keeps 23 blank lines from spending the space of real output.
+    let kept: Vec<&str> = informative
+        .skip_while(|line| line.trim().is_empty())
         .take(max_lines)
         .collect();
-    while kept.first().is_some_and(|line| line.trim().is_empty()) {
-        kept.remove(0);
-    }
     kept.join("\n").trim_end().to_string()
 }
 
@@ -865,6 +866,17 @@ mod tool_output_tests {
     fn leading_blank_lines_after_the_tags_are_dropped() {
         let raw = "<stdout>\n\n\nthe answer";
         assert_eq!(clean_tool_output(raw, TOOL_RESULT_LINES), "the answer");
+    }
+
+    /// Leading blanks are skipped before the line budget, so they cannot push
+    /// real result lines out of the card.
+    #[test]
+    fn leading_blanks_do_not_spend_the_line_budget() {
+        let raw = format!(
+            "<stdout>\n{}first\nsecond\n</stdout>\n<return_code>\n0\n</return_code>",
+            "\n".repeat(23)
+        );
+        assert_eq!(clean_tool_output(&raw, 2), "first\nsecond");
     }
 
     #[test]
