@@ -25,7 +25,7 @@ pub struct ExpandHistory {
 const DEFAULT_MAX_RECORDS: usize = 50;
 
 /// Maximum size of a single record's output (64KB).
-const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 impl ExpandHistory {
     pub fn new() -> Self {

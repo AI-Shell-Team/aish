@@ -7015,6 +7015,17 @@ impl AishShell {
                                         );
                                     }
                                     let fold_hint = bash_fold_hint(total_lines, preview_truncated);
+                                    let offload_paths: Vec<String> = event
+                                        .data
+                                        .get("output_offload_paths")
+                                        .and_then(|v| v.as_array())
+                                        .map(|paths| {
+                                            paths
+                                                .iter()
+                                                .filter_map(|p| p.as_str().map(str::to_owned))
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
                                     let rail = theme::dim(theme::TOOL_BOX_MID);
                                     let collapsed = collapse_display_lines(
                                         &content,
@@ -7035,6 +7046,21 @@ impl AishShell {
                                             ctrl_o,
                                             theme::dim(" to expand ...")
                                         ));
+                                        // Ctrl+O keeps 64 KiB; name the file
+                                        // holding the complete output when the
+                                        // record will be capped.
+                                        if !offload_paths.is_empty()
+                                            && full_output.as_ref().is_some_and(|full| {
+                                                full.len() > crate::expand_history::MAX_OUTPUT_BYTES
+                                            })
+                                        {
+                                            preview_ansi.push_str(&format!(
+                                                "\n{}   {}{}",
+                                                rail,
+                                                theme::dim("full output: "),
+                                                theme::dim(&offload_paths.join(", "))
+                                            ));
+                                        }
                                     }
                                     preview_ansi.push('\n');
                                     if let Some(ctx) =
@@ -7065,17 +7091,6 @@ impl AishShell {
                                             .unwrap_or("bash")
                                             .to_string();
                                         let full_output = full_output.unwrap_or(content);
-                                        let offload_paths = event
-                                            .data
-                                            .get("output_offload_paths")
-                                            .and_then(|v| v.as_array())
-                                            .map(|paths| {
-                                                paths
-                                                    .iter()
-                                                    .filter_map(|p| p.as_str().map(str::to_owned))
-                                                    .collect()
-                                            })
-                                            .unwrap_or_default();
                                         expand_history_ref.lock().unwrap().add(
                                             command,
                                             full_output,
@@ -19067,13 +19082,27 @@ fn strip_tool_output_xml(output: &str) -> String {
     }
     // A truncated preview can end inside a metadata body, leaving its value
     // (e.g. the "0" of return_code) with no closing tag. Drop that incomplete
-    // block so it is not mistaken for command output.
+    // block so it is not mistaken for command output. Metadata follows the
+    // stream wrappers: a literal opener inside stdout/stderr is command
+    // output and must stay.
+    let stream_close = [cleaned.rfind("</stdout>"), cleaned.rfind("</stderr>")]
+        .into_iter()
+        .flatten()
+        .max();
+    let metadata_start = match stream_close {
+        Some(end) => end + "</stdout>".len(),
+        // The preview stopped inside a stream, so no metadata block follows
+        // it; anything opener-shaped before the end is literal output.
+        None if cleaned.contains("<stdout>") || cleaned.contains("<stderr>") => cleaned.len(),
+        None => 0,
+    };
     for tag in ["offload", "return_code", "exit-code"] {
         let open = format!("<{tag}>");
         let close = format!("</{tag}>");
-        if let Some(start) = cleaned.rfind(&open) {
-            if !cleaned[start..].contains(&close) {
-                cleaned.truncate(start);
+        let rest = &cleaned[metadata_start..];
+        if let Some(rel) = rest.rfind(&open) {
+            if !rest[rel..].contains(&close) {
+                cleaned.truncate(metadata_start + rel);
                 cleaned = cleaned.trim_end().to_string();
             }
         }
@@ -19288,6 +19317,17 @@ mod collapsing_tests {
             &stripped_preview,
             true
         ));
+    }
+
+    #[test]
+    fn a_literal_metadata_opener_inside_stdout_is_kept() {
+        // The command itself printed "<offload>TAIL"; it is not wrapper
+        // metadata and must not truncate the result.
+        let raw = "<stdout>\nhead\nliteral <offload>TAIL\nend\n</stdout>\n<return_code>\n0\n</return_code>";
+        assert_eq!(
+            strip_tool_output_xml(raw),
+            "head\nliteral <offload>TAIL\nend"
+        );
     }
 
     #[test]
