@@ -281,29 +281,42 @@ pub fn apply_event(
                 )
             };
             let line_capped = text != uncapped;
-            let total_lines = event
-                .data
-                .get("output_total_lines")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize)
-                .filter(|&n| n > 0);
             // The 512-byte flag can fire when only the trailing wrapper was
             // cut. Compare the cleaned full output when the producer sent one;
             // more cleaned lines than the block stores is truncated regardless.
-            let mut truncated = event
-                .data
-                .get("output_preview_truncated")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if truncated {
-                let full = event
+            let mut truncated = !bare_return
+                && event
+                    .data
+                    .get("output_preview_truncated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            let full_clean = if truncated {
+                event
                     .data
                     .get("output_full")
                     .and_then(|v| v.as_str())
-                    .map(|full| aish_core::clean_tool_output(full, usize::MAX));
-                truncated = aish_core::preview_dropped_output(full.as_deref(), &text, true);
+                    .map(|full| aish_core::clean_tool_output(full, usize::MAX))
+            } else {
+                None
+            };
+            if truncated {
+                truncated = aish_core::preview_dropped_output(full_clean.as_deref(), &text, true);
             }
+            let byte_truncated = truncated;
             truncated |= line_capped;
+            // Show a cleaned count, not the producer's raw line count (which
+            // includes filtered warnings). If the byte preview cut the result
+            // and no cleaned full copy arrived, omit the count rather than
+            // guessing from the raw total.
+            let total_lines = if truncated {
+                full_clean
+                    .as_ref()
+                    .map(|full| full.lines().count())
+                    .or_else(|| (!byte_truncated).then(|| uncapped.lines().count()))
+                    .filter(|&n| n > 0)
+            } else {
+                None
+            };
             let offload_paths = event
                 .data
                 .get("output_offload_paths")
@@ -666,7 +679,8 @@ mod tests {
         match &actions[0] {
             BlockAction::Block(block) => {
                 assert!(block.truncated);
-                assert_eq!(block.total_lines, Some(1));
+                // Only the raw total was available, so no cleaned count is shown.
+                assert_eq!(block.total_lines, None);
                 assert_eq!(
                     block.offload_paths,
                     vec!["/tmp/stdout.txt", "/tmp/stderr.txt"]
@@ -703,7 +717,8 @@ mod tests {
         match &actions[0] {
             BlockAction::Block(block) => {
                 assert!(block.truncated);
-                assert_eq!(block.total_lines, Some(100));
+                // The preview held all 30 cleaned lines; the raw 100 is not used.
+                assert_eq!(block.total_lines, Some(30));
             }
             other => panic!("expected a tool result, got {other:?}"),
         }
@@ -782,6 +797,40 @@ mod tests {
     #[test]
     fn a_bash_bare_return_code_is_empty_output() {
         use aish_core::LlmEventType;
+        for preview in [
+            "<return_code>\n0\n</return_code>",
+            "<return_code>\n0\n</return_code>\n<offload>\n{\"status\":\"inline\"}\n</offload>",
+        ] {
+            let mut stream = BlockStream::new();
+            let actions = apply_event(
+                &mut stream,
+                &event(
+                    LlmEventType::ToolExecutionEnd,
+                    serde_json::json!({
+                        "tool_name": "bash",
+                        "ok": true,
+                        "output_preview": preview,
+                    }),
+                    17,
+                ),
+                Instant::now(),
+            );
+            match &actions[0] {
+                BlockAction::Block(block) => {
+                    assert_eq!(block.text, "", "preview: {preview}");
+                    assert!(!block.truncated);
+                }
+                other => panic!("expected a tool result, got {other:?}"),
+            }
+        }
+    }
+
+    /// The board hides result lines, not raw lines that the cleaner filters.
+    #[test]
+    fn the_board_count_uses_cleaned_result_lines() {
+        use aish_core::LlmEventType;
+        let mut lines: Vec<String> = (0..25).map(|n| format!("x{n}")).collect();
+        lines.push("bash: warning: setlocale: LC_ALL: cannot change locale".into());
         let mut stream = BlockStream::new();
         let actions = apply_event(
             &mut stream,
@@ -790,16 +839,18 @@ mod tests {
                 serde_json::json!({
                     "tool_name": "bash",
                     "ok": true,
-                    "output_preview": "<return_code>\n0\n</return_code>",
+                    "output_preview": lines.join("\n"),
+                    "output_total_lines": 26,
                 }),
-                17,
+                18,
             ),
             Instant::now(),
         );
         match &actions[0] {
             BlockAction::Block(block) => {
-                assert_eq!(block.text, "");
-                assert!(!block.truncated);
+                assert!(block.truncated);
+                assert_eq!(block.text.lines().count(), 24);
+                assert_eq!(block.total_lines, Some(25), "cleaned count, not raw 26");
             }
             other => panic!("expected a tool result, got {other:?}"),
         }
@@ -860,7 +911,7 @@ mod tests {
             BlockAction::Block(block) => {
                 assert_eq!(block.text, "real output");
                 assert!(!block.truncated);
-                assert_eq!(block.total_lines, Some(2));
+                assert_eq!(block.total_lines, None);
             }
             other => panic!("expected a tool result, got {other:?}"),
         }

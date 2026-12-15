@@ -1133,9 +1133,8 @@ fn output_rows(
                     let hidden = if block.truncated && stored > RESULT_KEEP {
                         block
                             .total_lines
-                            .unwrap_or(stored)
-                            .max(stored)
-                            .saturating_sub(shown)
+                            .map(|total| total.max(stored).saturating_sub(shown))
+                            .unwrap_or(0)
                     } else if !block.truncated {
                         stored.saturating_sub(shown)
                     } else {

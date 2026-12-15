@@ -242,11 +242,15 @@ pub fn is_bare_return_code(text: &str) -> bool {
     let Some(rest) = trimmed.strip_prefix("<return_code>") else {
         return false;
     };
-    let Some(value) = rest.strip_suffix("</return_code>") else {
+    let Some((value, tail)) = rest.split_once("</return_code>") else {
         return false;
     };
     let value = value.trim();
-    value.is_empty() || value.chars().all(|ch| ch.is_ascii_digit())
+    if !(value.is_empty() || value.chars().all(|ch| ch.is_ascii_digit())) {
+        return false;
+    }
+    let tail = tail.trim();
+    tail.is_empty() || (tail.starts_with("<offload>") && tail.ends_with("</offload>"))
 }
 
 /// Where trailing wrapper metadata begins, if the result carries any.
@@ -873,6 +877,9 @@ mod tool_output_tests {
     fn a_bare_return_code_block_is_recognized() {
         assert!(is_bare_return_code("<return_code>\n0\n</return_code>"));
         assert!(is_bare_return_code("<return_code>7</return_code>"));
+        assert!(is_bare_return_code(
+            "<return_code>\n0\n</return_code>\n<offload>\n{\"status\":\"inline\"}\n</offload>"
+        ));
         assert!(!is_bare_return_code("<exit-code>1</exit-code>"));
         assert!(!is_bare_return_code("real output"));
     }
