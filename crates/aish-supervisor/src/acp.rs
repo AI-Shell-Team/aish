@@ -1028,9 +1028,8 @@ fn raw_input_source(raw: Option<&Value>, target: &str) -> String {
     if let Some(raw) = raw {
         for key in ["command", "path", "file_path"] {
             if let Some(value) = raw.get(key).and_then(Value::as_str) {
-                let trimmed = value.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
+                if !value.trim().is_empty() {
+                    return value.to_string();
                 }
             }
         }

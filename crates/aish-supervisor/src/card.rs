@@ -538,25 +538,97 @@ fn shell_write_targets(command: &str) -> Vec<String> {
             _ => {}
         }
     }
-    // `tee` writes only its own output arguments; other pipeline words are
-    // inputs, not deliverables.
-    for segment in command.split(['|', ';', '&', '\n']) {
-        let mut words = segment.split_whitespace();
-        if words.next().map(|w| w.trim_matches(['\'', '"', '`'])) != Some("tee") {
+    // `tee` writes only its own output arguments; parse each pipeline segment
+    // quote-aware so quoted separators/spaces are not mistaken for structure.
+    for segment in split_unquoted_segments(command) {
+        let words = shell_words(&segment);
+        let Some((program, args)) = words.split_first() else {
+            continue;
+        };
+        if program != "tee" {
             continue;
         }
-        for word in words {
-            let token = word.trim_matches(['\'', '"', '`']);
+        for token in args {
             if !token.starts_with('-')
                 && is_file_destination(token)
                 && !found.iter().any(|seen| seen == token)
             {
-                found.push(token.to_string());
+                found.push(token.clone());
             }
         }
     }
     found.retain(|path| !is_internal_path(path) && !path.contains('…'));
     found
+}
+
+/// Split on unquoted shell command separators.
+fn split_unquoted_segments(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\\' => {
+                cur.push(ch);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            '\'' | '"' | '`' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            '|' | ';' | '&' | '\n' => out.push(std::mem::take(&mut cur)),
+            _ => cur.push(ch),
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// Parse one shell segment into quote-aware words, skipping redirections and
+/// their targets so later `tee` operands remain attached to the command.
+fn shell_words(segment: &str) -> Vec<String> {
+    let mut chars = segment.chars().peekable();
+    let mut words = Vec::new();
+    loop {
+        while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+            chars.next();
+        }
+        match chars.peek() {
+            None => break,
+            Some('<' | '>') => {
+                while matches!(chars.peek(), Some('<' | '>')) {
+                    chars.next();
+                }
+                while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+                    chars.next();
+                }
+                let _ = read_shell_word(&mut chars);
+            }
+            Some(_) => {
+                let word = read_shell_word(&mut chars);
+                if word.is_empty() {
+                    chars.next();
+                } else {
+                    words.push(word);
+                }
+            }
+        }
+    }
+    words
 }
 
 /// One shell word, stopping at unquoted whitespace, separators or `>`.
@@ -614,6 +686,7 @@ fn is_file_destination(token: &str) -> bool {
     // as clearly; require a path separator or extension so a descriptor dup
     // such as `>&1` or a bare word is not mistaken for a file.
     let relative_file = !token.starts_with('-')
+        && !token.contains('$')
         && (token.contains('/') || token.contains('.'))
         && !token.contains('*')
         && !token.contains('?');
@@ -1430,5 +1503,11 @@ mod pseudo_filesystem_tests {
             written_paths("bash", "pytest tests/test_parser.py | tee report.txt"),
             vec!["report.txt".to_string()]
         );
+        assert_eq!(
+            written_paths("bash", "tee 'my report.txt'"),
+            vec!["my report.txt".to_string()]
+        );
+        assert!(written_paths("bash", "printf '%s' '; tee bogus.txt'").is_empty());
+        assert!(written_paths("bash", "printf x > \"$HOME/report.md\"").is_empty());
     }
 }

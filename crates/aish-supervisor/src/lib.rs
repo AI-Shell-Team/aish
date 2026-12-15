@@ -2175,10 +2175,14 @@ impl Supervisor {
                         }
                         if let Some(dir) = &goal_workdir {
                             if crate::workdir::working_directory_from_text(&step.prompt).is_none() {
+                                let dir_text = dir.display().to_string();
+                                let quote = ['"', '\'', '`']
+                                    .into_iter()
+                                    .find(|q| !dir_text.contains(*q))
+                                    .unwrap_or('"');
                                 step.prompt = format!(
-                                    "{}\n\n工作目录：\"{}\"",
-                                    step.prompt.trim_end(),
-                                    dir.display()
+                                    "{}\n\n工作目录：{quote}{dir_text}{quote}",
+                                    step.prompt.trim_end()
                                 );
                             }
                         }

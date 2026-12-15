@@ -717,9 +717,8 @@ fn arg_source(args: Option<&Value>, target: &str) -> String {
     if let Some(map) = args.and_then(Value::as_object) {
         for key in ["command", "path", "file_path"] {
             if let Some(value) = map.get(key).and_then(Value::as_str) {
-                let trimmed = value.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
+                if !value.trim().is_empty() {
+                    return value.to_string();
                 }
             }
         }
