@@ -231,15 +231,36 @@ pub fn clean_tool_output(text: &str, max_lines: usize) -> String {
     kept.join("\n").trim_end().to_string()
 }
 
+/// A wrapped-empty result that is only the formatter's return-code block.
+///
+/// The bash formatter emits no stream wrapper when a command printed nothing,
+/// leaving just `<return_code>\n0\n</return_code>`. Callers that know the
+/// result came from bash use this to treat that block as "no output" without
+/// making `clean_tool_output` discard an unwrapped literal result.
+pub fn is_bare_return_code(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("<return_code>") else {
+        return false;
+    };
+    let Some(value) = rest.strip_suffix("</return_code>") else {
+        return false;
+    };
+    let value = value.trim();
+    value.is_empty() || value.chars().all(|ch| ch.is_ascii_digit())
+}
+
 /// Where trailing wrapper metadata begins, if the result carries any.
 ///
-/// Metadata follows the stream wrappers. A literal `<offload>` inside stdout
-/// is command output, so only an opener after `</stdout>` / `</stderr>` — or
-/// a result with no stream wrapper at all — starts the metadata region.
+/// Only a wrapped result has our metadata tail: an unwrapped result (a Codex
+/// command, or a command whose own output looks like tags) is command output
+/// and must keep every line.
 fn metadata_start(lines: &[&str]) -> Option<usize> {
     let wrapped = lines
         .iter()
         .any(|line| matches!(line.trim(), "<stdout>" | "<stderr>"));
+    if !wrapped {
+        return None;
+    }
     let close = lines
         .iter()
         .rposition(|line| matches!(line.trim(), "</stdout>" | "</stderr>"));
@@ -247,8 +268,7 @@ fn metadata_start(lines: &[&str]) -> Option<usize> {
         Some(i) => (i + 1, &lines[i + 1..]),
         // The preview stopped inside a stream: any opener-shaped text here is
         // command output, not a wrapper.
-        None if wrapped => return None,
-        None => (0, lines),
+        None => return None,
     };
     let offset = trailing_metadata_start(rest)?;
     let tail = &rest[offset..];
@@ -840,6 +860,21 @@ mod tool_output_tests {
     fn an_unwrapped_metadata_looking_result_is_kept() {
         let raw = "<offload>data</offload>";
         assert_eq!(clean_tool_output(raw, TOOL_RESULT_LINES), raw);
+        let exit = "<exit-code>1</exit-code>";
+        assert_eq!(clean_tool_output(exit, TOOL_RESULT_LINES), exit);
+        // Existing framing removal keeps the value of an unwrapped code block.
+        assert_eq!(
+            clean_tool_output("<return_code>\n1\n</return_code>", TOOL_RESULT_LINES),
+            "1"
+        );
+    }
+
+    #[test]
+    fn a_bare_return_code_block_is_recognized() {
+        assert!(is_bare_return_code("<return_code>\n0\n</return_code>"));
+        assert!(is_bare_return_code("<return_code>7</return_code>"));
+        assert!(!is_bare_return_code("<exit-code>1</exit-code>"));
+        assert!(!is_bare_return_code("real output"));
     }
 
     /// A preview cut in the middle of a return-code opener drops the fragment.

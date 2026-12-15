@@ -269,8 +269,17 @@ pub fn apply_event(
                 .get("output_preview")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let uncapped = aish_core::clean_tool_output(preview, usize::MAX);
-            let text = aish_core::clean_tool_output(preview, aish_core::TOOL_RESULT_LINES);
+            // Bash with no stdout/stderr emits only a bare return-code block;
+            // that is "no output", not a literal value to show.
+            let bare_return = name == "bash" && aish_core::is_bare_return_code(preview);
+            let (uncapped, text) = if bare_return {
+                (String::new(), String::new())
+            } else {
+                (
+                    aish_core::clean_tool_output(preview, usize::MAX),
+                    aish_core::clean_tool_output(preview, aish_core::TOOL_RESULT_LINES),
+                )
+            };
             let line_capped = text != uncapped;
             let total_lines = event
                 .data
@@ -763,6 +772,34 @@ mod tests {
             BlockAction::Block(block) => {
                 assert_eq!(block.text.lines().count(), 23);
                 assert!(!block.truncated, "the 23 result lines all fit");
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    /// A bash command with no streams emits only its return code; the card
+    /// must treat that as no output, not as the literal value "0".
+    #[test]
+    fn a_bash_bare_return_code_is_empty_output() {
+        use aish_core::LlmEventType;
+        let mut stream = BlockStream::new();
+        let actions = apply_event(
+            &mut stream,
+            &event(
+                LlmEventType::ToolExecutionEnd,
+                serde_json::json!({
+                    "tool_name": "bash",
+                    "ok": true,
+                    "output_preview": "<return_code>\n0\n</return_code>",
+                }),
+                17,
+            ),
+            Instant::now(),
+        );
+        match &actions[0] {
+            BlockAction::Block(block) => {
+                assert_eq!(block.text, "");
+                assert!(!block.truncated);
             }
             other => panic!("expected a tool result, got {other:?}"),
         }
