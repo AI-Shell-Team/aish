@@ -85,6 +85,14 @@ pub struct OutputBlock {
     /// lose its tail without exceeding [`TOOL_RESULT_LINES`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
+    /// Stable fingerprint of a `ToolCall`'s full arguments.
+    ///
+    /// The display text may be only a path (several edits to one file share
+    /// it), so loop detection compares this fingerprint rather than treating
+    /// repeated calls on one file as identical. Empty for non-call blocks and
+    /// older producers.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fingerprint: String,
     /// Raw line count of the full result, when the tool reported one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_lines: Option<usize>,
@@ -106,6 +114,7 @@ impl Default for OutputBlock {
             ok: None,
             at: 0,
             truncated: false,
+            fingerprint: String::new(),
             total_lines: None,
             offload_paths: Vec::new(),
         }

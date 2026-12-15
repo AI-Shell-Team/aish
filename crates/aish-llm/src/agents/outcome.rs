@@ -14,43 +14,59 @@ pub const INCOMPLETE_PREFIX: &str = "[incomplete: max turns reached]\n";
 /// word the reminder as "ran out of budget" instead of "failed" or "finished".
 pub const INCOMPLETE_SUMMARY_TAG: &str = "out of turn budget";
 
+/// The closing report without the loop's machine marker.
+///
+/// The loop prefixes an incomplete outcome with [`INCOMPLETE_PREFIX`] for the
+/// child process protocol. The board, the result card and the reviewer need
+/// the worker's own words instead: the full text is what the final card body
+/// keeps, so a budget stop still hands its evidence to a person and a review.
+pub fn incomplete_body(text: &str) -> &str {
+    let body = text
+        .strip_prefix(INCOMPLETE_PREFIX)
+        .or_else(|| text.strip_prefix(INCOMPLETE_PREFIX.trim_end()))
+        .unwrap_or(text);
+    body.trim()
+}
+
 /// A one-line, bounded explanation of a loop that stopped at its turn budget.
 ///
 /// An incomplete outcome is **not** a result: the model was still calling tools
 /// when the budget ran out, so whatever it said last is a progress line, not an
 /// answer. Callers that hand work to a person, a supervisor or another process
 /// need one sentence that says so, names the budget that was hit, and keeps the
-/// worker's own last words without quoting the machine marker in
+/// worker's own lead line without quoting the machine marker in
 /// [`INCOMPLETE_PREFIX`].
 ///
 /// `text` is the loop's output (which starts with that prefix); `max_turns` is
 /// the budget the loop was given, or `0` when the caller only knows that a
 /// budget was hit (a parent reading a child's exit, for instance). The returned
 /// line never exceeds ~240 chars, because it becomes a board row and a ticket's
-/// `detail`.
+/// `detail`. The complete closing report travels separately through
+/// [`incomplete_body`] and the ticket's result card.
 pub fn incomplete_summary(max_turns: u32, text: &str) -> String {
     let budget = match max_turns {
         0 => String::new(),
         1 => " (the 1-turn budget)".to_string(),
         n => format!(" (the {n}-turn budget)"),
     };
-    let body = text
-        .strip_prefix(INCOMPLETE_PREFIX)
-        .or_else(|| text.strip_prefix(INCOMPLETE_PREFIX.trim_end()))
-        .unwrap_or(text);
-    let last = body
+    let body = incomplete_body(text);
+    // The budget notice asks the model to "give the result first", so the
+    // informative line is the first one. Taking the last non-empty line threw
+    // away the result card and kept only a trailing caveat — observed live as
+    // "last: **遗留点**：…", with every test count and path gone.
+    let first = body
         .lines()
         .map(str::trim)
-        .rfind(|line| !line.is_empty())
+        .find(|line| !line.is_empty())
         .unwrap_or("");
-    let mut said: String = last.chars().take(160).collect();
-    if last.chars().count() > 160 {
+    let mut said: String = first.chars().take(160).collect();
+    if first.chars().count() > 160 {
         said.push('…');
     }
     if said.is_empty() {
         format!("{INCOMPLETE_SUMMARY_TAG}{budget}: the work is incomplete")
     } else {
-        format!("{INCOMPLETE_SUMMARY_TAG}{budget}: the work is incomplete; last: {said}")
+        format!("{INCOMPLETE_SUMMARY_TAG}{budget}: the work is incomplete; first: {said}")
     }
 }
 
@@ -266,10 +282,10 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_summary_names_the_budget_and_quotes_the_last_line() {
+    fn incomplete_summary_names_the_budget_and_quotes_the_first_line() {
         let outcome = extract_spawn_outcome(
             TerminationKind::MaxTurnsReached {
-                last_assistant_text: "analyzing the third crate".to_string(),
+                last_assistant_text: "result: 3 tests pass\nopen: docs update".to_string(),
             },
             &config(),
         );
@@ -278,10 +294,19 @@ mod tests {
         assert!(is_incomplete_summary(&line), "{line}");
         assert!(line.contains("incomplete"), "{line}");
         assert!(line.contains("work is incomplete"), "{line}");
-        assert!(line.contains("analyzing the third crate"), "{line}");
+        assert!(line.contains("result: 3 tests pass"), "{line}");
+        // The trailing caveat must not replace the lead result on the card.
+        assert!(!line.contains("open: docs update"), "{line}");
         // The machine marker is for the model, not for a person's board row.
         assert!(!line.contains("[incomplete:"), "{line}");
         assert!(!line.contains('\n'), "one line: {line}");
+    }
+
+    #[test]
+    fn incomplete_body_keeps_the_full_closing_report() {
+        let body = "result: 3 tests pass\nfiles: src/lib.rs\nopen: docs update";
+        let text = format!("{INCOMPLETE_PREFIX}{body}");
+        assert_eq!(incomplete_body(&text), body);
     }
 
     #[test]

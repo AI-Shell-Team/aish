@@ -33,6 +33,7 @@ pub mod store;
 pub mod verify;
 pub mod watch;
 pub mod watchdog;
+pub mod workdir;
 pub mod worker_channel;
 
 use parking_lot::Mutex;
@@ -251,6 +252,7 @@ pub use plan::{parse_plan, parse_plan_detailed, parse_plan_with_known, PlanError
 pub use runtime::{Delivery, Executor, PassOutcome, Runtime};
 pub use store::{period_label, Location, Persisted, Store, TimerKind, TimerSpec};
 pub use verify::{parse_verdict, trust, Trust, Verdict};
+pub use workdir::working_directory_from_text;
 
 pub const MAX_WORKERS: usize = 3;
 
@@ -2137,16 +2139,32 @@ impl Supervisor {
         // A goal that names nobody skips the copy entirely: the common plan
         // must not pay to clone every step it will not change.
         let delegation = delegation_clause(goal);
-        let planned: Option<Vec<PlanStep>> = delegation.map(|(_, clause)| {
-            steps
-                .iter()
-                .map(|step| {
-                    let mut step = step.clone();
-                    step.prompt = inject_delegation(clause, &step.prompt);
-                    step
-                })
-                .collect()
-        });
+        let goal_workdir = crate::workdir::working_directory_from_text(goal);
+        let planned: Option<Vec<PlanStep>> = if delegation.is_some() || goal_workdir.is_some() {
+            Some(
+                steps
+                    .iter()
+                    .map(|step| {
+                        let mut step = step.clone();
+                        if let Some((_, clause)) = &delegation {
+                            step.prompt = inject_delegation(clause, &step.prompt);
+                        }
+                        if let Some(dir) = &goal_workdir {
+                            if crate::workdir::working_directory_from_text(&step.prompt).is_none() {
+                                step.prompt = format!(
+                                    "{}\n\n工作目录：{}",
+                                    step.prompt.trim_end(),
+                                    dir.display()
+                                );
+                            }
+                        }
+                        step
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
         let steps: &[PlanStep] = planned.as_deref().unwrap_or(steps);
         let mut state = self.state.lock();
         let mandate = Mandate {
@@ -2402,9 +2420,10 @@ impl Supervisor {
                 // command rather than a paraphrase of it.
                 text: timer.trigger_text(),
                 thread: crate::domain::ThreadKey(timer.thread.clone()),
-                // A timer carries the ask only; its criteria are whatever the
-                // ticket already has.
-                acceptance: Vec::new(),
+                // The planner stores the criteria on the timer; a fired ticket
+                // is created directly (no planning round), so this is the
+                // only path that brings its acceptance contract to review.
+                acceptance: timer.acceptance.clone(),
                 at: now,
             };
             let outcome = self.receive_with_tickets(&trigger);
@@ -5534,6 +5553,37 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_step_inherits_the_goals_working_directory() {
+        let supervisor = Supervisor::new();
+        let thread = ThreadKey("workdir-plan".to_string());
+        let steps = vec![step("fix", "修复测试", &[], 0)];
+        let ids = supervisor.accept_plan(
+            &thread,
+            "调用 omp，工作目录 /tmp/aish-project，修复测试",
+            &steps,
+        );
+        assert_eq!(ids.len(), 1);
+        let view = supervisor.view();
+        let row = view.rows().iter().find(|r| r.id == ids[0]).expect("row");
+        assert!(
+            row.goal.contains("工作目录：/tmp/aish-project"),
+            "the plan step must carry the project directory: {}",
+            row.goal
+        );
+        // Steps that already name a working directory are not duplicated.
+        let explicit = vec![step("fix", "调用 omp\n工作目录：/tmp/other", &[], 0)];
+        let ids =
+            supervisor.accept_plan(&thread, "调用 omp，工作目录 /tmp/aish-project", &explicit);
+        let view = supervisor.view();
+        let row = view.rows().iter().find(|r| r.id == ids[0]).expect("row");
+        assert!(
+            !row.goal.contains("工作目录：/tmp/aish-project"),
+            "{}",
+            row.goal
+        );
+    }
+
+    #[test]
     fn a_goal_without_a_delegation_leaves_prompts_untouched() {
         let supervisor = Supervisor::new();
         let thread = ThreadKey("plain-plan".to_string());
@@ -5821,6 +5871,25 @@ mod tests {
     /// could not run behind it is another. The timer is paused with one line
     /// saying so, and registering the schedule again is what un-pauses it.
     #[test]
+    fn a_timer_fire_carries_its_acceptance_criteria_to_the_ticket() {
+        let supervisor = Supervisor::new();
+        supervisor.schedule(TimerSpec {
+            id: "tm-accept".to_string(),
+            task: "check the deploy".to_string(),
+            every_seconds: 60,
+            thread: "th-accept".to_string(),
+            next_due: 60,
+            kind: crate::TimerKind::Goal,
+            once: false,
+            acceptance: vec!["the deploy check exits 0".to_string()],
+        });
+        assert_eq!(supervisor.fire_due_timers(60), 1);
+        let view = supervisor.view();
+        let row = &view.rows()[0];
+        assert_eq!(row.acceptance, vec!["the deploy check exits 0".to_string()]);
+    }
+
+    #[test]
     fn a_timer_that_keeps_failing_is_paused_once() {
         let supervisor = Supervisor::new();
         let timer = || TimerSpec {
@@ -5831,6 +5900,7 @@ mod tests {
             next_due: 0,
             kind: crate::store::TimerKind::Goal,
             once: false,
+            acceptance: Vec::new(),
         };
         supervisor.schedule(timer());
         assert_eq!(supervisor.fire_due_timers(60), 1, "the first fire runs");
@@ -5895,6 +5965,7 @@ mod tests {
             next_due: 0,
             kind: crate::store::TimerKind::Goal,
             once: false,
+            acceptance: Vec::new(),
         });
         supervisor.fire_due_timers(60);
         let id = supervisor.view().rows()[0].id.clone();
@@ -5948,6 +6019,7 @@ mod tests {
             next_due: 1_000,
             kind: crate::TimerKind::Goal,
             once: true,
+            acceptance: Vec::new(),
         });
         assert_eq!(supervisor.fire_due_timers(999), 0, "not due yet");
         assert_eq!(
@@ -5984,6 +6056,7 @@ mod tests {
             next_due: 500,
             kind: crate::TimerKind::Goal,
             once: true,
+            acceptance: Vec::new(),
         });
         assert_eq!(supervisor.fire_due_timers(9_000), 1);
         let ids: Vec<String> = supervisor
@@ -6010,6 +6083,7 @@ mod tests {
             next_due: 60,
             kind: crate::TimerKind::Goal,
             once: false,
+            acceptance: Vec::new(),
         });
         assert_eq!(supervisor.fire_due_timers(60), 1);
         let timers = supervisor.timers();
@@ -6071,6 +6145,7 @@ mod tests {
             next_due: 100,
             kind: crate::TimerKind::Goal,
             once: false,
+            acceptance: Vec::new(),
         });
         assert_eq!(supervisor.fire_due_timers(100), 1, "the slot is consumed");
 
@@ -6179,6 +6254,7 @@ mod tests {
             next_due: 90,
             kind: crate::TimerKind::Goal,
             once: false,
+            acceptance: Vec::new(),
         });
         assert_eq!(supervisor.fire_due_timers(90), 1);
         let inputs_after = supervisor

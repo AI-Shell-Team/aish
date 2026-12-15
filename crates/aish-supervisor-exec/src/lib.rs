@@ -1700,17 +1700,37 @@ impl aish_supervisor::Executor for DetachedExecutor {
         // work. One budget, one meaning, whichever rung ran the turn.
         if outcome.status == aish_llm::LoopStatus::Incomplete {
             let reason = aish_llm::incomplete_summary(self.max_turns, &outcome.text);
+            // Keep the closing report as the card body. The summary is only
+            // one bounded line for the board row; the reviewer and the person
+            // need the worker's own result card, paths and caveats.
+            let body = aish_llm::incomplete_body(&outcome.text);
+            let row = turn.row();
+            let acceptance = self
+                .mandate(ticket_id)
+                .map(|mandate| mandate.acceptance.clone())
+                .unwrap_or_default();
+            let card = aish_supervisor::card::card_for_turn(row.as_ref(), body, None)
+                .with_acceptance(&acceptance);
+            let result_body = if body.is_empty() {
+                None
+            } else {
+                Some(card.body.clone())
+            };
             record_output(&self.output, ticket_id, &reason);
             guard.mark(aish_supervisor::session::SessionState::Idle);
             self.end_episode(ticket_id);
-            return Ok(aish_supervisor::Delivery::built_in(
-                aish_supervisor::domain::Report {
+            return Ok(aish_supervisor::Delivery {
+                report: aish_supervisor::domain::Report {
                     state: aish_supervisor::domain::ReportState::Blocked,
                     summary: reason,
                     question: None,
                     reviewed: false,
                 },
-            ));
+                worker: "aish".to_string(),
+                relay: None,
+                result_body,
+                conversing: false,
+            });
         }
         if looks_like_unescaped_tool_call(&outcome.text) {
             let reason = format!(
@@ -1951,9 +1971,13 @@ impl DetachedExecutor {
                 row.ctx_percent = 0;
                 row.set_approval(None);
             });
-            let report =
-                self.agents
-                    .run_external_cancellable(agent, ticket_id, prompt, Some(cancel));
+            let report = self.agents.run_external_cancellable_with_turn(
+                agent,
+                ticket_id,
+                prompt,
+                Some(cancel),
+                Some(turn),
+            );
             // A stop is final: the agent was killed, so escalating to the next
             // rung would start fresh work on a ticket the person just closed.
             // The turn ends here with nothing delivered, which the runtime turns
@@ -1970,7 +1994,12 @@ impl DetachedExecutor {
                 // An external agent hands back prose, so "done" is a claim
                 // rather than a record. Ask a separate read-only turn to
                 // confirm it before the ticket is reported as finished.
-                let verdict = self.check(ticket_id, &report.summary, dir, cancel);
+                // Check against the project directory when the task named one;
+                // the ticket's scratch directory is empty in that case.
+                let check_dir = aish_supervisor::working_directory_from_text(prompt)
+                    .filter(|path| path.is_dir())
+                    .or_else(|| dir.map(std::path::Path::to_path_buf));
+                let verdict = self.check(ticket_id, &report.summary, check_dir.as_deref(), cancel);
                 // The check is another model turn: a stop that landed while it
                 // ran must not be answered by "unconfirmed" and an escalation.
                 if cancel.is_cancelled() {
@@ -2188,6 +2217,19 @@ impl DetachedExecutor {
             // and not `Waiting` (nobody was asked anything). `Blocked` is the
             // one report that says "this needs a person to carry it on", which
             // is exactly what a resume with a bigger instruction is.
+            let body = outcome.text;
+            let row = turn.row();
+            let acceptance = self
+                .mandate(ticket_id)
+                .map(|mandate| mandate.acceptance.clone())
+                .unwrap_or_default();
+            let card = aish_supervisor::card::card_for_turn(row.as_ref(), &body, None)
+                .with_acceptance(&acceptance);
+            let result_body = if body.trim().is_empty() {
+                None
+            } else {
+                Some(card.body.clone())
+            };
             self.end_episode(ticket_id);
             turn.edit("", |row| {
                 row.state = aish_supervisor::session::SessionState::Idle;
@@ -2202,7 +2244,7 @@ impl DetachedExecutor {
                 },
                 worker: aish_supervisor::Agent::AishExec.label().to_string(),
                 relay: None,
-                result_body: None,
+                result_body,
                 conversing: false,
             });
         }
@@ -2376,14 +2418,15 @@ impl DetachedExecutor {
         }
     }
 
-    /// Ask an independent read-only turn whether `claim` is true of `dir`.
+    /// Ask an independent verification turn whether `claim` is true of `dir`.
     ///
     /// This is the supervisor's other job. An external agent answers in prose,
     /// and prose cannot be told apart from an accurate report by reading it, so
     /// the claim is checked against the directory by a turn that cannot change
-    /// anything. Only the read-only tools are offered: a checker that could
-    /// write would repair the gap it found, and a repaired gap is no longer
-    /// evidence that the worker did the work.
+    /// anything. It gets read-only file tools plus `run_check`, which accepts
+    /// only one recognized test command or read-only git command: a checker
+    /// that could write would repair the gap it found, and a repaired gap is no
+    /// longer evidence that the worker did the work.
     ///
     /// No directory means nothing to check against, which is reported as
     /// unconfirmed rather than assumed true.

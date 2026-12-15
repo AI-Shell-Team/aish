@@ -83,6 +83,8 @@ pub enum AgentEvent {
         target: String,
         /// The agent's own one-line reason, when it gives one.
         intent: String,
+        /// Stable fingerprint of the full arguments, for loop detection.
+        fingerprint: String,
     },
     /// A tool call finished.
     ToolEnd {
@@ -331,6 +333,7 @@ impl BlockTap {
                 name,
                 target,
                 intent,
+                fingerprint,
             } => {
                 self.close_all();
                 let detail = if target.is_empty() {
@@ -340,7 +343,7 @@ impl BlockTap {
                 } else {
                     format!("{target} · {intent}")
                 };
-                self.block(BlockKind::ToolCall, name, &detail, None);
+                self.block_with_fingerprint(BlockKind::ToolCall, name, &detail, None, fingerprint);
             }
             AgentEvent::ToolEnd { name, ok, preview } => {
                 self.close_all();
@@ -383,6 +386,17 @@ impl BlockTap {
     }
 
     fn block(&mut self, kind: BlockKind, tool: &str, text: &str, ok: Option<bool>) {
+        self.block_with_fingerprint(kind, tool, text, ok, "");
+    }
+
+    fn block_with_fingerprint(
+        &mut self,
+        kind: BlockKind,
+        tool: &str,
+        text: &str,
+        ok: Option<bool>,
+        fingerprint: &str,
+    ) {
         // The store is what the panel later paints, so the card's rules are
         // applied here rather than at draw time: a result keeps its first few
         // informative lines, while a call opener and a status line are one
@@ -414,6 +428,7 @@ impl BlockTap {
                 tool: tool.to_string(),
                 ok,
                 at: unix_secs(),
+                fingerprint: fingerprint.to_string(),
 
                 ..Default::default()
             },
@@ -559,7 +574,8 @@ fn parse_omp(line: &str) -> Option<AgentEvent> {
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_string();
-            let target = value.get("args").map(arg_target).unwrap_or_default();
+            let args = value.get("args");
+            let target = args.map(arg_target).unwrap_or_default();
             let intent = value
                 .get("intent")
                 .and_then(Value::as_str)
@@ -569,6 +585,7 @@ fn parse_omp(line: &str) -> Option<AgentEvent> {
                 name,
                 target,
                 intent,
+                fingerprint: args_fingerprint(args),
             })
         }
         "tool_execution_end" => {
@@ -682,6 +699,22 @@ fn arg_target(args: &Value) -> String {
     }
 }
 
+/// Stable hash of full tool arguments, used to tell two edits of the same file
+/// apart for loop detection without copying their contents into display text.
+pub fn args_fingerprint(args: Option<&Value>) -> String {
+    args.map(|value| fingerprint_text(&value.to_string()))
+        .unwrap_or_default()
+}
+
+pub(crate) fn fingerprint_text(text: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
 /// The head of a tool result, for the card under the call.
 fn result_preview(result: &Value) -> String {
     if let Some(text) = result.get("content").and_then(Value::as_str) {
@@ -726,15 +759,15 @@ fn parse_codex(line: &str) -> Option<AgentEvent> {
         "item.started" => {
             let item = value.get("item")?;
             match item.get("type").and_then(Value::as_str) {
-                Some("command_execution") => Some(AgentEvent::ToolStart {
-                    name: "bash".to_string(),
-                    target: item
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .map(summarize)
-                        .unwrap_or_default(),
-                    intent: String::new(),
-                }),
+                Some("command_execution") => {
+                    let command = item.get("command").and_then(Value::as_str).unwrap_or("");
+                    Some(AgentEvent::ToolStart {
+                        name: "bash".to_string(),
+                        target: summarize(command),
+                        intent: String::new(),
+                        fingerprint: fingerprint_text(command),
+                    })
+                }
                 // TODO(calibrate): item types this build has not seen start;
                 // kept visible rather than dropped.
                 _ => Some(AgentEvent::Raw(line.to_string())),
@@ -935,6 +968,7 @@ mod tests {
             name: "bash".to_string(),
             target: "ssh root@host 'x'\n".repeat(40),
             intent: String::new(),
+            fingerprint: String::new(),
         });
         tap.finish();
         let guard = long.lock();
@@ -1185,6 +1219,7 @@ mod tests {
                 name: "bash".to_string(),
                 target: "ls".to_string(),
                 intent: String::new(),
+                fingerprint: String::new(),
             },
             AgentEvent::ToolEnd {
                 name: "bash".to_string(),
@@ -1224,6 +1259,7 @@ mod tests {
                 name: "bash".to_string(),
                 target: "ls -la".to_string(),
                 intent: "listing".to_string(),
+                fingerprint: String::new(),
             }
             .plain_line()
             .as_deref(),

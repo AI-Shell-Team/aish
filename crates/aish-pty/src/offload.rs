@@ -587,8 +587,13 @@ impl Default for BashOffloadSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            threshold_bytes: 1024,
-            preview_bytes: 1024,
+            // Coding commands routinely print more than a test summary or a
+            // compiler error. A 1 KB threshold offloaded almost every useful
+            // output and kept only the first 1 KB, which is the opposite end of
+            // a failing test log from the failure; the worker then spent turns
+            // grepping offload files instead of acting on the result.
+            threshold_bytes: 8 * 1024,
+            preview_bytes: 8 * 1024,
             base_dir: None,
         }
     }

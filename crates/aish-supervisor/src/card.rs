@@ -115,7 +115,8 @@ Long evidence — logs, full command output, diffs — goes into `report.md` (or
 Your final reply is the result card. It is bounded to a few hundred bytes and it \
 is the only thing the supervisor sees, so lead with the concrete outcome — values, \
 paths, exit codes — at most one decisive line per result, and never paste a \
-transcript there.
+transcript there. For code or test work, state the changed files, the exact test \
+command, and its pass/fail counts.
 
 The acceptance criteria listed in the ticket are what you are judged on. Satisfy \
 exactly those, and stop as soon as they are satisfied: do not add self-verification \
@@ -483,7 +484,7 @@ pub fn written_paths(name: &str, target: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if WRITES_A_FILE.contains(&name) {
         let path = target.trim();
-        if !path.is_empty() && !is_internal_path(path) {
+        if !path.is_empty() && !path.contains('…') && !is_internal_path(path) {
             out.push(path.to_string());
         }
         return out;
@@ -529,7 +530,7 @@ fn shell_write_targets(command: &str) -> Vec<String> {
             found.push(stripped.to_string());
         }
     }
-    found.retain(|path| !is_internal_path(path));
+    found.retain(|path| !is_internal_path(path) && !path.contains('…'));
     found
 }
 
@@ -542,7 +543,14 @@ fn is_file_destination(token: &str) -> bool {
         || token.starts_with("./")
         || token.starts_with("~/")
         || token.starts_with("../");
-    absolute && !token.starts_with("/dev/") && !token.starts_with("/proc/")
+    // A relative redirect like `cat > inventory.py` names a deliverable just
+    // as clearly; require a path separator or extension so a descriptor dup
+    // such as `>&1` or a bare word is not mistaken for a file.
+    let relative_file = !token.starts_with('-')
+        && (token.contains('/') || token.contains('.'))
+        && !token.contains('*')
+        && !token.contains('?');
+    (absolute || relative_file) && !token.starts_with("/dev/") && !token.starts_with("/proc/")
 }
 
 /// Whether a path belongs to aish's own machinery rather than to the work.
@@ -570,12 +578,31 @@ fn is_internal_path(path: &str) -> bool {
 }
 
 /// Tools whose argument names something a successor should look at.
-pub const TOUCHES_A_FILE: [&str; 5] = ["write_file", "edit_file", "read_file", "undo_edit", "grep"];
+pub const TOUCHES_A_FILE: [&str; 8] = [
+    "write_file",
+    "edit_file",
+    "read_file",
+    "undo_edit",
+    "grep",
+    "write",
+    "edit",
+    "read",
+];
 
 /// The subset of [`TOUCHES_A_FILE`] that creates or changes a file.
 ///
 /// Their targets are the turn's deliverables, so the card lists them first.
-const WRITES_A_FILE: [&str; 3] = ["write_file", "edit_file", "undo_edit"];
+/// External agents (`omp`, `codex`) name the same tools `write`/`edit`; those
+/// aliases must record artifacts too or an external run's result card reports
+/// no deliverables even when it changed files.
+const WRITES_A_FILE: [&str; 6] = [
+    "write_file",
+    "edit_file",
+    "undo_edit",
+    "write",
+    "edit",
+    "patch",
+];
 
 /// Whether a `did` line says nothing a reviewer can judge.
 ///
@@ -1301,5 +1328,27 @@ mod pseudo_filesystem_tests {
             written_paths("write_file", "/home/xzx/report.md"),
             vec!["/home/xzx/report.md".to_string()]
         );
+    }
+
+    #[test]
+    fn external_write_and_edit_tools_record_artifacts() {
+        assert_eq!(
+            written_paths("write", "inventory.py"),
+            vec!["inventory.py".to_string()]
+        );
+        assert_eq!(
+            written_paths("edit", "/tmp/repo/orders.py"),
+            vec!["/tmp/repo/orders.py".to_string()]
+        );
+        assert_eq!(
+            written_paths("bash", "cat > notes.md <<'EOF'\nhello\nEOF"),
+            vec!["notes.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn truncated_display_targets_are_not_artifacts() {
+        assert!(written_paths("bash", "cat > /de… 2>&1").is_empty());
+        assert!(written_paths("write", "/tmp/very-long…").is_empty());
     }
 }

@@ -765,10 +765,15 @@ impl AcpSession {
                         effectful: is_effectful(&intent),
                     },
                 );
+                let fingerprint = match update.get("rawInput") {
+                    Some(value) => crate::agent_stream::args_fingerprint(Some(value)),
+                    None => crate::agent_stream::fingerprint_text(&target),
+                };
                 vec![AgentEvent::ToolStart {
                     name,
                     target,
                     intent,
+                    fingerprint,
                 }]
             }
             "tool_call_update" => {

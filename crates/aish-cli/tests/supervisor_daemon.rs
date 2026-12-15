@@ -540,6 +540,109 @@ fn a_daemon_discovers_a_stub_agent_and_says_why_it_dispatched_to_it() {
 }
 
 #[test]
+fn the_sent_omp_task_dispatches_to_omp_and_keeps_the_full_report_for_review() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // End to end through the real daemon: the task text is the Chinese
+    // "调用 omp，工作目录 …" requirement, a real `omp` process is launched from
+    // PATH, its JSONL answer is verified and reviewed, and the full closing
+    // report reaches the ticket's review body.
+    let provider = ReviewProvider::start(vec![
+        "VERIFIED\nI checked the report and found the fixed issue and test result.".to_string(),
+        r#"{"message":"accepted","accept":true,"acceptance":[{"criterion":"result names fixed issue 749","met":true,"evidence":"result: fixed issue 749"},{"criterion":"tests 1 passed / 0 failed","met":true,"evidence":"tests: 1 passed / 0 failed"}],"steps":[]}"#.to_string(),
+    ]);
+    let root = fresh_sandbox("exact-omp-requirement");
+    let config = root.join("config/aish/config.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "model: probe-model\napi_key: probe-key\napi_base: {}\ncheck_update_on_startup: false\n",
+            provider.url
+        ),
+    )
+    .expect("config");
+    let bin = root.join("agents-bin");
+    std::fs::create_dir_all(&bin).expect("agents bin");
+    let stub = bin.join("omp");
+    let report = "result: fixed issue 749\nfiles: crates/aish-llm/src/session.rs\ntests: 1 passed / 0 failed\nopen: none";
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/omp-argv.txt\"\nprintf '%s\\n' '{{\"type\":\"turn_end\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{report}\"}}]}}}}'\n"
+        ),
+    )
+    .expect("stub");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = format!("{}:/usr/local/bin:/usr/bin:/bin", bin.display());
+    let daemon = spawn_daemon_with_env(&root, &[], &[("PATH", std::ffi::OsStr::new(&path))]);
+    let mut client = daemon.client();
+    let task = "调用 omp，工作目录 /tmp/aish/issue-repo。步骤：(1) 用 gh issue list 拉取标题以 bug 开头的 issue，取最新 5 个并排序；(2) 只修复排第一的那个 issue；(3) 修复后运行仓库自带的测试；(4) 输出结果卡：排序清单要点、实际修复的 issue 编号与标题、改动的文件列表、测试命令与 pass/fail 数值。";
+    let trigger = serde_json::json!({
+        "id": "exact-1",
+        "kind": "UserAsk",
+        "actor": "User",
+        "text": task,
+        "thread": "sess-exact",
+        "acceptance": ["result names fixed issue 749", "tests 1 passed / 0 failed"],
+        "at": 0,
+    });
+    let response = client.call("Delegate", serde_json::json!({ "trigger": trigger }));
+    assert_eq!(response["ok"], "Yes", "delegate refused: {response}");
+
+    let row = if wait_for(
+        || row_of(&daemon, "tk-exact-1").is_some_and(|row| row["stage"] == "Ended"),
+        Duration::from_secs(30),
+    ) {
+        row_of(&daemon, "tk-exact-1").expect("row")
+    } else {
+        panic!(
+            "the exact omp task never finished; row={:?}; log={}",
+            row_of(&daemon, "tk-exact-1"),
+            std::fs::read_to_string(root.join("daemon.log")).unwrap_or_default()
+        );
+    };
+    assert_eq!(
+        row["worker"], "omp",
+        "the dispatcher must select omp: {row}"
+    );
+    assert_eq!(
+        row["acceptance"],
+        serde_json::json!(["result names fixed issue 749", "tests 1 passed / 0 failed"]),
+        "acceptance reaches the ticket: {row}"
+    );
+    let review_body = row["review_body"].as_str().unwrap_or_default();
+    assert!(
+        review_body.contains("fixed issue 749")
+            && review_body.contains("tests: 1 passed / 0 failed")
+            && review_body.contains("open: none"),
+        "the full closing report must reach the review body: {review_body:?}"
+    );
+
+    let argv_path = bin.join("omp-argv.txt");
+    assert!(
+        wait_for(|| argv_path.exists(), Duration::from_secs(20)),
+        "the dispatched omp stub never ran"
+    );
+    let argv = std::fs::read_to_string(&argv_path).expect("argv");
+    assert!(
+        argv.contains("调用 omp") && argv.contains("工作目录 /tmp/aish/issue-repo"),
+        "the task reached the real omp child: {argv}"
+    );
+
+    let bodies = provider.bodies();
+    assert!(
+        bodies.len() >= 2,
+        "external omp output must pass verification and review: {bodies:?}"
+    );
+    let all = bodies.join("\n");
+    assert!(
+        all.contains("fixed issue 749") && all.contains("tests: 1 passed / 0 failed"),
+        "verification/review saw the full report: {}",
+        &all[..all.len().min(4000)]
+    );
+}
+
+#[test]
 fn a_daemon_runs_the_agent_the_earlier_path_entry_names() {
     // `PATH` order is the only thing that decides between two installs of the
     // same tool. A stub in the earlier directory leaves a marker when it runs,

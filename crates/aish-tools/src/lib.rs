@@ -18,6 +18,7 @@ pub mod registry;
 
 pub mod ask_supervisor;
 pub mod build;
+pub mod check_command;
 
 pub mod agent_tool {
     mod agent_tool;

@@ -19,7 +19,7 @@ use crate::motion::{self, Motion};
 use crate::quiet::{Quiet, RawWriter};
 use crate::render::Palette;
 use crate::screen::{Diff, Screen};
-use crate::state::{AutoRow, Detail, Focus, Panel, Section, SessionState, Snapshot};
+use crate::state::{AutoRow, Detail, Focus, Panel, Section, SessionResult, SessionState, Snapshot};
 
 /// The slow tick: snapshot refresh and the shell's own supervisor pass.
 const SLOW_TICK: Duration = Duration::from_millis(500);
@@ -383,6 +383,16 @@ pub trait AppHooks {
     fn output_blocks(&self, id: &str) -> Vec<aish_core::OutputBlock> {
         let _ = id;
         Vec::new()
+    }
+
+    /// The durable result card for `id`, when the session left one.
+    ///
+    /// Shown as Result / Acceptance / Artifacts sections in the hub inspector,
+    /// so a finished session's report is readable even after its transcript
+    /// ring has rotated away.
+    fn output_result(&self, id: &str) -> Option<SessionResult> {
+        let _ = id;
+        None
     }
 
     /// The detail overlay for one row id (a card, an auto entry, an agenda
@@ -946,6 +956,7 @@ fn hub_scroll_max(
             output,
             text_width,
             &hub.expanded,
+            hub.result.as_ref(),
         )
     };
     crate::hub::max_scroll(&rows, text_width, body_rows)
@@ -986,10 +997,12 @@ fn refresh_hub_output<H: AppHooks>(panel: &mut Panel, hooks: &H) -> bool {
     };
     let blocks = hooks.output_blocks(&id);
     let tail = hooks.output_tail(&id);
-    let changed = blocks != hub.blocks || tail != hub.output;
+    let result = hooks.output_result(&id);
+    let changed = blocks != hub.blocks || tail != hub.output || result != hub.result;
     if changed {
         hub.blocks = blocks;
         hub.output = tail;
+        hub.result = result;
     }
     changed
 }
@@ -1388,10 +1401,12 @@ fn sync_hub_output<H: AppHooks>(hub: &mut crate::hub::Hub, snapshot: &Snapshot, 
         Some(id) => {
             hub.output = hooks.output_tail(&id);
             hub.blocks = hooks.output_blocks(&id);
+            hub.result = hooks.output_result(&id);
         }
         None => {
             hub.output.clear();
             hub.blocks.clear();
+            hub.result = None;
         }
     }
 }

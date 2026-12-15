@@ -68,6 +68,9 @@ pub(crate) struct LoopTrack {
     /// Its argument summary: two calls are "the same call" only when both the
     /// tool and this line match.
     target: String,
+    /// Full-argument fingerprint: repeated edits of one file are different calls
+    /// when their arguments differ, even though their display target is the path.
+    fingerprint: String,
     /// Longest run of identical calls seen while this subject stayed the same.
     ///
     /// A maximum rather than a live count: the block ring trims from the front,
@@ -98,19 +101,22 @@ struct LoopWarning {
 /// `None` when the window ends without a call.
 fn trailing_tool_run(
     window: &std::collections::VecDeque<OutputBlock>,
-) -> Option<(String, String, u32)> {
-    let mut run: Option<(String, String, u32)> = None;
+) -> Option<(String, String, String, u32)> {
+    let mut run: Option<(String, String, String, u32)> = None;
     for block in window.iter().rev() {
         if block.kind != BlockKind::ToolCall {
             continue;
         }
         let same = matches!(
             &run,
-            Some((tool, target, _)) if *tool == block.tool && *target == block.text
+            Some((tool, target, fingerprint, _))
+                if *tool == block.tool
+                    && *target == block.text
+                    && *fingerprint == block.fingerprint
         );
         if same {
             if let Some(entry) = run.as_mut() {
-                entry.2 += 1;
+                entry.3 += 1;
             }
             continue;
         }
@@ -118,7 +124,12 @@ fn trailing_tool_run(
         if run.is_some() {
             break;
         }
-        run = Some((block.tool.clone(), block.text.clone(), 1));
+        run = Some((
+            block.tool.clone(),
+            block.text.clone(),
+            block.fingerprint.clone(),
+            1,
+        ));
     }
     run
 }
@@ -253,16 +264,18 @@ impl Supervisor {
                 // keeps calling one tool with one set of arguments looks alive
                 // to the stall clock, so the repetition has to be counted
                 // somewhere else.
-                let Some((tool, target, run)) = trailing_tool_run(window) else {
+                let Some((tool, target, fingerprint, run)) = trailing_tool_run(window) else {
                     continue;
                 };
                 let track = tracks.entry(ticket_id.clone()).or_default();
-                if track.tool == tool && track.target == target {
+                if track.tool == tool && track.target == target && track.fingerprint == fingerprint
+                {
                     track.run = track.run.max(run);
                 } else {
                     *track = LoopTrack {
                         tool: tool.clone(),
                         target: target.clone(),
+                        fingerprint,
                         run,
                         warned: false,
                     };
@@ -682,6 +695,7 @@ impl BlockFingerprint {
         kind.hash(&mut hasher);
         block.tool.hash(&mut hasher);
         block.text.hash(&mut hasher);
+        block.fingerprint.hash(&mut hasher);
         Self {
             kind,
             text: hasher.finish(),
@@ -798,6 +812,46 @@ mod tests {
         assert!(
             supervisor.loop_marks.lock().get(&id).is_none(),
             "a retry starts without the old count"
+        );
+    }
+
+    /// Ten edits to one file are progress, not a loop, when their arguments
+    /// differ; the display text is the same path for every one of them.
+    #[test]
+    fn edits_to_one_file_with_different_arguments_are_not_a_loop() {
+        let (supervisor, id) = working("fix the issue in one file");
+        let blocks: WorkerBlocks = Default::default();
+        for n in 0..LOOP_STOP_REPEATS {
+            aish_core::record_block(
+                &blocks,
+                &id,
+                OutputBlock {
+                    kind: BlockKind::ToolCall,
+                    text: "/tmp/repo/ai_handler.rs".to_string(),
+                    tool: "edit".to_string(),
+                    fingerprint: format!("edit-{n}"),
+                    at: u64::from(n),
+                    ..Default::default()
+                },
+            );
+            aish_core::record_block(
+                &blocks,
+                &id,
+                OutputBlock {
+                    kind: BlockKind::ToolResult,
+                    text: "ok".to_string(),
+                    tool: "edit".to_string(),
+                    ok: Some(true),
+                    at: u64::from(n),
+                    ..Default::default()
+                },
+            );
+        }
+        supervisor.observe_blocks(&blocks);
+        let reaped = supervisor.reap_stalled(now_secs(), Duration::from_secs(300), 2);
+        assert!(
+            reaped.is_empty(),
+            "different edit arguments are not a loop: {reaped:?}"
         );
     }
 

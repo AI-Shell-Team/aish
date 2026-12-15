@@ -400,7 +400,7 @@ impl Runtime {
     /// nothing to say must still be handed back rather than left in "working"
     /// forever.
     fn take_prompt(&self, ticket_id: &str) -> Option<String> {
-        let prompt = self.supervisor.take_inputs(ticket_id).join("\n");
+        let mut prompt = self.supervisor.take_inputs(ticket_id).join("\n");
         if prompt.trim().is_empty() {
             let _ = self.supervisor.report(
                 ticket_id,
@@ -412,6 +412,23 @@ impl Runtime {
                 },
             );
             return None;
+        }
+        // The worker contract says the ticket's acceptance criteria are what
+        // it is judged on, so they must actually be in the ticket text. The
+        // planner stores them separately from the step prompt; without this
+        // block the worker never learned what review would check.
+        let acceptance = self
+            .supervisor
+            .ticket_mandate(ticket_id)
+            .map(|(_, acceptance)| acceptance)
+            .unwrap_or_default();
+        if !acceptance.is_empty() && !prompt.contains("Acceptance criteria") {
+            prompt.push_str(
+                "\n\nAcceptance criteria (each must be satisfied and evidenced in the final report):\n",
+            );
+            for (index, criterion) in acceptance.iter().enumerate() {
+                prompt.push_str(&format!("{}. {}\n", index + 1, criterion.trim()));
+            }
         }
         Some(prompt)
     }
@@ -971,6 +988,31 @@ mod tests {
             question: None,
             reviewed: false,
         })
+    }
+
+    #[test]
+    fn a_worker_prompt_carries_the_tickets_acceptance_criteria() {
+        let supervisor = Arc::new(Supervisor::new());
+        let executor = RecordingExecutor::new(ready());
+        let runtime = Runtime::new(Arc::clone(&supervisor));
+        let mut trigger = ask("fix the parser", "th1");
+        trigger.acceptance = vec!["the parser test passes".to_string()];
+        supervisor.receive(&trigger);
+
+        runtime.pass(&executor);
+
+        let prompts = executor.prompts.lock();
+        assert_eq!(prompts.len(), 1);
+        let prompt = &prompts[0].1;
+        assert!(prompt.contains("fix the parser"), "{prompt}");
+        assert!(
+            prompt.contains("Acceptance criteria"),
+            "the worker must be told what it is judged on: {prompt}"
+        );
+        assert!(
+            prompt.contains("1. the parser test passes"),
+            "the criterion itself must travel: {prompt}"
+        );
     }
 
     #[test]

@@ -3229,7 +3229,8 @@ fn truncate_str(s: &str, max: usize) -> String {
 ///
 /// Guarantees:
 /// - System messages and the stable prefix are never touched.
-/// - The most recent `SMART_TRIM_PROTECT_RECENT_ROUNDS` rounds are kept verbatim.
+/// - The most recent `SMART_TRIM_PROTECT_RECENT_ROUNDS` rounds are kept verbatim;
+///   when the loop holds fewer rounds than that, all of them are kept verbatim.
 /// - tool_call / tool_result pairing integrity is preserved.
 fn smart_trim_tool_loop(messages: &mut [ChatMessage], initial_len: usize) {
     if messages.len() <= initial_len {
@@ -3261,9 +3262,12 @@ fn smart_trim_tool_loop(messages: &mut [ChatMessage], initial_len: usize) {
         }
     }
 
-    // Find the boundary of protected recent rounds.
+    // Find the boundary of protected recent rounds. When the loop holds fewer
+    // than `SMART_TRIM_PROTECT_RECENT_ROUNDS` rounds, every round is recent, so
+    // nothing may be summarized: start the boundary at `initial_len` instead of
+    // `messages.len()` (which would protect no round at all).
     let mut round_count = 0usize;
-    let mut protect_from = messages.len();
+    let mut protect_from = initial_len;
     for i in (initial_len..messages.len()).rev() {
         if messages[i].role == "assistant" && messages[i].tool_calls.is_some() {
             round_count += 1;
@@ -3637,6 +3641,52 @@ mod tests {
 
         assert_eq!(msgs[0].text_content(), Some("sys"));
         assert_eq!(msgs[4].text_content(), Some("previous answer"));
+    }
+
+    #[test]
+    fn test_smart_trim_keeps_every_round_when_fewer_than_protect_window() {
+        // Regression for #749: with fewer than SMART_TRIM_PROTECT_RECENT_ROUNDS
+        // rounds, every round is recent, so no tool output may be summarized
+        // even though the loop is over the token budget.
+        let initial_len = 2;
+        let mut msgs = vec![make_msg("system", "sys"), make_msg("user", "hi")];
+        let big_output: String = "w".repeat(80_000); // ~20K tokens each
+        for i in 0..4 {
+            msgs.push(make_tool_call_msg(&format!("call_{}", i), "read_file"));
+            msgs.push(make_tool_result_msg(&format!("call_{}", i), &big_output));
+        }
+        // 4 rounds * 20K tokens = 80K > 60K budget, but only 4 rounds exist.
+        const { assert!(4 < SMART_TRIM_PROTECT_RECENT_ROUNDS) };
+
+        smart_trim_tool_loop(&mut msgs, initial_len);
+
+        assert_eq!(msgs.len(), 2 + 4 * 2);
+        for msg in msgs.iter().skip(initial_len) {
+            if msg.role == "tool" {
+                assert_eq!(msg.text_content(), Some(big_output.as_str()));
+            }
+        }
+    }
+
+    #[test]
+    fn test_smart_trim_protects_all_rounds_at_exact_window() {
+        // Exactly SMART_TRIM_PROTECT_RECENT_ROUNDS rounds: the whole loop is the
+        // protected tail, so nothing is summarized.
+        let initial_len = 1;
+        let mut msgs = vec![make_msg("system", "sys")];
+        let big_output: String = "v".repeat(80_000); // ~20K tokens each
+        for i in 0..SMART_TRIM_PROTECT_RECENT_ROUNDS {
+            msgs.push(make_tool_call_msg(&format!("call_{}", i), "read_file"));
+            msgs.push(make_tool_result_msg(&format!("call_{}", i), &big_output));
+        }
+
+        smart_trim_tool_loop(&mut msgs, initial_len);
+
+        for msg in msgs.iter().skip(initial_len) {
+            if msg.role == "tool" {
+                assert_eq!(msg.text_content(), Some(big_output.as_str()));
+            }
+        }
     }
 
     #[test]

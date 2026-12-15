@@ -69,12 +69,14 @@ const SYSTEM: &str = concat!(
     "Two kinds of worker receive a step. aish is the built-in worker: a full agent with bash, read, write, edit, grep, python and web access, always available, and the right default for ordinary file and command work. ",
     "omp, claude, codex, opencode and pi are external coding-agent CLIs: full multi-turn coding agents that read, edit and run code themselves. Name one only when the person named it. ",
     "Bare omp, codex or claude means that CLI tool — never OpenMP and never a library. ",
-    "When the person names one of those tools for the work (e.g. 用 omp … / use claude …), put that instruction verbatim as the first line of the step prompt; the dispatcher reads it and hands the step to that tool. ",
+    "When the person names one of those tools for the work (e.g. 用 omp … / 调用 omp … / use claude …), put that instruction verbatim as the first line of the step prompt; the dispatcher reads it and hands the step to that tool. ",
+    "If the person names a working directory (工作目录 / working directory / cwd), repeat it verbatim in the step prompt on its own line as `工作目录：<absolute path>`; the dispatcher reads that line to set the worker's current directory. ",
     "Every step prompt must be self-contained: the worker sees no conversation, no sibling step and no other ticket. ",
     "Never write \"based on the previous conclusion\", \"continue the plan\" or anything else that points at context the worker does not have; restate every fact and path the step needs. ",
-    "Write each acceptance criterion as an OUTCOME the worker's bounded result card can evidence: a concrete result value, the path of a saved artifact in the work directory, or one decisive line per result. ",
-    "Never require the inline raw output of a command, a file's full contents or a verbatim quote in the report: the reviewer sees only a bounded card, so such a criterion can never be met. ",
-    "A criterion that cannot be judged from a one-paragraph summary is badly written — rewrite it before returning the plan. ",
+    "Write each acceptance criterion as a verifiable OUTCOME about the work in the workspace, not merely a statement that the result card says so: a concrete result value, the path of a saved artifact, a test command with its numeric pass/fail outcome, or one decisive line per result. ",
+    "Do not start a workspace-outcome criterion with 'the result card says': state the concrete outcome itself (a file changed, tests/ unchanged, a test command exits 0 with pass/fail counts) and require the card to cite the evidence. ",
+    "For code or test work, require the exact test command and its pass/fail counts, and require that only the named files changed when the person asked; never require the inline raw output of a command, a file's full contents or a verbatim quote in the report: the reviewer sees only a bounded card, so such a criterion can never be met. ",
+    "A criterion that cannot be judged from the result card plus the files and commands it names is badly written — rewrite it before returning the plan. ",
     "At most 16 steps per reply; a longer plan is refused whole, so split it into phases. ",
     "To propose monitoring, include an optional ",
     r#"watch: {"spec":{...},"why":"..."}"#,
@@ -97,10 +99,10 @@ const SYSTEM: &str = concat!(
     "any plan, session operation, watch or schedule must still be the JSON object above, because prose is never parsed for structure. ",
     "Never wrap an action object in a sentence: it is refused rather than run. ",
     "Only when the person explicitly asks for something to happen periodically, add ",
-    r#"schedule: {"every":"30m","kind":"command|goal","task":"..."}"#,
-    ". Never schedule on your own initiative: a recurring job bills forever, so it must be the person's own words. ",
+    r#"schedule: {"every":"30m","kind":"command|goal","task":"...","acceptance":["..."]}"#,
+    ". For a scheduled goal, list verifiable outcome acceptance criteria, the same as a step. Never schedule on your own initiative: a recurring job bills forever, so it must be the person's own words. ",
     "When the person names a clock time for one run instead, add ",
-    r#"schedule: {"at":"17:00","kind":"command|goal","task":"..."}"#,
+    r#"schedule: {"at":"17:00","kind":"command|goal","task":"...","acceptance":["..."]}"#,
     " — 24-hour local time, and the job fires once. Never put both `every` and `at` in one reply, and never invent a clock the person did not say. ",
     "Only when the person explicitly asks to cancel or delete a periodic task, add ",
     r#"unschedule: ["<timer id>"]"#,
@@ -336,6 +338,8 @@ pub struct ScheduleRequest {
     pub kind: aish_supervisor::TimerKind,
     /// The task text.
     pub task: String,
+    /// Acceptance criteria the fired ticket is reviewed against.
+    pub acceptance: Vec<String>,
 }
 
 /// When a scheduled task fires.
@@ -391,6 +395,9 @@ struct ModelSchedule {
     kind: Option<String>,
     #[serde(default)]
     task: String,
+    /// Outcomes the fired ticket's result card must evidence.
+    #[serde(default)]
+    acceptance: Vec<String>,
 }
 
 /// Durable home for the raw turns a compression removes.
@@ -1290,7 +1297,7 @@ pub(crate) fn supervisor_tool() -> ToolSpec {
             "prompt": {"type": "string", "description": "Self-contained worker instructions."},
             "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Step ids in this reply or Agenda ticket ids."},
             "priority": {"type": "integer", "minimum": 0, "maximum": 255},
-            "acceptance": {"type": "array", "items": {"type": "string"}, "description": "Outcomes the result card can evidence."}
+            "acceptance": {"type": "array", "items": {"type": "string"}, "description": "Verifiable outcomes; each must be evidenced by the result card or a saved artifact."}
         },
         "required": ["id", "title", "prompt"]
     });
@@ -1337,7 +1344,8 @@ pub(crate) fn supervisor_tool() -> ToolSpec {
                     "every": {"type": "string", "description": "Period such as 30m; use this or at, never both."},
                     "at": {"type": "string", "description": "Local clock time such as 17:00 for a one-shot."},
                     "kind": {"type": "string", "enum": ["command", "goal"]},
-                    "task": {"type": "string"}
+                    "task": {"type": "string"},
+                    "acceptance": {"type": "array", "items": {"type": "string"}, "description": "Verifiable outcomes; each must be evidenced by the result card or a saved artifact."}
                 },
                 "required": ["task"]
             },
@@ -2038,6 +2046,7 @@ fn parse_schedule_request(
                 .parse()
                 .map_err(|error: String| format!("invalid schedule kind: {error}"))?,
         };
+        let acceptance = validate_schedule_acceptance(&schedule.acceptance)?;
         return Ok(ScheduleRequest {
             cadence: Cadence::At {
                 unix,
@@ -2046,6 +2055,7 @@ fn parse_schedule_request(
             },
             kind,
             task: task.to_string(),
+            acceptance,
         });
     }
     if !schedule_intent_clear(message) {
@@ -2075,13 +2085,37 @@ fn parse_schedule_request(
             .parse()
             .map_err(|error: String| format!("invalid schedule kind: {error}"))?,
     };
+    let acceptance = validate_schedule_acceptance(&schedule.acceptance)?;
     Ok(ScheduleRequest {
         cadence: Cadence::Every {
             seconds: every_seconds,
         },
         kind,
         task: task.to_string(),
+        acceptance,
     })
+}
+
+/// Validate a schedule's acceptance list under the same limits a plan step
+/// uses, so a scheduled ticket's review contract cannot exceed the schema.
+fn validate_schedule_acceptance(items: &[String]) -> Result<Vec<String>, String> {
+    if items.len() > 16 {
+        return Err("schedule has too many acceptance criteria (max 16)".to_string());
+    }
+    let mut out = Vec::new();
+    for item in items {
+        let text = item.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if text.chars().count() > 500 {
+            return Err(
+                "schedule acceptance criterion is too long (max 500 characters)".to_string(),
+            );
+        }
+        out.push(text.to_string());
+    }
+    Ok(out)
 }
 
 /// `30s` / `5m` / `2h` / `1d` / `1800` → seconds.
@@ -3529,6 +3563,40 @@ mod tests {
     }
 
     #[test]
+    fn a_schedule_carries_its_acceptance_criteria() {
+        let raw = r#"{"message":"每小时检查一次","schedule":{"every":"1h","task":"检查部署","acceptance":["exit 0 reported","report.md exists"]}}"#;
+        let reply = parse_reply(raw).expect("parsed");
+        let schedule = reply.schedule.expect("schedule");
+        assert_eq!(
+            schedule.acceptance,
+            vec![
+                "exit 0 reported".to_string(),
+                "report.md exists".to_string()
+            ]
+        );
+
+        // Over-limit criteria refuse the timer but keep the turn's words, like
+        // every other schedule validation failure.
+        let many = (0..17)
+            .map(|i| format!("\"c{i}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let raw = format!(
+            r#"{{"message":"每小时检查一次","schedule":{{"every":"1h","task":"x","acceptance":[{many}]}}}}"#
+        );
+        let reply = parse_reply(&raw).expect("turn parsed");
+        assert!(reply.schedule.is_none());
+        assert!(
+            reply
+                .refused
+                .iter()
+                .any(|line| line.contains("too many acceptance criteria")),
+            "{:?}",
+            reply.refused
+        );
+    }
+
+    #[test]
     fn a_refused_schedule_is_reported_and_keeps_the_turn() {
         // The guard's job is to not register the timer. It must not also eat
         // the message and steps of the turn that asked for it.
@@ -3561,6 +3629,7 @@ mod tests {
             next_due: 0,
             kind: aish_supervisor::TimerKind::Goal,
             once: false,
+            acceptance: Vec::new(),
         });
         let client = crate::supervisor_client::InProcessClient::new(
             std::sync::Arc::clone(&supervisor),
@@ -3890,6 +3959,7 @@ mod tests {
             at: String::new(),
             kind: kind.map(str::to_string),
             task: task.to_string(),
+            acceptance: Vec::new(),
         }
     }
 
@@ -4040,21 +4110,39 @@ mod tests {
     #[test]
     fn the_planner_prompt_requires_outcome_only_acceptance() {
         assert!(
-            SYSTEM.contains("Write each acceptance criterion as an OUTCOME the worker's bounded result card can evidence"),
+            SYSTEM.contains("Write each acceptance criterion as a verifiable OUTCOME about the work in the workspace"),
             "{SYSTEM}"
         );
         assert!(
-            SYSTEM.contains("a concrete result value, the path of a saved artifact in the work directory, or one decisive line per result"),
+            SYSTEM.contains("not merely a statement that the result card says so"),
             "{SYSTEM}"
         );
         assert!(
-            SYSTEM.contains("Never require the inline raw output of a command, a file's full contents or a verbatim quote in the report"),
+            SYSTEM
+                .contains("Do not start a workspace-outcome criterion with 'the result card says'"),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("a concrete result value, the path of a saved artifact, a test command with its numeric pass/fail outcome"),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("never require the inline raw output of a command, a file's full contents or a verbatim quote in the report"),
             "{SYSTEM}"
         );
         assert!(
             SYSTEM.contains(
-                "A criterion that cannot be judged from a one-paragraph summary is badly written"
+                "A criterion that cannot be judged from the result card plus the files and commands it names is badly written"
             ),
+            "{SYSTEM}"
+        );
+    }
+
+    #[test]
+    fn the_planner_prompt_preserves_the_working_directory_for_the_dispatcher() {
+        assert!(SYSTEM.contains("工作目录：<absolute path>"), "{SYSTEM}");
+        assert!(
+            SYSTEM.contains("the dispatcher reads that line to set the worker's current directory"),
             "{SYSTEM}"
         );
     }
@@ -4214,6 +4302,7 @@ mod one_shot_schedule_tests {
             at: clock.to_string(),
             kind: None,
             task: task.to_string(),
+            acceptance: Vec::new(),
         }
     }
 
@@ -4247,6 +4336,7 @@ mod one_shot_schedule_tests {
             at: "17:00".to_string(),
             kind: None,
             task: "check".to_string(),
+            acceptance: Vec::new(),
         };
         let error = parse_schedule_request(&both, "今天 17 点每 30 分钟检查一次")
             .expect_err("both is ambiguous");

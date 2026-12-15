@@ -114,7 +114,7 @@ const REVIEW_SYSTEM: &str = concat!(
     r#"{"message":"...","accept":true,"acceptance":[{"criterion":"...","met":true,"evidence":"..."}],"steps":[]}"#,
     ". ",
     "Set accept=true only when the report supports the ticket goal and every listed acceptance criterion. ",
-    "Check each criterion individually against concrete details in the report; if any criterion is missing, ambiguous or unsupported, accept=false and explain the missing evidence. Never infer a test passed or a file changed without report evidence. ",
+    "Check each criterion individually against concrete details in the report; if any criterion is missing, ambiguous, unsupported or only self-asserted (including a criterion that merely says the result card claims success), accept=false and explain the missing evidence. Never infer a test passed or a file changed without report evidence. A test-pass claim needs the exact test command and pass/fail counts that are internally consistent. ",
     "Verifying the work is not your job: the worker already ran it, and your job is to read what it reported. If the report's evidence supports the goal and the criteria, accept. ",
     "Only evidence that is genuinely absent justifies a handback. A handback asks for exactly the missing evidence and nothing else: quote the criterion that lacks it and forbid re-running work the report already evidences. ",
     "When a summary must quote an upstream result, compare the original value and unit. A fresh sample is not evidence of an exact quote; reject mismatches or missing source evidence. ",
@@ -973,6 +973,24 @@ pub fn apply(
             .lines
             .push(reply.verdict_line(event, outcome.accepted));
     }
+    if outcome.accepted && !reply.criteria.is_empty() {
+        // A passing verdict is only auditable if the person can see what each
+        // criterion was checked against. Keep each line bounded: this is a
+        // receipt for the criteria, not a second copy of the report.
+        for (index, criterion) in reply.criteria.iter().enumerate() {
+            if !criterion.met {
+                continue;
+            }
+            let evidence = criterion.evidence.trim();
+            outcome.lines.push(format!(
+                "· 验收 {}/{} ✓ {} — {}",
+                index + 1,
+                reply.criteria.len(),
+                bounded_display(criterion.criterion.trim(), 80),
+                bounded_display(evidence, 140)
+            ));
+        }
+    }
     // A round that reached no verdict at all — an exception the model did not
     // accept (it cannot) and did not answer, with no steps to follow up and no
     // refusal of its own to report — must still say something. Otherwise the
@@ -1068,7 +1086,7 @@ pub(crate) fn review_tool() -> ToolSpec {
             "prompt": {"type": "string", "description": "Self-contained worker instructions."},
             "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Step ids in this same reply."},
             "priority": {"type": "integer", "minimum": 0, "maximum": 255},
-            "acceptance": {"type": "array", "items": {"type": "string"}, "description": "Outcomes the result card can evidence."}
+            "acceptance": {"type": "array", "items": {"type": "string"}, "description": "Verifiable outcomes; each must be evidenced by the result card or a saved artifact."}
         },
         "required": ["id", "title", "prompt"]
     });
@@ -3969,6 +3987,50 @@ mod tests {
                 .contains(&first),
             "the dependent is released: {:?}",
             view.rows()
+        );
+    }
+
+    #[test]
+    fn an_accepted_review_shows_each_criterion_evidence_line() {
+        let supervisor = Supervisor::new();
+        supervisor.receive(&Trigger {
+            acceptance: vec!["the parser test passes".to_string()],
+            ..trigger("h1", "fix parser", "th-evidence")
+        });
+        let ticket = supervisor.view().rows()[0].id.clone();
+        finish(
+            &supervisor,
+            &ticket,
+            "parser tests pass: 38 passed / 0 failed",
+        );
+        let event = ReviewEvent::for_row(&supervisor.view().rows()[0], 1, 0).expect("event");
+        let reply = ReviewReply {
+            accept: true,
+            reply: Reply {
+                message: "done".to_string(),
+                steps: Vec::new(),
+                watch: None,
+                sessions: Default::default(),
+                schedule: None,
+                unschedule: Vec::new(),
+                refused: Vec::new(),
+                ignored_deps: Vec::new(),
+            },
+            criteria: vec![CriterionVerdict {
+                criterion: "the parser test passes".to_string(),
+                met: true,
+                evidence: "cargo test: 38 passed / 0 failed".to_string(),
+            }],
+        };
+        let mut ledger = ReviewLedger::new();
+        let outcome = apply(&event, &reply, &supervisor, &mut ledger);
+        assert!(outcome.accepted, "lines: {:?}", outcome.lines);
+        assert!(
+            outcome.lines.iter().any(|line| line.contains("验收 1/1 ✓")
+                && line.contains("the parser test passes")
+                && line.contains("cargo test: 38 passed / 0 failed")),
+            "accepted review must show per-criterion evidence: {:?}",
+            outcome.lines
         );
     }
 

@@ -101,14 +101,16 @@ fn contains_marker(haystack: &str, marker: &str) -> bool {
 /// imperative cue directly in front of the name counts, which is why `with`
 /// ("install omp with brew") and `run` ("run omp --version") are absent: both
 /// describe the tool rather than hand it the work.
-const DELEGATION_CUES: [&str; 7] = ["use", "using", "via", "let", "ask", "delegate", "hand"];
+const DELEGATION_CUES: [&str; 9] = [
+    "use", "using", "via", "let", "ask", "delegate", "hand", "call", "invoke",
+];
 
 /// The words that may sit between a cue and the name: "delegate **to** omp",
 /// "use **the** claude cli".
 const DELEGATION_FILLERS: [&str; 3] = ["to", "the", "installed"];
 
 /// Delegation cues in Chinese, where whitespace does not separate words.
-const DELEGATION_CUES_CJK: [&str; 4] = ["用", "交给", "让", "通过"];
+const DELEGATION_CUES_CJK: [&str; 5] = ["用", "交给", "让", "通过", "调用"];
 
 /// The external agent a ticket explicitly asks for, if any.
 ///
@@ -486,6 +488,30 @@ pub fn report_for(answer: &str) -> Report {
     }
 }
 
+/// Mirror an external agent's tool events into its session row.
+///
+/// The same row is what the result card derives artifacts from, so tool starts
+/// and ends must reach it while the agent runs — an external child has no
+/// in-process event bridge of its own.
+fn record_external_tool_event(
+    turn: &crate::session::TurnToken,
+    event: &crate::agent_stream::AgentEvent,
+) {
+    use crate::agent_stream::AgentEvent;
+    match event {
+        AgentEvent::ToolStart { name, target, .. } => {
+            let at = crate::now_secs();
+            turn.edit("", |row| {
+                row.record_tool(name.clone(), target.clone(), None, at);
+            });
+        }
+        AgentEvent::ToolEnd { name, ok, .. } => {
+            turn.edit("", |row| row.finish_tool(name, *ok));
+        }
+        _ => {}
+    }
+}
+
 /// A report for a worker that could not run.
 pub fn failure_report(agent: Agent, failure: &Failure) -> Report {
     Report {
@@ -824,6 +850,23 @@ impl EscalatingExecutor {
         prompt: &str,
         cancel: Option<&crate::runtime::CancelToken>,
     ) -> Report {
+        self.run_external_cancellable_with_turn(agent, ticket_id, prompt, cancel, None)
+    }
+
+    /// Same as [`run_external_cancellable`], also feeding the external agent's
+    /// tool calls into the ticket's session row.
+    ///
+    /// The row's artifact list is what the result card reports as deliverables;
+    /// without this callback an `omp` turn wrote files while its card's
+    /// `artifacts` stayed empty.
+    pub fn run_external_cancellable_with_turn(
+        &self,
+        agent: Agent,
+        ticket_id: &str,
+        prompt: &str,
+        cancel: Option<&crate::runtime::CancelToken>,
+        turn: Option<&crate::session::TurnToken>,
+    ) -> Report {
         let Some(root) = self.work_root.as_ref() else {
             return failure_report(agent, &Failure::Spawn("no work root".to_string()));
         };
@@ -835,10 +878,16 @@ impl EscalatingExecutor {
         if let Some(reason) = agent.unsupported_reason(self.consent()) {
             return failure_report(agent, &Failure::Policy(reason.to_string()));
         }
-        let dir = root.join(crate::sanitize_for_path(ticket_id));
-        if let Err(err) = std::fs::create_dir_all(&dir) {
+        let ticket_dir = root.join(crate::sanitize_for_path(ticket_id));
+        if let Err(err) = std::fs::create_dir_all(&ticket_dir) {
             return failure_report(agent, &Failure::Spawn(err.to_string()));
         }
+        // The ticket workspace is scratch; when the task names a project
+        // directory, the agent must run there so relative paths and test
+        // commands land in the person's repository instead of the scratch tree.
+        let dir = crate::workdir::working_directory_from_text(prompt)
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(|| ticket_dir.clone());
         // Clear the slot this run will fill. The executor is shared across
         // tickets, so a session left here by an earlier run would otherwise be
         // handed to this ticket by `take_conversation` — a different agent's
@@ -865,7 +914,11 @@ impl EscalatingExecutor {
         )));
         let output = self.output.clone();
         let ticket = ticket_id.to_string();
+        let tracked = turn.cloned();
         let on_event = |event: crate::agent_stream::AgentEvent| {
+            if let Some(turn) = tracked.as_ref() {
+                record_external_tool_event(turn, &event);
+            }
             if let Some(line) = event.plain_line() {
                 if let Some(output) = output.as_ref() {
                     crate::agent_stream::record_output_line(output, &ticket, &line);
@@ -912,7 +965,11 @@ impl EscalatingExecutor {
                     let echo_tap = tap.clone();
                     let echo_output = output.clone();
                     let echo_ticket = ticket.clone();
+                    let echo_turn = tracked.clone();
                     session.set_echo(Box::new(move |event: crate::agent_stream::AgentEvent| {
+                        if let Some(turn) = echo_turn.as_ref() {
+                            record_external_tool_event(turn, &event);
+                        }
                         if let Some(line) = event.plain_line() {
                             if let Some(output) = echo_output.as_ref() {
                                 crate::agent_stream::record_output_line(
@@ -980,6 +1037,7 @@ impl EscalatingExecutor {
                     cancel,
                     keep_line,
                     on_event: &on_event,
+                    log_dir: Some(ticket_dir.as_path()),
                 },
             ),
         };
@@ -1217,6 +1275,102 @@ mod tests {
     }
 
     #[test]
+    fn an_external_agent_runs_in_the_working_directory_named_by_the_task() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agents_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let stub = agents_dir.join("omp");
+        std::fs::write(&stub, "#!/bin/sh\npwd\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let work = tmp.path().join("work");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let executor = EscalatingExecutor::with_installed(
+            vec![Availability {
+                agent: Agent::Omp,
+                path: Some(stub),
+                readiness: crate::agents::Readiness::Verified,
+            }],
+            Some(work.clone()),
+        );
+        let prompt = format!("调用 omp\n工作目录：{}\n修复测试", project.display());
+        let report = executor.run_external_cancellable(Agent::Omp, "tk-1", &prompt, None);
+        assert_eq!(report.state, ReportState::Ready);
+        assert!(
+            report.summary.contains(&project.display().to_string()),
+            "the named project directory must be the child cwd: {}",
+            report.summary
+        );
+        assert!(
+            !report
+                .summary
+                .contains(&work.join("tk-1").display().to_string()),
+            "the scratch directory must not be the child cwd: {}",
+            report.summary
+        );
+    }
+
+    #[test]
+    fn external_tool_events_reach_the_result_card_artifacts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agents_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let stub = agents_dir.join("omp");
+        std::fs::write(
+            &stub,
+            r#"#!/bin/sh
+printf '%s\n' '{"type":"tool_execution_start","toolName":"write","args":{"path":"inventory.py"},"intent":"write inventory"}'
+printf '%s\n' '{"type":"tool_execution_end","toolName":"write","isError":false,"result":{"content":"ok"}}'
+printf '%s\n' '{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"result: fixed inventory.py\nfiles: inventory.py"}]}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let work = tmp.path().join("work");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let executor = EscalatingExecutor::with_installed(
+            vec![Availability {
+                agent: Agent::Omp,
+                path: Some(stub),
+                readiness: crate::agents::Readiness::Verified,
+            }],
+            Some(work),
+        );
+        let table = crate::session::new_table();
+        let generations = crate::session::new_generations();
+        let turn = crate::session::turn(&generations, &table, "tk-1");
+        let prompt = format!(
+            "调用 omp\n工作目录：{}\n修复 inventory.py",
+            project.display()
+        );
+        let report = executor.run_external_cancellable_with_turn(
+            Agent::Omp,
+            "tk-1",
+            &prompt,
+            None,
+            Some(&turn),
+        );
+        assert_eq!(report.state, ReportState::Ready);
+        let row = turn.row().expect("tracked session row");
+        assert!(
+            row.artifacts.contains(&"inventory.py".to_string()),
+            "external write tool must record an artifact: {:?}",
+            row.artifacts
+        );
+        let card = crate::card::card_for_turn(Some(&row), &report.summary, None);
+        assert!(
+            card.artifacts.contains(&"inventory.py".to_string()),
+            "the result card must show the artifact: {:?}",
+            card.artifacts
+        );
+    }
+
+    #[test]
     fn aish_exec_resolves_to_this_binary_even_though_it_is_never_probed() {
         // The regression: the last rung looked itself up in the probe results,
         // where it never appears, so every exhausted ladder ended in
@@ -1406,6 +1560,24 @@ mod tests {
         assert!(choice.reason.contains("names omp"), "{}", choice.reason);
         // A Chinese instruction has no word breaks: the cue is a prefix.
         assert_eq!(requested_agent("用omp修一下这个测试"), Some(Agent::Omp));
+        // "调用 omp" is the natural Chinese form; the dispatcher must route it
+        // instead of letting the built-in worker reinterpret omp as a library
+        // or run the work itself.
+        assert_eq!(
+            requested_agent(
+                "调用 omp，工作目录 /home/xzx/nfs/xzx/github/aish。步骤：(1) 检查 issue"
+            ),
+            Some(Agent::Omp)
+        );
+        assert_eq!(
+            delegation_clause("调用 omp，工作目录 /tmp/repo"),
+            Some((Agent::Omp, "调用 omp"))
+        );
+        // The English imperative "call omp" must work symmetrically.
+        assert_eq!(
+            requested_agent("call omp to update the README"),
+            Some(Agent::Omp)
+        );
     }
 
     #[test]

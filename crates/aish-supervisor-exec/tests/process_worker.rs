@@ -760,7 +760,7 @@ fn a_worker_that_ran_out_of_turn_budget_is_blocked_not_ready() {
          s = socket.socket(socket.AF_UNIX)\n\
          s.connect(os.environ['AISH_WORKER_CHANNEL'])\n\
          s.sendall(json.dumps({\"kind\":\"ready\",\"ticket\":os.environ['AISH_WORKER_TICKET'],\"pid\":os.getpid()}).encode()+b'\\n')\n\
-         s.sendall(json.dumps({\"kind\":\"finished\",\"ok\":False,\"incomplete\":True,\"text\":\"out of turn budget (the 60-turn budget): the work is incomplete; last: halfway through the third crate\"}).encode()+b'\\n')\n\
+         s.sendall(json.dumps({\"kind\":\"finished\",\"ok\":False,\"incomplete\":True,\"text\":\"[incomplete: max turns reached]\\nresult: halfway through the third crate\\nopen: remaining modules\"}).encode()+b'\\n')\n\
          sys.exit(5)\n",
     );
     let output: OutputRing = Arc::new(parking_lot::Mutex::new(Default::default()));
@@ -814,6 +814,11 @@ fn a_worker_that_ran_out_of_turn_budget_is_blocked_not_ready() {
         row.detail.contains("third crate"),
         "the worker's own last words survive: {}",
         row.detail
+    );
+    assert!(
+        row.review_body.contains("remaining modules"),
+        "the full closing report must reach the card/reviewer: {:?}",
+        row.review_body
     );
     // A blocked ticket is retryable: that is the way a person carries it on.
     assert!(row.retryable, "a blocked turn must offer retry: {rows:?}");

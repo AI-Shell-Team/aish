@@ -248,6 +248,9 @@ pub fn apply_event(
                 tool: name.to_string(),
                 ok: None,
                 at: event.timestamp as u64,
+                fingerprint: aish_supervisor::agent_stream::args_fingerprint(
+                    event.data.get("tool_args"),
+                ),
 
                 ..Default::default()
             }));
@@ -335,6 +338,7 @@ pub fn apply_event(
                 ok: Some(ok),
                 at: event.timestamp as u64,
                 truncated,
+                fingerprint: String::new(),
                 total_lines,
                 offload_paths,
             }));

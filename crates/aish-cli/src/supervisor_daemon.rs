@@ -1194,8 +1194,8 @@ mod tests {
         );
     }
 
-    /// A check is a verification turn, not a worker: it must not be able to
-    /// remember something as evidence for itself.
+    /// A check may look at files and rerun tests/read-only git checks, but must
+    /// not get edit tools or remember something as evidence for itself.
     #[test]
     fn daemon_checks_get_no_memory_tool() {
         let _env = sandbox();
@@ -1204,7 +1204,8 @@ mod tests {
         assert!(!check.iter().any(|tool| tool.name() == "memory"));
     }
 
-    /// A check that could write would repair the gap it was sent to find.
+    /// A check cannot edit files; its only command tool accepts test runners
+    /// and read-only git commands.
     #[test]
     fn daemon_checks_are_read_only() {
         let _env = sandbox();
@@ -1212,7 +1213,7 @@ mod tests {
         let (_, check) = tool_sets(&config);
         let mut names: Vec<&str> = check.iter().map(|tool| tool.name()).collect();
         names.sort();
-        assert_eq!(names, vec!["glob", "grep", "read_file"]);
+        assert_eq!(names, vec!["glob", "grep", "read_file", "run_check"]);
     }
 
     /// A worker has no terminal, so the interactive question box must not be

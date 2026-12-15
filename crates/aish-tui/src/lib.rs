@@ -39,7 +39,7 @@ pub use render::{prepare_line, prepare_lines, strip_escapes, visible_width, TAB_
 pub use screen::{Cell, CellStyle, Diff, Screen};
 pub use state::{
     AgendaItem, AgendaState, AutoHeading, AutoRow, CardKind, CardState, DecisionCard, Detail,
-    DetailLine, Focus, Header, Panel, Phase, ScheduleKind, ScheduleRow, Section, SessionRow,
-    SessionState, SideItem, Snapshot, TimelineItem, ToolCallRow, WatchRow, Who,
+    DetailLine, Focus, Header, Panel, Phase, ScheduleKind, ScheduleRow, Section, SessionResult,
+    SessionRow, SessionState, SideItem, Snapshot, TimelineItem, ToolCallRow, WatchRow, Who,
 };
 pub use view::{draw, MIN_HEIGHT, MIN_WIDTH};
