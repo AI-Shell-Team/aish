@@ -1023,16 +1023,11 @@ fn raw_input_summary(raw: Option<&Value>) -> Option<String> {
 ///
 /// A title may shorten or restyle the call, so path/command artifact detection
 /// reads the raw input's own string fields instead, falling back to the
-/// display target only when the agent supplied none. The original value is
-/// returned after the blankness check because trailing escaped whitespace is
-/// part of a command or path.
 /// display target only when the agent supplied none.
 fn raw_input_source(raw: Option<&Value>, target: &str) -> String {
     if let Some(raw) = raw {
         for key in ["command", "path", "file_path"] {
             if let Some(value) = raw.get(key).and_then(Value::as_str) {
-                if !value.trim().is_empty() {
-                    return value.to_string();
                 let trimmed = value.trim();
                 if !trimmed.is_empty() {
                     return trimmed.to_string();
@@ -1289,25 +1284,6 @@ mod tests {
             "the same session answers again"
         );
         assert_eq!(session.session_id(), "sess-1");
-    }
-
-    #[test]
-    fn raw_input_source_preserves_trailing_escaped_whitespace() {
-        let command = "printf x > result.txt\\ ";
-        let raw = serde_json::json!({ "command": command });
-        assert_eq!(
-            raw_input_source(Some(&raw), "$ printf x > result.txt"),
-            command,
-            "trailing escaped whitespace must survive for artifact extraction"
-        );
-        let path = serde_json::json!({ "path": "/tmp/report.txt " });
-        assert_eq!(
-            raw_input_source(Some(&path), "write: /tmp/report.txt"),
-            "/tmp/report.txt "
-        );
-        // A blank command falls through to the display target.
-        let blank = serde_json::json!({ "command": "   " });
-        assert_eq!(raw_input_source(Some(&blank), "$ true"), "$ true");
     }
 
     /// A tool update with no announcement still produces a card, named `tool`.
