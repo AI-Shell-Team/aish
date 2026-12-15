@@ -2015,6 +2015,8 @@ mod tests {
                 tool: String::new(),
                 ok: None,
                 at: 0,
+
+                ..Default::default()
             })
             .collect();
         let mut panel = start(&mut hooks);
@@ -2042,6 +2044,8 @@ mod tests {
                 tool: String::new(),
                 ok: None,
                 at: 0,
+
+                ..Default::default()
             })
             .collect();
         let mut panel = start(&mut hooks);
@@ -4123,6 +4127,8 @@ mod tests {
             tool: String::new(),
             ok: None,
             at: 0,
+
+            ..Default::default()
         }];
         let mut panel = start(&mut hooks);
         press(Key::OpenHub, &mut panel, &mut hooks);
@@ -4148,6 +4154,8 @@ mod tests {
             tool: String::new(),
             ok: None,
             at: 0,
+
+            ..Default::default()
         }];
         let mut panel = start(&mut hooks);
         press(Key::OpenHub, &mut panel, &mut hooks);
@@ -4217,6 +4225,8 @@ mod tests {
             tool: String::new(),
             ok: None,
             at: 0,
+
+            ..Default::default()
         }];
         let mut panel = start(&mut hooks);
         press(Key::OpenHub, &mut panel, &mut hooks);
@@ -4329,6 +4339,8 @@ mod tests {
                 tool: String::new(),
                 ok: None,
                 at: 0,
+
+                ..Default::default()
             })
             .collect();
         let mut panel = start(&mut hooks);
@@ -4362,6 +4374,8 @@ mod tests {
                 tool: String::new(),
                 ok: None,
                 at: 0,
+
+                ..Default::default()
             })
             .collect();
         let mut panel = start(&mut hooks);
@@ -4514,6 +4528,8 @@ mod tests {
             tool: "bash".to_string(),
             ok: None,
             at: 0,
+
+            ..Default::default()
         });
         assert!(
             refresh_hub_output(&mut panel, &hooks),

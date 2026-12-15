@@ -79,6 +79,37 @@ pub struct OutputBlock {
     /// Unix seconds when the block was opened.
     #[serde(default)]
     pub at: u64,
+    /// Whether the stored text is shorter than the tool's full result.
+    ///
+    /// The preview is capped at 512 bytes, so a one- or two-line result can
+    /// lose its tail without exceeding [`TOOL_RESULT_LINES`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    /// Raw line count of the full result, when the tool reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
+    /// Files holding the complete output when the stored text is capped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offload_paths: Vec<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl Default for OutputBlock {
+    fn default() -> Self {
+        Self {
+            kind: BlockKind::Text,
+            text: String::new(),
+            tool: String::new(),
+            ok: None,
+            at: 0,
+            truncated: false,
+            total_lines: None,
+            offload_paths: Vec::new(),
+        }
+    }
 }
 
 /// Result lines a tool card stores.
@@ -104,6 +135,21 @@ pub const TOOL_RESULT_LINES_SHOWN: usize = 2;
 /// The transcript is a panel, not a page: a 200-character command is already
 /// two wrapped rows, and an `ssh …` invocation is rarely shorter.
 pub const TOOL_TARGET_CHARS: usize = 200;
+
+/// Whether the stripped preview lost output the full result still has.
+///
+/// The event preview is a byte-capped prefix of the tagged result; comparing
+/// the stripped forms avoids calling a cut that removed only the wrapper
+/// "truncation". A non-prefix or shorter full result cannot prove the preview
+/// complete, so the event's own flag wins.
+pub fn preview_dropped_output(full: Option<&str>, preview: &str, flagged: bool) -> bool {
+    match full {
+        Some(full) if full.starts_with(preview) && full.len() >= preview.len() => {
+            full.len() > preview.len()
+        }
+        _ => flagged,
+    }
+}
 
 /// `text` collapsed onto one line of at most `max_chars` characters.
 ///
@@ -167,16 +213,133 @@ fn environment_noise(line: &str) -> bool {
 /// nothing informative is left, which the caller renders as "no output" rather
 /// than as a blank card.
 pub fn clean_tool_output(text: &str, max_lines: usize) -> String {
-    let mut kept: Vec<&str> = text
-        .lines()
-        .map(str::trim_end)
-        .filter(|line| !framing_only(line) && !environment_noise(line))
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    // Trailing wrapper metadata is not result text: a 1-line command would
+    // otherwise arrive as "output", a blank line, the return-code value and
+    // an offload JSON body, and the card would fold away work nobody did.
+    let end = metadata_start(&lines).unwrap_or(lines.len());
+    let informative = lines[..end]
+        .iter()
+        .copied()
+        .filter(|line| !framing_only(line) && !environment_noise(line));
+    // Leading blanks are not result lines; skipping them before the budget
+    // keeps 23 blank lines from spending the space of real output.
+    let kept: Vec<&str> = informative
+        .skip_while(|line| line.trim().is_empty())
         .take(max_lines)
         .collect();
-    while kept.first().is_some_and(|line| line.trim().is_empty()) {
-        kept.remove(0);
-    }
     kept.join("\n").trim_end().to_string()
+}
+
+/// A wrapped-empty result that is only the formatter's return-code block.
+///
+/// The bash formatter emits no stream wrapper when a command printed nothing,
+/// leaving just `<return_code>\n0\n</return_code>`. Callers that know the
+/// result came from bash use this to treat that block as "no output" without
+/// making `clean_tool_output` discard an unwrapped literal result.
+pub fn is_bare_return_code(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("<return_code>") else {
+        return false;
+    };
+    let Some((value, tail)) = rest.split_once("</return_code>") else {
+        return false;
+    };
+    let value = value.trim();
+    if !(value.is_empty() || value.chars().all(|ch| ch.is_ascii_digit())) {
+        return false;
+    }
+    let tail = tail.trim();
+    tail.is_empty() || (tail.starts_with("<offload>") && tail.ends_with("</offload>"))
+}
+
+/// Where trailing wrapper metadata begins, if the result carries any.
+///
+/// Only a wrapped result has our metadata tail: an unwrapped result (a Codex
+/// command, or a command whose own output looks like tags) is command output
+/// and must keep every line.
+fn metadata_start(lines: &[&str]) -> Option<usize> {
+    let wrapped = lines
+        .iter()
+        .any(|line| matches!(line.trim(), "<stdout>" | "<stderr>"));
+    if !wrapped {
+        return None;
+    }
+    let close = lines
+        .iter()
+        .rposition(|line| matches!(line.trim(), "</stdout>" | "</stderr>"));
+    let (base, rest) = match close {
+        Some(i) => (i + 1, &lines[i + 1..]),
+        // The preview stopped inside a stream: any opener-shaped text here is
+        // command output, not a wrapper.
+        None => return None,
+    };
+    let offset = trailing_metadata_start(rest)?;
+    let tail = &rest[offset..];
+    // The formatter's metadata always carries a return code. Requiring it
+    // keeps a literal `</stdout>` printed by the command from becoming the
+    // wrapper boundary when the real closer is outside the preview.
+    if !tail.iter().any(|line| is_return_opener(line)) {
+        return None;
+    }
+    Some(base + offset)
+}
+
+/// A return-code/exit-code opener, complete or cut by the preview cap.
+fn is_return_opener(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("<return_code") || trimmed.starts_with("<exit-code")
+}
+
+/// The first line of a metadata-only tail, if `lines` ends in metadata.
+///
+/// A leading metadata block followed by real output is not a tail; for example
+/// `<return_code>1</return_code>\nreal output` keeps the output line. The scan
+/// only commits once every remaining block is metadata.
+fn trailing_metadata_start(lines: &[&str]) -> Option<usize> {
+    fn opener(line: &str) -> Option<&'static str> {
+        let trimmed = line.trim();
+        // The preview cap can end in the middle of an opener (`<return_code`);
+        // after a verified wrapper boundary that is still metadata.
+        if trimmed.starts_with("<offload>") || trimmed == "<offload" {
+            Some("</offload>")
+        } else if is_return_opener(trimmed) {
+            if trimmed.starts_with("<exit-code") {
+                Some("</exit-code>")
+            } else {
+                Some("</return_code>")
+            }
+        } else {
+            None
+        }
+    }
+
+    let mut start = None;
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        let Some(close) = opener(lines[i]) else {
+            start = None;
+            i += 1;
+            continue;
+        };
+        start.get_or_insert(i);
+        if lines[i].contains(close) {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        while i < lines.len() && !lines[i].contains(close) {
+            i += 1;
+        }
+        if i < lines.len() {
+            i += 1;
+        }
+    }
+    start
 }
 
 /// Recent worker blocks per ticket, newest last.
@@ -251,6 +414,8 @@ pub fn record_delta(out: &WorkerBlocks, ticket: &str, kind: BlockKind, replace: 
         tool: String::new(),
         ok: None,
         at: unix_secs(),
+
+        ..Default::default()
     });
     while ring.len() > WORKER_BLOCK_LINES {
         ring.pop_front();
@@ -541,6 +706,7 @@ mod block_ring_tests {
             tool: String::new(),
             ok: None,
             at: 0,
+            ..Default::default()
         }
     }
 
@@ -616,6 +782,8 @@ mod block_ring_tests {
             tool: "bash".into(),
             ok: Some(true),
             at: 3,
+
+            ..Default::default()
         };
         let line = serde_json::to_string(&block).unwrap();
         assert_eq!(
@@ -648,6 +816,81 @@ mod tool_output_tests {
         assert_eq!(clean_tool_output(raw, TOOL_RESULT_LINES), "real output");
     }
 
+    /// Trailing wrapper metadata is not result text, even when the command
+    /// output itself is one short line.
+    #[test]
+    fn return_code_and_offload_metadata_are_not_result_lines() {
+        let raw = "<stdout>\nSHORT_OK\n</stdout>\n<return_code>\n0\n</return_code>\n\
+                   <offload>\n{\"reason\":\"below_threshold\",\"status\":\"inline\"}\n</offload>";
+        assert_eq!(clean_tool_output(raw, TOOL_RESULT_LINES), "SHORT_OK");
+    }
+
+    /// A literal metadata opener inside stdout is command output.
+    #[test]
+    fn a_literal_offload_opener_inside_stdout_is_kept() {
+        let raw = "<stdout>\nhead\nliteral <offload>TAIL\nend\n</stdout>\n\
+                   <return_code>\n0\n</return_code>";
+        assert_eq!(
+            clean_tool_output(raw, TOOL_RESULT_LINES),
+            "head\nliteral <offload>TAIL\nend"
+        );
+    }
+
+    /// A preview cut inside the trailing metadata still drops that metadata.
+    #[test]
+    fn incomplete_trailing_metadata_is_dropped() {
+        let raw = "<stdout>\nSHORT_OK\n</stdout>\n<return_code>\n0";
+        assert_eq!(clean_tool_output(raw, TOOL_RESULT_LINES), "SHORT_OK");
+    }
+
+    /// A literal closer inside stdout is not the wrapper boundary when the
+    /// real closer is outside the preview.
+    #[test]
+    fn a_literal_stream_closer_does_not_start_metadata() {
+        let raw = format!(
+            "<stdout>\nhead\n</stdout>\n<offload>\n{}\n",
+            "x".repeat(600)
+        );
+        let out = clean_tool_output(&raw, TOOL_RESULT_LINES);
+        assert!(out.contains("head"), "head kept: {out}");
+        assert!(
+            out.contains(&"x".repeat(600)),
+            "stdout after the literal closer kept"
+        );
+    }
+
+    /// An unwrapped result whose body looks like metadata is still output.
+    #[test]
+    fn an_unwrapped_metadata_looking_result_is_kept() {
+        let raw = "<offload>data</offload>";
+        assert_eq!(clean_tool_output(raw, TOOL_RESULT_LINES), raw);
+        let exit = "<exit-code>1</exit-code>";
+        assert_eq!(clean_tool_output(exit, TOOL_RESULT_LINES), exit);
+        // Existing framing removal keeps the value of an unwrapped code block.
+        assert_eq!(
+            clean_tool_output("<return_code>\n1\n</return_code>", TOOL_RESULT_LINES),
+            "1"
+        );
+    }
+
+    #[test]
+    fn a_bare_return_code_block_is_recognized() {
+        assert!(is_bare_return_code("<return_code>\n0\n</return_code>"));
+        assert!(is_bare_return_code("<return_code>7</return_code>"));
+        assert!(is_bare_return_code(
+            "<return_code>\n0\n</return_code>\n<offload>\n{\"status\":\"inline\"}\n</offload>"
+        ));
+        assert!(!is_bare_return_code("<exit-code>1</exit-code>"));
+        assert!(!is_bare_return_code("real output"));
+    }
+
+    /// A preview cut in the middle of a return-code opener drops the fragment.
+    #[test]
+    fn an_incomplete_return_code_opener_after_the_wrapper_is_dropped() {
+        let raw = format!("<stdout>\n{}\n</stdout>\n<return_code", "x".repeat(480));
+        assert_eq!(clean_tool_output(&raw, TOOL_RESULT_LINES), "x".repeat(480));
+    }
+
     /// Only the known tags: a result that is itself XML must survive.
     #[test]
     fn a_result_that_looks_like_xml_is_not_stripped() {
@@ -665,6 +908,17 @@ mod tool_output_tests {
     fn leading_blank_lines_after_the_tags_are_dropped() {
         let raw = "<stdout>\n\n\nthe answer";
         assert_eq!(clean_tool_output(raw, TOOL_RESULT_LINES), "the answer");
+    }
+
+    /// Leading blanks are skipped before the line budget, so they cannot push
+    /// real result lines out of the card.
+    #[test]
+    fn leading_blanks_do_not_spend_the_line_budget() {
+        let raw = format!(
+            "<stdout>\n{}first\nsecond\n</stdout>\n<return_code>\n0\n</return_code>",
+            "\n".repeat(23)
+        );
+        assert_eq!(clean_tool_output(&raw, 2), "first\nsecond");
     }
 
     #[test]

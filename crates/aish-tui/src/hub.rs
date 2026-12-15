@@ -1092,29 +1092,83 @@ fn output_rows(
                     .saturating_sub(STAMP_GUTTER)
                     .saturating_sub(RAIL_WIDTH);
                 for line in &lines[..shown] {
+                    // Unfolded rows are wrapped by `lay_out`: a long result
+                    // line must be readable, not cut at the panel width.
+                    let text = if open {
+                        format!("{RAIL_MID}   {line}")
+                    } else {
+                        format!("{RAIL_MID}   {}", elide_cells(line, body, 1))
+                    };
                     rows.push(InspectorRow::styled(
-                        vec![MdSpan::plain(format!(
-                            "{RAIL_MID}   {}",
-                            elide_cells(line, body, 1)
-                        ))],
+                        vec![MdSpan::plain(text)],
                         RowKind::ToolResult { ok: block.ok },
                         rail_indent,
                     ));
                 }
-                let hidden = lines.len().saturating_sub(shown);
-                if hidden > 0 {
-                    // The PTY card's fold line, with the same wording and the
-                    // same `───` rule before the key.
-                    rows.push(InspectorRow::styled(
-                        vec![MdSpan::plain(format!(
-                            "{RAIL_MID}   {} {hidden} {} ─── {}",
-                            aish_i18n::t("shell.board.output_hidden_prefix"),
-                            aish_i18n::t("shell.board.output_hidden_lines"),
-                            aish_i18n::t("shell.board.output_expand_hint")
-                        ))],
-                        RowKind::Dim,
-                        rail_indent,
-                    ));
+                if open {
+                    if block.truncated {
+                        let mut note = format!(
+                            "{RAIL_MID}   {}",
+                            aish_i18n::t("shell.board.output_truncated")
+                        );
+                        if !block.offload_paths.is_empty() {
+                            note.push_str(&format!(
+                                " ─── {}: {}",
+                                aish_i18n::t("shell.board.output_full"),
+                                block.offload_paths.join(", ")
+                            ));
+                        }
+                        rows.push(InspectorRow::styled(
+                            vec![MdSpan::plain(note)],
+                            RowKind::Dim,
+                            rail_indent,
+                        ));
+                    }
+                } else {
+                    // The raw total can include wrapper lines the stored text
+                    // never had. Only trust it when the block is truncated and
+                    // the card already hides whole stored lines; otherwise the
+                    // stored line count is the truth.
+                    let stored = lines.len();
+                    let hidden = if block.truncated && stored > RESULT_KEEP {
+                        block
+                            .total_lines
+                            .map(|total| total.max(stored).saturating_sub(shown))
+                            .unwrap_or(0)
+                    } else if !block.truncated {
+                        stored.saturating_sub(shown)
+                    } else {
+                        0
+                    };
+                    if block.truncated || hidden > 0 {
+                        // The PTY card's fold line, with the same wording and
+                        // the same `───` rule before the key.
+                        let what = if block.truncated {
+                            if hidden > 0 {
+                                format!(
+                                    "{} ({hidden} {})",
+                                    aish_i18n::t("shell.board.output_truncated"),
+                                    aish_i18n::t("shell.board.output_hidden_lines")
+                                )
+                            } else {
+                                aish_i18n::t("shell.board.output_truncated")
+                            }
+                        } else {
+                            format!(
+                                "{hidden} {}",
+                                aish_i18n::t("shell.board.output_hidden_lines")
+                            )
+                        };
+                        rows.push(InspectorRow::styled(
+                            vec![MdSpan::plain(format!(
+                                "{RAIL_MID}   {}{what} ─── {}",
+                                aish_i18n::t("shell.board.output_hidden_prefix"),
+                                aish_i18n::t("shell.board.output_expand_hint")
+                            ))],
+                            RowKind::Dim,
+                            rail_indent,
+                        ));
+                    }
                 }
                 // Close the card with the PTY card's completion row, so a run
                 // of calls reads as a sequence of finished steps. `ok` is the
@@ -1583,6 +1637,8 @@ mod tests {
             tool: String::new(),
             ok: None,
             at: 0,
+
+            ..Default::default()
         }];
         for n in 0..13 {
             blocks.push(OutputBlock {
@@ -1594,6 +1650,8 @@ mod tests {
                 tool: "bash".to_string(),
                 ok: None,
                 at: n,
+
+                ..Default::default()
             });
             blocks.push(OutputBlock {
                 kind: BlockKind::ToolResult,
@@ -1604,6 +1662,8 @@ mod tests {
                 tool: "bash".to_string(),
                 ok: Some(true),
                 at: n,
+
+                ..Default::default()
             });
         }
         blocks
@@ -1650,6 +1710,8 @@ mod tests {
                 tool: "bash".to_string(),
                 ok: None,
                 at: 0,
+
+                ..Default::default()
             },
             OutputBlock {
                 kind: BlockKind::ToolResult,
@@ -1657,6 +1719,8 @@ mod tests {
                 tool: "bash".to_string(),
                 ok: Some(true),
                 at: 0,
+
+                ..Default::default()
             },
         ];
         let rows = inspector(Some(&session), &blocks, &[], 80, &[]);
@@ -1713,6 +1777,8 @@ mod tests {
                 tool: "bash".to_string(),
                 ok: None,
                 at: 1_700_000_000,
+
+                ..Default::default()
             },
             OutputBlock {
                 kind: BlockKind::ToolCall,
@@ -1720,6 +1786,8 @@ mod tests {
                 tool: "bash".to_string(),
                 ok: None,
                 at: 0,
+
+                ..Default::default()
             },
         ];
         let rows = output_rows(&blocks, 60, &[]);
@@ -1780,6 +1848,8 @@ mod tests {
                 tool: "bash".to_string(),
                 ok: None,
                 at: 1_700_000_000,
+
+                ..Default::default()
             },
             OutputBlock {
                 kind: BlockKind::ToolResult,
@@ -1787,6 +1857,8 @@ mod tests {
                 tool: "bash".to_string(),
                 ok: Some(true),
                 at: 1_700_000_000,
+
+                ..Default::default()
             },
             OutputBlock {
                 kind: BlockKind::ToolCall,
@@ -1794,6 +1866,8 @@ mod tests {
                 tool: "bash".to_string(),
                 ok: None,
                 at: 1_700_000_000,
+
+                ..Default::default()
             },
         ];
         let rows = output_rows(&blocks, 60, &[]);
@@ -1840,6 +1914,8 @@ mod tests {
                 tool: String::new(),
                 ok: None,
                 at: 0,
+
+                ..Default::default()
             },
         );
         let painted: String = lay_out(&output_rows(&blocks, 97, &[]), 97)
@@ -1859,6 +1935,8 @@ mod tests {
             tool: String::new(),
             ok: None,
             at: 0,
+
+            ..Default::default()
         }];
         let rows = output_rows(&blocks, 97, &[]);
         let text: String = rows[0]
@@ -2191,6 +2269,8 @@ mod tests {
             tool: String::new(),
             ok: None,
             at: 0,
+
+            ..Default::default()
         }];
         let rows = output_rows(&blocks, 60, &[]);
         assert_eq!(rows.len(), 2, "a label row and the request: {rows:?}");
@@ -2209,6 +2289,8 @@ mod tests {
             tool: String::new(),
             ok: None,
             at: 0,
+
+            ..Default::default()
         }];
         let rows = output_rows(&blocks, 60, &[]);
         let texts: Vec<String> = rows.iter().map(InspectorRow::text).collect();
@@ -2233,6 +2315,8 @@ mod tests {
             tool: String::new(),
             ok: None,
             at: 0,
+
+            ..Default::default()
         }];
         let rows = output_rows(&blocks, 60, &[]);
         let body = rows.last().expect("the request row");
@@ -2257,6 +2341,8 @@ mod tests {
             tool: String::new(),
             ok: None,
             at: 0,
+
+            ..Default::default()
         };
         let blocks = vec![
             OutputBlock {
@@ -2265,6 +2351,8 @@ mod tests {
                 tool: String::new(),
                 ok: None,
                 at: 0,
+
+                ..Default::default()
             },
             thinking.clone(),
         ];
@@ -2296,6 +2384,8 @@ mod tests {
             tool: String::new(),
             ok: None,
             at: 0,
+
+            ..Default::default()
         };
         let rows = output_rows(std::slice::from_ref(&thinking), 60, &[]);
         assert_eq!(rows.len(), 1, "one row, not one per source line: {rows:?}");
@@ -2337,6 +2427,8 @@ mod tests {
                 tool: String::new(),
                 ok: None,
                 at: n,
+
+                ..Default::default()
             })
             .collect();
         let rows = output_rows(&blocks, 60, &[]);
@@ -2361,6 +2453,8 @@ mod tests {
                 tool: String::new(),
                 ok: None,
                 at: n,
+
+                ..Default::default()
             })
             .collect();
         let rows = output_rows(&blocks, 60, &[]);
@@ -2386,6 +2480,8 @@ mod tests {
             tool: "bash".to_string(),
             ok: Some(true),
             at: 7,
+
+            ..Default::default()
         };
         let blocks = vec![block.clone()];
         // A result line is now `│   line 0` — the rail the PTY card draws, so
@@ -2438,6 +2534,101 @@ mod tests {
         );
     }
 
+    /// A one-line result cut by the 512-byte preview folds, and its expanded
+    /// note names the file that holds the complete output.
+    #[test]
+    fn a_truncated_one_line_result_folds_and_names_the_full_output() {
+        let long = "x".repeat(120);
+        let block = OutputBlock {
+            kind: BlockKind::ToolResult,
+            text: long.clone(),
+            tool: "bash".to_string(),
+            ok: Some(true),
+            at: 3,
+            truncated: true,
+            total_lines: Some(1),
+            offload_paths: vec!["/tmp/out.txt".to_string()],
+        };
+        let blocks = vec![block.clone()];
+        let folded = output_rows(&blocks, 60, &[]);
+        let folded_text: Vec<String> = folded.iter().map(InspectorRow::text).collect();
+        assert!(
+            folded_text.iter().any(|line| {
+                line.contains(&aish_i18n::t("shell.board.output_truncated"))
+                    && line.contains(&aish_i18n::t("shell.board.output_expand_hint"))
+            }),
+            "the cut line folds instead of vanishing: {folded_text:?}"
+        );
+
+        let open = output_rows(&blocks, 60, &[Hub::card_key(&block)]);
+        let open_text: String = open.iter().map(InspectorRow::text).collect();
+        assert!(
+            open_text.contains(&aish_i18n::t("shell.board.output_truncated")),
+            "the expanded card says the result is cut: {open_text:?}"
+        );
+        assert!(
+            open_text.contains("/tmp/out.txt"),
+            "the complete output is reachable: {open_text:?}"
+        );
+        assert!(
+            open_text.matches('x').count() >= long.len(),
+            "the stored head is wrapped, not clipped: {open_text:?}"
+        );
+    }
+
+    /// A short result keeps its stored line count even when the producer's
+    /// raw total includes wrapper lines.
+    #[test]
+    fn a_short_result_does_not_fold_on_an_inflated_raw_total() {
+        let block = OutputBlock {
+            kind: BlockKind::ToolResult,
+            text: "SHORT_OK".to_string(),
+            tool: "bash".to_string(),
+            ok: Some(true),
+            at: 5,
+            truncated: false,
+            total_lines: Some(5),
+            offload_paths: Vec::new(),
+        };
+        let folded = output_rows(&[block], 60, &[]);
+        let folded_text: Vec<String> = folded.iter().map(InspectorRow::text).collect();
+        assert!(
+            !folded_text.iter().any(|line| {
+                line.contains(&aish_i18n::t("shell.board.output_hidden_lines"))
+                    || line.contains(&aish_i18n::t("shell.board.output_truncated"))
+            }),
+            "a one-line result must not claim hidden lines: {folded_text:?}"
+        );
+        assert!(folded_text.iter().any(|line| line.contains("SHORT_OK")));
+    }
+
+    /// A preview-only head still reports how many raw lines the result had.
+    #[test]
+    fn a_truncated_multi_line_result_counts_the_raw_lines() {
+        let text = (0..24)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let block = OutputBlock {
+            kind: BlockKind::ToolResult,
+            text,
+            tool: "bash".to_string(),
+            ok: Some(true),
+            at: 4,
+            truncated: true,
+            total_lines: Some(100),
+            offload_paths: Vec::new(),
+        };
+        let folded = output_rows(&[block], 60, &[]);
+        let folded_text: Vec<String> = folded.iter().map(InspectorRow::text).collect();
+        assert!(
+            folded_text.iter().any(|line| {
+                line.contains(&aish_i18n::t("shell.board.output_truncated")) && line.contains("98")
+            }),
+            "the fold line counts the raw lines, not just the stored head: {folded_text:?}"
+        );
+    }
+
     /// Expansion survives the ring dropping its oldest block.
     #[test]
     fn expansion_survives_the_ring_dropping_its_oldest_block() {
@@ -2447,6 +2638,8 @@ mod tests {
             tool: "bash".to_string(),
             ok: Some(true),
             at: 1,
+
+            ..Default::default()
         };
         let second = OutputBlock {
             kind: BlockKind::ToolResult,
@@ -2454,6 +2647,8 @@ mod tests {
             tool: "bash".to_string(),
             ok: Some(true),
             at: 2,
+
+            ..Default::default()
         };
         let mut hub = Hub::default();
         hub.toggle_expanded(&[first.clone(), second.clone()]);
@@ -2474,6 +2669,8 @@ mod tests {
             tool: "bash".to_string(),
             ok: Some(true),
             at: 0,
+
+            ..Default::default()
         };
         let blocks = vec![block.clone()];
         let mut hub = Hub::default();
@@ -2493,6 +2690,8 @@ mod tests {
             tool: String::new(),
             ok: None,
             at: 0,
+
+            ..Default::default()
         }]);
         assert!(hub.expanded.is_empty());
     }
@@ -2507,6 +2706,8 @@ mod tests {
             tool: String::new(),
             ok: None,
             at: 0,
+
+            ..Default::default()
         }];
         let rows = dialog(Some(&row), &blocks, &[], 60, &[]);
         let text: Vec<String> = rows.iter().map(InspectorRow::text).collect();
@@ -2577,6 +2778,8 @@ mod tests {
             tool: String::new(),
             ok: None,
             at: 0,
+
+            ..Default::default()
         }];
         let rows = dialog(Some(&row), &blocks, &[], 60, &[]);
         let text: Vec<String> = rows.iter().map(InspectorRow::text).collect();

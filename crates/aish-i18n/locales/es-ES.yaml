@@ -239,6 +239,8 @@ shell:
     output_hidden_prefix: "... "
     output_hidden_lines: "líneas ocultas"
     output_expand_hint: "para desplegar ..."
+    output_truncated: "salida truncada"
+    output_full: "salida completa"
     tool_done: "hecho"
     tool_failed: "falló"
     tool_ended: "terminado"

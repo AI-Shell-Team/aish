@@ -158,6 +158,8 @@ impl BlockStream {
             tool: String::new(),
             ok: None,
             at: unix_secs(),
+
+            ..Default::default()
         })
     }
 }
@@ -246,6 +248,8 @@ pub fn apply_event(
                 tool: name.to_string(),
                 ok: None,
                 at: event.timestamp as u64,
+
+                ..Default::default()
             }));
         }
         LlmEventType::ToolExecutionEnd => {
@@ -265,12 +269,74 @@ pub fn apply_event(
                 .get("output_preview")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            // Bash with no stdout/stderr emits only a bare return-code block;
+            // that is "no output", not a literal value to show.
+            let bare_return = name == "bash" && aish_core::is_bare_return_code(preview);
+            let (uncapped, text) = if bare_return {
+                (String::new(), String::new())
+            } else {
+                (
+                    aish_core::clean_tool_output(preview, usize::MAX),
+                    aish_core::clean_tool_output(preview, aish_core::TOOL_RESULT_LINES),
+                )
+            };
+            let line_capped = text != uncapped;
+            // The 512-byte flag can fire when only the trailing wrapper was
+            // cut. Compare the cleaned full output when the producer sent one;
+            // more cleaned lines than the block stores is truncated regardless.
+            let mut truncated = !bare_return
+                && event
+                    .data
+                    .get("output_preview_truncated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            let full_clean = if truncated {
+                event
+                    .data
+                    .get("output_full")
+                    .and_then(|v| v.as_str())
+                    .map(|full| aish_core::clean_tool_output(full, usize::MAX))
+            } else {
+                None
+            };
+            if truncated {
+                truncated = aish_core::preview_dropped_output(full_clean.as_deref(), &text, true);
+            }
+            let byte_truncated = truncated;
+            truncated |= line_capped;
+            // Show a cleaned count, not the producer's raw line count (which
+            // includes filtered warnings). If the byte preview cut the result
+            // and no cleaned full copy arrived, omit the count rather than
+            // guessing from the raw total.
+            let total_lines = if truncated {
+                full_clean
+                    .as_ref()
+                    .map(|full| full.lines().count())
+                    .or_else(|| (!byte_truncated).then(|| uncapped.lines().count()))
+                    .filter(|&n| n > 0)
+            } else {
+                None
+            };
+            let offload_paths = event
+                .data
+                .get("output_offload_paths")
+                .and_then(|v| v.as_array())
+                .map(|paths| {
+                    paths
+                        .iter()
+                        .filter_map(|p| p.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
             out.push(BlockAction::Block(OutputBlock {
                 kind: BlockKind::ToolResult,
-                text: aish_core::clean_tool_output(preview, aish_core::TOOL_RESULT_LINES),
+                text,
                 tool: name.to_string(),
                 ok: Some(ok),
                 at: event.timestamp as u64,
+                truncated,
+                total_lines,
+                offload_paths,
             }));
         }
         _ => {}
@@ -583,6 +649,269 @@ mod tests {
                     aish_core::TOOL_RESULT_LINES,
                     "the stored head is capped"
                 );
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    /// A one-line result cut by the preview cap must carry the truncation
+    /// state, the raw line count, and a reference to the complete output.
+    #[test]
+    fn a_truncated_result_carries_its_state_and_recovery_paths() {
+        use aish_core::LlmEventType;
+        let mut stream = BlockStream::new();
+        let actions = apply_event(
+            &mut stream,
+            &event(
+                LlmEventType::ToolExecutionEnd,
+                serde_json::json!({
+                    "tool_name": "bash",
+                    "ok": true,
+                    "output_preview": "x".repeat(512),
+                    "output_total_lines": 1,
+                    "output_preview_truncated": true,
+                    "output_offload_paths": ["/tmp/stdout.txt", "/tmp/stderr.txt"],
+                }),
+                11,
+            ),
+            Instant::now(),
+        );
+        match &actions[0] {
+            BlockAction::Block(block) => {
+                assert!(block.truncated);
+                // Only the raw total was available, so no cleaned count is shown.
+                assert_eq!(block.total_lines, None);
+                assert_eq!(
+                    block.offload_paths,
+                    vec!["/tmp/stdout.txt", "/tmp/stderr.txt"]
+                );
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    /// Lines the stored head drops are truncation even when the byte preview
+    /// fits.
+    #[test]
+    fn a_result_with_more_raw_lines_than_stored_is_truncated() {
+        use aish_core::LlmEventType;
+        let mut stream = BlockStream::new();
+        let output = (0..30)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let actions = apply_event(
+            &mut stream,
+            &event(
+                LlmEventType::ToolExecutionEnd,
+                serde_json::json!({
+                    "tool_name": "bash",
+                    "ok": true,
+                    "output_preview": output,
+                    "output_total_lines": 100,
+                }),
+                12,
+            ),
+            Instant::now(),
+        );
+        match &actions[0] {
+            BlockAction::Block(block) => {
+                assert!(block.truncated);
+                // The preview held all 30 cleaned lines; the raw 100 is not used.
+                assert_eq!(block.total_lines, Some(30));
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    /// A preview cut that only removed wrapper bytes is not truncation.
+    #[test]
+    fn a_metadata_only_cut_does_not_mark_the_result_truncated() {
+        use aish_core::LlmEventType;
+        let stdout = "x".repeat(450);
+        let full = format!(
+            "<stdout>\n{stdout}\n</stdout>\n<return_code>\n0\n</return_code>\n\
+             <offload>\n{{\"reason\":\"below_threshold\"}}\n</offload>"
+        );
+        // 512 bytes cuts the tagged result inside the metadata tail.
+        let preview = &full[..512];
+        let mut stream = BlockStream::new();
+        let actions = apply_event(
+            &mut stream,
+            &event(
+                LlmEventType::ToolExecutionEnd,
+                serde_json::json!({
+                    "tool_name": "bash",
+                    "ok": true,
+                    "output_preview": preview,
+                    "output_full": full,
+                    "output_total_lines": 1,
+                    "output_preview_truncated": true,
+                }),
+                14,
+            ),
+            Instant::now(),
+        );
+        match &actions[0] {
+            BlockAction::Block(block) => {
+                assert_eq!(block.text, stdout);
+                assert!(!block.truncated, "only the wrapper was cut");
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    /// Noise lines must not turn a complete 23-line result into a cap.
+    #[test]
+    fn noise_lines_do_not_trigger_the_line_cap() {
+        use aish_core::LlmEventType;
+        let mut lines: Vec<String> = (0..23).map(|n| format!("line {n}")).collect();
+        lines.push("bash: warning: setlocale: LC_ALL: cannot change locale".into());
+        lines.push("bash: warning: setlocale: LC_ALL: cannot change locale".into());
+        let mut stream = BlockStream::new();
+        let actions = apply_event(
+            &mut stream,
+            &event(
+                LlmEventType::ToolExecutionEnd,
+                serde_json::json!({
+                    "tool_name": "bash",
+                    "ok": true,
+                    "output_preview": lines.join("\n"),
+                    "output_total_lines": 25,
+                }),
+                15,
+            ),
+            Instant::now(),
+        );
+        match &actions[0] {
+            BlockAction::Block(block) => {
+                assert_eq!(block.text.lines().count(), 23);
+                assert!(!block.truncated, "the 23 result lines all fit");
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    /// A bash command with no streams emits only its return code; the card
+    /// must treat that as no output, not as the literal value "0".
+    #[test]
+    fn a_bash_bare_return_code_is_empty_output() {
+        use aish_core::LlmEventType;
+        for preview in [
+            "<return_code>\n0\n</return_code>",
+            "<return_code>\n0\n</return_code>\n<offload>\n{\"status\":\"inline\"}\n</offload>",
+        ] {
+            let mut stream = BlockStream::new();
+            let actions = apply_event(
+                &mut stream,
+                &event(
+                    LlmEventType::ToolExecutionEnd,
+                    serde_json::json!({
+                        "tool_name": "bash",
+                        "ok": true,
+                        "output_preview": preview,
+                    }),
+                    17,
+                ),
+                Instant::now(),
+            );
+            match &actions[0] {
+                BlockAction::Block(block) => {
+                    assert_eq!(block.text, "", "preview: {preview}");
+                    assert!(!block.truncated);
+                }
+                other => panic!("expected a tool result, got {other:?}"),
+            }
+        }
+    }
+
+    /// The board hides result lines, not raw lines that the cleaner filters.
+    #[test]
+    fn the_board_count_uses_cleaned_result_lines() {
+        use aish_core::LlmEventType;
+        let mut lines: Vec<String> = (0..25).map(|n| format!("x{n}")).collect();
+        lines.push("bash: warning: setlocale: LC_ALL: cannot change locale".into());
+        let mut stream = BlockStream::new();
+        let actions = apply_event(
+            &mut stream,
+            &event(
+                LlmEventType::ToolExecutionEnd,
+                serde_json::json!({
+                    "tool_name": "bash",
+                    "ok": true,
+                    "output_preview": lines.join("\n"),
+                    "output_total_lines": 26,
+                }),
+                18,
+            ),
+            Instant::now(),
+        );
+        match &actions[0] {
+            BlockAction::Block(block) => {
+                assert!(block.truncated);
+                assert_eq!(block.text.lines().count(), 24);
+                assert_eq!(block.total_lines, Some(25), "cleaned count, not raw 26");
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    /// Leading blank lines must not spend the 24-line budget and hide output.
+    #[test]
+    fn leading_blanks_do_not_hide_result_lines() {
+        use aish_core::LlmEventType;
+        let preview = format!(
+            "<stdout>\n{}first\nsecond\n</stdout>\n<return_code>\n0\n</return_code>",
+            "\n".repeat(23)
+        );
+        let mut stream = BlockStream::new();
+        let actions = apply_event(
+            &mut stream,
+            &event(
+                LlmEventType::ToolExecutionEnd,
+                serde_json::json!({
+                    "tool_name": "bash",
+                    "ok": true,
+                    "output_preview": preview,
+                    "output_total_lines": 25,
+                }),
+                16,
+            ),
+            Instant::now(),
+        );
+        match &actions[0] {
+            BlockAction::Block(block) => {
+                assert_eq!(block.text, "first\nsecond");
+                assert!(!block.truncated);
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    /// Filtering an environment-noise line is not truncation.
+    #[test]
+    fn a_filtered_noise_line_does_not_mark_the_result_truncated() {
+        use aish_core::LlmEventType;
+        let mut stream = BlockStream::new();
+        let actions = apply_event(
+            &mut stream,
+            &event(
+                LlmEventType::ToolExecutionEnd,
+                serde_json::json!({
+                    "tool_name": "bash",
+                    "ok": true,
+                    "output_preview": "real output\nbash: warning: setlocale: LC_ALL: cannot change locale\n",
+                    "output_total_lines": 2,
+                }),
+                13,
+            ),
+            Instant::now(),
+        );
+        match &actions[0] {
+            BlockAction::Block(block) => {
+                assert_eq!(block.text, "real output");
+                assert!(!block.truncated);
+                assert_eq!(block.total_lines, None);
             }
             other => panic!("expected a tool result, got {other:?}"),
         }

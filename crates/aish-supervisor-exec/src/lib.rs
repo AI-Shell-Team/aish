@@ -2084,6 +2084,8 @@ impl DetachedExecutor {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs(),
+
+                ..Default::default()
             },
         );
     }

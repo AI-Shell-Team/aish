@@ -311,6 +311,8 @@ impl Supervisor {
                 tool: tool.to_string(),
                 ok: None,
                 at: now_secs(),
+
+                ..Default::default()
             },
         );
         self.note_ticket(ticket, line);
@@ -753,6 +755,8 @@ mod tests {
                     tool: "bash".to_string(),
                     ok: None,
                     at: u64::from(n),
+
+                    ..Default::default()
                 },
             );
             aish_core::record_block(
@@ -764,6 +768,8 @@ mod tests {
                     tool: "bash".to_string(),
                     ok: Some(false),
                     at: u64::from(n),
+
+                    ..Default::default()
                 },
             );
         }
@@ -1030,6 +1036,8 @@ mod tests {
                     tool: "bash".to_string(),
                     ok: None,
                     at: 0,
+
+                    ..Default::default()
                 },
             );
             assert_eq!(
@@ -1085,6 +1093,8 @@ mod tests {
                 tool: String::new(),
                 ok: None,
                 at: 0,
+
+                ..Default::default()
             },
         );
         assert_eq!(supervisor.observe_blocks(&blocks), 0);
@@ -1119,6 +1129,8 @@ mod tests {
                 tool: String::new(),
                 ok: None,
                 at: 0,
+
+                ..Default::default()
             },
         );
         assert_eq!(supervisor.observe_blocks(&blocks), 0);
@@ -1141,6 +1153,8 @@ mod tests {
                 tool: String::new(),
                 ok: None,
                 at: 0,
+
+                ..Default::default()
             },
         );
         assert_eq!(supervisor.observe_blocks(&blocks), 1);
