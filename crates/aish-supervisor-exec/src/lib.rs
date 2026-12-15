@@ -1069,6 +1069,14 @@ pub struct DetachedExecutor {
     agents: Arc<aish_supervisor::escalate::EscalatingExecutor>,
     /// Agents each ticket has already used, so escalation never repeats one.
     attempted: Arc<Mutex<HashMap<String, Vec<aish_supervisor::Agent>>>>,
+    /// The project directory each ticket was last authorized to work in.
+    ///
+    /// A task that names its directory in the first prompt must keep that
+    /// directory for every later turn, whose prompt may only be a follow-up
+    /// like "run the tests". The runtime also pushes it through `set_workdir`;
+    /// this map is what lets the executor resolve a persisted directory when
+    /// the current prompt does not name one.
+    workdirs: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// The tools a check may use: read-only, so a check cannot become a repair.
     check_tools: Arc<Vec<Arc<dyn aish_llm::Tool>>>,
     /// Per-ticket question slots: where a running worker records what it needs
@@ -1172,6 +1180,7 @@ impl DetachedExecutor {
             work_root,
             agents,
             attempted: Arc::new(Mutex::new(HashMap::new())),
+            workdirs: Arc::new(Mutex::new(HashMap::new())),
             check_tools,
             questions: Arc::new(Mutex::new(HashMap::new())),
             output,
@@ -1422,6 +1431,18 @@ impl aish_supervisor::Executor for DetachedExecutor {
         );
     }
 
+    fn set_workdir(&self, ticket_id: &str, workdir: Option<PathBuf>) {
+        match workdir {
+            Some(path) if path.is_dir() => {
+                self.workdirs.lock().insert(ticket_id.to_string(), path);
+            }
+            Some(_) => {}
+            None => {
+                self.workdirs.lock().remove(ticket_id);
+            }
+        }
+    }
+
     fn run(
         &self,
         ticket_id: &str,
@@ -1438,6 +1459,21 @@ impl aish_supervisor::Executor for DetachedExecutor {
             ticket_id,
             &format!("[worker] start: {}", first_line_of(prompt)),
         );
+
+        // A prompt that names its project directory sets the ticket's working
+        // directory for this turn and thereafter; a follow-up that names no
+        // directory reuses the last one while it still exists.
+        let prompt_dir =
+            aish_supervisor::working_directory_from_text(prompt).filter(|path| path.is_dir());
+        if let Some(path) = &prompt_dir {
+            self.workdirs
+                .lock()
+                .insert(ticket_id.to_string(), path.clone());
+        }
+        let work_dir = prompt_dir.or_else(|| {
+            let stored = self.workdirs.lock().get(ticket_id).cloned();
+            stored.filter(|path| path.is_dir())
+        });
 
         // The ticket's directory, created before anything runs: both the
         // worker and the check that inspects the worker need it, and a check on
@@ -1474,7 +1510,15 @@ impl aish_supervisor::Executor for DetachedExecutor {
         // through it, so "may this turn write SESSIONS" is answered once for the
         // whole turn instead of per rung.
         let turn = aish_supervisor::session::turn(&self.generations, &self.sessions, ticket_id);
-        match self.dispatch(ticket_id, prompt, dir.as_deref(), &attempted, cancel, &turn) {
+        match self.dispatch(
+            ticket_id,
+            prompt,
+            dir.as_deref(),
+            work_dir.as_deref(),
+            &attempted,
+            cancel,
+            &turn,
+        ) {
             Dispatch::Delivered(delivery) => return Ok(delivery),
             Dispatch::GiveUp(reason) => {
                 record_output(&self.output, ticket_id, &reason);
@@ -1870,6 +1914,7 @@ impl DetachedExecutor {
         ticket_id: &str,
         prompt: &str,
         dir: Option<&std::path::Path>,
+        work_dir: Option<&std::path::Path>,
         attempted: &[aish_supervisor::Agent],
         cancel: &aish_supervisor::runtime::CancelToken,
         turn: &aish_supervisor::session::TurnToken,
@@ -1977,6 +2022,7 @@ impl DetachedExecutor {
                 prompt,
                 Some(cancel),
                 Some(turn),
+                work_dir,
             );
             // A stop is final: the agent was killed, so escalating to the next
             // rung would start fresh work on a ticket the person just closed.
@@ -1998,6 +2044,11 @@ impl DetachedExecutor {
                 // the ticket's scratch directory is empty in that case.
                 let check_dir = aish_supervisor::working_directory_from_text(prompt)
                     .filter(|path| path.is_dir())
+                    .or_else(|| {
+                        work_dir
+                            .filter(|path| path.is_dir())
+                            .map(std::path::Path::to_path_buf)
+                    })
                     .or_else(|| dir.map(std::path::Path::to_path_buf));
                 let verdict = self.check(ticket_id, &report.summary, check_dir.as_deref(), cancel);
                 // The check is another model turn: a stop that landed while it

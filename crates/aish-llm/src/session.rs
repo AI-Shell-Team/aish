@@ -1144,12 +1144,13 @@ impl LlmSession {
         messages: &[ChatMessage],
         initial_len: usize,
     ) {
-        if messages.len() <= initial_len {
+        let tail = slice_from_initial_len(messages, initial_len);
+        if tail.is_empty() {
             return;
         }
-        let mut partial = Vec::with_capacity(messages.len() - initial_len + 1);
+        let mut partial = Vec::with_capacity(tail.len() + 1);
         partial.push(user_msg.clone());
-        partial.extend_from_slice(&messages[initial_len..]);
+        partial.extend_from_slice(tail);
         *self.last_partial_turn.lock() = partial;
     }
 
@@ -1222,7 +1223,7 @@ impl LlmSession {
             }
         }
 
-        let initial_len = messages.len();
+        let mut initial_len = rebase_initial_len(&messages, messages.len());
 
         let tool_specs = prompt_bundle.tool_specs;
         let has_tools = !tool_specs.is_empty();
@@ -1268,11 +1269,7 @@ impl LlmSession {
                     // loop messages with call/result pairing intact, so the
                     // shell layer can persist them and later turns see the
                     // completed work instead of re-running tools.
-                    if messages.len() > initial_len {
-                        let mut partial: Vec<ChatMessage> = vec![user_msg.clone()];
-                        partial.extend(messages[initial_len..].iter().cloned());
-                        *self.last_partial_turn.lock() = partial;
-                    }
+                    self.preserve_partial_tool_messages(&user_msg, &messages, initial_len);
                     self.emit_event(LlmEvent {
                         event_type: LlmEventType::Error,
                         data: serde_json::json!({"error": "Max tool call iterations reached"}),
@@ -1291,6 +1288,7 @@ impl LlmSession {
             iterations += 1;
 
             messages = self.prepare_messages_for_send(messages).await;
+            initial_len = rebase_initial_len(&messages, initial_len);
 
             // Estimate prompt tokens locally for the context bar.
             // This works even when the streaming API doesn't report prompt_tokens.
@@ -1333,11 +1331,7 @@ impl LlmSession {
                     // is a self-contained, replayable turn prefix. When no
                     // tool message exists yet (first request failed) there
                     // is no evidence to preserve — keep the buffer empty.
-                    if messages.len() > initial_len {
-                        let mut partial: Vec<ChatMessage> = vec![user_msg.clone()];
-                        partial.extend(messages[initial_len..].iter().cloned());
-                        *self.last_partial_turn.lock() = partial;
-                    }
+                    self.preserve_partial_tool_messages(&user_msg, &messages, initial_len);
                     self.emit_event(LlmEvent {
                         event_type: LlmEventType::Error,
                         data: serde_json::json!({"error": e.to_string()}),
@@ -1429,7 +1423,7 @@ impl LlmSession {
                             timestamp: now_timestamp(),
                             metadata: None,
                         });
-                        let new_messages = messages[initial_len..].to_vec();
+                        let new_messages = slice_from_initial_len(&messages, initial_len).to_vec();
                         return Ok(crate::types::ProcessResult {
                             text: content.unwrap_or_default(),
                             new_messages,
@@ -1518,7 +1512,11 @@ impl LlmSession {
                                 // everything before `initial_len` in this
                                 // iteration is already-completed tool work.
                                 let mut partial: Vec<ChatMessage> = vec![user_msg.clone()];
-                                partial.extend(messages[initial_len..].iter().cloned());
+                                partial.extend(
+                                    slice_from_initial_len(&messages, initial_len)
+                                        .iter()
+                                        .cloned(),
+                                );
                                 *self.last_partial_turn.lock() = partial;
                                 // Emit error event (matching Python's streaming error
                                 // pattern: emit error and break, don't panic).
@@ -1746,7 +1744,7 @@ impl LlmSession {
                             timestamp: now_timestamp(),
                             metadata: None,
                         });
-                        let new_messages = messages[initial_len..].to_vec();
+                        let new_messages = slice_from_initial_len(&messages, initial_len).to_vec();
                         return Ok(crate::types::ProcessResult {
                             text: accumulated,
                             new_messages,
@@ -2164,7 +2162,7 @@ impl LlmSession {
                 .and_then(|v| v.as_str());
             let suppress_body = matches!(reason, Some("sub_agent_cancelled" | "user_cancelled"));
             let text = if suppress_body { String::new() } else { output };
-            let new_messages = messages[initial_len..].to_vec();
+            let new_messages = slice_from_initial_len(messages, initial_len).to_vec();
             return Some(crate::types::ProcessResult { text, new_messages });
         }
 
@@ -2204,7 +2202,7 @@ impl LlmSession {
                  Please check your connection and retry.",
                 *consecutive_failures
             );
-            let new_messages = messages[initial_len..].to_vec();
+            let new_messages = slice_from_initial_len(messages, initial_len).to_vec();
             return Some(crate::types::ProcessResult { text, new_messages });
         }
 
@@ -2314,7 +2312,7 @@ impl LlmSession {
                     }
                     return Some(crate::types::ProcessResult {
                         text: pr.text,
-                        new_messages: messages[initial_len..].to_vec(),
+                        new_messages: slice_from_initial_len(messages, initial_len).to_vec(),
                     });
                 }
             }
@@ -2351,7 +2349,7 @@ impl LlmSession {
                     }
                     return Some(crate::types::ProcessResult {
                         text: pr.text,
-                        new_messages: messages[initial_len..].to_vec(),
+                        new_messages: slice_from_initial_len(messages, initial_len).to_vec(),
                     });
                 }
             }
@@ -2927,6 +2925,26 @@ fn extract_return_code(content: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
+/// Recompute the boundary between prior context and the current turn's
+/// assistant/tool messages after the outgoing list has been trimmed.
+///
+/// The current turn starts after its user message; trimming may drop earlier
+/// context and shrink `messages.len()` below the pre-trim boundary, so the
+/// boundary must be rebased from the surviving last user message.
+fn rebase_initial_len(messages: &[ChatMessage], fallback: usize) -> usize {
+    messages
+        .iter()
+        .rposition(|message| message.role == "user")
+        .map(|index| index + 1)
+        .unwrap_or_else(|| fallback.min(messages.len()))
+}
+
+/// Return the current turn's messages, clamping a stale/future boundary to
+/// `messages.len()` so slicing can never panic after trimming.
+fn slice_from_initial_len(messages: &[ChatMessage], initial_len: usize) -> &[ChatMessage] {
+    &messages[initial_len.min(messages.len())..]
+}
+
 /// Trim messages to fit within a token budget.
 ///
 /// Strategy:
@@ -3233,6 +3251,7 @@ fn truncate_str(s: &str, max: usize) -> String {
 ///   when the loop holds fewer rounds than that, all of them are kept verbatim.
 /// - tool_call / tool_result pairing integrity is preserved.
 fn smart_trim_tool_loop(messages: &mut [ChatMessage], initial_len: usize) {
+    let initial_len = initial_len.min(messages.len());
     if messages.len() <= initial_len {
         return;
     }
@@ -3849,6 +3868,106 @@ mod tests {
         let expected = serde_json::to_string(&msgs).unwrap();
         let prepared = session.prepare_messages_for_send(msgs).await;
         assert_eq!(serde_json::to_string(&prepared).unwrap(), expected);
+    }
+
+    #[test]
+    fn rebase_initial_len_tracks_last_user_message() {
+        let trimmed = vec![
+            make_msg("system", "sys"),
+            make_msg("assistant", "older context"),
+            make_msg("user", "current task"),
+            make_tool_call_msg("call_1", "bash"),
+            make_tool_result_msg("call_1", "ok"),
+        ];
+        // The pre-trim boundary was 20; after trimming, rebasing must land
+        // right after the surviving current-turn user message.
+        assert_eq!(rebase_initial_len(&trimmed, 20), 3);
+        assert!(
+            slice_from_initial_len(&trimmed, 20).is_empty(),
+            "a stale boundary clamps instead of panicking"
+        );
+        let tail = slice_from_initial_len(&trimmed, 3);
+        assert_eq!(
+            tail.iter()
+                .map(|message| message.role.as_str())
+                .collect::<Vec<_>>(),
+            vec!["assistant", "tool"],
+            "the tail excludes the current-turn user message"
+        );
+
+        let no_user = vec![make_msg("system", "sys"), make_msg("assistant", "hi")];
+        assert_eq!(rebase_initial_len(&no_user, 20), 2);
+        assert_eq!(rebase_initial_len(&[], 20), 0);
+    }
+
+    struct LargeOutputTool;
+    impl Tool for LargeOutputTool {
+        fn name(&self) -> &str {
+            "big_output"
+        }
+        fn description(&self) -> &str {
+            "returns a large tool output"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn execute(&self, _args: serde_json::Value) -> crate::types::ToolResult {
+            crate::types::ToolResult::success("x".repeat(8000))
+        }
+    }
+
+    #[tokio::test]
+    async fn process_input_rebases_turn_boundary_after_trim_shrinks_prefix() {
+        use crate::agents::{mock_text_response, mock_tool_call_response};
+
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_context_budget_policy(ContextBudgetPolicy {
+            enabled: true,
+            context_window_tokens: 2_300,
+            reserved_output_tokens: 100,
+            micro_keep_recent_messages: 6,
+            full_compact_enabled: false,
+            ..ContextBudgetPolicy::default()
+        });
+        session.register_tool(Box::new(LargeOutputTool));
+        session.set_test_chat_responses(vec![
+            Ok(mock_tool_call_response(&[("c1", "big_output", "{}")])),
+            Ok(mock_text_response("done")),
+        ]);
+
+        // 12 * ~100 tokens of history stays under the 2,200-token budget
+        // initially, but the first iteration's tool output pushes it over.
+        let context: Vec<ChatMessage> = (0..12)
+            .map(|i| make_msg("assistant", &format!("history-{i}:{}", "h".repeat(390))))
+            .collect();
+
+        let result = session
+            .process_input(
+                &ChatMessage::user("current task"),
+                &context,
+                Some("sys"),
+                false,
+            )
+            .await
+            .expect("process_input must survive a trim that shrinks the prefix");
+
+        assert_eq!(result.text, "done");
+        let roles: Vec<&str> = result
+            .new_messages
+            .iter()
+            .map(|message| message.role.as_str())
+            .collect();
+        assert_eq!(roles, vec!["assistant", "tool"]);
+        assert_eq!(
+            result.new_messages[0]
+                .tool_calls
+                .as_ref()
+                .unwrap()
+                .first()
+                .map(|call| call.id.as_str()),
+            Some("c1")
+        );
+        assert_eq!(result.new_messages[1].tool_call_id.as_deref(), Some("c1"));
     }
 
     #[tokio::test]

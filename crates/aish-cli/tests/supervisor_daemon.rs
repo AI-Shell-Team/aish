@@ -564,10 +564,22 @@ fn the_sent_omp_task_dispatches_to_omp_and_keeps_the_full_report_for_review() {
     std::fs::create_dir_all(&bin).expect("agents bin");
     let stub = bin.join("omp");
     let report = "result: fixed issue 749\nfiles: crates/aish-llm/src/session.rs\ntests: 1 passed / 0 failed\nopen: none";
+    // Build the JSONL event with serde_json so newlines in the report are
+    // escaped inside the JSON string; shell interpolation would emit invalid
+    // JSONL that only passes via the raw-answer fallback.
+    let event = serde_json::json!({
+        "type": "turn_end",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": report}],
+        },
+    })
+    .to_string();
+    let event = event.replace('\'', "'\\''");
     std::fs::write(
         &stub,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/omp-argv.txt\"\nprintf '%s\\n' '{{\"type\":\"turn_end\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{report}\"}}]}}}}'\n"
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/omp-argv.txt\"\nprintf '%s\\n' '{event}'\n"
         ),
     )
     .expect("stub");
@@ -611,11 +623,10 @@ fn the_sent_omp_task_dispatches_to_omp_and_keeps_the_full_report_for_review() {
         "acceptance reaches the ticket: {row}"
     );
     let review_body = row["review_body"].as_str().unwrap_or_default();
-    assert!(
-        review_body.contains("fixed issue 749")
-            && review_body.contains("tests: 1 passed / 0 failed")
-            && review_body.contains("open: none"),
-        "the full closing report must reach the review body: {review_body:?}"
+    assert_eq!(
+        review_body.trim(),
+        report,
+        "the extracted closing report must equal the structured report, not a raw JSON envelope: {review_body:?}"
     );
 
     let argv_path = bin.join("omp-argv.txt");

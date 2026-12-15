@@ -287,6 +287,7 @@ mod tests {
             worker: String::new(),
             goal: String::new(),
             acceptance: Vec::new(),
+            artifacts: Vec::new(),
             review_body: String::new(),
             priority: 0,
             started_at: 0,

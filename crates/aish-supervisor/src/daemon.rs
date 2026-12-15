@@ -963,6 +963,9 @@ pub struct TicketRowWire {
     /// Acceptance contract for this ticket.
     #[serde(default)]
     pub acceptance: Vec<String>,
+    /// Paths the latest result's tools actually touched.
+    #[serde(default)]
+    pub artifacts: Vec<String>,
     /// Bounded full result text consumed by the reviewer.
     #[serde(default)]
     pub review_body: String,
@@ -1188,6 +1191,7 @@ impl From<&crate::TicketRow> for TicketRowWire {
             worker: row.worker.clone(),
             goal: row.goal.clone(),
             acceptance: row.acceptance.clone(),
+            artifacts: row.artifacts.clone(),
             review_body: row.review_body.clone(),
             priority: row.priority,
             started_at: row.started_at,

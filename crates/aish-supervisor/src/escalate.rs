@@ -499,10 +499,15 @@ fn record_external_tool_event(
 ) {
     use crate::agent_stream::AgentEvent;
     match event {
-        AgentEvent::ToolStart { name, target, .. } => {
+        AgentEvent::ToolStart {
+            name,
+            target,
+            source,
+            ..
+        } => {
             let at = crate::now_secs();
             turn.edit("", |row| {
-                row.record_tool(name.clone(), target.clone(), None, at);
+                row.record_tool_with_source(name.clone(), target.clone(), source.clone(), None, at);
             });
         }
         AgentEvent::ToolEnd { name, ok, .. } => {
@@ -850,11 +855,15 @@ impl EscalatingExecutor {
         prompt: &str,
         cancel: Option<&crate::runtime::CancelToken>,
     ) -> Report {
-        self.run_external_cancellable_with_turn(agent, ticket_id, prompt, cancel, None)
+        self.run_external_cancellable_with_turn(agent, ticket_id, prompt, cancel, None, None)
     }
 
     /// Same as [`run_external_cancellable`], also feeding the external agent's
     /// tool calls into the ticket's session row.
+    ///
+    /// `workdir` is the ticket's persisted project directory, used when the
+    /// current prompt does not name one. An explicit prompt directory still
+    /// wins, so a later message that names a new project moves the agent there.
     ///
     /// The row's artifact list is what the result card reports as deliverables;
     /// without this callback an `omp` turn wrote files while its card's
@@ -866,6 +875,7 @@ impl EscalatingExecutor {
         prompt: &str,
         cancel: Option<&crate::runtime::CancelToken>,
         turn: Option<&crate::session::TurnToken>,
+        workdir: Option<&std::path::Path>,
     ) -> Report {
         let Some(root) = self.work_root.as_ref() else {
             return failure_report(agent, &Failure::Spawn("no work root".to_string()));
@@ -885,8 +895,15 @@ impl EscalatingExecutor {
         // The ticket workspace is scratch; when the task names a project
         // directory, the agent must run there so relative paths and test
         // commands land in the person's repository instead of the scratch tree.
+        // A later follow-up that names no directory keeps the ticket's
+        // persisted project directory for the same reason.
         let dir = crate::workdir::working_directory_from_text(prompt)
             .filter(|path| path.is_dir())
+            .or_else(|| {
+                workdir
+                    .filter(|path| path.is_dir())
+                    .map(std::path::Path::to_path_buf)
+            })
             .unwrap_or_else(|| ticket_dir.clone());
         // Clear the slot this run will fill. The executor is shared across
         // tickets, so a session left here by an earlier run would otherwise be
@@ -985,6 +1002,7 @@ impl EscalatingExecutor {
                     let line_sink = output.clone();
                     let line_ticket = ticket.clone();
                     let driver = std::sync::Arc::clone(&session);
+                    let driver_turn = tracked.clone();
                     let budget = self.budget;
                     std::thread::spawn(move || {
                         crate::acp::drive(
@@ -994,6 +1012,14 @@ impl EscalatingExecutor {
                             // reading a long answer is not an idle session.
                             crate::acp::IDLE_WAIT,
                             move |event: crate::agent_stream::AgentEvent| {
+                                // The first turn's events ran through the
+                                // initial tap above; this driver only runs
+                                // queued follow-up turns, so recording here
+                                // fills the session row without duplicating
+                                // the first turn's tools.
+                                if let Some(turn) = driver_turn.as_ref() {
+                                    record_external_tool_event(turn, &event);
+                                }
                                 if let Some(line) = event.plain_line() {
                                     if let Some(output) = line_sink.as_ref() {
                                         crate::agent_stream::record_output_line(
@@ -1313,6 +1339,50 @@ mod tests {
     }
 
     #[test]
+    fn an_external_followup_uses_the_persisted_working_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agents_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let stub = agents_dir.join("omp");
+        std::fs::write(&stub, "#!/bin/sh\npwd\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let work = tmp.path().join("work");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let executor = EscalatingExecutor::with_installed(
+            vec![Availability {
+                agent: Agent::Omp,
+                path: Some(stub),
+                readiness: crate::agents::Readiness::Verified,
+            }],
+            Some(work.clone()),
+        );
+        let report = executor.run_external_cancellable_with_turn(
+            Agent::Omp,
+            "tk-1",
+            "调用 omp\n运行测试",
+            None,
+            None,
+            Some(&project),
+        );
+        assert_eq!(report.state, ReportState::Ready);
+        assert!(
+            report.summary.contains(&project.display().to_string()),
+            "the persisted project directory must be the child cwd: {}",
+            report.summary
+        );
+        assert!(
+            !report
+                .summary
+                .contains(&work.join("tk-1").display().to_string()),
+            "the scratch directory must not win over the persisted project: {}",
+            report.summary
+        );
+    }
+
+    #[test]
     fn external_tool_events_reach_the_result_card_artifacts() {
         let tmp = tempfile::tempdir().unwrap();
         let agents_dir = tmp.path().join("bin");
@@ -1354,6 +1424,7 @@ printf '%s\n' '{"type":"turn_end","message":{"role":"assistant","content":[{"typ
             &prompt,
             None,
             Some(&turn),
+            None,
         );
         assert_eq!(report.state, ReportState::Ready);
         let row = turn.row().expect("tracked session row");

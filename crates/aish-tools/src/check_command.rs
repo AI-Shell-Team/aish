@@ -162,9 +162,10 @@ pub fn is_check_command(command: &str) -> bool {
     let second_arg = rest.get(1).copied().unwrap_or("");
 
     match base.as_str() {
-        "python" | "python3" => rest
-            .windows(2)
-            .any(|pair| pair[0] == "-m" && matches!(pair[1], "unittest" | "pytest")),
+        "python" | "python3" => {
+            rest.first() == Some(&"-m")
+                && matches!(rest.get(1).copied(), Some("unittest" | "pytest"))
+        }
         "pytest" | "py.test" | "rspec" | "ctest" => true,
         "cargo" => first_arg == "test" || (first_arg.starts_with('+') && second_arg == "test"),
         "go" | "npm" | "yarn" | "pnpm" | "bun" | "deno" | "dotnet" => match base.as_str() {
@@ -178,10 +179,15 @@ pub fn is_check_command(command: &str) -> bool {
             .iter()
             .any(|arg| matches!(*arg, "test" | "check" | "verify")),
         "bundle" => first_arg == "exec" && matches!(second_arg, "rspec" | "rake"),
-        "git" => matches!(
-            first_arg,
-            "status" | "diff" | "show" | "log" | "rev-parse" | "ls-files" | "grep" | "blame"
-        ),
+        "git" => {
+            matches!(
+                first_arg,
+                "status" | "diff" | "show" | "log" | "rev-parse" | "ls-files" | "grep" | "blame"
+            ) && !rest
+                .iter()
+                .skip(1)
+                .any(|arg| *arg == "--output" || arg.starts_with("--output="))
+        }
         _ => false,
     }
 }
@@ -204,6 +210,7 @@ mod tests {
             "ctest --output-on-failure",
             "node --test",
             "git status --short",
+            "git diff --stat",
             "git diff -- tests/",
         ] {
             assert!(is_check_command(command), "{command}");
@@ -217,10 +224,15 @@ mod tests {
             "python3 -m unittest; rm -rf x",
             "python3 -m unittest && touch x",
             "python3 -c 'print(1)'",
+            "python3 -c 'open(\"marker\",\"w\").write(\"x\")' -m unittest",
+            "python3 -u -m unittest",
             "cargo build",
             "cargo test > out.txt",
             "git commit -m x",
             "git push",
+            "git diff --output=marker",
+            "git diff --output marker",
+            "git show --output=marker HEAD",
             "echo hi | cat",
             "",
         ] {

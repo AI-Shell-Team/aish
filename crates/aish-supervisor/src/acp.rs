@@ -741,12 +741,14 @@ impl AcpSession {
                 // `title` is what the agent itself shows for the call (`$ echo
                 // hello`, `write: /path`); `rawInput` is the machine form. The
                 // title reads as a command, which is what a card wants.
+                let raw_input = update.get("rawInput");
                 let target = update
                     .get("title")
                     .and_then(Value::as_str)
                     .map(str::to_string)
-                    .or_else(|| raw_input_summary(update.get("rawInput")))
+                    .or_else(|| raw_input_summary(raw_input))
                     .unwrap_or_default();
+                let source = raw_input_source(raw_input, &target);
                 let intent = update
                     .get("kind")
                     .and_then(Value::as_str)
@@ -772,6 +774,7 @@ impl AcpSession {
                 vec![AgentEvent::ToolStart {
                     name,
                     target,
+                    source,
                     intent,
                     fingerprint,
                 }]
@@ -1008,12 +1011,31 @@ fn content_text(content: Option<&Value>) -> String {
 /// A one-line summary of a tool's raw input, for a card whose title is absent.
 fn raw_input_summary(raw: Option<&Value>) -> Option<String> {
     let raw = raw?;
-    for key in ["command", "path", "pattern", "query", "url"] {
+    for key in ["command", "path", "file_path", "pattern", "query", "url"] {
         if let Some(value) = raw.get(key).and_then(Value::as_str) {
             return Some(value.to_string());
         }
     }
     Some(raw.to_string())
+}
+
+/// The full, untruncated tool input used to extract artifacts.
+///
+/// A title may shorten or restyle the call, so path/command artifact detection
+/// reads the raw input's own string fields instead, falling back to the
+/// display target only when the agent supplied none.
+fn raw_input_source(raw: Option<&Value>, target: &str) -> String {
+    if let Some(raw) = raw {
+        for key in ["command", "path", "file_path"] {
+            if let Some(value) = raw.get(key).and_then(Value::as_str) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+    target.to_string()
 }
 
 /// The text of a tool result, from either shape an agent writes.

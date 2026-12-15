@@ -158,11 +158,30 @@ impl SessionRow {
         ok: Option<bool>,
         at: u64,
     ) {
+        let target = target.into();
+        self.record_tool_with_source(name, target.clone(), target, ok, at);
+    }
+
+    /// Record a tool call whose full argument source differs from its display
+    /// target.
+    ///
+    /// Artifacts are derived from `source` so a long path or a shell redirect
+    /// beyond the display truncation still names the file; `target` stays the
+    /// summarized text the board and the tools ring show.
+    pub fn record_tool_with_source(
+        &mut self,
+        name: impl Into<String>,
+        target: impl Into<String>,
+        source: impl Into<String>,
+        ok: Option<bool>,
+        at: u64,
+    ) {
         let name = name.into();
         let target = target.into();
+        let source = source.into();
         // Recorded before the display ring can rotate: a file this turn wrote
         // must still be reportable after ten more calls.
-        for path in crate::card::written_paths(&name, &target) {
+        for path in crate::card::written_paths(&name, &source) {
             if !self.artifacts.iter().any(|seen| seen == &path) {
                 self.artifacts.push(path);
             }

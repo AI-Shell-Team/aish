@@ -70,7 +70,7 @@ const SYSTEM: &str = concat!(
     "omp, claude, codex, opencode and pi are external coding-agent CLIs: full multi-turn coding agents that read, edit and run code themselves. Name one only when the person named it. ",
     "Bare omp, codex or claude means that CLI tool — never OpenMP and never a library. ",
     "When the person names one of those tools for the work (e.g. 用 omp … / 调用 omp … / use claude …), put that instruction verbatim as the first line of the step prompt; the dispatcher reads it and hands the step to that tool. ",
-    "If the person names a working directory (工作目录 / working directory / cwd), repeat it verbatim in the step prompt on its own line as `工作目录：<absolute path>`; the dispatcher reads that line to set the worker's current directory. ",
+    "If the person names a working directory (工作目录 / working directory / cwd), repeat it verbatim in the step prompt on its own line as `工作目录：\"<absolute path>\"` (quoted; spaces are preserved); the dispatcher reads that line to set the worker's current directory. ",
     "Every step prompt must be self-contained: the worker sees no conversation, no sibling step and no other ticket. ",
     "Never write \"based on the previous conclusion\", \"continue the plan\" or anything else that points at context the worker does not have; restate every fact and path the step needs. ",
     "Write each acceptance criterion as a verifiable OUTCOME about the work in the workspace, not merely a statement that the result card says so: a concrete result value, the path of a saved artifact, a test command with its numeric pass/fail outcome, or one decisive line per result. ",
@@ -2408,6 +2408,7 @@ mod tests {
             worker: String::new(),
             goal: String::new(),
             acceptance: Vec::new(),
+            artifacts: Vec::new(),
             review_body: String::new(),
             priority: 0,
             started_at: 0,
@@ -4140,7 +4141,7 @@ mod tests {
 
     #[test]
     fn the_planner_prompt_preserves_the_working_directory_for_the_dispatcher() {
-        assert!(SYSTEM.contains("工作目录：<absolute path>"), "{SYSTEM}");
+        assert!(SYSTEM.contains("工作目录：\"<absolute path>\""), "{SYSTEM}");
         assert!(
             SYSTEM.contains("the dispatcher reads that line to set the worker's current directory"),
             "{SYSTEM}"

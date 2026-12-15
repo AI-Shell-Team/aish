@@ -62,10 +62,10 @@ fn parse_directory_after(text: &str, index: usize) -> Option<String> {
         }
     }
     let first = rest.chars().next()?;
-    let token = if matches!(first, '"' | '\'' | '`') {
+    let (token, quoted) = if matches!(first, '"' | '\'' | '`') {
         let body = &rest[first.len_utf8()..];
         let end = body.find(first)?;
-        &body[..end]
+        (&body[..end], true)
     } else {
         let end = rest
             .char_indices()
@@ -94,9 +94,16 @@ fn parse_directory_after(text: &str, index: usize) -> Option<String> {
             })
             .map(|(i, _)| i)
             .unwrap_or(rest.len());
-        &rest[..end]
+        (&rest[..end], false)
     };
-    let token = token.trim_end_matches(['.', ',', ';', ':', ')', '。', '，', '；', '、']);
+    // A quoted path is taken verbatim so a directory whose name ends in a
+    // punctuation character survives; only unquoted prose needs the trailing
+    // sentence punctuation stripped.
+    let token = if quoted {
+        token
+    } else {
+        token.trim_end_matches(['.', ',', ';', ':', ')', '。', '，', '；', '、'])
+    };
     if token.starts_with('/') && token.len() > 1 && !token.contains('\0') {
         Some(token.to_string())
     } else {
@@ -137,5 +144,28 @@ mod tests {
         assert_eq!(working_directory_from_text("cwd: relative/path"), None);
         assert_eq!(working_directory_from_text("abcwd: /tmp/x"), None);
         assert_eq!(working_directory_from_text("没有目录信息"), None);
+    }
+
+    #[test]
+    fn quoted_paths_preserve_spaces_and_trailing_punctuation() {
+        assert_eq!(
+            working_directory_from_text("工作目录：\"/tmp/my project\""),
+            Some(PathBuf::from("/tmp/my project"))
+        );
+        // Sentence punctuation outside the quotes is prose, not part of the path.
+        assert_eq!(
+            working_directory_from_text("工作目录：\"/tmp/my project\"。先 cd 到该目录"),
+            Some(PathBuf::from("/tmp/my project"))
+        );
+        // A directory whose own name ends in a dot survives inside quotes.
+        assert_eq!(
+            working_directory_from_text("工作目录：\"/tmp/dir.\""),
+            Some(PathBuf::from("/tmp/dir."))
+        );
+        // Unquoted prose still loses its sentence punctuation.
+        assert_eq!(
+            working_directory_from_text("workdir: /tmp/repo。"),
+            Some(PathBuf::from("/tmp/repo"))
+        );
     }
 }

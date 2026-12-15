@@ -104,6 +104,11 @@ pub struct TicketRow {
     pub goal: String,
     /// Acceptance criteria the result must be checked against.
     pub acceptance: Vec<String>,
+    /// Paths the worker's tools actually touched for the latest result.
+    ///
+    /// The reviewer uses this as the tool receipt for a saved report: a path
+    /// merely mentioned in prose is not evidence that the file was written.
+    pub artifacts: Vec<String>,
     /// Full bounded worker result body, kept separate from the one-line detail.
     pub review_body: String,
     /// Dispatch urgency; the queue starts higher numbers first. Zero for work
@@ -735,15 +740,20 @@ impl Supervisor {
                     .iter()
                     .position(|t| t.thread == trigger.thread && !t.ended)
                 {
-                    // A person sharpening the criteria on a follow-up must
-                    // reach the judge: the ticket's acceptance is the contract
-                    // the review and the approval scope check against, and an
-                    // open ticket that never had criteria would otherwise stay
-                    // blank for the whole run. Only filled when empty, so a
-                    // later message cannot loosen what was already promised.
-                    if state.tickets[index].acceptance.is_empty() && !trigger.acceptance.is_empty()
-                    {
-                        state.tickets[index].acceptance = trigger.acceptance.clone();
+                    // A follow-up can tighten the contract: a timer fire or a
+                    // later reviewer message carries its own criteria, and
+                    // dropping them when the ticket already had a list made a
+                    // timer's criteria vanish. Append unseen criteria and never
+                    // remove existing ones, so the original promise can only be
+                    // narrowed, not loosened.
+                    for criterion in &trigger.acceptance {
+                        if !state.tickets[index]
+                            .acceptance
+                            .iter()
+                            .any(|existing| existing == criterion)
+                        {
+                            state.tickets[index].acceptance.push(criterion.clone());
+                        }
                     }
                     // A timer fire is a *machine* re-delivery of the same
                     // instruction, so it must not stack work behind a ticket
@@ -1830,6 +1840,11 @@ impl Supervisor {
                         .map(|input| input.text.clone())
                         .unwrap_or_default(),
                     acceptance: ticket.acceptance.clone(),
+                    artifacts: ticket
+                        .card
+                        .as_ref()
+                        .map(|card| card.artifacts.clone())
+                        .unwrap_or_default(),
                     review_body: ticket
                         .card
                         .as_ref()
@@ -2002,6 +2017,25 @@ impl Supervisor {
         Some((ticket.mandate.scope.clone(), ticket.acceptance.clone()))
     }
 
+    /// Project directory named by a ticket's history, if any.
+    ///
+    /// Inputs are marked read rather than removed, so scanning them newest to
+    /// oldest keeps a project directory across turns and daemon restarts: a
+    /// follow-up prompt that omits the directory still resolves to the
+    /// original one, while an explicit later directory overrides it. The
+    /// mandate scope is the last fallback for a ticket whose inputs were
+    /// trimmed or never carried the line.
+    pub fn ticket_workdir(&self, ticket_id: &str) -> Option<std::path::PathBuf> {
+        let state = self.state.lock();
+        let ticket = state.tickets.iter().find(|t| t.id == ticket_id)?;
+        for input in ticket.inputs.iter().rev() {
+            if let Some(dir) = crate::workdir::working_directory_from_text(&input.text) {
+                return Some(dir);
+            }
+        }
+        crate::workdir::working_directory_from_text(&ticket.mandate.scope)
+    }
+
     /// Snapshot the whole state for persistence.
     pub fn export(&self) -> Persisted {
         let state = self.state.lock();
@@ -2152,7 +2186,7 @@ impl Supervisor {
                         if let Some(dir) = &goal_workdir {
                             if crate::workdir::working_directory_from_text(&step.prompt).is_none() {
                                 step.prompt = format!(
-                                    "{}\n\n工作目录：{}",
+                                    "{}\n\n工作目录：\"{}\"",
                                     step.prompt.trim_end(),
                                     dir.display()
                                 );
@@ -5074,6 +5108,30 @@ mod tests {
     }
 
     #[test]
+    fn ticket_workdir_survives_consumed_inputs_and_later_overrides() {
+        let supervisor = Supervisor::new();
+        supervisor.receive(&ask(
+            "调用 omp，工作目录：\"/tmp/my project\"，修复测试",
+            "th-workdir",
+        ));
+        let id = supervisor.view().rows()[0].id.clone();
+        supervisor.take_inputs(&id);
+        assert_eq!(
+            supervisor.ticket_workdir(&id),
+            Some(std::path::PathBuf::from("/tmp/my project"))
+        );
+
+        supervisor
+            .say(&id, "更正工作目录：/tmp/other")
+            .expect("follow-up");
+        assert_eq!(
+            supervisor.ticket_workdir(&id),
+            Some(std::path::PathBuf::from("/tmp/other")),
+            "the newest explicit directory overrides the original"
+        );
+    }
+
+    #[test]
     fn rows_expose_the_thread_for_panel_conversations() {
         let supervisor = Supervisor::new();
         supervisor.receive(&ask("fix it", "th-abc"));
@@ -5566,18 +5624,18 @@ mod tests {
         let view = supervisor.view();
         let row = view.rows().iter().find(|r| r.id == ids[0]).expect("row");
         assert!(
-            row.goal.contains("工作目录：/tmp/aish-project"),
-            "the plan step must carry the project directory: {}",
+            row.goal.contains("工作目录：\"/tmp/aish-project\""),
+            "the plan step must carry the quoted project directory: {}",
             row.goal
         );
         // Steps that already name a working directory are not duplicated.
-        let explicit = vec![step("fix", "调用 omp\n工作目录：/tmp/other", &[], 0)];
+        let explicit = vec![step("fix", "调用 omp\n工作目录：\"/tmp/other\"", &[], 0)];
         let ids =
             supervisor.accept_plan(&thread, "调用 omp，工作目录 /tmp/aish-project", &explicit);
         let view = supervisor.view();
         let row = view.rows().iter().find(|r| r.id == ids[0]).expect("row");
         assert!(
-            !row.goal.contains("工作目录：/tmp/aish-project"),
+            !row.goal.contains("工作目录：\"/tmp/aish-project\""),
             "{}",
             row.goal
         );
@@ -5887,6 +5945,35 @@ mod tests {
         let view = supervisor.view();
         let row = &view.rows()[0];
         assert_eq!(row.acceptance, vec!["the deploy check exits 0".to_string()]);
+    }
+
+    #[test]
+    fn a_later_trigger_merges_criteria_into_an_open_ticket_without_loosening_it() {
+        let supervisor = Supervisor::new();
+        let mut first = ask("check the deploy", "th-accept");
+        first.acceptance = vec!["the deploy check exits 0".to_string()];
+        supervisor.receive(&first);
+        let id = supervisor.view().rows()[0].id.clone();
+
+        let mut follow = ask("re-check the deploy after the config change", "th-accept");
+        follow.id = "timer-merge-1".to_string();
+        follow.kind = crate::domain::TriggerKind::Timer;
+        follow.acceptance = vec!["the config diff is shown".to_string()];
+        let outcome = supervisor.receive_with_tickets(&follow);
+        assert_eq!(outcome.effect, IntakeEffect::Followup, "{outcome:?}");
+        assert_eq!(outcome.tickets, vec![id.clone()]);
+
+        let view = supervisor.view();
+        let row = view.rows().iter().find(|row| row.id == id).expect("row");
+        assert_eq!(
+            row.acceptance,
+            vec![
+                "the deploy check exits 0".to_string(),
+                "the config diff is shown".to_string()
+            ],
+            "existing criteria stay and new ones are appended: {:?}",
+            row.acceptance
+        );
     }
 
     #[test]
@@ -7838,8 +7925,8 @@ mod tests {
             vec!["each mount shows its inode count".to_string()]
         );
 
-        // Criteria already stated are not loosened or replaced by a later
-        // message: the contract the run started under stays the contract.
+        // Criteria already stated are never replaced by a later message; new
+        // criteria are appended so the original promise cannot be loosened.
         let third = Trigger {
             id: "criteria-3".to_string(),
             kind: TriggerKind::UserAsk,
@@ -7852,7 +7939,10 @@ mod tests {
         supervisor.receive(&third);
         assert_eq!(
             supervisor.ticket_mandate(&id).unwrap().1,
-            vec!["each mount shows its inode count".to_string()]
+            vec![
+                "each mount shows its inode count".to_string(),
+                "something else entirely".to_string()
+            ]
         );
     }
 }

@@ -145,6 +145,10 @@ pub trait Executor: Send + Sync {
     /// the task", so a MEDIUM call would be approved on its tier alone. The
     /// default does nothing, which keeps a test double trivial.
     fn set_mandate(&self, _ticket_id: &str, _scope: String, _acceptance: Vec<String>) {}
+
+    /// Give the executor the ticket's project directory for this and later
+    /// turns. The default does nothing so test doubles stay trivial.
+    fn set_workdir(&self, _ticket_id: &str, _workdir: Option<std::path::PathBuf>) {}
 }
 
 /// One worker turn's result: what it said, and who said it.
@@ -422,7 +426,7 @@ impl Runtime {
             .ticket_mandate(ticket_id)
             .map(|(_, acceptance)| acceptance)
             .unwrap_or_default();
-        if !acceptance.is_empty() && !prompt.contains("Acceptance criteria") {
+        if !acceptance.is_empty() {
             prompt.push_str(
                 "\n\nAcceptance criteria (each must be satisfied and evidenced in the final report):\n",
             );
@@ -519,6 +523,7 @@ impl Runtime {
         if let Some((scope, acceptance)) = supervisor.ticket_mandate(ticket_id) {
             executor.set_mandate(ticket_id, scope, acceptance);
         }
+        executor.set_workdir(ticket_id, supervisor.ticket_workdir(ticket_id));
     }
 
     /// Record a turn's delivery, handing the work on when it asks for a relay.
@@ -1012,6 +1017,25 @@ mod tests {
         assert!(
             prompt.contains("1. the parser test passes"),
             "the criterion itself must travel: {prompt}"
+        );
+    }
+
+    #[test]
+    fn a_prompt_mentioning_the_acceptance_heading_still_gets_ticket_criteria() {
+        let supervisor = Arc::new(Supervisor::new());
+        let executor = RecordingExecutor::new(ready());
+        let runtime = Runtime::new(Arc::clone(&supervisor));
+        let mut trigger = ask("write 'Acceptance criteria' in the docs", "th1");
+        trigger.acceptance = vec!["the parser test passes".to_string()];
+        supervisor.receive(&trigger);
+
+        runtime.pass(&executor);
+
+        let prompts = executor.prompts.lock();
+        let prompt = &prompts[0].1;
+        assert!(
+            prompt.contains("1. the parser test passes"),
+            "a user phrase must not suppress the real criteria list: {prompt}"
         );
     }
 

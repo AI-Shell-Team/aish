@@ -507,31 +507,187 @@ pub fn written_paths(name: &str, target: &str) -> Vec<String> {
 /// write nothing a person would open.
 fn shell_write_targets(command: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
-    let mut rest = command;
-    while let Some(at) = rest.find('>') {
-        let after = rest[at..].trim_start_matches('>').trim_start();
-        rest = after;
-        let token: String = after
-            .chars()
-            .take_while(|ch| !ch.is_whitespace() && !";|&)".contains(*ch))
-            .collect();
-        let token = token.trim_matches(['\'', '"', '`']).to_string();
-        if is_file_destination(&token) && !found.contains(&token) {
-            found.push(token);
+    scan_redirect_targets(command, &mut found);
+    // `tee` writes its output arguments, and a heredoc through `tee` is a
+    // common shape. Parse only the `tee` invocation itself so words from an
+    // earlier pipeline command are not mistaken for its outputs.
+    for segment in shell_command_segments(command) {
+        let Some((program, args)) = segment.split_first() else {
+            continue;
+        };
+        if program != "tee" {
+            continue;
         }
-    }
-    // `tee` writes its arguments, and a heredoc through `tee` is a common shape.
-    for word in command.split_whitespace() {
-        let stripped = word.trim_matches(['\'', '"', '`']);
-        if is_file_destination(stripped)
-            && command.contains("tee")
-            && !found.iter().any(|seen| seen == stripped)
-        {
-            found.push(stripped.to_string());
+        let mut options_open = true;
+        for word in args {
+            if options_open {
+                if word == "--" {
+                    options_open = false;
+                    continue;
+                }
+                if word.starts_with('-') {
+                    continue;
+                }
+            }
+            if is_file_destination(word) && !found.contains(word) {
+                found.push(word.clone());
+            }
         }
     }
     found.retain(|path| !is_internal_path(path) && !path.contains('…'));
     found
+}
+
+/// Collect `>`/`>>` destinations outside quotes, honoring shell escaping.
+fn scan_redirect_targets(command: &str, found: &mut Vec<String>) {
+    let mut chars = command.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if q == '\'' {
+                if ch == '\'' {
+                    quote = None;
+                }
+            } else if ch == '\\' && q == '"' {
+                chars.next();
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '\'' | '"' | '`' => quote = Some(ch),
+            '>' => {
+                while matches!(chars.peek(), Some('>')) {
+                    chars.next();
+                }
+                while matches!(chars.peek(), Some(next) if next.is_whitespace()) {
+                    chars.next();
+                }
+                let token = read_shell_word(&mut chars);
+                if is_file_destination(&token) && !found.contains(&token) {
+                    found.push(token);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Read one shell word from `chars`, stripping quote characters and handling
+/// backslash escapes in unquoted and double-quoted text.
+fn read_shell_word(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut token = String::new();
+    let mut quote: Option<char> = None;
+    while let Some(&ch) = chars.peek() {
+        if let Some(q) = quote {
+            chars.next();
+            if q == '\'' {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    token.push(ch);
+                }
+            } else if ch == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    token.push(next);
+                }
+            } else if ch == q {
+                quote = None;
+            } else {
+                token.push(ch);
+            }
+            continue;
+        }
+        if ch == '\\' {
+            chars.next();
+            if let Some(next) = chars.next() {
+                token.push(next);
+            }
+        } else if ch == '\'' || ch == '"' || ch == '`' {
+            chars.next();
+            quote = Some(ch);
+        } else if ch.is_whitespace() || ";|&)<".contains(ch) {
+            break;
+        } else {
+            chars.next();
+            token.push(ch);
+        }
+    }
+    token
+}
+
+/// Split a shell command into simple command segments of quote-stripped words,
+/// breaking on unquoted separators and redirections.
+fn shell_command_segments(command: &str) -> Vec<Vec<String>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut segment: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+
+    let flush_word = |word: &mut String, in_word: &mut bool, segment: &mut Vec<String>| {
+        if *in_word {
+            segment.push(std::mem::take(word));
+            *in_word = false;
+        }
+    };
+    let flush_segment = |segment: &mut Vec<String>, segments: &mut Vec<Vec<String>>| {
+        if !segment.is_empty() {
+            segments.push(std::mem::take(segment));
+        }
+    };
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if q == '\'' {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    word.push(ch);
+                }
+            } else if ch == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                }
+            } else if ch == q {
+                quote = None;
+            } else {
+                word.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\\' => {
+                in_word = true;
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                }
+            }
+            '\'' | '"' | '`' => {
+                in_word = true;
+                quote = Some(ch);
+            }
+            ' ' | '\t' | '\r' => {
+                flush_word(&mut word, &mut in_word, &mut segment);
+            }
+            '\n' | ';' | '|' | '&' | '(' | ')' | '>' | '<' => {
+                flush_word(&mut word, &mut in_word, &mut segment);
+                flush_segment(&mut segment, &mut segments);
+            }
+            _ => {
+                in_word = true;
+                word.push(ch);
+            }
+        }
+    }
+    flush_word(&mut word, &mut in_word, &mut segment);
+    flush_segment(&mut segment, &mut segments);
+    segments
 }
 
 /// Whether a redirect destination is a real file someone would want to open.
@@ -1350,5 +1506,40 @@ mod pseudo_filesystem_tests {
     fn truncated_display_targets_are_not_artifacts() {
         assert!(written_paths("bash", "cat > /de… 2>&1").is_empty());
         assert!(written_paths("write", "/tmp/very-long…").is_empty());
+    }
+
+    #[test]
+    fn quoted_redirect_text_is_not_an_artifact() {
+        assert!(written_paths("bash", "printf 'a -> b.txt'").is_empty());
+        assert!(written_paths("bash", "printf \"a >> b.txt\"").is_empty());
+        assert!(written_paths("bash", "printf `a > b.txt`").is_empty());
+        assert_eq!(
+            written_paths("bash", "printf a > b.txt"),
+            vec!["b.txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn tee_records_only_its_own_output_arguments() {
+        assert_eq!(
+            written_paths("bash", "pytest tests/test_parser.py | tee report.txt"),
+            vec!["report.txt".to_string()]
+        );
+        assert_eq!(
+            written_paths("bash", "cat x | tee -a report.txt other.log"),
+            vec!["report.txt".to_string(), "other.log".to_string()]
+        );
+        assert_eq!(
+            written_paths("bash", "tee -a report.txt"),
+            vec!["report.txt".to_string()]
+        );
+        assert_eq!(
+            written_paths("bash", "tee -- report.txt"),
+            vec!["report.txt".to_string()]
+        );
+        assert_eq!(
+            written_paths("bash", "cat > inventory.py | tee report.txt"),
+            vec!["inventory.py".to_string(), "report.txt".to_string()]
+        );
     }
 }

@@ -119,7 +119,7 @@ const REVIEW_SYSTEM: &str = concat!(
     "Only evidence that is genuinely absent justifies a handback. A handback asks for exactly the missing evidence and nothing else: quote the criterion that lacks it and forbid re-running work the report already evidences. ",
     "When a summary must quote an upstream result, compare the original value and unit. A fresh sample is not evidence of an exact quote; reject mismatches or missing source evidence. ",
     "Cross-check the report's numbers against each other and against the ticket's own context: a value that contradicts the whole it belongs to (a memory usage larger than total memory, a percentage over 100) is not evidence, and accepting it fails the review. State the contradiction when rejecting. ",
-    "A criterion phrased as a demand for full text is satisfied by a saved file plus the decisive lines — always, whether or not this card was cut: the report names the saved file (report.md or report.txt inside the ticket's work directory) AND quotes the decisive lines beside it. Refuse only when one of the two is absent, and say which — never because the card itself was short or cut. ",
+    "A criterion phrased as a demand for full text is satisfied by a saved file plus the decisive lines — always, whether or not this card was cut: the report names the saved file (report.md or report.txt inside the ticket's work directory), the card's tool receipt records that file as written, AND quotes the decisive lines beside it. Refuse if any of the three is absent, and say which — never because the card itself was short or cut. ",
     "`acceptance` must carry exactly one entry per criterion the ticket listed, in the ticket's order, quoting each criterion verbatim in `criterion`. An entry with met=false must name the absent evidence. A ticket with no listed criteria needs no acceptance array. ",
     "If no acceptance criteria are listed, judge only the stated goal conservatively. ",
     "When work is blocked or failed, accept=false and put the smallest unblocking step in steps. ",
@@ -204,6 +204,11 @@ pub struct ReviewEvent {
     pub card_truncated: bool,
     /// Acceptance criteria that must each be evidenced by the report.
     pub acceptance: Vec<String>,
+    /// Paths the worker's tools actually touched for the latest result.
+    ///
+    /// A saved report counts only when this tool receipt names report.md or
+    /// report.txt; prose mentioning the name is not proof the file was written.
+    pub artifacts: Vec<String>,
     /// How many review hops away from a person's request this ticket is.
     pub generation: u8,
     /// Which review round this is for the ticket, counted from 1.
@@ -273,6 +278,7 @@ impl ReviewEvent {
             card,
             card_truncated,
             acceptance,
+            artifacts: row.artifacts.clone(),
             generation,
             // A caller that builds an event without a ledger (a test, an
             // integration point) gets the first round of the default ticket
@@ -973,11 +979,13 @@ pub fn apply(
             .lines
             .push(reply.verdict_line(event, outcome.accepted));
     }
-    if outcome.accepted && !reply.criteria.is_empty() {
+    if outcome.accepted && !check.criteria.is_empty() {
         // A passing verdict is only auditable if the person can see what each
         // criterion was checked against. Keep each line bounded: this is a
-        // receipt for the criteria, not a second copy of the report.
-        for (index, criterion) in reply.criteria.iter().enumerate() {
+        // receipt for the criteria, not a second copy of the report. Rendering
+        // the effective verdicts matters because a saved-report exemption can
+        // accept a criterion the reviewer marked unmet.
+        for (index, criterion) in check.criteria.iter().enumerate() {
             if !criterion.met {
                 continue;
             }
@@ -985,7 +993,7 @@ pub fn apply(
             outcome.lines.push(format!(
                 "· 验收 {}/{} ✓ {} — {}",
                 index + 1,
-                reply.criteria.len(),
+                check.criteria.len(),
                 bounded_display(criterion.criterion.trim(), 80),
                 bounded_display(evidence, 140)
             ));
@@ -1398,10 +1406,31 @@ pub fn enforce_acceptance(event: &ReviewEvent, reply: &ReviewReply) -> Acceptanc
                 .map(|(index, item)| format!("第 {} 项：{}", index + 1, item.trim()))
                 .collect()
         };
+        let criteria = if event.acceptance.is_empty() {
+            reply.criteria.clone()
+        } else {
+            event
+                .acceptance
+                .iter()
+                .enumerate()
+                .map(|(index, item)| CriterionVerdict {
+                    criterion: item.clone(),
+                    met: false,
+                    evidence: reply
+                        .criteria
+                        .get(index)
+                        .map(|judged| judged.evidence.trim())
+                        .filter(|evidence| !evidence.is_empty())
+                        .unwrap_or("轮次预算用尽，未产出结果")
+                        .to_string(),
+                })
+                .collect()
+        };
         return AcceptanceCheck {
             accept: false,
             gaps,
             budget_exhausted,
+            criteria,
         };
     }
     if event.acceptance.is_empty() {
@@ -1409,6 +1438,7 @@ pub fn enforce_acceptance(event: &ReviewEvent, reply: &ReviewReply) -> Acceptanc
             accept: reply.accept,
             gaps: Vec::new(),
             budget_exhausted,
+            criteria: reply.criteria.clone(),
         };
     }
     if reply.criteria.is_empty() {
@@ -1419,9 +1449,19 @@ pub fn enforce_acceptance(event: &ReviewEvent, reply: &ReviewReply) -> Acceptanc
                 event.acceptance.len()
             )],
             budget_exhausted,
+            criteria: event
+                .acceptance
+                .iter()
+                .map(|item| CriterionVerdict {
+                    criterion: item.clone(),
+                    met: false,
+                    evidence: "复盘没有逐条核对".to_string(),
+                })
+                .collect(),
         };
     }
     let mut gaps = Vec::new();
+    let mut effective = Vec::with_capacity(event.acceptance.len());
     let mut all_met = true;
     // The ticket's list is the contract: verdicts for criteria it never
     // listed are the reviewer rewriting the acceptance, so they refuse the
@@ -1438,6 +1478,11 @@ pub fn enforce_acceptance(event: &ReviewEvent, reply: &ReviewReply) -> Acceptanc
         let Some(judged) = reply.criteria.get(index) else {
             all_met = false;
             gaps.push(format!("第 {} 项未核对：{}", index + 1, expected.trim()));
+            effective.push(CriterionVerdict {
+                criterion: expected.clone(),
+                met: false,
+                evidence: "未核对".to_string(),
+            });
             continue;
         };
         let stated = judged.criterion.trim();
@@ -1451,61 +1496,114 @@ pub fn enforce_acceptance(event: &ReviewEvent, reply: &ReviewReply) -> Acceptanc
                 stated,
                 expected.trim()
             ));
+            effective.push(CriterionVerdict {
+                criterion: expected.clone(),
+                met: false,
+                evidence: format!("核对的是另一条：{stated}"),
+            });
             continue;
         }
-        if !judged.met {
-            let evidence = judged.evidence.trim();
-            // A criterion that asks for the report's full text can never be met
-            // by the card the reviewer receives: the card is a bounded summary
-            // on purpose, so demanding raw text inline would make the criterion
-            // permanently unmet and hand the identical task back forever. The
-            // evidence therefore lives where the worker put it — a saved report
-            // file inside the ticket's work directory — and a path plus the
-            // decisive lines in the card is the whole of what the criterion
-            // asked for.
-            //
-            // The exemption is unconditional, not a concession for a cut card:
-            // a short card is exactly where a reviewer has the least to judge
-            // from, and the card's length was never evidence about the work.
-            if wants_full_text(expected) {
-                match saved_report_evidence(&event.card) {
-                    SavedReport::PathAndLines => continue,
-                    SavedReport::PathOnly => {
-                        all_met = false;
-                        gaps.push(format!(
-                            "第 {} 项要求完整原文：报告给了落盘路径但没给关键行（在路径旁写出决定性的那几行即可）：{}",
-                            index + 1,
-                            expected.trim()
-                        ));
-                        continue;
-                    }
-                    SavedReport::None => {
-                        all_met = false;
-                        gaps.push(format!(
-                            "第 {} 项要求完整原文：报告被截断，且未给出落盘路径（work 目录内 report.md 或 report.txt）与关键行：{}",
-                            index + 1,
-                            expected.trim()
-                        ));
-                        continue;
-                    }
+        let evidence = judged.evidence.trim();
+        if judged.met {
+            effective.push(CriterionVerdict {
+                criterion: expected.clone(),
+                met: true,
+                evidence: evidence.to_string(),
+            });
+            continue;
+        }
+        // A criterion that asks for the report's full text can never be met
+        // by the card the reviewer receives: the card is a bounded summary
+        // on purpose, so demanding raw text inline would make the criterion
+        // permanently unmet and hand the identical task back forever. The
+        // evidence therefore lives where the worker put it — a saved report
+        // file inside the ticket's work directory — and a path plus the
+        // decisive lines in the card is the whole of what the criterion
+        // asked for.
+        //
+        // The exemption is unconditional, not a concession for a cut card:
+        // a short card is exactly where a reviewer has the least to judge
+        // from, and the card's length was never evidence about the work.
+        if wants_full_text(expected) {
+            let saved = saved_report_finding(&event.card, &event.artifacts);
+            match saved.state {
+                SavedReport::PathAndLines => {
+                    let note = format!("已接受落盘报告：{}", saved.describe());
+                    let evidence = if evidence.is_empty() {
+                        note
+                    } else if evidence.contains("已接受落盘报告") {
+                        evidence.to_string()
+                    } else {
+                        format!("{evidence}（{note}）")
+                    };
+                    effective.push(CriterionVerdict {
+                        criterion: expected.clone(),
+                        met: true,
+                        evidence,
+                    });
+                    continue;
+                }
+                SavedReport::PathOnly => {
+                    all_met = false;
+                    gaps.push(format!(
+                        "第 {} 项要求完整原文：报告给了落盘路径但没给关键行（在路径旁写出决定性的那几行即可）：{}",
+                        index + 1,
+                        expected.trim()
+                    ));
+                    effective.push(CriterionVerdict {
+                        criterion: expected.clone(),
+                        met: false,
+                        evidence: evidence.to_string(),
+                    });
+                    continue;
+                }
+                SavedReport::None => {
+                    all_met = false;
+                    gaps.push(format!(
+                        "第 {} 项要求完整原文：报告被截断，且未给出落盘路径（work 目录内 report.md 或 report.txt）与关键行：{}",
+                        index + 1,
+                        expected.trim()
+                    ));
+                    effective.push(CriterionVerdict {
+                        criterion: expected.clone(),
+                        met: false,
+                        evidence: evidence.to_string(),
+                    });
+                    continue;
                 }
             }
-            all_met = false;
-            gaps.push(if evidence.is_empty() {
-                format!("第 {} 项未通过：{}", index + 1, expected.trim())
-            } else {
-                format!(
-                    "第 {} 项未通过：{}（{evidence}）",
-                    index + 1,
-                    expected.trim()
-                )
-            });
         }
+        all_met = false;
+        gaps.push(if evidence.is_empty() {
+            format!("第 {} 项未通过：{}", index + 1, expected.trim())
+        } else {
+            format!(
+                "第 {} 项未通过：{}（{evidence}）",
+                index + 1,
+                expected.trim()
+            )
+        });
+        effective.push(CriterionVerdict {
+            criterion: expected.clone(),
+            met: false,
+            evidence: evidence.to_string(),
+        });
+    }
+    // Verdicts for criteria the ticket never listed cannot be part of a valid
+    // acceptance, but keep them in the effective list so a receipt never hides
+    // a judge's answer about work outside the contract.
+    for judged in reply.criteria.iter().skip(event.acceptance.len()) {
+        effective.push(CriterionVerdict {
+            criterion: judged.criterion.trim().to_string(),
+            met: false,
+            evidence: judged.evidence.trim().to_string(),
+        });
     }
     AcceptanceCheck {
         accept: reply.accept && all_met,
         gaps,
         budget_exhausted,
+        criteria: effective,
     }
 }
 
@@ -1570,40 +1668,133 @@ fn find_folded(haystack: &str, needle: &str) -> Option<usize> {
     })
 }
 
-/// Read the saved-report evidence out of a card.
+/// Read the saved-report evidence out of a card and its tool receipts.
 ///
 /// The convention is `report.md` / `report.txt` under the ticket's own work
 /// directory (`Supervisor::ticket_dir`), and the rework brief tells the worker
 /// to write it there (`card::rework_input`). A review cannot stat the file — a
-/// round has no tools — so the *declaration* is what is checked here, and the
-/// card's own text is searched: a report that names the path in prose but files
-/// it under a different criterion has still produced it.
+/// round has no tools — so both the artifact receipt from the worker's tools
+/// and the card's own text are checked: a report that merely mentions the name
+/// in prose has not proven the file was written.
 ///
 /// "Decisive lines" are the report's own words next to the path: any non-empty
-/// content after the name on the same line or on the following lines. A bare
-/// path with nothing after it is [`SavedReport::PathOnly`] — the file exists,
-/// but the card still does not say what it proves.
-fn saved_report_evidence(card: &str) -> SavedReport {
+/// content after the name on the same line or on the line immediately after a
+/// bare path line. A bare path with nothing after it is
+/// [`SavedReport::PathOnly`] — the file exists, but the card still does not say
+/// what it proves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedReportFinding {
+    state: SavedReport,
+    /// The artifact path the worker's tools wrote, when one matched.
+    path: String,
+    /// The decisive line beside the path in the card, when one was found.
+    line: String,
+}
+
+impl SavedReportFinding {
+    /// One bounded piece of evidence naming the saved report.
+    fn describe(&self) -> String {
+        let path = self.path.trim();
+        let line = self.line.trim();
+        if path.is_empty() {
+            line.to_string()
+        } else if line.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path} — {line}")
+        }
+    }
+}
+
+fn saved_report_finding(card: &str, artifacts: &[String]) -> SavedReportFinding {
     const NAMES: [&str; 2] = ["report.md", "report.txt"];
-    let Some((start, name)) = NAMES
+    // A saved report is a file the worker's tools actually touched. Prose
+    // mentioning `report.md` without that receipt is only a promise, not
+    // evidence, so it must not excuse a full-text criterion.
+    let receipts: Vec<&str> = artifacts
         .iter()
-        .filter_map(|name| find_folded(card, name).map(|at| (at, *name)))
-        .min_by_key(|(at, _)| *at)
-    else {
-        return SavedReport::None;
-    };
-    let after = &card[start + name.len()..];
-    let decisive = after.lines().any(|line| {
-        !line
-            .trim_matches(|ch: char| {
-                ch.is_whitespace() || ch.is_ascii_punctuation() || "：:，,。".contains(ch)
-            })
-            .is_empty()
-    });
-    if decisive {
-        SavedReport::PathAndLines
-    } else {
-        SavedReport::PathOnly
+        .map(|path| path.trim())
+        .filter(|path| {
+            let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            NAMES.iter().any(|wanted| name.eq_ignore_ascii_case(wanted))
+        })
+        .collect();
+    if receipts.is_empty() {
+        return SavedReportFinding {
+            state: SavedReport::None,
+            path: String::new(),
+            line: String::new(),
+        };
+    }
+    let mut mentioned_without_lines = false;
+    let mut first_path = String::new();
+    for name in NAMES {
+        let Some(matched_path) = receipts.iter().find(|path| {
+            path.rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(path)
+                .eq_ignore_ascii_case(name)
+        }) else {
+            continue;
+        };
+        if first_path.is_empty() {
+            first_path = (*matched_path).to_string();
+        }
+        let mut search_from = 0usize;
+        while let Some(found) = find_folded(&card[search_from..], name) {
+            let start = search_from + found;
+            let before = card[..start].chars().next_back();
+            let after = &card[start + name.len()..];
+            let after_first = after.chars().next();
+            let standalone = !before
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+                && !after_first
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+            if !standalone {
+                search_from = start + name.len();
+                continue;
+            }
+            // Decisive lines live beside the path: on the same line or on the
+            // line immediately after a bare path line.
+            let (same_line, rest) = after.split_once('\n').unwrap_or((after, ""));
+            let strip = |text: &str| {
+                text.trim_matches(|ch: char| {
+                    ch.is_whitespace() || ch.is_ascii_punctuation() || "：:，,。".contains(ch)
+                })
+                .is_empty()
+            };
+            let same_decisive = !strip(same_line);
+            let next_decisive =
+                same_line.trim().is_empty() && !strip(rest.lines().next().unwrap_or(""));
+            if same_decisive || next_decisive {
+                let raw = if same_decisive {
+                    same_line
+                } else {
+                    rest.lines().next().unwrap_or("")
+                };
+                let line = raw
+                    .trim_matches(|ch: char| {
+                        ch.is_whitespace() || ch.is_ascii_punctuation() || "：:，,。".contains(ch)
+                    })
+                    .to_string();
+                return SavedReportFinding {
+                    state: SavedReport::PathAndLines,
+                    path: (*matched_path).to_string(),
+                    line,
+                };
+            }
+            mentioned_without_lines = true;
+            search_from = start + name.len();
+        }
+    }
+    SavedReportFinding {
+        state: if mentioned_without_lines {
+            SavedReport::PathOnly
+        } else {
+            SavedReport::None
+        },
+        path: first_path,
+        line: String::new(),
     }
 }
 
@@ -1638,6 +1829,12 @@ pub struct AcceptanceCheck {
     /// handback must narrow the task instead of re-sending it: see
     /// [`Self::brief`].
     pub budget_exhausted: bool,
+    /// Effective verdicts for the ticket's criteria, in order.
+    ///
+    /// A criterion the reviewer marked unmet can still be met here when the
+    /// saved-report exemption applies; the receipt must show that effective
+    /// status rather than the reviewer's raw bit.
+    pub criteria: Vec<CriterionVerdict>,
 }
 
 impl AcceptanceCheck {
@@ -1850,6 +2047,7 @@ fn review_packet(event: &ReviewEvent) -> String {
          Acceptance criteria (each must be supported by the report):\n{acceptance}\n\
          Kind: {kind_label}\n\
          Review round: {round}/{max_rounds} for this ticket{last_round}\n\
+         Files the worker's tools actually touched: {artifacts}\n\
          Bounded worker final report (not tool output):\n{card}\n\
          Decide whether the goal and every criterion are evidenced. If any criterion lacks concrete report evidence, reject and state which evidence is absent.{budget}",
         kind = event.kind.as_str(),
@@ -1857,6 +2055,11 @@ fn review_packet(event: &ReviewEvent) -> String {
         ticket = bounded(&event.ticket, 64),
         title = bounded(&event.title, MAX_TITLE),
         goal = bounded(&event.goal, MAX_CARD),
+        artifacts = if event.artifacts.is_empty() {
+            "(none recorded)".to_string()
+        } else {
+            bounded(&event.artifacts.join(", "), MAX_CARD).to_string()
+        },
         // The round is the caller's own cap, included so the reviewer can read
         // how much patience is left instead of inferring it. The last round is
         // named explicitly: a handback there would leave the card on the board
@@ -2013,6 +2216,7 @@ mod tests {
             worker: "aish".to_string(),
             goal: format!("goal of {id}"),
             acceptance: Vec::new(),
+            artifacts: Vec::new(),
             review_body: detail.to_string(),
             priority: 0,
             started_at: 0,
@@ -2558,6 +2762,7 @@ mod tests {
             "report.md: 38 passed; 0 failed\n{}",
             "detail line\n".repeat(MAX_CARD)
         );
+        ticket.artifacts = vec!["/tmp/work/report.md".to_string()];
         ticket.acceptance = vec!["the full command output is quoted inline".to_string()];
         let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
         assert!(event.card_truncated, "the card must be cut for this case");
@@ -2591,6 +2796,73 @@ mod tests {
             check.gaps
         );
         assert!(check.gaps.is_empty(), "{:?}", check.gaps);
+
+        // The effective verdict is what the person sees in CHAT: the reviewer
+        // marked the criterion unmet, so a receipt built from the raw verdict
+        // would silently omit the criterion that was just accepted.
+        struct Sink {
+            accept: Result<(), String>,
+        }
+        impl ReviewSink for Sink {
+            fn accept(&self, _ticket: &str) -> Result<(), String> {
+                self.accept.clone()
+            }
+            fn send_back(&self, _ticket: &str, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn plan(
+                &self,
+                _thread: &str,
+                _goal: &str,
+                _steps: &[PlanStep],
+            ) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+        }
+        let reply = ReviewReply {
+            criteria: vec![CriterionVerdict {
+                criterion: "the full command output is quoted inline".to_string(),
+                met: false,
+                evidence: String::new(),
+            }],
+            ..reply
+        };
+        let mut ledger = ReviewLedger::new();
+        let outcome = apply(&event, &reply, &Sink { accept: Ok(()) }, &mut ledger);
+        assert!(outcome.accepted, "lines: {:?}", outcome.lines);
+        let receipt = outcome
+            .lines
+            .iter()
+            .find(|line| line.contains("验收 1/1 ✓"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "the accepted criterion needs a receipt: {:?}",
+                    outcome.lines
+                )
+            });
+        assert!(
+            receipt.contains("the full command output is quoted inline"),
+            "{receipt}"
+        );
+        assert!(receipt.contains("已接受落盘报告"), "{receipt}");
+        assert!(receipt.contains("/tmp/work/report.md"), "{receipt}");
+        assert!(receipt.contains("38 passed; 0 failed"), "{receipt}");
+
+        let mut ledger = ReviewLedger::new();
+        let refused = apply(
+            &event,
+            &reply,
+            &Sink {
+                accept: Err("ticket already ended".to_string()),
+            },
+            &mut ledger,
+        );
+        assert!(!refused.accepted, "a failed accept ends nothing");
+        assert!(
+            !refused.lines.iter().any(|line| line.contains("验收 1/1")),
+            "receipts belong only to an accepted ticket: {:?}",
+            refused.lines
+        );
     }
 
     /// The same criterion with no saved file is still refused, and the gap names
@@ -2645,6 +2917,7 @@ mod tests {
             "x".repeat(pad),
             "tail\n".repeat(MAX_CARD)
         );
+        ticket.artifacts = vec!["/tmp/work/report.md".to_string()];
         ticket.acceptance = vec!["the full command output is quoted inline".to_string()];
         let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
         assert!(event.card_truncated);
@@ -2685,16 +2958,22 @@ mod tests {
     fn a_kelvin_sign_before_the_saved_report_name_does_not_break_the_scan() {
         let kelvins = "\u{212A}".repeat(7);
         let with_lines = format!("{kelvins}report.md: 38 passed; 0 failed");
+        let receipt = vec!["/tmp/x/report.md".to_string()];
         assert_eq!(
-            saved_report_evidence(&with_lines),
+            saved_report_finding(&with_lines, &receipt).state,
             SavedReport::PathAndLines,
             "the decisive line after the name must still be found"
         );
         let bare = format!("{kelvins}\nreport.txt");
         assert_eq!(
-            saved_report_evidence(&bare),
+            saved_report_finding(&bare, &["/tmp/x/report.txt".to_string()]).state,
             SavedReport::PathOnly,
             "nothing follows the name, so there is no evidence"
+        );
+        assert_eq!(
+            saved_report_finding(&with_lines, &[]).state,
+            SavedReport::None,
+            "prose mentioning report.md without a tool receipt proves nothing"
         );
     }
 
@@ -2706,6 +2985,7 @@ mod tests {
     fn a_short_card_is_judged_by_the_saved_report_rule() {
         let mut ticket = completed("tk-1", "ran the suite");
         ticket.review_body = "report.md: 38 passed".to_string();
+        ticket.artifacts = vec!["report.md".to_string()];
         ticket.acceptance = vec!["the full command output is quoted inline".to_string()];
         let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
         assert!(!event.card_truncated, "the card fits whole");
@@ -2737,6 +3017,47 @@ mod tests {
         assert!(check.gaps.is_empty(), "{:?}", check.gaps);
     }
 
+    /// Prose mentioning a report file is not a saved-file receipt: without a
+    /// tool artifact the full-text criterion stays unmet.
+    #[test]
+    fn prose_mentioning_a_report_is_not_a_saved_file_receipt() {
+        let mut ticket = completed("tk-1", "ran the suite");
+        ticket.review_body =
+            "I documented the output in report.md with decisive lines.".to_string();
+        ticket.acceptance = vec!["the full command output is quoted inline".to_string()];
+        let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
+
+        let reply = ReviewReply {
+            accept: true,
+            reply: Reply {
+                message: "done".to_string(),
+                steps: Vec::new(),
+                watch: None,
+                sessions: Default::default(),
+                schedule: None,
+                unschedule: Vec::new(),
+                refused: Vec::new(),
+                ignored_deps: Vec::new(),
+            },
+            criteria: vec![CriterionVerdict {
+                criterion: "the full command output is quoted inline".to_string(),
+                met: false,
+                evidence: "see report.md".to_string(),
+            }],
+        };
+        let check = enforce_acceptance(&event, &reply);
+        assert!(
+            !check.accept,
+            "a prose mention without a tool receipt must not pass: {:?}",
+            check.gaps
+        );
+        assert!(
+            check.gaps.iter().any(|gap| gap.contains("报告")),
+            "{:?}",
+            check.gaps
+        );
+    }
+
     /// The incident's shape, as a pure behavioural check: a ~700-byte result
     /// card for a criterion that demands the verbatim `ls -la` output. The card
     /// names `report.md` and carries one decisive line, which is exactly what
@@ -2755,6 +3076,7 @@ mod tests {
             body.push_str("filled line of report prose\n");
         }
         ticket.review_body = body;
+        ticket.artifacts = vec!["/tmp/sv/hello/report.md".to_string()];
         ticket.acceptance = vec!["inline the full output of ls -la".to_string()];
         let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
         assert!(!event.card_truncated, "700 bytes fit the card whole");
@@ -4610,6 +4932,7 @@ mod verdict_length_tests {
             card: "did it".to_string(),
             card_truncated: false,
             acceptance: Vec::new(),
+            artifacts: Vec::new(),
             generation: 0,
             at: 1,
             round: 1,
