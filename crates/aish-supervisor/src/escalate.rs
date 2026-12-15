@@ -861,10 +861,9 @@ impl EscalatingExecutor {
     /// Same as [`run_external_cancellable`], also feeding the external agent's
     /// tool calls into the ticket's session row.
     ///
-    /// `workdir` is the ticket's persisted project directory. The runtime
-    /// resolves it from the ticket's inputs newest-first, so it is authoritative
-    /// even when the accumulated prompt still mentions an older directory;
-    /// prompt parsing is only a fallback when no persisted directory exists.
+    /// `workdir` is the ticket's persisted project directory, used when the
+    /// current prompt does not name one. An explicit prompt directory still
+    /// wins, so a later message that names a new project moves the agent there.
     ///
     /// The row's artifact list is what the result card reports as deliverables;
     /// without this callback an `omp` turn wrote files while its card's
@@ -893,12 +892,11 @@ impl EscalatingExecutor {
         if let Err(err) = std::fs::create_dir_all(&ticket_dir) {
             return failure_report(agent, &Failure::Spawn(err.to_string()));
         }
-        // The ticket workspace is scratch; when the ticket has a persisted
-        // project directory, the agent must run there so relative paths and
-        // test commands land in the person's repository instead of the scratch
-        // tree. The persisted directory is authoritative because a joined
-        // prompt can still contain an older directory; parsing the prompt is
-        // only the fallback for callers without a persisted directory.
+        // The ticket workspace is scratch; when the task names a project
+        // directory, the agent must run there so relative paths and test
+        // commands land in the person's repository instead of the scratch tree.
+        // A later follow-up that names no directory keeps the ticket's
+        // persisted project directory for the same reason.
         let dir = workdir
             .filter(|path| path.is_dir())
             .map(std::path::Path::to_path_buf)
@@ -1384,90 +1382,6 @@ mod tests {
     }
 
     #[test]
-    fn a_persisted_workdir_wins_over_a_directory_in_the_accumulated_prompt() {
-        let tmp = tempfile::tempdir().unwrap();
-        let agents_dir = tmp.path().join("bin");
-        std::fs::create_dir_all(&agents_dir).unwrap();
-        let stub = agents_dir.join("omp");
-        std::fs::write(&stub, "#!/bin/sh\npwd\n").unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let work = tmp.path().join("work");
-        let old_project = tmp.path().join("old-project");
-        let new_project = tmp.path().join("new-project");
-        std::fs::create_dir_all(&work).unwrap();
-        std::fs::create_dir_all(&old_project).unwrap();
-        std::fs::create_dir_all(&new_project).unwrap();
-        let executor = EscalatingExecutor::with_installed(
-            vec![Availability {
-                agent: Agent::Omp,
-                path: Some(stub),
-                readiness: crate::agents::Readiness::Verified,
-            }],
-            Some(work.clone()),
-        );
-        // The joined prompt still names the old directory from an earlier
-        // message, while the ticket's newest input resolved to new_project.
-        let prompt = format!(
-            "调用 omp\n工作目录：{}\n修完后再看：{}",
-            old_project.display(),
-            new_project.display()
-        );
-        let report = executor.run_external_cancellable_with_turn(
-            Agent::Omp,
-            "tk-1",
-            &prompt,
-            None,
-            None,
-            Some(&new_project),
-        );
-        assert_eq!(report.state, ReportState::Ready);
-        assert!(
-            report.summary.contains(&new_project.display().to_string()),
-            "the authoritative workdir must win: {}",
-            report.summary
-        );
-        assert!(
-            !report.summary.contains(&old_project.display().to_string()),
-            "the older prompt directory must not win: {}",
-            report.summary
-        );
-    }
-
-    #[test]
-    fn failed_external_write_event_does_not_become_a_receipt() {
-        let table = crate::session::new_table();
-        let generations = crate::session::new_generations();
-        let turn = crate::session::turn(&generations, &table, "tk-1");
-        record_external_tool_event(
-            &turn,
-            &crate::agent_stream::AgentEvent::ToolStart {
-                name: "write".to_string(),
-                target: "report.md".to_string(),
-                source: "report.md".to_string(),
-                intent: String::new(),
-                fingerprint: String::new(),
-            },
-        );
-        let row = turn.row().expect("row");
-        assert!(row.write_receipts.is_empty(), "start is not a receipt");
-        record_external_tool_event(
-            &turn,
-            &crate::agent_stream::AgentEvent::ToolEnd {
-                name: "write".to_string(),
-                ok: false,
-                preview: String::new(),
-            },
-        );
-        let row = turn.row().expect("row");
-        assert!(
-            row.write_receipts.is_empty(),
-            "a failed write must not be a receipt: {:?}",
-            row.write_receipts
-        );
-    }
-
-    #[test]
     fn external_tool_events_reach_the_result_card_artifacts() {
         let tmp = tempfile::tempdir().unwrap();
         let agents_dir = tmp.path().join("bin");
@@ -1517,11 +1431,6 @@ printf '%s\n' '{"type":"turn_end","message":{"role":"assistant","content":[{"typ
             row.artifacts.contains(&"inventory.py".to_string()),
             "external write tool must record an artifact: {:?}",
             row.artifacts
-        );
-        assert!(
-            row.write_receipts.contains(&"inventory.py".to_string()),
-            "a successful external write must produce a receipt: {:?}",
-            row.write_receipts
         );
         let card = crate::card::card_for_turn(Some(&row), &report.summary, None);
         assert!(

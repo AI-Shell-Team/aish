@@ -1357,7 +1357,6 @@ mod tests {
             acceptance: Vec::new(),
             did: vec!["changed the parser".to_string()],
             artifacts: vec!["src/parse.rs".to_string()],
-            write_receipts: Vec::new(),
             open_questions: vec!["keep the old AST?".to_string()],
         };
         let prompt = resume_input(Some(&card));
@@ -1820,7 +1819,6 @@ mod tests {
                 acceptance: Vec::new(),
                 did: vec!["did it".to_string()],
                 artifacts: Vec::new(),
-                write_receipts: Vec::new(),
                 open_questions: Vec::new(),
             },
         );

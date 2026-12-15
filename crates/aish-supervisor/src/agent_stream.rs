@@ -723,6 +723,9 @@ fn arg_source(args: Option<&Value>, target: &str) -> String {
             if let Some(value) = map.get(key).and_then(Value::as_str) {
                 if !value.trim().is_empty() {
                     return value.to_string();
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
                 }
             }
         }

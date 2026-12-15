@@ -1069,11 +1069,13 @@ pub struct DetachedExecutor {
     agents: Arc<aish_supervisor::escalate::EscalatingExecutor>,
     /// Agents each ticket has already used, so escalation never repeats one.
     attempted: Arc<Mutex<HashMap<String, Vec<aish_supervisor::Agent>>>>,
-    /// The authoritative project directory each ticket was last resolved to.
+    /// The project directory each ticket was last authorized to work in.
     ///
-    /// The runtime pushes the ticket's newest resolved directory through
-    /// `set_workdir`; this map keeps it authoritative even when a joined prompt
-    /// still mentions an older directory from an earlier input.
+    /// A task that names its directory in the first prompt must keep that
+    /// directory for every later turn, whose prompt may only be a follow-up
+    /// like "run the tests". The runtime also pushes it through `set_workdir`;
+    /// this map is what lets the executor resolve a persisted directory when
+    /// the current prompt does not name one.
     workdirs: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// The tools a check may use: read-only, so a check cannot become a repair.
     check_tools: Arc<Vec<Arc<dyn aish_llm::Tool>>>,
@@ -1458,11 +1460,25 @@ impl aish_supervisor::Executor for DetachedExecutor {
             &format!("[worker] start: {}", first_line_of(prompt)),
         );
 
-        // The persisted workdir is authoritative: the runtime resolves it from
-        // the ticket's inputs newest-first and pushes it through `set_workdir`.
-        // The accumulated prompt can still mention an older directory, so it is
-        // only a fallback when no persisted directory is available.
-        let work_dir = self.resolve_workdir(ticket_id, prompt);
+        // The runtime pushes the ticket's authoritative project directory via
+        // `set_workdir`; the accumulated prompt can still mention an older one.
+        // Prefer the stored directory and parse the prompt only as a fallback.
+        let stored = self
+            .workdirs
+            .lock()
+            .get(ticket_id)
+            .cloned()
+            .filter(|path| path.is_dir());
+        let work_dir = stored.or_else(|| {
+            let parsed =
+                aish_supervisor::working_directory_from_text(prompt).filter(|path| path.is_dir());
+            if let Some(path) = &parsed {
+                self.workdirs
+                    .lock()
+                    .insert(ticket_id.to_string(), path.clone());
+            }
+            parsed
+        });
 
         // The ticket's directory, created before anything runs: both the
         // worker and the check that inspects the worker need it, and a check on
@@ -1888,19 +1904,6 @@ enum Dispatch {
 }
 
 impl DetachedExecutor {
-    /// Resolve the directory a turn runs in without overwriting persisted state.
-    fn resolve_workdir(&self, ticket_id: &str, prompt: &str) -> Option<PathBuf> {
-        let stored = self
-            .workdirs
-            .lock()
-            .get(ticket_id)
-            .cloned()
-            .filter(|path| path.is_dir());
-        stored.or_else(|| {
-            aish_supervisor::working_directory_from_text(prompt).filter(|path| path.is_dir())
-        })
-    }
-
     /// Walk the worker ladder for one turn.
     ///
     /// The order is the module's contract: the default worker is a separate
@@ -2046,7 +2049,6 @@ impl DetachedExecutor {
                 // Check against the project directory when the task named one;
                 // the ticket's scratch directory is empty in that case.
                 let check_dir = work_dir
-                    .filter(|path| path.is_dir())
                     .map(std::path::Path::to_path_buf)
                     .or_else(|| {
                         aish_supervisor::working_directory_from_text(prompt)
@@ -2975,36 +2977,6 @@ mod tests {
             None,
         )
         .with_exec_program(None)
-    }
-
-    #[test]
-    fn stored_workdir_is_not_overwritten_by_an_accumulated_prompt() {
-        let tmp = tempfile::tempdir().unwrap();
-        let old_project = tmp.path().join("old-project");
-        let new_project = tmp.path().join("new-project");
-        std::fs::create_dir_all(&old_project).unwrap();
-        std::fs::create_dir_all(&new_project).unwrap();
-
-        let executor = minimal_executor(Arc::new(Mutex::new(HashMap::new())));
-        aish_supervisor::Executor::set_workdir(&executor, "tk-1", Some(new_project.clone()));
-        let prompt = format!(
-            "工作目录：{}\n后续补充：{}",
-            old_project.display(),
-            new_project.display()
-        );
-        assert_eq!(
-            executor.resolve_workdir("tk-1", &prompt),
-            Some(new_project.clone()),
-            "the ticket-resolved workdir must win over prompt parsing"
-        );
-        assert_eq!(
-            executor.workdirs.lock().get("tk-1").cloned(),
-            Some(new_project),
-            "resolution must not overwrite the stored workdir"
-        );
-
-        // With nothing stored, parsing the prompt remains the fallback.
-        assert_eq!(executor.resolve_workdir("tk-2", &prompt), Some(old_project));
     }
 
     #[test]

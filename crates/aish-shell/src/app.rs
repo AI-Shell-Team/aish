@@ -69,88 +69,6 @@ fn session_row_state(
     }
 }
 
-/// The acceptance criteria a session detail overlay should show.
-///
-/// A finished session's card is the durable record and owns its criteria. A
-/// card-less queued Agenda ticket has no result yet, so its planned criteria
-/// come from the ticket row instead of disappearing from the detail overlay.
-fn hub_detail_acceptance<'a>(
-    session: &'a aish_supervisor::hub::HubSession,
-    row: Option<&'a aish_supervisor::TicketRow>,
-) -> &'a [String] {
-    match &session.card {
-        Some(card) => card.acceptance.as_slice(),
-        None => row.map(|row| row.acceptance.as_slice()).unwrap_or_default(),
-    }
-}
-
-/// Format acceptance criteria for a detail overlay's 验收 row.
-fn acceptance_detail_lines(acceptance: &[String]) -> String {
-    acceptance
-        .iter()
-        .enumerate()
-        .map(|(index, item)| format!("{}. {}", index + 1, item.trim()))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The detail overlay for a session with no live worker.
-///
-/// Everything here comes from the durable record: id, lifecycle, worker,
-/// goal, and the bounded card. A card-less ticket still shows the planned
-/// acceptance criteria from its agenda row. No tool calls are listed because
-/// there are none — inventing an empty "工具 —" row would claim the session
-/// ran nothing, which a done session contradicts.
-fn hub_session_detail(
-    session: &aish_supervisor::hub::HubSession,
-    label: &str,
-    row: Option<&aish_supervisor::TicketRow>,
-) -> aish_tui::Detail {
-    let mut lines = vec![
-        ("票据".to_string(), session.id.clone(), true),
-        (
-            "生命周期".to_string(),
-            session.lifecycle.as_str().to_string(),
-            false,
-        ),
-    ];
-    if !session.worker.is_empty() {
-        lines.push(("后端".to_string(), session.worker.clone(), false));
-    }
-    if !session.title.is_empty() {
-        lines.push(("任务".to_string(), session.title.clone(), false));
-    }
-    if !session.goal.is_empty() {
-        lines.push(("目标".to_string(), session.goal.clone(), false));
-    }
-    if session.relays > 0 {
-        lines.push(("交接".to_string(), format!("{} 次", session.relays), false));
-    }
-    let card = session.summary_line();
-    if !card.is_empty() {
-        lines.push(("结果".to_string(), card, true));
-    } else {
-        lines.push(("结果".to_string(), "（还没有结果）".to_string(), false));
-    }
-    let acceptance = hub_detail_acceptance(session, row);
-    if !acceptance.is_empty() {
-        lines.push((
-            "验收".to_string(),
-            acceptance_detail_lines(acceptance),
-            true,
-        ));
-    }
-    if let Some(card) = &session.card {
-        if !card.artifacts.is_empty() {
-            lines.push(("产物".to_string(), card.artifacts.join(", "), true));
-        }
-        if !card.body.trim().is_empty() {
-            lines.push(("完整结果".to_string(), card.body.clone(), true));
-        }
-    }
-    aish_tui::Detail::new(format!("会话 {label}"), lines)
-}
-
 use crate::types::ShellState;
 
 // The detached worker executor moved to `aish-supervisor-exec` so the
@@ -1904,100 +1822,6 @@ mod session_row_state_tests {
                 expected
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod hub_detail_tests {
-    use super::hub_session_detail;
-    use aish_supervisor::card::ResultCard;
-    use aish_supervisor::hub::{HubSession, SessionLifecycle};
-    use aish_supervisor::stage::Stage;
-    use aish_supervisor::TicketRow;
-
-    fn hub(card: Option<ResultCard>) -> HubSession {
-        HubSession {
-            id: "tk-queue".to_string(),
-            title: "queued work".to_string(),
-            lifecycle: SessionLifecycle::Idle,
-            wait: None,
-            goal: "finish the queued work".to_string(),
-            worker: "aish".to_string(),
-            card,
-            relays: 0,
-            ctx_percent: 0,
-            updated_at: 0,
-        }
-    }
-
-    fn row(acceptance: Vec<&str>) -> TicketRow {
-        TicketRow {
-            id: "tk-queue".to_string(),
-            title: "queued work".to_string(),
-            stage: Stage::Working { queued: true },
-            retryable: false,
-            detail: String::new(),
-            question: None,
-            thread: "t-1".to_string(),
-            worker: "aish".to_string(),
-            goal: "finish the queued work".to_string(),
-            acceptance: acceptance.into_iter().map(str::to_string).collect(),
-            artifacts: Vec::new(),
-            write_receipts: Vec::new(),
-            workdir: None,
-            review_body: String::new(),
-            priority: 0,
-            started_at: 0,
-            blocked_by: String::new(),
-            dependency_held: false,
-            waiting_on: Vec::new(),
-        }
-    }
-
-    fn value<'a>(detail: &'a aish_tui::Detail, key: &str) -> Option<&'a str> {
-        detail
-            .lines
-            .iter()
-            .find(|line| line.key == key)
-            .map(|line| line.value.as_str())
-    }
-
-    #[test]
-    fn a_cardless_queued_ticket_shows_its_agenda_acceptance_criteria() {
-        let detail = hub_session_detail(
-            &hub(None),
-            "①",
-            Some(&row(vec![
-                "the parser test passes",
-                "the docs mention the flag",
-            ])),
-        );
-        assert_eq!(
-            value(&detail, "验收"),
-            Some("1. the parser test passes\n2. the docs mention the flag")
-        );
-        assert_eq!(value(&detail, "结果"), Some("（还没有结果）"));
-    }
-
-    #[test]
-    fn a_finished_ticket_keeps_its_card_detail_and_criteria() {
-        let card = ResultCard {
-            body: "parser tests pass".to_string(),
-            acceptance: vec!["card criterion".to_string()],
-            artifacts: vec!["src/parser.rs".to_string()],
-            did: vec!["parser tests pass".to_string()],
-            ..Default::default()
-        };
-        let detail =
-            hub_session_detail(&hub(Some(card)), "①", Some(&row(vec!["agenda criterion"])));
-        assert_eq!(value(&detail, "验收"), Some("1. card criterion"));
-        assert_eq!(value(&detail, "产物"), Some("src/parser.rs"));
-        assert_eq!(value(&detail, "完整结果"), Some("parser tests pass"));
-        assert!(
-            value(&detail, "结果").is_some_and(|result| result.contains("parser tests pass")),
-            "{:?}",
-            detail.lines
-        );
     }
 }
 
@@ -5028,12 +4852,15 @@ impl AishShell {
                 }
                 // A session with no live row (idle, done) still has a record,
                 // and SESSIONS lists it: opening it must show that record
-                // rather than "no details". A card-less queued Agenda ticket
-                // lives in the hub too, so its detail overlay takes the
-                // planned acceptance criteria from the matching agenda row.
+                // rather than "no details".
                 if let Some(session) = console.hub.iter().find(|session| session.id == ticket) {
-                    let row = view.rows().iter().find(|row| row.id == ticket);
-                    return Some(hub_session_detail(session, id, row));
+                    let acceptance = view
+                        .rows()
+                        .iter()
+                        .find(|row| row.id == ticket)
+                        .map(|row| row.acceptance.as_slice())
+                        .unwrap_or(&[]);
+                    return Some(hub_session_detail(session, id, acceptance));
                 }
                 if let Some(row) = view.rows().iter().find(|row| row.id == id) {
                     return Some(ticket_detail(row));
@@ -5570,24 +5397,6 @@ impl AishShell {
                 if !card.is_empty() {
                     lines.push(("结果".to_string(), card, true));
                 }
-                if let Some(card) = &session.card {
-                    if !card.acceptance.is_empty() {
-                        let criteria = card
-                            .acceptance
-                            .iter()
-                            .enumerate()
-                            .map(|(index, item)| format!("{}. {}", index + 1, item.trim()))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        lines.push(("验收".to_string(), criteria, true));
-                    }
-                    if !card.artifacts.is_empty() {
-                        lines.push(("产物".to_string(), card.artifacts.join(", "), true));
-                    }
-                    if !card.body.trim().is_empty() && card.body.trim() != card.one_line() {
-                        lines.push(("完整结果".to_string(), card.body.clone(), true));
-                    }
-                }
             }
             lines.push((
                 "工具".to_string(),
@@ -5691,6 +5500,67 @@ impl AishShell {
             )
         }
 
+        /// The detail overlay for a session with no live worker.
+        ///
+        /// Everything here comes from the durable record: id, lifecycle,
+        /// worker, goal, and the bounded card. No tool calls are listed because
+        /// there are none — inventing an empty "工具 —" row would claim the
+        /// session ran nothing, which a done session contradicts.
+        fn hub_session_detail(
+            session: &aish_supervisor::hub::HubSession,
+            label: &str,
+            agenda_acceptance: &[String],
+        ) -> aish_tui::Detail {
+            let mut lines = vec![
+                ("票据".to_string(), session.id.clone(), true),
+                (
+                    "生命周期".to_string(),
+                    session.lifecycle.as_str().to_string(),
+                    false,
+                ),
+            ];
+            if !session.worker.is_empty() {
+                lines.push(("后端".to_string(), session.worker.clone(), false));
+            }
+            if !session.title.is_empty() {
+                lines.push(("任务".to_string(), session.title.clone(), false));
+            }
+            if !session.goal.is_empty() {
+                lines.push(("目标".to_string(), session.goal.clone(), false));
+            }
+            if session.relays > 0 {
+                lines.push(("交接".to_string(), format!("{} 次", session.relays), false));
+            }
+            let card = session.summary_line();
+            if !card.is_empty() {
+                lines.push(("结果".to_string(), card, true));
+            } else {
+                lines.push(("结果".to_string(), "（还没有结果）".to_string(), false));
+            }
+            let acceptance = match &session.card {
+                Some(card) => card.acceptance.as_slice(),
+                None => agenda_acceptance,
+            };
+            if !acceptance.is_empty() {
+                let criteria = acceptance
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| format!("{}. {}", index + 1, item.trim()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                lines.push(("验收".to_string(), criteria, true));
+            }
+            if let Some(card) = &session.card {
+                if !card.artifacts.is_empty() {
+                    lines.push(("产物".to_string(), card.artifacts.join(", "), true));
+                }
+                if !card.body.trim().is_empty() {
+                    lines.push(("完整结果".to_string(), card.body.clone(), true));
+                }
+            }
+            aish_tui::Detail::new(format!("会话 {label}"), lines)
+        }
+
         /// The detail overlay for one agenda item.
         fn ticket_detail(row: &aish_supervisor::TicketRow) -> aish_tui::Detail {
             let mut lines = vec![
@@ -5726,9 +5596,6 @@ impl AishShell {
             // closing report (and the paths it names) lives in `review_body`
             // and must stay reachable from the detail overlay rather than
             // existing only inside the reviewer's prompt.
-            if !row.artifacts.is_empty() {
-                lines.push(("产物".to_string(), row.artifacts.join(", "), true));
-            }
             let full = row.review_body.trim();
             if !full.is_empty() && full != row.detail.trim() {
                 lines.push(("完整结果".to_string(), row.review_body.clone(), true));
@@ -21749,9 +21616,6 @@ mod delivered_line_tests {
             worker: "aish".to_string(),
             goal: format!("goal of {id}"),
             acceptance: Vec::new(),
-            artifacts: Vec::new(),
-            write_receipts: Vec::new(),
-            workdir: None,
             review_body: detail.to_string(),
             priority: 0,
             started_at: 0,
@@ -21854,10 +21718,6 @@ mod delivery_sweep_tests {
             card: card.to_string(),
             card_truncated: false,
             acceptance: Vec::new(),
-            artifacts: Vec::new(),
-            write_receipts: Vec::new(),
-            workdir: None,
-            budget_notice: false,
             generation: 0,
             round: 1,
             max_rounds: 1,

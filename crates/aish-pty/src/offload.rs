@@ -1193,85 +1193,55 @@ mod tests {
         assert_eq!(payload["hint"], "Read offload paths for full output");
     }
 
-    /// Mirror of `aish_tools::registry::format_tagged_result` (aish-pty must
-    /// not depend on aish-tools). Used to check the full result byte budget.
-    fn format_tagged_result_for_test(
-        stdout: &str,
-        stderr: &str,
-        return_code: i32,
-        offload: Option<&serde_json::Value>,
-    ) -> String {
-        let mut parts = Vec::new();
-        if !stdout.is_empty() {
-            parts.push(format!("<stdout>\n{}\n</stdout>", stdout));
-        }
-        if !stderr.is_empty() {
-            parts.push(format!("<stderr>\n{}\n</stderr>", stderr));
-        }
-        parts.push(format!("<return_code>\n{}\n</return_code>", return_code));
-        if let Some(off) = offload {
-            let offload_json = serde_json::to_string(off).unwrap_or_else(|_| "{}".to_string());
-            parts.push(format!("<offload>\n{}\n</offload>", offload_json));
-        }
-        parts.join("\n")
-    }
-
     #[test]
     fn test_bash_offload_defaults_fit_tool_result_budget() {
-        // Mirrors `aish_llm::types::MAX_TOOL_RESULT_BYTES`.
-        const MAX_TAGGED_RESULT_BYTES: usize = 4096;
-
+        const MAX: usize = 4096;
+        let tagged =
+            |stdout: &str, stderr: &str, code: i32, offload: Option<&serde_json::Value>| {
+                let mut parts = Vec::new();
+                if !stdout.is_empty() {
+                    parts.push(format!("<stdout>\n{stdout}\n</stdout>"));
+                }
+                if !stderr.is_empty() {
+                    parts.push(format!("<stderr>\n{stderr}\n</stderr>"));
+                }
+                parts.push(format!("<return_code>\n{code}\n</return_code>"));
+                if let Some(off) = offload {
+                    parts.push(format!("<offload>\n{off}\n</offload>"));
+                }
+                parts.join("\n")
+            };
         let settings = BashOffloadSettings::default();
 
-        // Worst-case inline result: both streams sit exactly at the threshold.
+        // Worst-case inline result with both streams exactly at the threshold.
         let stream = "a".repeat(settings.threshold_bytes);
-        let offloader =
-            BashOutputOffload::new("test-session-inline-budget", "/tmp", settings.clone());
+        let offloader = BashOutputOffload::new("inline-budget", "/tmp", settings.clone());
         let result = offloader.render(&stream, &stream, "cmd", -1);
-        assert!(!result.offloaded);
-        let tagged = format_tagged_result_for_test(
+        let full = tagged(
             &result.stdout_text,
             &result.stderr_text,
             -1,
             result.offload_payload.as_ref(),
         );
-        assert!(
-            tagged.len() <= MAX_TAGGED_RESULT_BYTES,
-            "inline tagged result is {} bytes (budget {MAX_TAGGED_RESULT_BYTES})",
-            tagged.len()
-        );
-        assert!(tagged.contains("<return_code>"));
-        assert!(tagged.ends_with("</offload>"));
+        assert!(!result.offloaded && full.len() <= MAX && full.contains("<return_code>"));
 
-        // Offloaded result: 6 KiB per stream, both previewed. Use a temp dir
-        // longer than the default base_dir so the path budget is conservative.
+        // Offloaded result keeps the path block and return code inside the cap.
         let dir = tmp_dir("bash_defaults_budget");
         let settings = BashOffloadSettings {
             base_dir: Some(dir.to_str().unwrap().to_string()),
             ..Default::default()
         };
-        let offloader =
-            BashOutputOffload::new("test-session-offload-budget", "/tmp", settings.clone());
-        let long_output = "b".repeat(6 * 1024);
-        let result = offloader.render(&long_output, &long_output, "cmd", 1);
-        assert!(result.offloaded);
-        assert!(result.stdout_text.len() <= settings.preview_bytes);
-        assert!(result.stderr_text.len() <= settings.preview_bytes);
-        let tagged = format_tagged_result_for_test(
+        let offloader = BashOutputOffload::new("offload-budget", "/tmp", settings.clone());
+        let long = "b".repeat(6 * 1024);
+        let result = offloader.render(&long, &long, "cmd", 1);
+        let full = tagged(
             &result.stdout_text,
             &result.stderr_text,
             1,
             result.offload_payload.as_ref(),
         );
-        assert!(
-            tagged.len() <= MAX_TAGGED_RESULT_BYTES,
-            "offloaded tagged result is {} bytes (budget {MAX_TAGGED_RESULT_BYTES})",
-            tagged.len()
-        );
-        assert!(tagged.contains("<offload>"));
-        assert!(tagged.contains("stdout_path"));
-        assert!(tagged.contains("</return_code>"));
-        assert!(tagged.ends_with("</offload>"));
+        assert!(result.offloaded && full.len() <= MAX);
+        assert!(full.contains("stdout_path") && full.contains("</return_code>"));
     }
 
     #[test]

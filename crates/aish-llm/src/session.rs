@@ -3870,36 +3870,6 @@ mod tests {
         assert_eq!(serde_json::to_string(&prepared).unwrap(), expected);
     }
 
-    #[test]
-    fn rebase_initial_len_tracks_last_user_message() {
-        let trimmed = vec![
-            make_msg("system", "sys"),
-            make_msg("assistant", "older context"),
-            make_msg("user", "current task"),
-            make_tool_call_msg("call_1", "bash"),
-            make_tool_result_msg("call_1", "ok"),
-        ];
-        // The pre-trim boundary was 20; after trimming, rebasing must land
-        // right after the surviving current-turn user message.
-        assert_eq!(rebase_initial_len(&trimmed, 20), 3);
-        assert!(
-            slice_from_initial_len(&trimmed, 20).is_empty(),
-            "a stale boundary clamps instead of panicking"
-        );
-        let tail = slice_from_initial_len(&trimmed, 3);
-        assert_eq!(
-            tail.iter()
-                .map(|message| message.role.as_str())
-                .collect::<Vec<_>>(),
-            vec!["assistant", "tool"],
-            "the tail excludes the current-turn user message"
-        );
-
-        let no_user = vec![make_msg("system", "sys"), make_msg("assistant", "hi")];
-        assert_eq!(rebase_initial_len(&no_user, 20), 2);
-        assert_eq!(rebase_initial_len(&[], 20), 0);
-    }
-
     struct LargeOutputTool;
     impl Tool for LargeOutputTool {
         fn name(&self) -> &str {

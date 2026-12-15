@@ -1026,12 +1026,16 @@ fn raw_input_summary(raw: Option<&Value>) -> Option<String> {
 /// display target only when the agent supplied none. The original value is
 /// returned after the blankness check because trailing escaped whitespace is
 /// part of a command or path.
+/// display target only when the agent supplied none.
 fn raw_input_source(raw: Option<&Value>, target: &str) -> String {
     if let Some(raw) = raw {
         for key in ["command", "path", "file_path"] {
             if let Some(value) = raw.get(key).and_then(Value::as_str) {
                 if !value.trim().is_empty() {
                     return value.to_string();
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
                 }
             }
         }
