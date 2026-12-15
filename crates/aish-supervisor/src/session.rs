@@ -49,6 +49,12 @@ pub struct ToolCall {
     pub ok: Option<bool>,
     /// Unix seconds when it started.
     pub at: u64,
+    /// Write paths this call reported before its result was known.
+    ///
+    /// A tool start names the file it intends to write, but intent is not a
+    /// receipt: these paths stay here until a successful end promotes them
+    /// into [`SessionRow::write_receipts`], and a failed end drops them.
+    pub pending_writes: Vec<String>,
 }
 
 /// What a worker is doing.
@@ -125,8 +131,14 @@ pub struct SessionRow {
     /// Paths this session created or changed, in order, oldest first.
     ///
     /// The durable half of the record: it survives the tool ring rotating, so a
-    /// finished ticket can still say what it produced.
+    /// finished ticket can still say what it produced. This includes attempted
+    /// writes for display; confirmations live in [`SessionRow::write_receipts`].
     pub artifacts: Vec<String>,
+    /// Paths whose writes completed successfully, in order, oldest first.
+    ///
+    /// Separate from [`SessionRow::artifacts`] because a display artifact is
+    /// only an attempt until the tool's end event reports success.
+    pub write_receipts: Vec<String>,
 }
 
 impl SessionRow {
@@ -147,6 +159,7 @@ impl SessionRow {
             relays: 0,
             tools: Vec::new(),
             artifacts: Vec::new(),
+            write_receipts: Vec::new(),
         }
     }
 
@@ -180,21 +193,24 @@ impl SessionRow {
         let target = target.into();
         let source = source.into();
         // Recorded before the display ring can rotate: a file this turn wrote
-        // must still be reportable after ten more calls.
-        for path in crate::card::written_paths(&name, &source) {
-            if !self.artifacts.iter().any(|seen| seen == &path) {
-                self.artifacts.push(path);
+        // must still be reportable after ten more calls. Display artifacts keep
+        // every attempt; only confirmed successes become write receipts.
+        let paths = crate::card::written_paths(&name, &source);
+        Self::remember_paths(&mut self.artifacts, &paths);
+        let pending_writes = match ok {
+            Some(true) => {
+                Self::remember_paths(&mut self.write_receipts, &paths);
+                Vec::new()
             }
-        }
-        let excess = self.artifacts.len().saturating_sub(SESSION_ARTIFACTS);
-        if excess > 0 {
-            self.artifacts.drain(..excess);
-        }
+            Some(false) => Vec::new(),
+            None => paths,
+        };
         self.tools.push(ToolCall {
             name,
             target,
             ok,
             at,
+            pending_writes,
         });
         let excess = self.tools.len().saturating_sub(SESSION_TOOL_HISTORY);
         if excess > 0 {
@@ -202,11 +218,26 @@ impl SessionRow {
         }
     }
 
+    /// Add paths to a bounded, deduplicated record, keeping the newest tail.
+    fn remember_paths(record: &mut Vec<String>, paths: &[String]) {
+        for path in paths {
+            if !record.iter().any(|seen| seen == path) {
+                record.push(path.clone());
+            }
+        }
+        let excess = record.len().saturating_sub(SESSION_ARTIFACTS);
+        if excess > 0 {
+            record.drain(..excess);
+        }
+    }
+
     /// Mark the tool call named `name` finished with `ok`.
     ///
     /// The end event does not carry the call's position, and two calls of the
     /// same tool can be in flight at once, so the newest unfinished one is the
-    /// one settled: tools complete in the order their events arrive.
+    /// one settled: tools complete in the order their events arrive. Only a
+    /// successful end promotes the call's pending writes into receipts; a
+    /// failed attempt leaves earlier receipts untouched.
     pub fn finish_tool(&mut self, name: &str, ok: bool) {
         if let Some(call) = self
             .tools
@@ -215,6 +246,12 @@ impl SessionRow {
             .find(|call| call.name == name && call.ok.is_none())
         {
             call.ok = Some(ok);
+            if ok {
+                let pending = std::mem::take(&mut call.pending_writes);
+                Self::remember_paths(&mut self.write_receipts, &pending);
+            } else {
+                call.pending_writes.clear();
+            }
         }
     }
 
@@ -763,6 +800,59 @@ mod tests {
         // report.
         fence(&table, &generations, "tk-2");
         assert_eq!(snapshot(&table).len(), 1);
+    }
+
+    #[test]
+    fn a_successful_finish_promotes_pending_writes_to_receipts() {
+        let mut row = SessionRow::new("tk-1", "aish", "task");
+        row.record_tool("write_file", "report.md", None, 1);
+        assert_eq!(row.artifacts, vec!["report.md".to_string()]);
+        assert!(
+            row.write_receipts.is_empty(),
+            "a started write is an attempt, not yet a receipt"
+        );
+        row.finish_tool("write_file", true);
+        assert_eq!(row.write_receipts, vec!["report.md".to_string()]);
+        assert!(
+            row.tools[0].pending_writes.is_empty(),
+            "a settled call keeps no pending writes"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_is_not_a_receipt_and_keeps_earlier_receipts() {
+        let mut row = SessionRow::new("tk-1", "aish", "task");
+        row.record_tool("write_file", "report.md", Some(true), 1);
+        assert_eq!(row.write_receipts, vec!["report.md".to_string()]);
+
+        row.record_tool("write_file", "report.md", None, 2);
+        row.finish_tool("write_file", false);
+        assert_eq!(
+            row.write_receipts,
+            vec!["report.md".to_string()],
+            "a later failed attempt must not erase the earlier success"
+        );
+
+        row.record_tool("write_file", "failed.md", None, 3);
+        row.finish_tool("write_file", false);
+        assert!(
+            !row.write_receipts.contains(&"failed.md".to_string()),
+            "a failed write is not a receipt: {:?}",
+            row.write_receipts
+        );
+        assert!(
+            row.artifacts.contains(&"failed.md".to_string()),
+            "display artifacts still include every attempted write: {:?}",
+            row.artifacts
+        );
+    }
+
+    #[test]
+    fn immediate_success_records_a_receipt_without_a_start_event() {
+        let mut row = SessionRow::new("tk-1", "aish", "task");
+        row.record_tool("bash", "printf x > result.txt", Some(true), 1);
+        assert_eq!(row.write_receipts, vec!["result.txt".to_string()]);
+        assert!(row.tools[0].pending_writes.is_empty());
     }
 
     #[test]

@@ -994,6 +994,8 @@ fn wire_to_view(wire: &ViewWire) -> View {
             goal: row.goal.clone(),
             acceptance: row.acceptance.clone(),
             artifacts: row.artifacts.clone(),
+            write_receipts: row.write_receipts.clone(),
+            workdir: row.workdir.clone(),
             review_body: row.review_body.clone(),
             priority: row.priority,
             started_at: row.started_at,
@@ -1102,9 +1104,11 @@ fn console_from_wire(wire: &ViewWire) -> ConsoleData {
                         target: call.target.clone(),
                         ok: call.ok,
                         at: call.at,
+                        pending_writes: Vec::new(),
                     })
                     .collect(),
                 artifacts: session.artifacts.clone(),
+                write_receipts: session.write_receipts.clone(),
             })
         })
         .collect();
@@ -1457,6 +1461,7 @@ mod tests {
                     at: 22,
                 }],
                 artifacts: vec!["/work/report.md".into()],
+                write_receipts: vec!["/work/report.md".into()],
             }],
             watch: vec![aish_supervisor::daemon::WatchWire {
                 id: "disk".into(),
@@ -1542,6 +1547,8 @@ mod tests {
                 goal: String::new(),
                 acceptance: Vec::new(),
                 artifacts: Vec::new(),
+                write_receipts: Vec::new(),
+                workdir: None,
                 review_body: String::new(),
                 priority: 0,
                 started_at: 0,
@@ -1586,6 +1593,8 @@ mod tests {
                 goal: String::new(),
                 acceptance: Vec::new(),
                 artifacts: Vec::new(),
+                write_receipts: Vec::new(),
+                workdir: None,
                 review_body: String::new(),
                 priority: 0,
                 started_at: 0,
@@ -1656,6 +1665,8 @@ mod tests {
                 goal: String::new(),
                 acceptance: Vec::new(),
                 artifacts: Vec::new(),
+                write_receipts: Vec::new(),
+                workdir: None,
                 review_body: String::new(),
                 priority: 0,
                 started_at: 0,

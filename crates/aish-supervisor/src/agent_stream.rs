@@ -713,13 +713,16 @@ fn arg_target(args: &Value) -> String {
 /// after the first 120 characters, so writes derive their artifacts from this
 /// untruncated source instead. `command` wins for shell calls; file tools fall
 /// back to their full `path`/`file_path`; anything else keeps the target.
+///
+/// Blankness is tested after trimming, but the original value is returned:
+/// escaped whitespace at the end of a command or path is significant (for
+/// example `printf x > result.txt\ ` writes `result.txt `).
 fn arg_source(args: Option<&Value>, target: &str) -> String {
     if let Some(map) = args.and_then(Value::as_object) {
         for key in ["command", "path", "file_path"] {
             if let Some(value) = map.get(key).and_then(Value::as_str) {
-                let trimmed = value.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
+                if !value.trim().is_empty() {
+                    return value.to_string();
                 }
             }
         }
@@ -1068,6 +1071,30 @@ mod tests {
                 let mut row = crate::session::SessionRow::new("tk", "omp", "task");
                 row.record_tool_with_source("bash", target, source, None, 1);
                 assert_eq!(row.artifacts, vec![artifact.to_string()]);
+            }
+            other => panic!("expected ToolStart, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_command_source_preserves_trailing_escaped_whitespace() {
+        let command = "printf x > result.txt\\ ";
+        let line = serde_json::json!({
+            "type": "tool_execution_start",
+            "toolName": "bash",
+            "args": { "command": command },
+        })
+        .to_string();
+        match parse_line(Agent::Omp, &line) {
+            Some(AgentEvent::ToolStart { target, source, .. }) => {
+                assert_eq!(source, command, "trailing escaped space survives");
+                assert!(
+                    !target.ends_with(' '),
+                    "display target remains summarized: {target:?}"
+                );
+                let mut row = crate::session::SessionRow::new("tk", "omp", "task");
+                row.record_tool_with_source("bash", target, source, None, 1);
+                assert_eq!(row.artifacts, vec!["result.txt ".to_string()]);
             }
             other => panic!("expected ToolStart, got {other:?}"),
         }

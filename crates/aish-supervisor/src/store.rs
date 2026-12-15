@@ -1793,6 +1793,7 @@ mod tests {
                 acceptance: Vec::new(),
                 did: vec!["wrote the parser".to_string()],
                 artifacts: vec!["src/parse.rs".to_string()],
+                write_receipts: Vec::new(),
                 open_questions: Vec::new(),
             },
         );
@@ -1846,6 +1847,7 @@ mod tests {
                 acceptance: Vec::new(),
                 did: vec!["migrated".to_string()],
                 artifacts: Vec::new(),
+                write_receipts: Vec::new(),
                 open_questions: Vec::new(),
             },
         );

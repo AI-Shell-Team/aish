@@ -841,6 +841,9 @@ pub struct SessionWire {
     /// older than it simply sends none.
     #[serde(default)]
     pub artifacts: Vec<String>,
+    /// Confirmed successful write receipts; defaulted for older peers.
+    #[serde(default)]
+    pub write_receipts: Vec<String>,
 }
 
 /// One tool call a session made.
@@ -882,6 +885,7 @@ impl From<&crate::session::SessionRow> for SessionWire {
                 })
                 .collect(),
             artifacts: row.artifacts.clone(),
+            write_receipts: row.write_receipts.clone(),
         }
     }
 }
@@ -966,6 +970,12 @@ pub struct TicketRowWire {
     /// Paths the latest result's tools actually touched.
     #[serde(default)]
     pub artifacts: Vec<String>,
+    /// Paths whose writes succeeded (confirmed receipts).
+    #[serde(default)]
+    pub write_receipts: Vec<String>,
+    /// Effective project directory for this ticket.
+    #[serde(default)]
+    pub workdir: Option<String>,
     /// Bounded full result text consumed by the reviewer.
     #[serde(default)]
     pub review_body: String,
@@ -1135,6 +1145,11 @@ impl ViewWire {
                 // A session with no live row still produced what it produced:
                 // the hub keeps the card, and the artifacts belong with it.
                 artifacts: Vec::new(),
+                write_receipts: session
+                    .card
+                    .as_ref()
+                    .map(|card| card.write_receipts.clone())
+                    .unwrap_or_default(),
             });
         }
         self.sessions = rows;
@@ -1192,6 +1207,8 @@ impl From<&crate::TicketRow> for TicketRowWire {
             goal: row.goal.clone(),
             acceptance: row.acceptance.clone(),
             artifacts: row.artifacts.clone(),
+            write_receipts: row.write_receipts.clone(),
+            workdir: row.workdir.clone(),
             review_body: row.review_body.clone(),
             priority: row.priority,
             started_at: row.started_at,

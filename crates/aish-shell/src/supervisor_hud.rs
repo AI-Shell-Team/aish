@@ -288,6 +288,8 @@ mod tests {
             goal: String::new(),
             acceptance: Vec::new(),
             artifacts: Vec::new(),
+            write_receipts: Vec::new(),
+            workdir: None,
             review_body: String::new(),
             priority: 0,
             started_at: 0,

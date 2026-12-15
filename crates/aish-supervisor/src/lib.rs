@@ -105,10 +105,16 @@ pub struct TicketRow {
     /// Acceptance criteria the result must be checked against.
     pub acceptance: Vec<String>,
     /// Paths the worker's tools actually touched for the latest result.
+    /// Display aids only; not proof a file was written successfully.
+    pub artifacts: Vec<String>,
+    /// Paths whose writes completed successfully and are confirmed receipts.
     ///
     /// The reviewer uses this as the tool receipt for a saved report: a path
-    /// merely mentioned in prose is not evidence that the file was written.
-    pub artifacts: Vec<String>,
+    /// merely mentioned in prose, inspected by a read, or attempted by a failed
+    /// write is not evidence that the file was written.
+    pub write_receipts: Vec<String>,
+    /// Effective project directory named by the ticket's history.
+    pub workdir: Option<String>,
     /// Full bounded worker result body, kept separate from the one-line detail.
     pub review_body: String,
     /// Dispatch urgency; the queue starts higher numbers first. Zero for work
@@ -1845,6 +1851,13 @@ impl Supervisor {
                         .as_ref()
                         .map(|card| card.artifacts.clone())
                         .unwrap_or_default(),
+                    write_receipts: ticket
+                        .card
+                        .as_ref()
+                        .map(|card| card.write_receipts.clone())
+                        .unwrap_or_default(),
+                    workdir: ticket_workdir_of(ticket)
+                        .map(|dir| dir.to_string_lossy().into_owned()),
                     review_body: ticket
                         .card
                         .as_ref()
@@ -2028,12 +2041,7 @@ impl Supervisor {
     pub fn ticket_workdir(&self, ticket_id: &str) -> Option<std::path::PathBuf> {
         let state = self.state.lock();
         let ticket = state.tickets.iter().find(|t| t.id == ticket_id)?;
-        for input in ticket.inputs.iter().rev() {
-            if let Some(dir) = crate::workdir::working_directory_from_text(&input.text) {
-                return Some(dir);
-            }
-        }
-        crate::workdir::working_directory_from_text(&ticket.mandate.scope)
+        ticket_workdir_of(ticket)
     }
 
     /// Snapshot the whole state for persistence.
@@ -3572,6 +3580,16 @@ fn timer_of<'a>(timers: &'a [TimerSpec], ticket: &Ticket) -> Option<&'a str> {
         }
     }
     None
+}
+
+/// Project directory named by a ticket's inputs, newest first, or its mandate.
+fn ticket_workdir_of(ticket: &Ticket) -> Option<std::path::PathBuf> {
+    for input in ticket.inputs.iter().rev() {
+        if let Some(dir) = crate::workdir::working_directory_from_text(&input.text) {
+            return Some(dir);
+        }
+    }
+    crate::workdir::working_directory_from_text(&ticket.mandate.scope)
 }
 
 fn timer_skip_reason(ticket: &Ticket, now: u64) -> Option<&'static str> {

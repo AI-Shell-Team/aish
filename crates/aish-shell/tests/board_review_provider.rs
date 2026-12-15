@@ -1022,6 +1022,8 @@ fn a_verdict_runs_accept_before_plan_and_reports_each_failure() {
         goal: "rotate the token".to_string(),
         acceptance: Vec::new(),
         artifacts: Vec::new(),
+        write_receipts: Vec::new(),
+        workdir: None,
         review_body: "rotated staging".to_string(),
         priority: 0,
         started_at: 0,
