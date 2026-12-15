@@ -1909,6 +1909,7 @@ impl DetachedExecutor {
     /// Every rung that runs is recorded before it starts, so a crash mid-turn
     /// still leaves the escalation history that stops the next attempt from
     /// repeating it.
+    #[allow(clippy::too_many_arguments)]
     fn dispatch(
         &self,
         ticket_id: &str,
