@@ -587,8 +587,19 @@ impl Default for BashOffloadSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            threshold_bytes: 1024,
-            preview_bytes: 1024,
+            // The Bash tool result is capped at 4096 bytes when the message is
+            // built (`aish_llm::types::cap_tool_output`). The tagged result can
+            // contain both stdout and stderr plus `<return_code>` and an
+            // `<offload>` JSON block, so each stream's inline limit must leave
+            // room for two streams and ~150 bytes of tags/payload:
+            // 2 * 1900 + 148 = 3948 bytes worst case.
+            threshold_bytes: 1900,
+            // Offloaded results render both previews plus `<offload>` metadata
+            // containing three absolute paths. With the default temp-dir paths
+            // that block is ~332 bytes, and tags/return_code add ~81 bytes:
+            // 2 * 1700 + ~413 = ~3813 bytes, leaving headroom for longer temp
+            // directories while keeping useful output visible inline.
+            preview_bytes: 1700,
             base_dir: None,
         }
     }
@@ -1180,6 +1191,57 @@ mod tests {
         assert!(payload["stderr_path"].is_string());
         assert!(payload["meta_path"].is_string());
         assert_eq!(payload["hint"], "Read offload paths for full output");
+    }
+
+    #[test]
+    fn test_bash_offload_defaults_fit_tool_result_budget() {
+        const MAX: usize = 4096;
+        let tagged =
+            |stdout: &str, stderr: &str, code: i32, offload: Option<&serde_json::Value>| {
+                let mut parts = Vec::new();
+                if !stdout.is_empty() {
+                    parts.push(format!("<stdout>\n{stdout}\n</stdout>"));
+                }
+                if !stderr.is_empty() {
+                    parts.push(format!("<stderr>\n{stderr}\n</stderr>"));
+                }
+                parts.push(format!("<return_code>\n{code}\n</return_code>"));
+                if let Some(off) = offload {
+                    parts.push(format!("<offload>\n{off}\n</offload>"));
+                }
+                parts.join("\n")
+            };
+        let settings = BashOffloadSettings::default();
+
+        // Worst-case inline result with both streams exactly at the threshold.
+        let stream = "a".repeat(settings.threshold_bytes);
+        let offloader = BashOutputOffload::new("inline-budget", "/tmp", settings.clone());
+        let result = offloader.render(&stream, &stream, "cmd", -1);
+        let full = tagged(
+            &result.stdout_text,
+            &result.stderr_text,
+            -1,
+            result.offload_payload.as_ref(),
+        );
+        assert!(!result.offloaded && full.len() <= MAX && full.contains("<return_code>"));
+
+        // Offloaded result keeps the path block and return code inside the cap.
+        let dir = tmp_dir("bash_defaults_budget");
+        let settings = BashOffloadSettings {
+            base_dir: Some(dir.to_str().unwrap().to_string()),
+            ..Default::default()
+        };
+        let offloader = BashOutputOffload::new("offload-budget", "/tmp", settings.clone());
+        let long = "b".repeat(6 * 1024);
+        let result = offloader.render(&long, &long, "cmd", 1);
+        let full = tagged(
+            &result.stdout_text,
+            &result.stderr_text,
+            1,
+            result.offload_payload.as_ref(),
+        );
+        assert!(result.offloaded && full.len() <= MAX);
+        assert!(full.contains("stdout_path") && full.contains("</return_code>"));
     }
 
     #[test]

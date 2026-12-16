@@ -633,6 +633,7 @@ pub fn run_process_turn(turn: ProcessTurn<'_>) -> Result<TurnOutcome, String> {
                 ticket,
                 dir,
                 cancelled,
+                max_turns,
             );
         }
         // The child reported a turn. What that means depends on how it was
@@ -650,6 +651,7 @@ pub fn run_process_turn(turn: ProcessTurn<'_>) -> Result<TurnOutcome, String> {
                 dir,
                 cancelled || channel_end == Some(ChannelEnd::Cancelled),
                 converse,
+                max_turns,
             );
         }
         if channel_end.is_some() {
@@ -677,6 +679,7 @@ pub fn run_process_turn(turn: ProcessTurn<'_>) -> Result<TurnOutcome, String> {
                     ticket,
                     dir,
                     cancelled || channel_end == Some(ChannelEnd::Cancelled),
+                    max_turns,
                 );
             }
         }
@@ -785,9 +788,10 @@ fn finish_turn(
     ticket: &str,
     dir: &Path,
     cancelled: bool,
+    max_turns: u32,
 ) -> Result<TurnOutcome, String> {
     finish_turn_keeping(
-        status, worker, channel, turn, output, ticket, dir, cancelled, false,
+        status, worker, channel, turn, output, ticket, dir, cancelled, false, max_turns,
     )
 }
 
@@ -808,6 +812,7 @@ fn finish_turn_keeping(
     dir: &Path,
     cancelled: bool,
     keep_open: bool,
+    max_turns: u32,
 ) -> Result<TurnOutcome, String> {
     use aish_supervisor::session::SessionState;
 
@@ -892,14 +897,25 @@ fn finish_turn_keeping(
     // a delivered answer: the executor turns that into a report the person can
     // act on instead of a ticket marked finished.
     if let Some(report) = finished.as_ref().filter(|report| report.incomplete) {
-        let reason = if report.text.trim().is_empty() {
+        let raw = report.text.trim();
+        let old_summary = aish_llm::is_incomplete_summary(raw);
+        let reason = if raw.is_empty() {
             "aish --exec stopped at its turn budget; the work is incomplete".to_string()
+        } else if old_summary {
+            // Older children sent only the summary line. Keep it intact
+            // rather than nesting another budget tag around it.
+            raw.to_string()
         } else {
-            report.text.clone()
+            aish_llm::incomplete_summary(max_turns, raw)
+        };
+        let body = if old_summary {
+            raw.to_string()
+        } else {
+            aish_llm::incomplete_body(raw).to_string()
         };
         record_output(output, ticket, &reason);
         return Ok(TurnOutcome {
-            text: String::new(),
+            text: body,
             question: None,
             cancelled: false,
             failure: None,
@@ -1434,7 +1450,11 @@ pub fn run_child_turn_with(
         // `--exec` caller cannot mistake it for a result either.
         if outcome.status == aish_llm::LoopStatus::Incomplete {
             let why = aish_llm::incomplete_summary(max_turns, &outcome.text);
-            let _ = client.finished(false, &why, true);
+            // Send the worker's own closing report, not just the 160-char
+            // summary. The host builds the result card and the reviewer's
+            // bounded report from this text; dropping it here was why a
+            // budget stop reached review with only its last line.
+            let _ = client.finished(false, &outcome.text, true);
             break ChildEnd::Incomplete(why);
         }
         if outcome.text.trim().is_empty() {
@@ -2096,7 +2116,7 @@ mod tests {
              s = socket.socket(socket.AF_UNIX)\n\
              s.connect(os.environ['AISH_WORKER_CHANNEL'])\n\
              s.sendall(b'{\"kind\":\"ready\",\"ticket\":\"tk-1\",\"pid\":1}\\n')\n\
-             s.sendall(json.dumps({\"kind\":\"finished\",\"ok\":False,\"incomplete\":True,\"text\":\"out of turn budget (the 60-turn budget): the work is incomplete; last: analyzing crate 3\"}).encode()+b'\\n')\n\
+             s.sendall(json.dumps({\"kind\":\"finished\",\"ok\":False,\"incomplete\":True,\"text\":\"[incomplete: max turns reached]\\nresult: crate 3 ported\\nopen: docs update\"}).encode()+b'\\n')\n\
              sys.exit(5)\n",
         );
         let sessions = aish_supervisor::session::new_table();
@@ -2122,12 +2142,16 @@ mod tests {
             "an exhausted budget is not a failure"
         );
         assert!(
-            outcome.text.is_empty(),
-            "the progress line must not be handed back as an answer: {outcome:?}"
+            outcome.text.contains("crate 3 ported") && outcome.text.contains("docs update"),
+            "the full closing report must survive for the result card: {outcome:?}"
         );
         let reason = outcome.incomplete.expect("reported as incomplete");
         assert!(aish_llm::is_incomplete_summary(&reason), "{reason}");
         assert!(reason.contains("crate 3"), "{reason}");
+        assert!(
+            !reason.contains('\n'),
+            "the board summary is one line: {reason}"
+        );
         // The window still shows what the worker said, for the person reading it.
         let window = output.lock();
         let lines = window.get("tk-1").cloned().unwrap_or_default();

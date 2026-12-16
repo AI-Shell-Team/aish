@@ -17,7 +17,8 @@
 //!   where a blocking question box cannot be answered. Its question tool
 //!   (`ask_supervisor`) is added per turn by the executor that owns the ticket's
 //!   answer slot.
-//! - [`ToolProfile::Check`] is the verification turn. It may only look.
+//! - [`ToolProfile::Check`] is the verification turn. It may only look, plus
+//!   rerun recognized tests and read-only git checks through `run_check`.
 
 use std::sync::Arc;
 
@@ -35,7 +36,8 @@ pub enum ToolProfile {
     Shell,
     /// A supervisor worker: a background turn working on a ticket.
     Worker,
-    /// A supervisor check: a read-only turn that verifies a worker's claim.
+    /// A supervisor check: a read-only verification turn with a narrow test/git
+    /// runner.
     Check,
 }
 
@@ -115,12 +117,14 @@ pub fn build_tools(
     profile: ToolProfile,
 ) -> Vec<Box<dyn Tool>> {
     if profile == ToolProfile::Check {
-        // Read-only by construction: a checker that could write would repair
-        // the gap it was sent to find, and a repaired gap is no evidence.
+        // Read-only filesystem tools plus a narrow test/git command runner: a
+        // checker that could edit files would repair the gap it was sent to
+        // find, but it must be able to re-run the reported test command.
         return vec![
             Box::new(crate::fs::ReadFileTool::new()),
             Box::new(crate::glob_tool::GlobTool::new()),
             Box::new(crate::grep_tool::GrepTool::new()),
+            Box::new(crate::check_command::CheckCommandTool::new()),
         ];
     }
 
@@ -286,11 +290,11 @@ mod tests {
     }
 
     #[test]
-    fn check_profile_is_read_only() {
+    fn check_profile_is_read_only_plus_narrow_check_runner() {
         let tools = build_tools(&config(), &ToolSlots::default(), ToolProfile::Check);
         let mut names = names(&tools);
         names.sort();
-        assert_eq!(names, vec!["glob", "grep", "read_file"]);
+        assert_eq!(names, vec!["glob", "grep", "read_file", "run_check"]);
     }
 
     #[test]

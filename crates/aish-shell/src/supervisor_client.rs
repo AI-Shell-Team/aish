@@ -1230,6 +1230,7 @@ mod tests {
             next_due: 0,
             kind: aish_supervisor::TimerKind::Goal,
             once: false,
+            acceptance: Vec::new(),
         };
         let error = client.schedule(&timer).expect_err("local mode must refuse");
         let text = error.to_string();

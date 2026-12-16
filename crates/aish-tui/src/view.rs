@@ -3136,7 +3136,14 @@ impl Paint<'_> {
         let rows = if dialog {
             crate::hub::dialog(selected, blocks, output, text_width, &hub.expanded)
         } else {
-            crate::hub::inspector(selected, blocks, output, text_width, &hub.expanded)
+            crate::hub::inspector(
+                selected,
+                blocks,
+                output,
+                text_width,
+                &hub.expanded,
+                hub.result.as_ref(),
+            )
         };
         // A vertical divider, so the two columns read as two panes.
         if rect.x0 > 0 {
@@ -5616,7 +5623,8 @@ mod tests {
         let hub = panel.hub.as_ref().unwrap();
         let row = hub.selected(&panel.snapshot).unwrap();
         let width = crate::hub::inspector_text_width(100);
-        let inspector = crate::hub::inspector(Some(row), &hub.blocks, &[], width, &hub.expanded);
+        let inspector =
+            crate::hub::inspector(Some(row), &hub.blocks, &[], width, &hub.expanded, None);
         let laid = crate::hub::lay_out(&inspector, width);
         let kinds: Vec<RowKind> = laid.iter().map(|row| row.kind).collect();
         // The reasoning region folds to one Dim label; no Thinking rows are
@@ -5640,7 +5648,8 @@ mod tests {
         let hub = panel.hub.as_ref().unwrap();
         let row = hub.selected(&panel.snapshot).unwrap();
         let width = crate::hub::inspector_text_width(100);
-        let inspector = crate::hub::inspector(Some(row), &hub.blocks, &[], width, &hub.expanded);
+        let inspector =
+            crate::hub::inspector(Some(row), &hub.blocks, &[], width, &hub.expanded, None);
         let laid = crate::hub::lay_out(&inspector, width);
         let code_rows: Vec<&crate::hub::LaidRow> = laid
             .iter()
@@ -5674,7 +5683,7 @@ mod tests {
         let hub = panel.hub.as_ref().unwrap();
         let row = hub.selected(&panel.snapshot).unwrap();
         let width = crate::hub::inspector_text_width(120);
-        let inspector = crate::hub::inspector(Some(row), &[], &output, width, &hub.expanded);
+        let inspector = crate::hub::inspector(Some(row), &[], &output, width, &hub.expanded, None);
 
         // A block-driven inspector would have Kind Tool/Thinking/Code rows; the
         // fallback has none.
@@ -5726,7 +5735,7 @@ mod tests {
         // this test searches for is worded in the runner's locale while the
         // frame it compares against is Chinese.
         pin_locale();
-        let rows = crate::hub::inspector(Some(&row), &[], &output, width, &[]);
+        let rows = crate::hub::inspector(Some(&row), &[], &output, width, &[], None);
 
         let alpha = rows
             .iter()

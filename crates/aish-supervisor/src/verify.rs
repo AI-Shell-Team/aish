@@ -143,7 +143,11 @@ pub fn prompt(claim: &str, dir: &Path) -> String {
         "Another agent was asked to do the work below. It reports:\n\n\
          --- its report ---\n{claim}\n--- end of report ---\n\n\
          Check whether that report is true, by looking at the artifacts yourself \
-         (the ticket's own working directory is {dir}).{outside}\n\
+         (the working directory is {dir}).{outside}\n\
+         Resolve relative paths against that directory. \
+         If the report names a test command and run_check is available, re-run that command \
+         there and check its actual exit status and pass/fail counts; use read-only git \
+         commands with run_check to verify the changed-file scope.\n\
          Do not change anything; this is a check, not a repair. Answer with exactly one of \
          these two words on the first line:\n\
          {CONFIRMED} — the work described is present\n\
@@ -248,6 +252,11 @@ mod tests {
         assert!(text.contains("I created refresh.ts"), "{text}");
         assert!(text.contains(CONFIRMED), "{text}");
         assert!(text.contains(REFUTED), "{text}");
+        assert!(
+            text.contains("Resolve relative paths against that directory"),
+            "{text}"
+        );
+        assert!(text.contains("run_check"), "{text}");
         // The checker must not "fix" what it is checking: a repair would make
         // the check meaningless.
         assert!(text.contains("Do not change"), "{text}");

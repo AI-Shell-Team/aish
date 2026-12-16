@@ -33,6 +33,7 @@ pub mod store;
 pub mod verify;
 pub mod watch;
 pub mod watchdog;
+pub mod workdir;
 pub mod worker_channel;
 
 use parking_lot::Mutex;
@@ -251,6 +252,7 @@ pub use plan::{parse_plan, parse_plan_detailed, parse_plan_with_known, PlanError
 pub use runtime::{Delivery, Executor, PassOutcome, Runtime};
 pub use store::{period_label, Location, Persisted, Store, TimerKind, TimerSpec};
 pub use verify::{parse_verdict, trust, Trust, Verdict};
+pub use workdir::working_directory_from_text;
 
 pub const MAX_WORKERS: usize = 3;
 
@@ -733,15 +735,20 @@ impl Supervisor {
                     .iter()
                     .position(|t| t.thread == trigger.thread && !t.ended)
                 {
-                    // A person sharpening the criteria on a follow-up must
-                    // reach the judge: the ticket's acceptance is the contract
-                    // the review and the approval scope check against, and an
-                    // open ticket that never had criteria would otherwise stay
-                    // blank for the whole run. Only filled when empty, so a
-                    // later message cannot loosen what was already promised.
-                    if state.tickets[index].acceptance.is_empty() && !trigger.acceptance.is_empty()
-                    {
-                        state.tickets[index].acceptance = trigger.acceptance.clone();
+                    // A follow-up can tighten the contract: a timer fire or a
+                    // later reviewer message carries its own criteria, and
+                    // dropping them when the ticket already had a list made a
+                    // timer's criteria vanish. Append unseen criteria and never
+                    // remove existing ones, so the original promise can only be
+                    // narrowed, not loosened.
+                    for criterion in &trigger.acceptance {
+                        if !state.tickets[index]
+                            .acceptance
+                            .iter()
+                            .any(|existing| existing == criterion)
+                        {
+                            state.tickets[index].acceptance.push(criterion.clone());
+                        }
                     }
                     // A timer fire is a *machine* re-delivery of the same
                     // instruction, so it must not stack work behind a ticket
@@ -2000,6 +2007,25 @@ impl Supervisor {
         Some((ticket.mandate.scope.clone(), ticket.acceptance.clone()))
     }
 
+    /// Project directory named by a ticket's history, if any.
+    ///
+    /// Inputs are marked read rather than removed, so scanning them newest to
+    /// oldest keeps a project directory across turns and daemon restarts: a
+    /// follow-up prompt that omits the directory still resolves to the
+    /// original one, while an explicit later directory overrides it. The
+    /// mandate scope is the last fallback for a ticket whose inputs were
+    /// trimmed or never carried the line.
+    pub fn ticket_workdir(&self, ticket_id: &str) -> Option<std::path::PathBuf> {
+        let state = self.state.lock();
+        let ticket = state.tickets.iter().find(|t| t.id == ticket_id)?;
+        for input in ticket.inputs.iter().rev() {
+            if let Some(dir) = crate::workdir::working_directory_from_text(&input.text) {
+                return Some(dir);
+            }
+        }
+        crate::workdir::working_directory_from_text(&ticket.mandate.scope)
+    }
+
     /// Snapshot the whole state for persistence.
     pub fn export(&self) -> Persisted {
         let state = self.state.lock();
@@ -2137,16 +2163,36 @@ impl Supervisor {
         // A goal that names nobody skips the copy entirely: the common plan
         // must not pay to clone every step it will not change.
         let delegation = delegation_clause(goal);
-        let planned: Option<Vec<PlanStep>> = delegation.map(|(_, clause)| {
-            steps
-                .iter()
-                .map(|step| {
-                    let mut step = step.clone();
-                    step.prompt = inject_delegation(clause, &step.prompt);
-                    step
-                })
-                .collect()
-        });
+        let goal_workdir = crate::workdir::working_directory_from_text(goal);
+        let planned: Option<Vec<PlanStep>> = if delegation.is_some() || goal_workdir.is_some() {
+            Some(
+                steps
+                    .iter()
+                    .map(|step| {
+                        let mut step = step.clone();
+                        if let Some((_, clause)) = &delegation {
+                            step.prompt = inject_delegation(clause, &step.prompt);
+                        }
+                        if let Some(dir) = &goal_workdir {
+                            if crate::workdir::working_directory_from_text(&step.prompt).is_none() {
+                                let dir_text = dir.display().to_string();
+                                let quote = ['"', '\'', '`']
+                                    .into_iter()
+                                    .find(|q| !dir_text.contains(*q))
+                                    .unwrap_or('"');
+                                step.prompt = format!(
+                                    "{}\n\n工作目录：{quote}{dir_text}{quote}",
+                                    step.prompt.trim_end()
+                                );
+                            }
+                        }
+                        step
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
         let steps: &[PlanStep] = planned.as_deref().unwrap_or(steps);
         let mut state = self.state.lock();
         let mandate = Mandate {
@@ -2402,9 +2448,10 @@ impl Supervisor {
                 // command rather than a paraphrase of it.
                 text: timer.trigger_text(),
                 thread: crate::domain::ThreadKey(timer.thread.clone()),
-                // A timer carries the ask only; its criteria are whatever the
-                // ticket already has.
-                acceptance: Vec::new(),
+                // The planner stores the criteria on the timer; a fired ticket
+                // is created directly (no planning round), so this is the
+                // only path that brings its acceptance contract to review.
+                acceptance: timer.acceptance.clone(),
                 at: now,
             };
             let outcome = self.receive_with_tickets(&trigger);
@@ -5055,6 +5102,30 @@ mod tests {
     }
 
     #[test]
+    fn ticket_workdir_survives_consumed_inputs_and_later_overrides() {
+        let supervisor = Supervisor::new();
+        supervisor.receive(&ask(
+            "调用 omp，工作目录：\"/tmp/my project\"，修复测试",
+            "th-workdir",
+        ));
+        let id = supervisor.view().rows()[0].id.clone();
+        supervisor.take_inputs(&id);
+        assert_eq!(
+            supervisor.ticket_workdir(&id),
+            Some(std::path::PathBuf::from("/tmp/my project"))
+        );
+
+        supervisor
+            .say(&id, "更正工作目录：/tmp/other")
+            .expect("follow-up");
+        assert_eq!(
+            supervisor.ticket_workdir(&id),
+            Some(std::path::PathBuf::from("/tmp/other")),
+            "the newest explicit directory overrides the original"
+        );
+    }
+
+    #[test]
     fn rows_expose_the_thread_for_panel_conversations() {
         let supervisor = Supervisor::new();
         supervisor.receive(&ask("fix it", "th-abc"));
@@ -5534,6 +5605,37 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_step_inherits_the_goals_working_directory() {
+        let supervisor = Supervisor::new();
+        let thread = ThreadKey("workdir-plan".to_string());
+        let steps = vec![step("fix", "修复测试", &[], 0)];
+        let ids = supervisor.accept_plan(
+            &thread,
+            "调用 omp，工作目录 /tmp/aish-project，修复测试",
+            &steps,
+        );
+        assert_eq!(ids.len(), 1);
+        let view = supervisor.view();
+        let row = view.rows().iter().find(|r| r.id == ids[0]).expect("row");
+        assert!(
+            row.goal.contains("工作目录：\"/tmp/aish-project\""),
+            "the plan step must carry the quoted project directory: {}",
+            row.goal
+        );
+        // Steps that already name a working directory are not duplicated.
+        let explicit = vec![step("fix", "调用 omp\n工作目录：\"/tmp/other\"", &[], 0)];
+        let ids =
+            supervisor.accept_plan(&thread, "调用 omp，工作目录 /tmp/aish-project", &explicit);
+        let view = supervisor.view();
+        let row = view.rows().iter().find(|r| r.id == ids[0]).expect("row");
+        assert!(
+            !row.goal.contains("工作目录：\"/tmp/aish-project\""),
+            "{}",
+            row.goal
+        );
+    }
+
+    #[test]
     fn a_goal_without_a_delegation_leaves_prompts_untouched() {
         let supervisor = Supervisor::new();
         let thread = ThreadKey("plain-plan".to_string());
@@ -5821,6 +5923,54 @@ mod tests {
     /// could not run behind it is another. The timer is paused with one line
     /// saying so, and registering the schedule again is what un-pauses it.
     #[test]
+    fn a_timer_fire_carries_its_acceptance_criteria_to_the_ticket() {
+        let supervisor = Supervisor::new();
+        supervisor.schedule(TimerSpec {
+            id: "tm-accept".to_string(),
+            task: "check the deploy".to_string(),
+            every_seconds: 60,
+            thread: "th-accept".to_string(),
+            next_due: 60,
+            kind: crate::TimerKind::Goal,
+            once: false,
+            acceptance: vec!["the deploy check exits 0".to_string()],
+        });
+        assert_eq!(supervisor.fire_due_timers(60), 1);
+        let view = supervisor.view();
+        let row = &view.rows()[0];
+        assert_eq!(row.acceptance, vec!["the deploy check exits 0".to_string()]);
+    }
+
+    #[test]
+    fn a_later_trigger_merges_criteria_into_an_open_ticket_without_loosening_it() {
+        let supervisor = Supervisor::new();
+        let mut first = ask("check the deploy", "th-accept");
+        first.acceptance = vec!["the deploy check exits 0".to_string()];
+        supervisor.receive(&first);
+        let id = supervisor.view().rows()[0].id.clone();
+
+        let mut follow = ask("re-check the deploy after the config change", "th-accept");
+        follow.id = "timer-merge-1".to_string();
+        follow.kind = crate::domain::TriggerKind::Timer;
+        follow.acceptance = vec!["the config diff is shown".to_string()];
+        let outcome = supervisor.receive_with_tickets(&follow);
+        assert_eq!(outcome.effect, IntakeEffect::Followup, "{outcome:?}");
+        assert_eq!(outcome.tickets, vec![id.clone()]);
+
+        let view = supervisor.view();
+        let row = view.rows().iter().find(|row| row.id == id).expect("row");
+        assert_eq!(
+            row.acceptance,
+            vec![
+                "the deploy check exits 0".to_string(),
+                "the config diff is shown".to_string()
+            ],
+            "existing criteria stay and new ones are appended: {:?}",
+            row.acceptance
+        );
+    }
+
+    #[test]
     fn a_timer_that_keeps_failing_is_paused_once() {
         let supervisor = Supervisor::new();
         let timer = || TimerSpec {
@@ -5831,6 +5981,7 @@ mod tests {
             next_due: 0,
             kind: crate::store::TimerKind::Goal,
             once: false,
+            acceptance: Vec::new(),
         };
         supervisor.schedule(timer());
         assert_eq!(supervisor.fire_due_timers(60), 1, "the first fire runs");
@@ -5895,6 +6046,7 @@ mod tests {
             next_due: 0,
             kind: crate::store::TimerKind::Goal,
             once: false,
+            acceptance: Vec::new(),
         });
         supervisor.fire_due_timers(60);
         let id = supervisor.view().rows()[0].id.clone();
@@ -5948,6 +6100,7 @@ mod tests {
             next_due: 1_000,
             kind: crate::TimerKind::Goal,
             once: true,
+            acceptance: Vec::new(),
         });
         assert_eq!(supervisor.fire_due_timers(999), 0, "not due yet");
         assert_eq!(
@@ -5984,6 +6137,7 @@ mod tests {
             next_due: 500,
             kind: crate::TimerKind::Goal,
             once: true,
+            acceptance: Vec::new(),
         });
         assert_eq!(supervisor.fire_due_timers(9_000), 1);
         let ids: Vec<String> = supervisor
@@ -6010,6 +6164,7 @@ mod tests {
             next_due: 60,
             kind: crate::TimerKind::Goal,
             once: false,
+            acceptance: Vec::new(),
         });
         assert_eq!(supervisor.fire_due_timers(60), 1);
         let timers = supervisor.timers();
@@ -6071,6 +6226,7 @@ mod tests {
             next_due: 100,
             kind: crate::TimerKind::Goal,
             once: false,
+            acceptance: Vec::new(),
         });
         assert_eq!(supervisor.fire_due_timers(100), 1, "the slot is consumed");
 
@@ -6179,6 +6335,7 @@ mod tests {
             next_due: 90,
             kind: crate::TimerKind::Goal,
             once: false,
+            acceptance: Vec::new(),
         });
         assert_eq!(supervisor.fire_due_timers(90), 1);
         let inputs_after = supervisor
@@ -7762,8 +7919,8 @@ mod tests {
             vec!["each mount shows its inode count".to_string()]
         );
 
-        // Criteria already stated are not loosened or replaced by a later
-        // message: the contract the run started under stays the contract.
+        // Criteria already stated are never replaced by a later message; new
+        // criteria are appended so the original promise cannot be loosened.
         let third = Trigger {
             id: "criteria-3".to_string(),
             kind: TriggerKind::UserAsk,
@@ -7776,7 +7933,10 @@ mod tests {
         supervisor.receive(&third);
         assert_eq!(
             supervisor.ticket_mandate(&id).unwrap().1,
-            vec!["each mount shows its inode count".to_string()]
+            vec![
+                "each mount shows its inode count".to_string(),
+                "something else entirely".to_string()
+            ]
         );
     }
 }

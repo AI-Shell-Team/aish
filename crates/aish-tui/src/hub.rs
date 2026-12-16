@@ -124,6 +124,8 @@ pub struct Hub {
     /// Empty when the worker predates the block channel, in which case the
     /// inspector falls back to `output`.
     pub blocks: Vec<OutputBlock>,
+    /// Durable result card for [`Hub::output_id`], when the session finished.
+    pub result: Option<crate::state::SessionResult>,
     /// The agent [`Hub::output`] belongs to.
     pub output_id: Option<String>,
     /// An armed stop: `x` again cancels this agent's turn.
@@ -688,6 +690,7 @@ pub fn inspector(
     output: &[String],
     text_width: u16,
     expanded: &[(String, u64, String)],
+    result: Option<&crate::state::SessionResult>,
 ) -> Vec<InspectorRow> {
     let Some(row) = row else {
         return vec![
@@ -721,6 +724,44 @@ pub fn inspector(
         "shell.board.sec_current",
     )));
     rows.push(InspectorRow::body(current_text(row)));
+
+    if let Some(result) = result {
+        if !result.acceptance.is_empty() {
+            rows.push(InspectorRow::blank());
+            rows.push(InspectorRow::heading(aish_i18n::t(
+                "shell.board.sec_acceptance",
+            )));
+            for (index, criterion) in result.acceptance.iter().enumerate() {
+                rows.push(InspectorRow::body(format!(
+                    "{}. {}",
+                    index + 1,
+                    criterion.trim()
+                )));
+            }
+        }
+        if !result.artifacts.is_empty() {
+            rows.push(InspectorRow::blank());
+            rows.push(InspectorRow::heading(aish_i18n::t(
+                "shell.board.sec_artifacts",
+            )));
+            for path in &result.artifacts {
+                rows.push(InspectorRow::body(format!("• {}", path.trim())));
+            }
+        }
+        if !result.body.trim().is_empty() {
+            rows.push(InspectorRow::blank());
+            rows.push(InspectorRow::heading(aish_i18n::t(
+                "shell.board.sec_result",
+            )));
+            for line in result.body.lines() {
+                if line.trim().is_empty() {
+                    rows.push(InspectorRow::blank());
+                } else {
+                    rows.push(InspectorRow::body(line.to_string()));
+                }
+            }
+        }
+    }
 
     rows.push(InspectorRow::blank());
     rows.push(InspectorRow::heading(aish_i18n::t("shell.board.sec_tools")));
@@ -1618,6 +1659,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_inspector_shows_the_result_card_acceptance_and_artifacts() {
+        let r = row("s1", SessionState::Done, 0);
+        let result = crate::state::SessionResult {
+            body: "result: check-ok\nopen: remaining".to_string(),
+            acceptance: vec!["result contains check-ok".to_string()],
+            artifacts: vec!["report.md".to_string()],
+        };
+        let rows = inspector(Some(&r), &[], &[], 80, &[], Some(&result));
+        let text = rows
+            .iter()
+            .map(|row| row.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("result contains check-ok"), "{text}");
+        assert!(text.contains("report.md"), "{text}");
+        assert!(text.contains("result: check-ok"), "{text}");
+        assert!(text.contains("open: remaining"), "{text}");
+    }
+
     fn snapshot(rows: Vec<SessionRow>) -> Snapshot {
         Snapshot {
             sessions: rows,
@@ -1723,7 +1784,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let rows = inspector(Some(&session), &blocks, &[], 80, &[]);
+        let rows = inspector(Some(&session), &blocks, &[], 80, &[], None);
         let painted: Vec<String> = rows
             .iter()
             .flat_map(|row| row.spans.iter().map(|span| span.text.clone()))
@@ -2099,7 +2160,7 @@ mod tests {
     fn the_inspector_says_usage_dash_without_a_reading() {
         let mut row = row("s1", SessionState::Idle, 0);
         row.ctx_percent = 0.0;
-        let rows = inspector(Some(&row), &[], &[], 40, &[]);
+        let rows = inspector(Some(&row), &[], &[], 40, &[], None);
         let text: Vec<String> = rows.iter().map(InspectorRow::text).collect();
         assert!(
             text.iter().any(|line| line.contains("usage —")),
@@ -2122,7 +2183,7 @@ mod tests {
     fn the_inspector_names_the_work_a_review_row_is_waiting_on() {
         let mut row = row("s5", SessionState::Review, 0);
         row.task = "deploy staging".to_string();
-        let rows = inspector(Some(&row), &[], &[], 40, &[]);
+        let rows = inspector(Some(&row), &[], &[], 40, &[], None);
         let text: Vec<String> = rows.iter().map(InspectorRow::text).collect();
         assert!(
             text.iter()
@@ -2134,7 +2195,7 @@ mod tests {
     #[test]
     fn the_inspector_lists_the_output_and_the_actions() {
         let row = row("s1", SessionState::Done, 1);
-        let rows = inspector(Some(&row), &[], &["hello".to_string()], 40, &[]);
+        let rows = inspector(Some(&row), &[], &["hello".to_string()], 40, &[], None);
         let text: Vec<String> = rows.iter().map(InspectorRow::text).collect();
         assert!(text.iter().any(|line| line.contains("hello")), "{text:?}");
         assert!(
@@ -2151,7 +2212,7 @@ mod tests {
 
     #[test]
     fn a_missing_agent_says_so_instead_of_drawing_nothing() {
-        let rows = inspector(None, &[], &[], 40, &[]);
+        let rows = inspector(None, &[], &[], 40, &[], None);
         assert_eq!(
             rows[0].spans,
             vec![MdSpan::plain(aish_i18n::t("shell.board.no_agent_selected"))]
@@ -2548,6 +2609,7 @@ mod tests {
             truncated: true,
             total_lines: Some(1),
             offload_paths: vec!["/tmp/out.txt".to_string()],
+            ..Default::default()
         };
         let blocks = vec![block.clone()];
         let folded = output_rows(&blocks, 60, &[]);
@@ -2589,6 +2651,7 @@ mod tests {
             truncated: false,
             total_lines: Some(5),
             offload_paths: Vec::new(),
+            ..Default::default()
         };
         let folded = output_rows(&[block], 60, &[]);
         let folded_text: Vec<String> = folded.iter().map(InspectorRow::text).collect();
@@ -2618,6 +2681,7 @@ mod tests {
             truncated: true,
             total_lines: Some(100),
             offload_paths: Vec::new(),
+            ..Default::default()
         };
         let folded = output_rows(&[block], 60, &[]);
         let folded_text: Vec<String> = folded.iter().map(InspectorRow::text).collect();

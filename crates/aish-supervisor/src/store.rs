@@ -176,6 +176,14 @@ pub struct TimerSpec {
     /// and ignored here. Defaulted so every stored row keeps its meaning.
     #[serde(default)]
     pub once: bool,
+    /// Acceptance criteria the fired ticket is reviewed against.
+    ///
+    /// A timer ticket has no planner round at fire time, so without this the
+    /// reviewer received an empty criterion list and could only judge the goal
+    /// conservatively. Defaulted so stores and clients written before the
+    /// field keep loading as "no criteria".
+    #[serde(default)]
+    pub acceptance: Vec<String>,
 }
 
 impl TimerSpec {
@@ -393,7 +401,8 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
              thread TEXT NOT NULL,
              next_due INTEGER NOT NULL,
              kind TEXT NOT NULL DEFAULT 'goal',
-             once INTEGER NOT NULL DEFAULT 0
+             once INTEGER NOT NULL DEFAULT 0,
+             acceptance TEXT NOT NULL DEFAULT '[]'
          );
          CREATE TABLE IF NOT EXISTS decision (
              id TEXT PRIMARY KEY,
@@ -513,6 +522,12 @@ fn migrate_schema(conn: &Connection) -> Result<(), String> {
     if !timer_columns.is_empty() && !timer_columns.iter().any(|column| column == "once") {
         conn.execute_batch("ALTER TABLE timer ADD COLUMN once INTEGER NOT NULL DEFAULT 0;")
             .map_err(|e| format!("add timer.once column: {e}"))?;
+    }
+    // Scheduled tickets carry the planner's acceptance criteria from here so
+    // review has a contract; an old store backfills an empty list.
+    if !timer_columns.is_empty() && !timer_columns.iter().any(|column| column == "acceptance") {
+        conn.execute_batch("ALTER TABLE timer ADD COLUMN acceptance TEXT NOT NULL DEFAULT '[]';")
+            .map_err(|e| format!("add timer.acceptance column: {e}"))?;
     }
     purge_tombstones(conn)?;
     Ok(())
@@ -748,9 +763,11 @@ impl Store {
         tx.execute("DELETE FROM timer", [])
             .map_err(|e| format!("clear timers: {e}"))?;
         for timer in &state.timers {
+            let acceptance =
+                serde_json::to_string(&timer.acceptance).unwrap_or_else(|_| "[]".to_string());
             tx.execute(
-                "INSERT INTO timer (id, task, every_seconds, thread, next_due, kind, once)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO timer (id, task, every_seconds, thread, next_due, kind, once, acceptance)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     timer.id,
                     timer.task,
@@ -759,6 +776,7 @@ impl Store {
                     timer.next_due as i64,
                     timer.kind.as_str(),
                     i64::from(timer.once),
+                    acceptance,
                 ],
             )
             .map_err(|e| format!("insert timer: {e}"))?;
@@ -1019,9 +1037,14 @@ impl Store {
 
         match read_rows(
             &conn,
-            "SELECT id, task, every_seconds, thread, next_due, kind, once FROM timer ORDER BY rowid",
+            "SELECT id, task, every_seconds, thread, next_due, kind, once, acceptance FROM timer ORDER BY rowid",
             (),
             |row| {
+                let acceptance = row
+                    .get::<_, String>(7)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                    .unwrap_or_default();
                 Ok(TimerSpec {
                     id: row.get(0)?,
                     task: row.get(1)?,
@@ -1038,6 +1061,7 @@ impl Store {
                         .and_then(|raw| raw.parse().ok())
                         .unwrap_or_default(),
                     once: row.get::<_, i64>(6).unwrap_or(0) != 0,
+                    acceptance,
                 })
             },
         ) {
@@ -2041,6 +2065,7 @@ mod tests {
             next_due: 600,
             kind: TimerKind::Goal,
             once: false,
+            acceptance: Vec::new(),
         }];
         store.save(&persisted).expect("seeded");
         (store, persisted)

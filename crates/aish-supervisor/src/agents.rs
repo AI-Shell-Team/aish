@@ -897,6 +897,7 @@ impl Default for StreamSink<'_> {
             cancel: None,
             keep_line: Arc::new(|_: &str| false),
             on_event: &|_| {},
+            log_dir: None,
         }
     }
 }
@@ -911,6 +912,12 @@ pub struct StreamSink<'a> {
     pub keep_line: std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>,
     /// Called once per parsed event, on the caller's thread.
     pub on_event: &'a dyn Fn(crate::agent_stream::AgentEvent),
+    /// Where the transient `.aish-<agent>.log` capture is written.
+    ///
+    /// `None` keeps it beside the child's cwd (the old behaviour). A project
+    /// directory named by the task must not get aish's hidden capture file
+    /// while the worker runs, so callers pass the ticket workspace here.
+    pub log_dir: Option<&'a Path>,
 }
 
 /// How much of an unparsed line is kept for display.
@@ -1141,6 +1148,7 @@ pub fn invoke_streaming(
         cancel,
         keep_line,
         on_event,
+        log_dir,
     } = sink;
     let cancel: Option<&crate::runtime::CancelToken> = *cancel;
     if cancel.is_some_and(crate::runtime::CancelToken::is_cancelled) {
@@ -1152,7 +1160,9 @@ pub fn invoke_streaming(
     let stream_argv = agent.stream_argv(prompt, dir, consent);
     let structured = stream_argv.is_some();
     let argv = stream_argv.unwrap_or_else(|| agent.argv(prompt, dir, consent));
-    let log_path = dir.join(format!(".aish-{}.log", agent.label()));
+    let log_path = log_dir
+        .unwrap_or(dir)
+        .join(format!(".aish-{}.log", agent.label()));
     let log = std::fs::File::create(&log_path).map_err(|err| Failure::Spawn(err.to_string()))?;
     let log_err = log
         .try_clone()

@@ -2622,6 +2622,7 @@ mod tests {
             next_due: due,
             kind: crate::TimerKind::Goal,
             once: false,
+            acceptance: Vec::new(),
         }
     }
 
@@ -2695,7 +2696,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = temp_store(&dir);
         let supervisor = Supervisor::new();
-        supervisor.schedule(timer("t1", 60, 1234));
+        let mut spec = timer("t1", 60, 1234);
+        spec.acceptance = vec!["the check exits 0".to_string()];
+        supervisor.schedule(spec);
         store.save(&supervisor.export()).expect("saved");
         let restored = Supervisor::from_persisted(store.load());
         let timers = restored.timers();
@@ -2703,6 +2706,7 @@ mod tests {
         assert_eq!(timers[0].id, "t1");
         assert_eq!(timers[0].every_seconds, 60);
         assert_eq!(timers[0].next_due, 1234);
+        assert_eq!(timers[0].acceptance, vec!["the check exits 0".to_string()]);
     }
 
     #[test]

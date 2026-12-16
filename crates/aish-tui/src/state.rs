@@ -475,6 +475,23 @@ pub struct ToolCallRow {
     pub at: String,
 }
 
+/// The bounded result of the last finished turn, shown in the hub inspector.
+///
+/// The result card is the durable record of what a worker handed back; the
+/// transcript ring may have rotated it away or never carried the closing prose
+/// for an external agent. Keeping the card on the inspector row makes the full
+/// report, its acceptance criteria and its artifacts reachable from the screen
+/// a person actually opens for a finished session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionResult {
+    /// The worker's bounded closing report.
+    pub body: String,
+    /// Acceptance criteria the report is judged against.
+    pub acceptance: Vec<String>,
+    /// Paths the worker's tools created or changed.
+    pub artifacts: Vec<String>,
+}
+
 /// One session in the SESSIONS section.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionRow {

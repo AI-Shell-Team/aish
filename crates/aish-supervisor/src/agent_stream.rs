@@ -79,10 +79,16 @@ pub enum AgentEvent {
     ToolStart {
         /// The tool's name.
         name: String,
-        /// One line of arguments (a command, a path, a pattern).
+        /// One line of arguments (a command, a path, a pattern), truncated for
+        /// display.
         target: String,
+        /// The full, untruncated argument text this call was derived from, used
+        /// to extract artifacts without losing their path or redirect.
+        source: String,
         /// The agent's own one-line reason, when it gives one.
         intent: String,
+        /// Stable fingerprint of the full arguments, for loop detection.
+        fingerprint: String,
     },
     /// A tool call finished.
     ToolEnd {
@@ -331,6 +337,8 @@ impl BlockTap {
                 name,
                 target,
                 intent,
+                fingerprint,
+                ..
             } => {
                 self.close_all();
                 let detail = if target.is_empty() {
@@ -340,7 +348,7 @@ impl BlockTap {
                 } else {
                     format!("{target} · {intent}")
                 };
-                self.block(BlockKind::ToolCall, name, &detail, None);
+                self.block_with_fingerprint(BlockKind::ToolCall, name, &detail, None, fingerprint);
             }
             AgentEvent::ToolEnd { name, ok, preview } => {
                 self.close_all();
@@ -383,6 +391,17 @@ impl BlockTap {
     }
 
     fn block(&mut self, kind: BlockKind, tool: &str, text: &str, ok: Option<bool>) {
+        self.block_with_fingerprint(kind, tool, text, ok, "");
+    }
+
+    fn block_with_fingerprint(
+        &mut self,
+        kind: BlockKind,
+        tool: &str,
+        text: &str,
+        ok: Option<bool>,
+        fingerprint: &str,
+    ) {
         // The store is what the panel later paints, so the card's rules are
         // applied here rather than at draw time: a result keeps its first few
         // informative lines, while a call opener and a status line are one
@@ -414,6 +433,7 @@ impl BlockTap {
                 tool: tool.to_string(),
                 ok,
                 at: unix_secs(),
+                fingerprint: fingerprint.to_string(),
 
                 ..Default::default()
             },
@@ -559,7 +579,9 @@ fn parse_omp(line: &str) -> Option<AgentEvent> {
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_string();
-            let target = value.get("args").map(arg_target).unwrap_or_default();
+            let args = value.get("args");
+            let target = args.map(arg_target).unwrap_or_default();
+            let source = arg_source(args, &target);
             let intent = value
                 .get("intent")
                 .and_then(Value::as_str)
@@ -568,7 +590,9 @@ fn parse_omp(line: &str) -> Option<AgentEvent> {
             Some(AgentEvent::ToolStart {
                 name,
                 target,
+                source,
                 intent,
+                fingerprint: args_fingerprint(args),
             })
         }
         "tool_execution_end" => {
@@ -682,6 +706,42 @@ fn arg_target(args: &Value) -> String {
     }
 }
 
+/// The full argument text a tool call was derived from, for artifact
+/// extraction.
+///
+/// The display target is summarized and can lose a long path or a redirect
+/// after the first 120 characters, so writes derive their artifacts from this
+/// untruncated source instead. `command` wins for shell calls; file tools fall
+/// back to their full `path`/`file_path`; anything else keeps the target.
+fn arg_source(args: Option<&Value>, target: &str) -> String {
+    if let Some(map) = args.and_then(Value::as_object) {
+        for key in ["command", "path", "file_path"] {
+            if let Some(value) = map.get(key).and_then(Value::as_str) {
+                if !value.trim().is_empty() {
+                    return value.to_string();
+                }
+            }
+        }
+    }
+    target.to_string()
+}
+
+/// Stable hash of full tool arguments, used to tell two edits of the same file
+/// apart for loop detection without copying their contents into display text.
+pub fn args_fingerprint(args: Option<&Value>) -> String {
+    args.map(|value| fingerprint_text(&value.to_string()))
+        .unwrap_or_default()
+}
+
+pub(crate) fn fingerprint_text(text: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
 /// The head of a tool result, for the card under the call.
 fn result_preview(result: &Value) -> String {
     if let Some(text) = result.get("content").and_then(Value::as_str) {
@@ -726,15 +786,16 @@ fn parse_codex(line: &str) -> Option<AgentEvent> {
         "item.started" => {
             let item = value.get("item")?;
             match item.get("type").and_then(Value::as_str) {
-                Some("command_execution") => Some(AgentEvent::ToolStart {
-                    name: "bash".to_string(),
-                    target: item
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .map(summarize)
-                        .unwrap_or_default(),
-                    intent: String::new(),
-                }),
+                Some("command_execution") => {
+                    let command = item.get("command").and_then(Value::as_str).unwrap_or("");
+                    Some(AgentEvent::ToolStart {
+                        name: "bash".to_string(),
+                        target: summarize(command),
+                        source: command.to_string(),
+                        intent: String::new(),
+                        fingerprint: fingerprint_text(command),
+                    })
+                }
                 // TODO(calibrate): item types this build has not seen start;
                 // kept visible rather than dropped.
                 _ => Some(AgentEvent::Raw(line.to_string())),
@@ -934,13 +995,81 @@ mod tests {
         tap.push(&AgentEvent::ToolStart {
             name: "bash".to_string(),
             target: "ssh root@host 'x'\n".repeat(40),
+            source: String::new(),
             intent: String::new(),
+            fingerprint: String::new(),
         });
         tap.finish();
         let guard = long.lock();
         let ring = guard.get("tk").expect("a transcript");
         assert!(!ring[0].text.contains('\n'), "{:?}", ring[0].text);
         assert!(ring[0].text.ends_with('…'), "{:?}", ring[0].text);
+    }
+
+    #[test]
+    fn a_long_path_target_is_summarized_but_its_source_stays_complete() {
+        let long_path = format!("/workspace/{}/report.txt", "a".repeat(140));
+        assert!(long_path.chars().count() > 120);
+        for key in ["path", "file_path"] {
+            let mut args = serde_json::Map::new();
+            args.insert(key.to_string(), Value::String(long_path.clone()));
+            let line = serde_json::json!({
+                "type": "tool_execution_start",
+                "toolName": "write",
+                "args": Value::Object(args),
+            })
+            .to_string();
+            match parse_line(Agent::Omp, &line) {
+                Some(AgentEvent::ToolStart { target, source, .. }) => {
+                    assert!(
+                        target.ends_with('…'),
+                        "display target stays bounded: {target}"
+                    );
+                    assert!(target.chars().count() <= 121, "{target}");
+                    assert_eq!(source, long_path, "a {key} source must stay complete");
+
+                    let mut row = crate::session::SessionRow::new("tk", "omp", "task");
+                    row.record_tool_with_source("write", target, source, None, 1);
+                    assert_eq!(row.artifacts, vec![long_path.clone()]);
+                    assert!(
+                        row.tools[0].target.ends_with('…'),
+                        "the tools ring keeps the display target"
+                    );
+                }
+                other => panic!("expected ToolStart, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_command_source_keeps_its_repeated_spaces_and_redirect_artifact() {
+        let artifact = "/tmp/reports/final-output.txt";
+        let command = format!("printf '%s' {}    >    {artifact}", "x".repeat(140));
+        let line = serde_json::json!({
+            "type": "tool_execution_start",
+            "toolName": "bash",
+            "args": { "command": command },
+        })
+        .to_string();
+        match parse_line(Agent::Omp, &line) {
+            Some(AgentEvent::ToolStart { target, source, .. }) => {
+                assert!(
+                    target.ends_with('…'),
+                    "command display stays summarized: {target}"
+                );
+                assert!(target.chars().count() <= 121, "{target}");
+                assert_eq!(source, command, "source preserves the full command text");
+                assert!(
+                    source.contains("    >    "),
+                    "repeated spaces survive in the source: {source:?}"
+                );
+
+                let mut row = crate::session::SessionRow::new("tk", "omp", "task");
+                row.record_tool_with_source("bash", target, source, None, 1);
+                assert_eq!(row.artifacts, vec![artifact.to_string()]);
+            }
+            other => panic!("expected ToolStart, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1184,7 +1313,9 @@ mod tests {
             AgentEvent::ToolStart {
                 name: "bash".to_string(),
                 target: "ls".to_string(),
+                source: "ls".to_string(),
                 intent: String::new(),
+                fingerprint: String::new(),
             },
             AgentEvent::ToolEnd {
                 name: "bash".to_string(),
@@ -1223,7 +1354,9 @@ mod tests {
             AgentEvent::ToolStart {
                 name: "bash".to_string(),
                 target: "ls -la".to_string(),
+                source: "ls -la".to_string(),
                 intent: "listing".to_string(),
+                fingerprint: String::new(),
             }
             .plain_line()
             .as_deref(),

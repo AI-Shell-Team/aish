@@ -115,7 +115,8 @@ Long evidence — logs, full command output, diffs — goes into `report.md` (or
 Your final reply is the result card. It is bounded to a few hundred bytes and it \
 is the only thing the supervisor sees, so lead with the concrete outcome — values, \
 paths, exit codes — at most one decisive line per result, and never paste a \
-transcript there.
+transcript there. For code or test work, state the changed files, the exact test \
+command, and its pass/fail counts.
 
 The acceptance criteria listed in the ticket are what you are judged on. Satisfy \
 exactly those, and stop as soon as they are satisfied: do not add self-verification \
@@ -483,7 +484,7 @@ pub fn written_paths(name: &str, target: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if WRITES_A_FILE.contains(&name) {
         let path = target.trim();
-        if !path.is_empty() && !is_internal_path(path) {
+        if !path.is_empty() && !path.contains('…') && !is_internal_path(path) {
             out.push(path.to_string());
         }
         return out;
@@ -506,31 +507,170 @@ pub fn written_paths(name: &str, target: &str) -> Vec<String> {
 /// write nothing a person would open.
 fn shell_write_targets(command: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
-    let mut rest = command;
-    while let Some(at) = rest.find('>') {
-        let after = rest[at..].trim_start_matches('>').trim_start();
-        rest = after;
-        let token: String = after
-            .chars()
-            .take_while(|ch| !ch.is_whitespace() && !";|&)".contains(*ch))
-            .collect();
-        let token = token.trim_matches(['\'', '"', '`']).to_string();
-        if is_file_destination(&token) && !found.contains(&token) {
-            found.push(token);
+    let mut chars = command.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' {
+                chars.next();
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '\'' | '"' | '`' => quote = Some(ch),
+            '>' => {
+                while matches!(chars.peek(), Some('>')) {
+                    chars.next();
+                }
+                while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+                    chars.next();
+                }
+                let token = read_shell_word(&mut chars);
+                if is_file_destination(&token) && !found.contains(&token) {
+                    found.push(token);
+                }
+            }
+            _ => {}
         }
     }
-    // `tee` writes its arguments, and a heredoc through `tee` is a common shape.
-    for word in command.split_whitespace() {
-        let stripped = word.trim_matches(['\'', '"', '`']);
-        if is_file_destination(stripped)
-            && command.contains("tee")
-            && !found.iter().any(|seen| seen == stripped)
-        {
-            found.push(stripped.to_string());
+    // `tee` writes only its own output arguments; parse each pipeline segment
+    // quote-aware so quoted separators/spaces are not mistaken for structure.
+    for segment in split_unquoted_segments(command) {
+        let words = shell_words(&segment);
+        let Some((program, args)) = words.split_first() else {
+            continue;
+        };
+        if program != "tee" {
+            continue;
+        }
+        for token in args {
+            if !token.starts_with('-')
+                && is_file_destination(token)
+                && !found.iter().any(|seen| seen == token)
+            {
+                found.push(token.clone());
+            }
         }
     }
-    found.retain(|path| !is_internal_path(path));
+    found.retain(|path| !is_internal_path(path) && !path.contains('…'));
     found
+}
+
+/// Split on unquoted shell command separators.
+fn split_unquoted_segments(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\\' => {
+                cur.push(ch);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            '\'' | '"' | '`' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            '|' | ';' | '&' | '\n' => out.push(std::mem::take(&mut cur)),
+            _ => cur.push(ch),
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// Parse one shell segment into quote-aware words, skipping redirections and
+/// their targets so later `tee` operands remain attached to the command.
+fn shell_words(segment: &str) -> Vec<String> {
+    let mut chars = segment.chars().peekable();
+    let mut words = Vec::new();
+    loop {
+        while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+            chars.next();
+        }
+        match chars.peek() {
+            None => break,
+            Some('<' | '>') => {
+                while matches!(chars.peek(), Some('<' | '>')) {
+                    chars.next();
+                }
+                while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+                    chars.next();
+                }
+                let _ = read_shell_word(&mut chars);
+            }
+            Some(_) => {
+                let word = read_shell_word(&mut chars);
+                if word.is_empty() {
+                    chars.next();
+                } else {
+                    words.push(word);
+                }
+            }
+        }
+    }
+    words
+}
+
+/// One shell word, stopping at unquoted whitespace, separators or `>`.
+fn read_shell_word(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut token = String::new();
+    let mut quote: Option<char> = None;
+    while let Some(&ch) = chars.peek() {
+        if let Some(q) = quote {
+            chars.next();
+            if q == '\'' {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    token.push(ch);
+                }
+            } else if ch == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    token.push(next);
+                }
+            } else if ch == q {
+                quote = None;
+            } else {
+                token.push(ch);
+            }
+            continue;
+        }
+        if ch == '\\' {
+            chars.next();
+            if let Some(next) = chars.next() {
+                token.push(next);
+            }
+        } else if matches!(ch, '\'' | '"' | '`') {
+            chars.next();
+            quote = Some(ch);
+        } else if ch.is_whitespace() || ";|&)<>".contains(ch) {
+            break;
+        } else {
+            chars.next();
+            token.push(ch);
+        }
+    }
+    token
 }
 
 /// Whether a redirect destination is a real file someone would want to open.
@@ -542,7 +682,15 @@ fn is_file_destination(token: &str) -> bool {
         || token.starts_with("./")
         || token.starts_with("~/")
         || token.starts_with("../");
-    absolute && !token.starts_with("/dev/") && !token.starts_with("/proc/")
+    // A relative redirect like `cat > inventory.py` names a deliverable just
+    // as clearly; require a path separator or extension so a descriptor dup
+    // such as `>&1` or a bare word is not mistaken for a file.
+    let relative_file = !token.starts_with('-')
+        && !token.contains('$')
+        && (token.contains('/') || token.contains('.'))
+        && !token.contains('*')
+        && !token.contains('?');
+    (absolute || relative_file) && !token.starts_with("/dev/") && !token.starts_with("/proc/")
 }
 
 /// Whether a path belongs to aish's own machinery rather than to the work.
@@ -570,12 +718,31 @@ fn is_internal_path(path: &str) -> bool {
 }
 
 /// Tools whose argument names something a successor should look at.
-pub const TOUCHES_A_FILE: [&str; 5] = ["write_file", "edit_file", "read_file", "undo_edit", "grep"];
+pub const TOUCHES_A_FILE: [&str; 8] = [
+    "write_file",
+    "edit_file",
+    "read_file",
+    "undo_edit",
+    "grep",
+    "write",
+    "edit",
+    "read",
+];
 
 /// The subset of [`TOUCHES_A_FILE`] that creates or changes a file.
 ///
 /// Their targets are the turn's deliverables, so the card lists them first.
-const WRITES_A_FILE: [&str; 3] = ["write_file", "edit_file", "undo_edit"];
+/// External agents (`omp`, `codex`) name the same tools `write`/`edit`; those
+/// aliases must record artifacts too or an external run's result card reports
+/// no deliverables even when it changed files.
+const WRITES_A_FILE: [&str; 6] = [
+    "write_file",
+    "edit_file",
+    "undo_edit",
+    "write",
+    "edit",
+    "patch",
+];
 
 /// Whether a `did` line says nothing a reviewer can judge.
 ///
@@ -1301,5 +1468,46 @@ mod pseudo_filesystem_tests {
             written_paths("write_file", "/home/xzx/report.md"),
             vec!["/home/xzx/report.md".to_string()]
         );
+    }
+
+    #[test]
+    fn external_write_and_edit_tools_record_artifacts() {
+        assert_eq!(
+            written_paths("write", "inventory.py"),
+            vec!["inventory.py".to_string()]
+        );
+        assert_eq!(
+            written_paths("edit", "/tmp/repo/orders.py"),
+            vec!["/tmp/repo/orders.py".to_string()]
+        );
+        assert_eq!(
+            written_paths("bash", "cat > notes.md <<'EOF'\nhello\nEOF"),
+            vec!["notes.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn truncated_display_targets_are_not_artifacts() {
+        assert!(written_paths("bash", "cat > /de… 2>&1").is_empty());
+        assert!(written_paths("write", "/tmp/very-long…").is_empty());
+    }
+
+    #[test]
+    fn quoted_redirects_and_tee_outputs_are_scanned_accurately() {
+        assert!(written_paths("bash", "printf 'a -> b.txt'").is_empty());
+        assert_eq!(
+            written_paths("bash", "printf a > b.txt"),
+            vec!["b.txt".to_string()]
+        );
+        assert_eq!(
+            written_paths("bash", "pytest tests/test_parser.py | tee report.txt"),
+            vec!["report.txt".to_string()]
+        );
+        assert_eq!(
+            written_paths("bash", "tee 'my report.txt'"),
+            vec!["my report.txt".to_string()]
+        );
+        assert!(written_paths("bash", "printf '%s' '; tee bogus.txt'").is_empty());
+        assert!(written_paths("bash", "printf x > \"$HOME/report.md\"").is_empty());
     }
 }

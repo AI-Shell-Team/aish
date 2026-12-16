@@ -1069,6 +1069,14 @@ pub struct DetachedExecutor {
     agents: Arc<aish_supervisor::escalate::EscalatingExecutor>,
     /// Agents each ticket has already used, so escalation never repeats one.
     attempted: Arc<Mutex<HashMap<String, Vec<aish_supervisor::Agent>>>>,
+    /// The project directory each ticket was last authorized to work in.
+    ///
+    /// A task that names its directory in the first prompt must keep that
+    /// directory for every later turn, whose prompt may only be a follow-up
+    /// like "run the tests". The runtime also pushes it through `set_workdir`;
+    /// this map is what lets the executor resolve a persisted directory when
+    /// the current prompt does not name one.
+    workdirs: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// The tools a check may use: read-only, so a check cannot become a repair.
     check_tools: Arc<Vec<Arc<dyn aish_llm::Tool>>>,
     /// Per-ticket question slots: where a running worker records what it needs
@@ -1172,6 +1180,7 @@ impl DetachedExecutor {
             work_root,
             agents,
             attempted: Arc::new(Mutex::new(HashMap::new())),
+            workdirs: Arc::new(Mutex::new(HashMap::new())),
             check_tools,
             questions: Arc::new(Mutex::new(HashMap::new())),
             output,
@@ -1422,6 +1431,18 @@ impl aish_supervisor::Executor for DetachedExecutor {
         );
     }
 
+    fn set_workdir(&self, ticket_id: &str, workdir: Option<PathBuf>) {
+        match workdir {
+            Some(path) if path.is_dir() => {
+                self.workdirs.lock().insert(ticket_id.to_string(), path);
+            }
+            Some(_) => {}
+            None => {
+                self.workdirs.lock().remove(ticket_id);
+            }
+        }
+    }
+
     fn run(
         &self,
         ticket_id: &str,
@@ -1438,6 +1459,26 @@ impl aish_supervisor::Executor for DetachedExecutor {
             ticket_id,
             &format!("[worker] start: {}", first_line_of(prompt)),
         );
+
+        // The runtime pushes the ticket's authoritative project directory via
+        // `set_workdir`; the accumulated prompt can still mention an older one.
+        // Prefer the stored directory and parse the prompt only as a fallback.
+        let stored = self
+            .workdirs
+            .lock()
+            .get(ticket_id)
+            .cloned()
+            .filter(|path| path.is_dir());
+        let work_dir = stored.or_else(|| {
+            let parsed =
+                aish_supervisor::working_directory_from_text(prompt).filter(|path| path.is_dir());
+            if let Some(path) = &parsed {
+                self.workdirs
+                    .lock()
+                    .insert(ticket_id.to_string(), path.clone());
+            }
+            parsed
+        });
 
         // The ticket's directory, created before anything runs: both the
         // worker and the check that inspects the worker need it, and a check on
@@ -1474,7 +1515,15 @@ impl aish_supervisor::Executor for DetachedExecutor {
         // through it, so "may this turn write SESSIONS" is answered once for the
         // whole turn instead of per rung.
         let turn = aish_supervisor::session::turn(&self.generations, &self.sessions, ticket_id);
-        match self.dispatch(ticket_id, prompt, dir.as_deref(), &attempted, cancel, &turn) {
+        match self.dispatch(
+            ticket_id,
+            prompt,
+            dir.as_deref(),
+            work_dir.as_deref(),
+            &attempted,
+            cancel,
+            &turn,
+        ) {
             Dispatch::Delivered(delivery) => return Ok(delivery),
             Dispatch::GiveUp(reason) => {
                 record_output(&self.output, ticket_id, &reason);
@@ -1700,17 +1749,37 @@ impl aish_supervisor::Executor for DetachedExecutor {
         // work. One budget, one meaning, whichever rung ran the turn.
         if outcome.status == aish_llm::LoopStatus::Incomplete {
             let reason = aish_llm::incomplete_summary(self.max_turns, &outcome.text);
+            // Keep the closing report as the card body. The summary is only
+            // one bounded line for the board row; the reviewer and the person
+            // need the worker's own result card, paths and caveats.
+            let body = aish_llm::incomplete_body(&outcome.text);
+            let row = turn.row();
+            let acceptance = self
+                .mandate(ticket_id)
+                .map(|mandate| mandate.acceptance.clone())
+                .unwrap_or_default();
+            let card = aish_supervisor::card::card_for_turn(row.as_ref(), body, None)
+                .with_acceptance(&acceptance);
+            let result_body = if body.is_empty() {
+                None
+            } else {
+                Some(card.body.clone())
+            };
             record_output(&self.output, ticket_id, &reason);
             guard.mark(aish_supervisor::session::SessionState::Idle);
             self.end_episode(ticket_id);
-            return Ok(aish_supervisor::Delivery::built_in(
-                aish_supervisor::domain::Report {
+            return Ok(aish_supervisor::Delivery {
+                report: aish_supervisor::domain::Report {
                     state: aish_supervisor::domain::ReportState::Blocked,
                     summary: reason,
                     question: None,
                     reviewed: false,
                 },
-            ));
+                worker: "aish".to_string(),
+                relay: None,
+                result_body,
+                conversing: false,
+            });
         }
         if looks_like_unescaped_tool_call(&outcome.text) {
             let reason = format!(
@@ -1845,11 +1914,13 @@ impl DetachedExecutor {
     /// Every rung that runs is recorded before it starts, so a crash mid-turn
     /// still leaves the escalation history that stops the next attempt from
     /// repeating it.
+    #[allow(clippy::too_many_arguments)]
     fn dispatch(
         &self,
         ticket_id: &str,
         prompt: &str,
         dir: Option<&std::path::Path>,
+        work_dir: Option<&std::path::Path>,
         attempted: &[aish_supervisor::Agent],
         cancel: &aish_supervisor::runtime::CancelToken,
         turn: &aish_supervisor::session::TurnToken,
@@ -1951,9 +2022,14 @@ impl DetachedExecutor {
                 row.ctx_percent = 0;
                 row.set_approval(None);
             });
-            let report =
-                self.agents
-                    .run_external_cancellable(agent, ticket_id, prompt, Some(cancel));
+            let report = self.agents.run_external_cancellable_with_turn(
+                agent,
+                ticket_id,
+                prompt,
+                Some(cancel),
+                Some(turn),
+                work_dir,
+            );
             // A stop is final: the agent was killed, so escalating to the next
             // rung would start fresh work on a ticket the person just closed.
             // The turn ends here with nothing delivered, which the runtime turns
@@ -1970,7 +2046,16 @@ impl DetachedExecutor {
                 // An external agent hands back prose, so "done" is a claim
                 // rather than a record. Ask a separate read-only turn to
                 // confirm it before the ticket is reported as finished.
-                let verdict = self.check(ticket_id, &report.summary, dir, cancel);
+                // Check against the project directory when the task named one;
+                // the ticket's scratch directory is empty in that case.
+                let check_dir = work_dir
+                    .map(std::path::Path::to_path_buf)
+                    .or_else(|| {
+                        aish_supervisor::working_directory_from_text(prompt)
+                            .filter(|path| path.is_dir())
+                    })
+                    .or_else(|| dir.map(std::path::Path::to_path_buf));
+                let verdict = self.check(ticket_id, &report.summary, check_dir.as_deref(), cancel);
                 // The check is another model turn: a stop that landed while it
                 // ran must not be answered by "unconfirmed" and an escalation.
                 if cancel.is_cancelled() {
@@ -2188,6 +2273,19 @@ impl DetachedExecutor {
             // and not `Waiting` (nobody was asked anything). `Blocked` is the
             // one report that says "this needs a person to carry it on", which
             // is exactly what a resume with a bigger instruction is.
+            let body = outcome.text;
+            let row = turn.row();
+            let acceptance = self
+                .mandate(ticket_id)
+                .map(|mandate| mandate.acceptance.clone())
+                .unwrap_or_default();
+            let card = aish_supervisor::card::card_for_turn(row.as_ref(), &body, None)
+                .with_acceptance(&acceptance);
+            let result_body = if body.trim().is_empty() {
+                None
+            } else {
+                Some(card.body.clone())
+            };
             self.end_episode(ticket_id);
             turn.edit("", |row| {
                 row.state = aish_supervisor::session::SessionState::Idle;
@@ -2202,7 +2300,7 @@ impl DetachedExecutor {
                 },
                 worker: aish_supervisor::Agent::AishExec.label().to_string(),
                 relay: None,
-                result_body: None,
+                result_body,
                 conversing: false,
             });
         }
@@ -2376,14 +2474,15 @@ impl DetachedExecutor {
         }
     }
 
-    /// Ask an independent read-only turn whether `claim` is true of `dir`.
+    /// Ask an independent verification turn whether `claim` is true of `dir`.
     ///
     /// This is the supervisor's other job. An external agent answers in prose,
     /// and prose cannot be told apart from an accurate report by reading it, so
     /// the claim is checked against the directory by a turn that cannot change
-    /// anything. Only the read-only tools are offered: a checker that could
-    /// write would repair the gap it found, and a repaired gap is no longer
-    /// evidence that the worker did the work.
+    /// anything. It gets read-only file tools plus `run_check`, which accepts
+    /// only one recognized test command or read-only git command: a checker
+    /// that could write would repair the gap it found, and a repaired gap is no
+    /// longer evidence that the worker did the work.
     ///
     /// No directory means nothing to check against, which is reported as
     /// unconfirmed rather than assumed true.

@@ -524,6 +524,7 @@ fn parse_schedule_args(
                 next_due,
                 kind,
                 once: true,
+                acceptance: Vec::new(),
             };
             let day = if today { "今天" } else { "明天" };
             return Some((timer, format!("{day} {}: {task}", clock.trim())));
@@ -557,6 +558,7 @@ fn parse_schedule_args(
         next_due,
         kind,
         once: false,
+        acceptance: Vec::new(),
     };
     Some((timer, format!("every {period}: {task}")))
 }
@@ -3450,6 +3452,7 @@ impl AishShell {
                     next_due,
                     kind: schedule.kind,
                     once,
+                    acceptance: schedule.acceptance.clone(),
                 };
                 match self.client_command(|client| client.schedule(&timer)) {
                     Ok(()) => {
@@ -4805,6 +4808,23 @@ impl AishShell {
                 }
             }
 
+            /// The durable result card for the selected session, shown under
+            /// Result / Acceptance / Artifacts in the agent hub inspector.
+            fn output_result(&self, id: &str) -> Option<aish_tui::SessionResult> {
+                let ticket = self.ticket_of_label(id);
+                let (_, console) = self.console_state();
+                console
+                    .hub
+                    .iter()
+                    .find(|session| session.id == ticket)
+                    .and_then(|session| session.card.as_ref())
+                    .map(|card| aish_tui::SessionResult {
+                        body: card.body.clone(),
+                        acceptance: card.acceptance.clone(),
+                        artifacts: card.artifacts.clone(),
+                    })
+            }
+
             fn open_detail(&self, id: &str) -> Option<aish_tui::Detail> {
                 let (view, console) = self.console_state();
                 if let Some(decision) = console.decisions.iter().find(|card| card.id == id) {
@@ -4834,7 +4854,13 @@ impl AishShell {
                 // and SESSIONS lists it: opening it must show that record
                 // rather than "no details".
                 if let Some(session) = console.hub.iter().find(|session| session.id == ticket) {
-                    return Some(hub_session_detail(session, id));
+                    let acceptance = view
+                        .rows()
+                        .iter()
+                        .find(|row| row.id == ticket)
+                        .map(|row| row.acceptance.as_slice())
+                        .unwrap_or(&[]);
+                    return Some(hub_session_detail(session, id, acceptance));
                 }
                 if let Some(row) = view.rows().iter().find(|row| row.id == id) {
                     return Some(ticket_detail(row));
@@ -5483,6 +5509,7 @@ impl AishShell {
         fn hub_session_detail(
             session: &aish_supervisor::hub::HubSession,
             label: &str,
+            agenda_acceptance: &[String],
         ) -> aish_tui::Detail {
             let mut lines = vec![
                 ("票据".to_string(), session.id.clone(), true),
@@ -5510,6 +5537,27 @@ impl AishShell {
             } else {
                 lines.push(("结果".to_string(), "（还没有结果）".to_string(), false));
             }
+            let acceptance = match &session.card {
+                Some(card) => card.acceptance.as_slice(),
+                None => agenda_acceptance,
+            };
+            if !acceptance.is_empty() {
+                let criteria = acceptance
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| format!("{}. {}", index + 1, item.trim()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                lines.push(("验收".to_string(), criteria, true));
+            }
+            if let Some(card) = &session.card {
+                if !card.artifacts.is_empty() {
+                    lines.push(("产物".to_string(), card.artifacts.join(", "), true));
+                }
+                if !card.body.trim().is_empty() {
+                    lines.push(("完整结果".to_string(), card.body.clone(), true));
+                }
+            }
             aish_tui::Detail::new(format!("会话 {label}"), lines)
         }
 
@@ -5531,8 +5579,26 @@ impl AishShell {
             if !row.goal.is_empty() {
                 lines.push(("目标".to_string(), row.goal.clone(), false));
             }
+            if !row.acceptance.is_empty() {
+                let criteria = row
+                    .acceptance
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| format!("{}. {}", index + 1, item.trim()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                lines.push(("验收".to_string(), criteria, true));
+            }
             if !row.detail.is_empty() {
                 lines.push(("结果".to_string(), row.detail.clone(), true));
+            }
+            // The board row's `detail` is one bounded line; the worker's full
+            // closing report (and the paths it names) lives in `review_body`
+            // and must stay reachable from the detail overlay rather than
+            // existing only inside the reviewer's prompt.
+            let full = row.review_body.trim();
+            if !full.is_empty() && full != row.detail.trim() {
+                lines.push(("完整结果".to_string(), row.review_body.clone(), true));
             }
             if let Some(question) = &row.question {
                 lines.push(("等你回答".to_string(), question.clone(), false));
