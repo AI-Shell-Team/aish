@@ -20,6 +20,7 @@ pub mod app;
 pub mod autosuggest;
 pub mod board_archive;
 pub mod board_brain;
+pub mod board_proactive;
 pub mod board_review;
 pub mod commands;
 pub mod completion;

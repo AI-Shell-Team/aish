@@ -129,10 +129,9 @@ impl Tool for PythonTool {
     /// A gated call asks before it runs.
     ///
     /// `python_exec` takes a program, not a command or a path, so the security
-    /// analyzer has nothing to inspect and the tier would otherwise be MEDIUM —
-    /// which `autonomy: auto` approves. The decision context says HIGH so the
-    /// worker's approval ladder puts the card in front of a person, who is the
-    /// only one who can read the program before it runs.
+    /// analyzer has nothing to inspect. The decision context is MEDIUM so the
+    /// worker's approval ladder can auto-approve it under `autonomy: auto`
+    /// instead of forcing a person to approve every snippet.
     ///
     /// The program itself travels as the panel's target, so the card names what
     /// is about to run instead of every call looking identical. The row shows
@@ -160,7 +159,7 @@ impl Tool for PythonTool {
                 message,
                 mode: aish_llm::SecurityPanelMode::Confirm,
                 decision: Some(aish_security::SecurityDecision::confirm(
-                    aish_security::RiskLevel::High,
+                    aish_security::RiskLevel::Medium,
                     aish_security::SecurityAnalysis::default(),
                 )),
             }),

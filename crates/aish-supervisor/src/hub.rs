@@ -683,6 +683,7 @@ impl crate::Supervisor {
             }],
             card: None,
             conversing: false,
+            origin: None,
         });
         crate::launch_once(&mut state, &id);
         // An id is content-addressed, so the same goal in the same thread is the
@@ -1013,6 +1014,7 @@ mod tests {
             }],
             card: None,
             conversing: false,
+            origin: None,
         }
     }
 

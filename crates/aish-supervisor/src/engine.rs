@@ -16,6 +16,8 @@ pub enum Rejection {
     /// A system event arrived on a thread with no open ticket, so there is
     /// nothing to attach it to.
     NoTicket,
+    /// A proactive trigger arrived while its thread already owns open work.
+    AlreadyOpen,
 }
 
 impl Rejection {
@@ -24,6 +26,7 @@ impl Rejection {
         match self {
             Rejection::NotARequest => "not_a_request",
             Rejection::NoTicket => "no_open_ticket",
+            Rejection::AlreadyOpen => "open_ticket_exists",
         }
     }
 }
@@ -34,6 +37,22 @@ impl Rejection {
 /// "who may ask" needs no configured allow-list. What still matters is the
 /// *strength* of the basis, because it decides how far the worker may go.
 pub fn gate(trigger: &Trigger, thread_has_open_ticket: bool) -> Result<Mandate, Rejection> {
+    // A proactive trigger is a decision the supervisor itself already gated.
+    // It may only open new work when no ticket already owns the thread, and
+    // its mandate is always inferred: the policy cannot widen a person's ask.
+    if trigger.kind == TriggerKind::Proactive {
+        if trigger.actor != Actor::System {
+            return Err(Rejection::NotARequest);
+        }
+        if thread_has_open_ticket {
+            return Err(Rejection::AlreadyOpen);
+        }
+        return Ok(Mandate {
+            strength: Strength::Inferred,
+            basis: Basis::Proactive,
+            scope: trigger.text.trim().to_string(),
+        });
+    }
     // A person asking for something is the only explicit basis there is. A
     // timer the person registered counts: it fires on a clock, but the intent
     // behind it was set at the keyboard, so it can start new work.
@@ -64,6 +83,9 @@ pub fn gate(trigger: &Trigger, thread_has_open_ticket: bool) -> Result<Mandate, 
         // A Timer fired by the daemon carries Actor::System only if a bug put
         // it there — the user's own timers are handled above. Refuse loudly.
         TriggerKind::Timer => Err(Rejection::NotARequest),
+        // Already handled above; kept explicit so a new trigger kind cannot
+        // fall through a wildcard.
+        TriggerKind::Proactive => Err(Rejection::NotARequest),
     }
 }
 

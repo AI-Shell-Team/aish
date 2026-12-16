@@ -131,6 +131,12 @@ pub fn build_tools(
     let mut tools: Vec<Box<dyn Tool>> = Vec::new();
 
     let mut bash = BashTool::new();
+    if profile == ToolProfile::Worker {
+        // Workers run POSIX commands unattended; an inherited fish `$SHELL`
+        // turns `$?` and shell loops into syntax errors. The tool is named
+        // bash, so workers get bash explicitly.
+        bash.set_interpreter("/bin/bash");
+    }
     if let Some(cancel) = &slots.cancel {
         bash.set_cancellation_token(Arc::clone(cancel));
     }

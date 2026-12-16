@@ -617,6 +617,7 @@ impl AiHandler {
             // the bounded result card — is the base, with the board's standing
             // rules appended when any exist.
             system_message: Some(aish_supervisor::card::worker_system_message(
+                false,
                 &self.supervisor_memory_block(),
             )),
             prompt_context: PromptContext::MainChat,

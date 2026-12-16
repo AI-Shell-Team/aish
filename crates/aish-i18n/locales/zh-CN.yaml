@@ -1320,6 +1320,7 @@ shell:
     applied_clear: "已清除 {label}"
     invalid: "无效的值：{error}"
     restart_hint: "（重启后生效）"
+    restart_supervisor_daemon_hint: "（需重启 supervisor 守护进程后生效；仅重启 shell 不会重新加载）"
     # Skill install progress
     install_installing: "正在安装 '{name}'（源：{source}）..."
     install_cancel_hint: "  按 Ctrl+C 取消"
@@ -1526,6 +1527,15 @@ shell:
       supervisor_enabled:
         label: "Supervisor 总开关"
         desc: "关闭后不拉起 daemon、不派发工单、看板拒绝打开、定时任务不触发（重启生效）"
+      supervisor_proactive_mode:
+        label: "Supervisor 主动模式"
+        desc: "legacy=仅被动；shadow=只评估不动作；active=按类别限制主动提醒（重启生效）"
+      supervisor_proactive_slow_judge:
+        label: "Supervisor 慢速判断"
+        desc: "启用模型慢速判断，决定监控信号是否值得主动提醒（重启生效）"
+      supervisor_proactive_watch:
+        label: "Supervisor 监控提醒"
+        desc: "允许 watch 类别根据监控信号主动发出通知（重启生效）"
 
   skill:
     title: "技能"

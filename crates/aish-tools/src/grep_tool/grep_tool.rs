@@ -35,11 +35,26 @@ const DEFAULT_EXCLUDE_DIRS: &[&str] = &[
 const DEFAULT_MAX_RESULTS: usize = 200;
 const MAX_LINE_LENGTH: usize = 500;
 
+/// Internal worker artifacts kept beside the worker's files. A default cwd
+/// search must not treat the conversation log as source code or evidence.
+const DEFAULT_EXCLUDE_FILES: &[&str] = &[".aish-dialog.jsonl", ".aish-worker.log"];
+
 /// Wall-clock budget for one search, matching GlobTool's traversal budget.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Check the stop flag every N files so the per-file overhead stays small.
 const STOP_CHECK_INTERVAL: usize = 64;
+
+fn unknown_argument(args: &serde_json::Value, allowed: &[&str]) -> Option<String> {
+    let object = args.as_object()?;
+    let mut unknown: Vec<&str> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !allowed.contains(key))
+        .collect();
+    unknown.sort_unstable();
+    (!unknown.is_empty()).then(|| unknown.join(", "))
+}
 
 /// Tool for searching file contents by regex pattern.
 pub struct GrepTool;
@@ -154,6 +169,12 @@ fn skipped_note(root: &std::path::Path, skipped: &SkippedPaths) -> Option<String
 }
 
 fn run_grep(args: &serde_json::Value, cancel: Option<&CancellationToken>) -> ToolResult {
+    if let Some(unknown) = unknown_argument(args, &["pattern", "path", "root", "include"]) {
+        return ToolResult::error(format!(
+            "Error: unknown argument(s): {unknown}; allowed: pattern, path, root, include"
+        ));
+    }
+
     let pattern_str = match args.get("pattern").and_then(|p| p.as_str()) {
         Some(p) if !p.trim().is_empty() => p,
         _ => return ToolResult::error(aish_i18n::t("tools.grep.missing_pattern")),
@@ -174,13 +195,46 @@ fn run_grep(args: &serde_json::Value, cancel: Option<&CancellationToken>) -> Too
         }
     };
 
-    let root = normalize_root(args.get("root").and_then(|r| r.as_str()));
-    if !root.exists() || !root.is_dir() {
-        return ToolResult::error(format!(
-            "Error: root directory not found: {}",
-            root.display()
-        ));
+    let path_arg = args
+        .get("path")
+        .and_then(|p| p.as_str())
+        .filter(|p| !p.trim().is_empty());
+    let root_arg = args
+        .get("root")
+        .and_then(|p| p.as_str())
+        .filter(|p| !p.trim().is_empty());
+    if path_arg.is_some() && root_arg.is_some() {
+        return ToolResult::error("Error: pass either `path` or `root`, not both");
     }
+
+    let target = normalize_root(path_arg.or(root_arg));
+    if !target.exists() {
+        return ToolResult::error(format!("Error: path not found: {}", target.display()));
+    }
+    let single_file = if target.is_file() {
+        if root_arg.is_some() {
+            return ToolResult::error(format!(
+                "Error: root must be a directory: {}",
+                target.display()
+            ));
+        }
+        Some(target.clone())
+    } else if target.is_dir() {
+        None
+    } else {
+        return ToolResult::error(format!(
+            "Error: path is not a file or directory: {}",
+            target.display()
+        ));
+    };
+    let root = match &single_file {
+        Some(file) => file
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")),
+        None => target,
+    };
 
     let include_pattern = match args
         .get("include")
@@ -215,11 +269,19 @@ fn run_grep(args: &serde_json::Value, cancel: Option<&CancellationToken>) -> Too
     };
     // The walk itself is cancellable now: a stopped walk lands in the same
     // partial-results path as a stopped scan loop.
+    let walk = match &single_file {
+        Some(file) => FileWalk {
+            files: vec![file.clone()],
+            skipped: SkippedPaths::default(),
+            complete: true,
+        },
+        None => walk_files(&root, should_stop.as_ref(), deadline),
+    };
     let FileWalk {
         files,
         skipped,
         complete,
-    } = walk_files(&root, should_stop.as_ref(), deadline);
+    } = walk;
     let mut skipped = skipped;
     let files = if complete {
         files
@@ -470,7 +532,7 @@ fn walk_dir_recursive(
                     {
                         return false;
                     }
-                } else if metadata.is_file() {
+                } else if metadata.is_file() && !is_excluded_file_name(&path) {
                     result.push(path);
                 }
             }
@@ -484,6 +546,13 @@ fn is_excluded_dir_name(path: &std::path::Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .map(|s| DEFAULT_EXCLUDE_DIRS.contains(&s))
+        .unwrap_or(false)
+}
+
+fn is_excluded_file_name(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| DEFAULT_EXCLUDE_FILES.contains(&s))
         .unwrap_or(false)
 }
 
@@ -535,6 +604,83 @@ mod tests {
             PathBuf::from("node_modules").as_path()
         ));
         assert!(!is_excluded_dir_name(PathBuf::from("src").as_path()));
+    }
+
+    #[test]
+    fn path_searches_only_the_named_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target.sh");
+        let other = tmp.path().join("other.sh");
+        std::fs::write(&target, "needle in target\n").unwrap();
+        std::fs::write(&other, "needle in other\n").unwrap();
+
+        let result = run_grep(
+            &serde_json::json!({
+                "pattern": "needle",
+                "path": target.to_str().unwrap()
+            }),
+            None,
+        );
+        assert!(result.ok, "{}", result.output);
+        assert!(result.output.contains("target.sh:1: needle in target"));
+        assert!(!result.output.contains("other.sh"));
+    }
+
+    #[test]
+    fn unknown_argument_is_rejected_instead_of_defaulting_to_cwd() {
+        let result = run_grep(
+            &serde_json::json!({
+                "pattern": "needle",
+                "bogus": "/tmp/file.sh"
+            }),
+            None,
+        );
+        assert!(!result.ok);
+        assert!(
+            result.output.contains("unknown argument") && result.output.contains("bogus"),
+            "{}",
+            result.output
+        );
+    }
+
+    #[test]
+    fn path_and_root_together_are_rejected() {
+        let result = run_grep(
+            &serde_json::json!({
+                "pattern": "needle",
+                "path": "/tmp/a.sh",
+                "root": "/tmp"
+            }),
+            None,
+        );
+        assert!(!result.ok);
+        assert!(
+            result.output.contains("either `path` or `root`"),
+            "{}",
+            result.output
+        );
+    }
+
+    #[test]
+    fn internal_dialog_file_is_skipped_in_directory_walks() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".aish-dialog.jsonl"), "needle\n").unwrap();
+        std::fs::write(tmp.path().join("target.txt"), "needle\n").unwrap();
+
+        let result = run_grep(
+            &serde_json::json!({
+                "pattern": "needle",
+                "root": tmp.path().to_str().unwrap()
+            }),
+            None,
+        );
+        assert!(result.ok, "{}", result.output);
+        assert!(result.output.contains("target.txt:1: needle"));
+        assert!(
+            !result.output.contains(".aish-dialog.jsonl"),
+            "{}",
+            result.output
+        );
     }
 
     #[test]

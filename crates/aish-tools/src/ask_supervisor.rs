@@ -84,6 +84,13 @@ impl Tool for AskSupervisorTool {
          needs approval, or when you are blocked by something only they know."
     }
 
+    fn prompt(&self) -> &str {
+        "Use this tool when you are blocked on a decision or fact that only the \
+         supervising person can supply. Pass a short `question` and, when useful, \
+         `why_blocked`. The question ends this turn; do not keep calling tools after \
+         asking, and do not ask questions only in prose."
+    }
+
     fn parameters(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
@@ -142,6 +149,13 @@ mod tests {
         assert!(result.ok);
         assert_eq!(sink.take().as_deref(), Some("Which branch?"));
         assert_eq!(sink.take(), None, "taking twice must not repeat");
+    }
+
+    #[test]
+    fn the_tool_is_documented_for_the_system_prompt_appendix() {
+        let tool = AskSupervisorTool::new(QuestionSink::new());
+        assert!(tool.prompt().contains("ends this turn"));
+        assert!(tool.prompt().contains("do not ask questions only in prose"));
     }
 
     /// The tool must end the turn, not ask the model to keep going.

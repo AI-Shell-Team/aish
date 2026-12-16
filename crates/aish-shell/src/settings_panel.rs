@@ -181,6 +181,9 @@ pub enum SettingKey {
     EnableScripts,
     PtyDaemonEnabled,
     SupervisorEnabled,
+    SupervisorProactiveMode,
+    SupervisorProactiveSlowJudge,
+    SupervisorProactiveWatch,
     CodexAuthPath,
     SessionDbPath,
     SkillAutoSearch,
@@ -241,6 +244,9 @@ impl SettingKey {
             SettingKey::EnableScripts => "enable_scripts",
             SettingKey::PtyDaemonEnabled => "pty_daemon_enabled",
             SettingKey::SupervisorEnabled => "supervisor_enabled",
+            SettingKey::SupervisorProactiveMode => "supervisor_proactive_mode",
+            SettingKey::SupervisorProactiveSlowJudge => "supervisor_proactive_slow_judge",
+            SettingKey::SupervisorProactiveWatch => "supervisor_proactive_watch",
             SettingKey::CodexAuthPath => "codex_auth_path",
             SettingKey::SessionDbPath => "session_db_path",
             SettingKey::SkillAutoSearch => "skill_auto_search",
@@ -529,6 +535,21 @@ pub const SETTINGS: &[SettingDef] = &[
         kind: SettingKind::Bool,
     },
     SettingDef {
+        key: SettingKey::SupervisorProactiveMode,
+        category: SettingCategory::Advanced,
+        kind: SettingKind::Choice(&["legacy", "shadow", "active"]),
+    },
+    SettingDef {
+        key: SettingKey::SupervisorProactiveSlowJudge,
+        category: SettingCategory::Advanced,
+        kind: SettingKind::Bool,
+    },
+    SettingDef {
+        key: SettingKey::SupervisorProactiveWatch,
+        category: SettingCategory::Advanced,
+        kind: SettingKind::Bool,
+    },
+    SettingDef {
         key: SettingKey::CodexAuthPath,
         category: SettingCategory::Advanced,
         kind: SettingKind::Text,
@@ -811,6 +832,13 @@ pub fn current_raw(cfg: &ConfigModel, key: SettingKey) -> String {
         SettingKey::SessionDbPath => cfg.session_db_path.clone().unwrap_or_default(),
         SettingKey::PtyDaemonEnabled => bool_str(cfg.pty_daemon_enabled),
         SettingKey::SupervisorEnabled => bool_str(cfg.supervisor_enabled()),
+        SettingKey::SupervisorProactiveMode => cfg.supervisor.proactive.mode.as_str().to_string(),
+        SettingKey::SupervisorProactiveSlowJudge => {
+            bool_str(cfg.supervisor.proactive.slow_judge.enabled)
+        }
+        SettingKey::SupervisorProactiveWatch => {
+            bool_str(cfg.supervisor.proactive.categories.watch.enabled)
+        }
         SettingKey::SkillAutoSearch => bool_str(cfg.skills.auto_search),
     };
     // Normalize Choice values to their canonical option so the display and
@@ -967,6 +995,16 @@ pub fn apply(cfg: &mut ConfigModel, key: SettingKey, value: &str) -> Result<(), 
         SettingKey::EnableScripts => cfg.enable_scripts = parse_bool(value)?,
         SettingKey::PtyDaemonEnabled => cfg.pty_daemon_enabled = parse_bool(value)?,
         SettingKey::SupervisorEnabled => cfg.supervisor.enabled = parse_bool(value)?,
+        SettingKey::SupervisorProactiveMode => {
+            cfg.supervisor.proactive.mode =
+                value.parse::<aish_config::SupervisorProactiveMode>()?;
+        }
+        SettingKey::SupervisorProactiveSlowJudge => {
+            cfg.supervisor.proactive.slow_judge.enabled = parse_bool(value)?;
+        }
+        SettingKey::SupervisorProactiveWatch => {
+            cfg.supervisor.proactive.categories.watch.enabled = parse_bool(value)?;
+        }
         SettingKey::CodexAuthPath => cfg.codex_auth_path = opt_string(value),
         SettingKey::SessionDbPath => cfg.session_db_path = opt_string(value),
         SettingKey::SkillAutoSearch => cfg.skills.auto_search = parse_bool(value)?,
@@ -1187,6 +1225,9 @@ mod tests {
             SettingKey::EnableScripts,
             SettingKey::PtyDaemonEnabled,
             SettingKey::SupervisorEnabled,
+            SettingKey::SupervisorProactiveMode,
+            SettingKey::SupervisorProactiveSlowJudge,
+            SettingKey::SupervisorProactiveWatch,
             SettingKey::CodexAuthPath,
             SettingKey::SessionDbPath,
             SettingKey::SkillAutoSearch,
@@ -1375,6 +1416,59 @@ mod tests {
         assert!(requires_restart(SettingKey::SupervisorEnabled));
         apply(&mut cfg, SettingKey::SupervisorEnabled, "true").unwrap();
         assert!(cfg.supervisor_enabled());
+    }
+
+    #[test]
+    fn supervisor_proactive_settings_round_trip() {
+        let mut cfg = default_cfg();
+        assert_eq!(
+            current_raw(&cfg, SettingKey::SupervisorProactiveMode),
+            "active"
+        );
+        assert_eq!(
+            current_raw(&cfg, SettingKey::SupervisorProactiveSlowJudge),
+            "true"
+        );
+        assert_eq!(
+            current_raw(&cfg, SettingKey::SupervisorProactiveWatch),
+            "true"
+        );
+        for key in [
+            SettingKey::SupervisorProactiveMode,
+            SettingKey::SupervisorProactiveSlowJudge,
+            SettingKey::SupervisorProactiveWatch,
+        ] {
+            assert!(requires_restart(key));
+        }
+
+        apply(&mut cfg, SettingKey::SupervisorProactiveMode, "legacy").unwrap();
+        assert_eq!(
+            cfg.supervisor.proactive.mode,
+            aish_config::SupervisorProactiveMode::Legacy
+        );
+        assert_eq!(
+            current_raw(&cfg, SettingKey::SupervisorProactiveMode),
+            "legacy"
+        );
+        assert!(apply(&mut cfg, SettingKey::SupervisorProactiveMode, "invalid").is_err());
+        apply(&mut cfg, SettingKey::SupervisorProactiveMode, "shadow").unwrap();
+        assert_eq!(
+            cfg.supervisor.proactive.mode,
+            aish_config::SupervisorProactiveMode::Shadow
+        );
+
+        apply(&mut cfg, SettingKey::SupervisorProactiveSlowJudge, "off").unwrap();
+        assert!(!cfg.supervisor.proactive.slow_judge.enabled);
+        assert_eq!(
+            current_raw(&cfg, SettingKey::SupervisorProactiveSlowJudge),
+            "false"
+        );
+        apply(&mut cfg, SettingKey::SupervisorProactiveWatch, "off").unwrap();
+        assert!(!cfg.supervisor.proactive.categories.watch.enabled);
+        assert_eq!(
+            current_raw(&cfg, SettingKey::SupervisorProactiveWatch),
+            "false"
+        );
     }
 
     #[test]

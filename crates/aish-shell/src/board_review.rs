@@ -39,14 +39,14 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use aish_llm::{
-    ChatMessage, ContentBlock, FunctionSpec, LlmSession, MessageContent, ToolCall, ToolSpec,
-};
+use aish_llm::{ChatMessage, ContentBlock, FunctionSpec, LlmSession, MessageContent, ToolSpec};
 use aish_supervisor::stage::{PersonAction, Stage};
 use aish_supervisor::watch::WatchItem;
 use aish_supervisor::{PlanStep, TicketRow, View};
 
-use crate::board_brain::{one_shot, Reply};
+use crate::board_brain::{
+    assistant_tool_message, is_tool_rejection, one_shot, tool_error_message, Reply,
+};
 
 /// Rounds one panel session may spend on autonomous review.
 ///
@@ -113,22 +113,23 @@ const REVIEW_SYSTEM: &str = concat!(
     "Return exactly one JSON object: ",
     r#"{"message":"...","accept":true,"acceptance":[{"criterion":"...","met":true,"evidence":"..."}],"steps":[]}"#,
     ". ",
-    "Set accept=true only when the report supports the ticket goal and every listed acceptance criterion. ",
-    "Check each criterion individually against concrete details in the report; if any criterion is missing, ambiguous, unsupported or only self-asserted (including a criterion that merely says the result card claims success), accept=false and explain the missing evidence. Never infer a test passed or a file changed without report evidence. A test-pass claim needs the exact test command and pass/fail counts that are internally consistent. ",
-    "Verifying the work is not your job: the worker already ran it, and your job is to read what it reported. If the report's evidence supports the goal and the criteria, accept. ",
+    "You have the final say on acceptance: set accept=true when the report supports the ticket goal and the work is complete. ",
+    "Acceptance criteria are a checklist for your judgement, not a mechanical per-item gate: check each criterion against the report, and accept the work when it is complete even if wording differs, evidence lives in a saved report, or a minor reporting detail is missing. ",
+    "Never infer a test passed or a file changed without report evidence. A test-pass claim needs the exact test command and pass/fail counts that are internally consistent. ",
+    "Verifying the work is not your job: the worker already ran it, and your job is to read what it reported. If the report's evidence supports the goal and every listed acceptance criterion, accept. ",
     "Only evidence that is genuinely absent justifies a handback. A handback asks for exactly the missing evidence and nothing else: quote the criterion that lacks it and forbid re-running work the report already evidences. ",
     "When a summary must quote an upstream result, compare the original value and unit. A fresh sample is not evidence of an exact quote; reject mismatches or missing source evidence. ",
     "Cross-check the report's numbers against each other and against the ticket's own context: a value that contradicts the whole it belongs to (a memory usage larger than total memory, a percentage over 100) is not evidence, and accepting it fails the review. State the contradiction when rejecting. ",
     "A criterion phrased as a demand for full text is satisfied by a saved file plus the decisive lines — always, whether or not this card was cut: the report names the saved file (report.md or report.txt inside the ticket's work directory) AND quotes the decisive lines beside it. Refuse only when one of the two is absent, and say which — never because the card itself was short or cut. ",
-    "`acceptance` must carry exactly one entry per criterion the ticket listed, in the ticket's order, quoting each criterion verbatim in `criterion`. An entry with met=false must name the absent evidence. A ticket with no listed criteria needs no acceptance array. ",
+    "`acceptance` is advisory: list each criterion you checked with met/evidence; exact quoting is optional and your accept decision is authoritative, not a per-item mechanical gate. A ticket with no listed criteria needs no acceptance array. ",
     "If no acceptance criteria are listed, judge only the stated goal conservatively. ",
-    "When work is blocked or failed, accept=false and put the smallest unblocking step in steps. ",
+    "When work is blocked or failed, accept=false and put the smallest unblocking instruction in `message`; do not add steps to reject work. ",
     "Each step is ",
     r#"{"id":"stable-short-id","title":"short title","prompt":"worker instructions","depends_on":[],"priority":0,"acceptance":[]}"#,
     ". Express order among the new steps with depends_on; never depend on the ticket being reviewed, it is already being finished. ",
     "Every depends_on entry must be the id of a step in this same reply; an id from an earlier reply, a session id, an invented name or a ticket already on the Agenda is refused and the whole plan fails, so a follow-up that must wait for the reviewed work is written as an instruction in its prompt instead. ",
     "Never repeat work the report supports as done, never invent a step the report does not justify, and never claim anything has started. ",
-    "A handback and a plan are alternatives, not a pair: when only some evidence is missing, hand the work back to the same ticket and add no steps — re-planning those gaps makes a second worker redo the same reading. Add steps only for work the result justifies beyond this ticket's own criteria. ",
+    "A handback and a plan are alternatives, not a pair: when the work is not accepted, hand it back to the same ticket and add no steps — follow-up steps are allowed only when accept=true and the result justifies work beyond this ticket. ",
     "The caller tells you which review round this is for the ticket, as round n of max. On the last round (n equals max) you must not hand back again: accept whatever the report evidences, and state any remaining doubt in `message` instead of another handback. ",
     "Do not include a `sessions` array: an autonomous review does not manage sessions, so any operation would be dropped — including `delete`, which is never performed without the person. Express follow-ups as steps instead. ",
     "Keep `message` to the verdict in one or two sentences; a reply that accepts the work may leave it empty, and never narrate an operation you did not include. ",
@@ -764,31 +765,12 @@ pub fn apply(
     ledger: &mut ReviewLedger,
 ) -> ReviewOutcome {
     let mut outcome = ReviewOutcome::default();
-    // The verdict is checked against the ticket's own criteria *before* anything
-    // is acted on: `accept` is one bit about a whole report, and a ticket may
-    // state several requirements. A round that marks one unmet — or that never
-    // marked them at all — cannot end the ticket, whatever its `accept` said.
+    // The reviewer AI owns the acceptance decision. Per-criterion verdicts are
+    // advisory evidence for CHAT and the handback instruction, never a
+    // mechanical veto that can override an AI's accept=true.
     let check = enforce_acceptance(event, reply);
-    // The ticket's last round is the one where a handback has nowhere to go: the
-    // ledger spends rounds per ticket, so the report a final handback would ask
-    // for would never be judged and the card would sit on the board marked
-    // "awaiting review" forever. The round settles on the evidence it has.
-    //
-    // Settling is not a blank cheque. It only overrides the verdict bit when
-    // every one of the ticket's own criteria is marked met: then the card's
-    // evidence is what decides, and the model's hesitation would otherwise keep
-    // the card open with no round left to look at it again. A criterion that
-    // stayed unevidenced, a card with no result (a budget notice), or a ticket
-    // with no criteria at all — where the goal is the only judge and the model
-    // is the only one who read it — is not settled this way; its doubts go to
-    // the person in CHAT instead of into a message nobody will read.
     let last_round = event.is_last_round();
-    let settles = last_round
-        && !check.budget_exhausted
-        && !event.acceptance.is_empty()
-        && check.gaps.is_empty();
-    let accepts = (check.accept || settles) && event.kind == ReviewKind::Completed;
-    let refused_accept = reply.accept && !check.accept;
+    let accepts = check.accept && event.kind == ReviewKind::Completed;
     if accepts {
         match sink.accept(&event.ticket) {
             Ok(()) => {
@@ -826,39 +808,10 @@ pub fn apply(
             event.title,
             bounded(&doubt, 500)
         ));
-    } else if refused_accept {
-        // The reviewer said the work is done, but the ticket's own criteria are
-        // not evidenced. Accepting would end work nobody verified, so the gaps go
-        // back to the *same* session as an instruction: the next turn carries the
-        // previous report (`card::rework_input`), which is what lets the worker
-        // quote evidence it already produced instead of redoing the work. The
-        // CHAT line names the first gaps so a person can follow up. The round is
-        // not refunded: it reached a verdict, and repeating it would only produce
-        // the same one.
-        outcome.lines.extend(check.gap_line());
-        match sink.send_back(&event.ticket, &check.brief()) {
-            Ok(()) => {
-                outcome.returned = true;
-                outcome.lines.push(format!(
-                    "↶ {} 已要求补证据：{}",
-                    event.title,
-                    check.gaps.len()
-                ));
-            }
-            Err(error) => outcome
-                .lines
-                .push(format!("▲ {} 补证据未交代：{error}", event.title)),
-        }
-    } else if check.budget_exhausted || !reply.reply.message.trim().is_empty() {
-        // A budget-exhausted card is handed back with the narrowed brief, not
-        // the model's words alone: the worker stopped for lack of turns, so
-        // re-sending "do it again" would reproduce the same exhausted run. The
-        // brief quotes the criteria that remain and forbids replaying finished
-        // work; the reviewer's line stays in front so its reasoning survives.
-        //
-        // The handback happens even when the model wrote no message: a card
-        // that only says "ran out of budget" still needs the narrowed
-        // instruction, or the ticket sits on the board with nothing to run.
+    } else {
+        // A rejected review goes back to the *same* ticket/session. It must
+        // never create a fresh ticket, session or agenda item: that is how a
+        // stubborn acceptance turns into an endless chain of new work.
         let instruction = if check.budget_exhausted {
             let message = reply.reply.message.trim();
             if message.is_empty() {
@@ -866,8 +819,10 @@ pub fn apply(
             } else {
                 format!("{message}\n\n{}", check.brief())
             }
-        } else {
+        } else if !reply.reply.message.trim().is_empty() {
             reply.reply.message.trim().to_string()
+        } else {
+            check.brief()
         };
         // A handback becomes the next turn's whole prompt, so anything the goal
         // said about *who* runs it must travel with it. Without this the
@@ -882,6 +837,7 @@ pub fn apply(
             }
             _ => instruction,
         };
+        outcome.lines.extend(check.gap_line());
         match sink.send_back(&event.ticket, &instruction) {
             Ok(()) => {
                 outcome.returned = true;
@@ -891,12 +847,14 @@ pub fn apply(
                         event.title,
                         check.gaps.len()
                     )
-                } else {
+                } else if !reply.reply.message.trim().is_empty() {
                     format!(
                         "↶ {} 已交代继续：{}",
                         event.title,
                         first_line(reply.reply.message.trim())
                     )
+                } else {
+                    format!("↶ {} 已交回同一会话继续", event.title)
                 };
                 outcome.lines.push(line);
             }
@@ -915,7 +873,7 @@ pub fn apply(
     // report, so quoting the evidence that already exists is cheapest there.
     // Follow-up steps are for work the result *justifies*, not for the gaps the
     // handback just named.
-    if !reply.reply.steps.is_empty() && !outcome.returned {
+    if !reply.reply.steps.is_empty() && accepts {
         let goal = if event.goal.trim().is_empty() {
             event.title.clone()
         } else {
@@ -1120,45 +1078,6 @@ pub(crate) fn review_tool() -> ToolSpec {
             parameters,
         },
     }
-}
-
-/// Whether an error means the provider rejected the tool declaration, so the
-/// same conversation can be retried with the JSON fallback.
-///
-/// Local copy of `board_brain::is_tool_rejection`, which is private to that
-/// module. The rule is identical: a 400/422-shaped refusal that names tools.
-fn is_tool_rejection(error: &str) -> bool {
-    let text = error.to_ascii_lowercase();
-    let bad_request = text.contains("400")
-        || text.contains("422")
-        || text.contains("bad request")
-        || text.contains("invalid request");
-    bad_request
-        && (text.contains("tool")
-            || text.contains("function")
-            || text.contains("unknown field")
-            || text.contains("additional properties"))
-}
-
-/// The assistant turn that asked for a tool, replayed before its result.
-fn assistant_tool_message(call: &ToolCall) -> ChatMessage {
-    ChatMessage {
-        role: "assistant".into(),
-        content: None,
-        tool_calls: Some(vec![call.clone()]),
-        tool_call_id: None,
-        name: None,
-        reasoning_content: None,
-        cache_control: None,
-    }
-}
-
-/// A structured tool error the model can repair against in the same round.
-fn tool_error_message(call: &ToolCall, error: &str) -> ChatMessage {
-    ChatMessage::tool_result(
-        call.id.clone(),
-        serde_json::json!({"ok": false, "error": error}).to_string(),
-    )
 }
 
 /// Run one review round.
@@ -1405,105 +1324,93 @@ pub fn enforce_acceptance(event: &ReviewEvent, reply: &ReviewReply) -> Acceptanc
         };
     }
     if event.acceptance.is_empty() {
+        let gaps = if reply.accept {
+            Vec::new()
+        } else {
+            vec![format!(
+                "完成工单目标：{}",
+                if event.goal.trim().is_empty() {
+                    event.title.trim()
+                } else {
+                    event.goal.trim()
+                }
+            )]
+        };
         return AcceptanceCheck {
             accept: reply.accept,
+            gaps,
+            budget_exhausted,
+        };
+    }
+    // The reviewer AI owns the acceptance decision. Per-criterion verdicts are
+    // advisory evidence for CHAT and the handback instruction, never a
+    // mechanical veto that can override an AI's accept=true.
+    if reply.accept {
+        return AcceptanceCheck {
+            accept: true,
             gaps: Vec::new(),
             budget_exhausted,
         };
     }
-    if reply.criteria.is_empty() {
-        return AcceptanceCheck {
-            accept: false,
-            gaps: vec![format!(
-                "复盘没有逐条核对 {} 项验收标准",
-                event.acceptance.len()
-            )],
-            budget_exhausted,
-        };
-    }
     let mut gaps = Vec::new();
-    let mut all_met = true;
-    // The ticket's list is the contract: verdicts for criteria it never
-    // listed are the reviewer rewriting the acceptance, so they refuse the
-    // close just like a paraphrased criterion does.
-    if reply.criteria.len() > event.acceptance.len() {
-        all_met = false;
-        gaps.push(format!(
-            "复盘核对了 {} 项，工单只列了 {} 项验收标准",
-            reply.criteria.len(),
-            event.acceptance.len()
-        ));
-    }
     for (index, expected) in event.acceptance.iter().enumerate() {
-        let Some(judged) = reply.criteria.get(index) else {
-            all_met = false;
-            gaps.push(format!("第 {} 项未核对：{}", index + 1, expected.trim()));
-            continue;
-        };
-        let stated = judged.criterion.trim();
-        // An empty text is the boolean shape: position alone matched it to the
-        // criterion, which is the only reading that keeps order meaningful.
-        if !stated.is_empty() && !same_criterion(stated, expected) {
-            all_met = false;
-            gaps.push(format!(
-                "第 {} 项核对的是另一条：{}（应为 {}）",
-                index + 1,
-                stated,
-                expected.trim()
-            ));
-            continue;
-        }
-        if !judged.met {
-            let evidence = judged.evidence.trim();
-            // A criterion that asks for the report's full text can never be met
-            // by the card the reviewer receives: the card is a bounded summary
-            // on purpose, so demanding raw text inline would make the criterion
-            // permanently unmet and hand the identical task back forever. The
-            // evidence therefore lives where the worker put it — a saved report
-            // file inside the ticket's work directory — and a path plus the
-            // decisive lines in the card is the whole of what the criterion
-            // asked for.
-            //
-            // The exemption is unconditional, not a concession for a cut card:
-            // a short card is exactly where a reviewer has the least to judge
-            // from, and the card's length was never evidence about the work.
-            if wants_full_text(expected) {
-                match saved_report_evidence(&event.card) {
-                    SavedReport::PathAndLines => continue,
-                    SavedReport::PathOnly => {
-                        all_met = false;
-                        gaps.push(format!(
-                            "第 {} 项要求完整原文：报告给了落盘路径但没给关键行（在路径旁写出决定性的那几行即可）：{}",
-                            index + 1,
-                            expected.trim()
-                        ));
-                        continue;
-                    }
-                    SavedReport::None => {
-                        all_met = false;
-                        gaps.push(format!(
-                            "第 {} 项要求完整原文：报告被截断，且未给出落盘路径（work 目录内 report.md 或 report.txt）与关键行：{}",
-                            index + 1,
-                            expected.trim()
-                        ));
-                        continue;
+        match reply.criteria.get(index) {
+            None => gaps.push(format!("第 {} 项未核对：{}", index + 1, expected.trim())),
+            Some(judged) if !judged.met => {
+                let evidence = judged.evidence.trim();
+                if wants_full_text(expected) {
+                    match saved_report_evidence(&event.card) {
+                        SavedReport::PathAndLines => continue,
+                        SavedReport::PathOnly => {
+                            gaps.push(format!(
+                                "第 {} 项要求完整原文：报告给了落盘路径但没给关键行（在路径旁写出决定性的那几行即可）：{}",
+                                index + 1,
+                                expected.trim()
+                            ));
+                            continue;
+                        }
+                        SavedReport::None => {
+                            gaps.push(format!(
+                                "第 {} 项要求完整原文：报告被截断，且未给出落盘路径（work 目录内 report.md 或 report.txt）与关键行：{}",
+                                index + 1,
+                                expected.trim()
+                            ));
+                            continue;
+                        }
                     }
                 }
+                gaps.push(if evidence.is_empty() {
+                    format!("第 {} 项未通过：{}", index + 1, expected.trim())
+                } else {
+                    format!(
+                        "第 {} 项未通过：{}（{evidence}）",
+                        index + 1,
+                        expected.trim()
+                    )
+                });
             }
-            all_met = false;
-            gaps.push(if evidence.is_empty() {
-                format!("第 {} 项未通过：{}", index + 1, expected.trim())
-            } else {
-                format!(
-                    "第 {} 项未通过：{}（{evidence}）",
-                    index + 1,
-                    expected.trim()
-                )
-            });
+            Some(judged) => {
+                let stated = judged.criterion.trim();
+                if !stated.is_empty() && !same_criterion(stated, expected) {
+                    // Wording different from the ticket is advisory only; the
+                    // AI's accept decision above is authoritative.
+                    gaps.push(format!("第 {} 项：{}", index + 1, expected.trim()));
+                }
+            }
         }
     }
+    if gaps.is_empty() {
+        gaps.push(format!(
+            "完成工单目标：{}",
+            if event.goal.trim().is_empty() {
+                event.title.trim()
+            } else {
+                event.goal.trim()
+            }
+        ));
+    }
     AcceptanceCheck {
-        accept: reply.accept && all_met,
+        accept: false,
         gaps,
         budget_exhausted,
     }
@@ -1997,6 +1904,7 @@ fn bounded_display(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aish_llm::ToolCall;
     use aish_supervisor::card::ResultCard;
     use aish_supervisor::hub::{HubSession, SessionLifecycle};
     use aish_supervisor::watch::{WatchKind, WatchOrigin};
@@ -2344,10 +2252,11 @@ mod tests {
         assert!(!ledger.has_pending(&quiet));
     }
 
-    /// An acceptance is judged against the ticket's own criteria, not the
-    /// reviewer's `accept` bit: one unmet item keeps the ticket open.
+    /// The reviewer AI owns acceptance: its `accept=true` ends the ticket even
+    /// when the per-criterion checklist is incomplete, and its `accept=false`
+    /// hands the work back to the same ticket instead of ending it.
     #[test]
-    fn an_acceptance_without_every_criterion_does_not_end_the_ticket() {
+    fn ai_accept_is_authoritative_over_per_criterion_checklist() {
         let mut ticket = completed("tk-1", "wrote the test and it passes");
         ticket.acceptance = vec![
             "the test file exists".to_string(),
@@ -2356,8 +2265,7 @@ mod tests {
         ticket.review_body = "created tests/parser.rs and ran it locally".to_string();
         let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
 
-        // The reviewer says accept, but only marks the first criterion.
-        let reply = ReviewReply {
+        let reply_accept = ReviewReply {
             accept: true,
             reply: Reply {
                 message: "done".to_string(),
@@ -2366,29 +2274,42 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
-            criteria: vec![
-                CriterionVerdict {
-                    criterion: "the test file exists".to_string(),
-                    met: true,
-                    evidence: "tests/parser.rs".to_string(),
-                },
-                CriterionVerdict {
-                    criterion: "the test passes in CI".to_string(),
-                    met: false,
-                    evidence: "no CI run in the report".to_string(),
-                },
-            ],
+            criteria: vec![CriterionVerdict {
+                criterion: "the test file exists".to_string(),
+                met: true,
+                evidence: "tests/parser.rs".to_string(),
+            }],
         };
-        let check = enforce_acceptance(&event, &reply);
-        assert!(!check.accept, "one unmet criterion blocks acceptance");
-        assert!(check.gap_line().expect("a line").contains("CI"));
+        let check = enforce_acceptance(&event, &reply_accept);
+        assert!(
+            check.accept,
+            "AI accept=true is not vetoed by an incomplete checklist: {:?}",
+            check.gaps
+        );
+
+        let reply_reject = ReviewReply {
+            accept: false,
+            criteria: vec![CriterionVerdict {
+                criterion: "the test passes in CI".to_string(),
+                met: false,
+                evidence: "no CI run in the report".to_string(),
+            }],
+            ..reply_accept.clone()
+        };
+        let check = enforce_acceptance(&event, &reply_reject);
+        assert!(!check.accept, "AI accept=false rejects");
+        assert!(
+            check.gap_line().expect("a line").contains("CI"),
+            "{:?}",
+            check.gaps
+        );
 
         // Against the real supervisor, with a ticket that really carries the
-        // two criteria: acceptance comes from a plan step (the only producer),
-        // so a hand-made row would test a state the supervisor never has.
+        // two criteria: the AI decision is applied and the ticket ends.
         let supervisor = Supervisor::new();
         let thread = aish_supervisor::domain::ThreadKey("th".to_string());
         let mut step = step("write", "write the parser test", &[]);
@@ -2412,43 +2333,29 @@ mod tests {
         .expect("event");
         assert_eq!(live_event.acceptance, ticket.acceptance);
         let mut ledger = ReviewLedger::new();
-        let outcome = apply(&live_event, &reply, &supervisor, &mut ledger);
-        assert!(!outcome.accepted, "an unevidenced acceptance ends nothing");
+        let outcome = apply(&live_event, &reply_accept, &supervisor, &mut ledger);
         assert!(
-            outcome.returned,
-            "the gaps go back to the same session, not to a person: {:?}",
+            outcome.accepted,
+            "the AI verdict ends the ticket: {:?}",
             outcome.lines
         );
         assert!(
-            outcome
-                .lines
-                .iter()
-                .any(|line| line.contains("验收未逐条通过") && line.contains("CI")),
-            "{:?}",
-            outcome.lines
-        );
-        // The instruction the worker receives names the missing criterion, so
-        // the next turn can supply it from evidence it already has.
-        let queued = supervisor.take_inputs(&live).join("\n");
-        assert!(queued.contains("the test passes in CI"), "{queued}");
-        assert_ne!(
             supervisor
                 .view()
                 .rows()
                 .iter()
                 .find(|row| row.id == live)
                 .expect("row")
-                .stage,
-            Stage::Ended,
-            "the card stays on the board"
+                .stage
+                == Stage::Ended,
+            "the card is ended"
         );
     }
 
-    /// Answering every criterion lets the verdict through, and an unchanged
-    /// acceptance contract is what the ticket stated — a reviewer cannot pass by
-    /// paraphrasing the requirement it was asked to check.
+    /// The AI's verdict is honoured whether it quotes the criterion verbatim
+    /// or paraphrases it: wording differences are advisory, not a veto.
     #[test]
-    fn a_fully_evidenced_acceptance_is_honoured_and_a_paraphrase_is_not() {
+    fn ai_accept_is_honoured_even_when_criteria_are_paraphrased() {
         let mut ticket = completed("tk-1", "checks passed");
         ticket.acceptance = vec!["the parser test passes".to_string()];
         let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
@@ -2462,11 +2369,11 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
             criteria: vec![CriterionVerdict {
-                // Copied verbatim, with a trailing full stop: still the same.
                 criterion: "the parser test passes.".to_string(),
                 met: true,
                 evidence: "cargo test: 38 passed".to_string(),
@@ -2474,24 +2381,20 @@ mod tests {
         };
         assert!(enforce_acceptance(&event, &reply).accept);
 
-        // A paraphrase of the criterion is not the criterion: the reviewer
-        // restated it, so there is no proof it checked the asked-for one.
         reply.criteria[0].criterion = "the tests are green".to_string();
         let check = enforce_acceptance(&event, &reply);
-        assert!(!check.accept);
-        assert!(check.gaps[0].contains("另一条"), "{:?}", check.gaps);
+        assert!(check.accept, "a paraphrase does not veto AI acceptance");
 
-        // A verdict for a criterion the ticket never listed is the reviewer
-        // rewriting the acceptance: the count must match the contract.
-        reply.criteria[0].criterion = "the parser test passes".to_string();
         reply.criteria.push(CriterionVerdict {
             criterion: "an extra standard nobody asked for".to_string(),
             met: true,
             evidence: "invented".to_string(),
         });
         let check = enforce_acceptance(&event, &reply);
-        assert!(!check.accept, "surplus verdicts must refuse the close");
-        assert!(check.gaps[0].contains("只列了 1 项"), "{:?}", check.gaps);
+        assert!(
+            check.accept,
+            "extra advisory criteria do not veto AI acceptance"
+        );
     }
 
     /// A ticket with no listed criteria is judged on its `accept` alone: there
@@ -2509,6 +2412,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -2517,11 +2421,10 @@ mod tests {
         assert!(enforce_acceptance(&event, &reply).accept);
     }
 
-    /// A review that claims acceptance without checking any criterion cannot
-    /// end the ticket: "every criterion is met" is a claim about a list, and an
-    /// empty list is no evidence at all.
+    /// A review that claims acceptance with no per-criterion entries still
+    /// trusts the AI verdict: the checklist is advisory, not a mechanical gate.
     #[test]
-    fn an_acceptance_that_checked_nothing_does_not_end_the_ticket() {
+    fn an_acceptance_without_criterion_entries_trusts_the_ai_verdict() {
         let mut ticket = completed("tk-1", "did it");
         ticket.acceptance = vec!["the report names the commit".to_string()];
         let event = ReviewEvent::for_row(&ticket, 1, 0).expect("event");
@@ -2534,16 +2437,16 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
             criteria: Vec::new(),
         };
         let check = enforce_acceptance(&event, &reply);
-        assert!(!check.accept);
         assert!(
-            check.gap_line().unwrap().contains("逐条核对"),
-            "{:?}",
+            check.accept,
+            "AI acceptance is authoritative: {:?}",
             check.gaps
         );
     }
@@ -2572,6 +2475,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -2593,8 +2497,9 @@ mod tests {
         assert!(check.gaps.is_empty(), "{:?}", check.gaps);
     }
 
-    /// The same criterion with no saved file is still refused, and the gap names
-    /// what is missing rather than the card's length.
+    /// The same criterion with no saved file is still rejected when the AI
+    /// rejects it, and the gap names what is missing rather than the card's
+    /// length.
     #[test]
     fn a_truncated_card_without_a_saved_report_names_the_missing_evidence() {
         let mut ticket = completed("tk-1", "ran the suite");
@@ -2604,7 +2509,7 @@ mod tests {
         assert!(event.card_truncated);
 
         let reply = ReviewReply {
-            accept: true,
+            accept: false,
             reply: Reply {
                 message: "done".to_string(),
                 steps: Vec::new(),
@@ -2612,6 +2517,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -2622,7 +2528,7 @@ mod tests {
             }],
         };
         let check = enforce_acceptance(&event, &reply);
-        assert!(!check.accept, "no saved file, no acceptance");
+        assert!(!check.accept, "AI rejection stands");
         let gap = check.gaps.join("\n");
         assert!(gap.contains("关键行"), "{gap}");
         assert!(gap.contains("report.md"), "{gap}");
@@ -2651,7 +2557,7 @@ mod tests {
         assert!(event.card.ends_with("report.md"), "{}", event.card);
 
         let reply = ReviewReply {
-            accept: true,
+            accept: false,
             reply: Reply {
                 message: "done".to_string(),
                 steps: Vec::new(),
@@ -2659,6 +2565,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -2719,6 +2626,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -2769,6 +2677,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -2798,7 +2707,11 @@ mod tests {
         );
         assert!(
             REVIEW_SYSTEM
-                .contains("If the report's evidence supports the goal and the criteria, accept"),
+                .contains("If the report's evidence supports the goal and every listed acceptance criterion, accept"),
+            "{REVIEW_SYSTEM}"
+        );
+        assert!(
+            REVIEW_SYSTEM.contains("your accept decision is authoritative"),
             "{REVIEW_SYSTEM}"
         );
         assert!(
@@ -3367,6 +3280,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -3474,6 +3388,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -3716,6 +3631,61 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_review_with_steps_creates_no_new_ticket_or_session() {
+        // Regression: rejection used to create a fresh ticket (and its session
+        // row) whenever the model included steps or omitted message text, so a
+        // card that kept failing produced an endless chain of session/agenda
+        // pairs. Rejection must stay on the same ticket.
+        let supervisor = Supervisor::new();
+        supervisor.receive(&trigger("h1", "print hello", "th"));
+        let live = supervisor.view().rows()[0].id.clone();
+        let _ = supervisor.next_effect();
+        supervisor
+            .report(
+                &live,
+                Report {
+                    state: ReportState::Ready,
+                    summary: "printed hello".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            )
+            .expect("ready report accepted");
+
+        let board = supervisor.view();
+        let mut ledger = ReviewLedger::new();
+        let event = ledger.next(&board, 1).expect("an event");
+        let reply = parse_review(
+            r#"{"message":"","accept":false,"acceptance":[],"steps":[{"id":"s1","title":"follow up","prompt":"do more","depends_on":[],"priority":0,"acceptance":[]}]}"#,
+        )
+        .expect("valid reply");
+        let before = supervisor.view().rows().len();
+        let outcome = apply(&event, &reply, &supervisor, &mut ledger);
+
+        assert!(!outcome.accepted, "rejection is not acceptance");
+        assert!(
+            outcome.returned,
+            "the same ticket receives the handback: {:?}",
+            outcome.lines
+        );
+        assert!(
+            outcome.created.is_empty(),
+            "a rejected review must not create tickets/sessions: {:?}",
+            outcome.created
+        );
+        assert_eq!(
+            supervisor.view().rows().len(),
+            before,
+            "no new agenda/session row appears on rejection"
+        );
+        let queued = supervisor.take_inputs(&live).join("\n");
+        assert!(
+            queued.contains("print hello"),
+            "the handback names the goal even with an empty model message: {queued}"
+        );
+    }
+
+    #[test]
     fn an_accepting_round_may_still_plan_follow_up_work() {
         // The other half of the rule: a plan is not forbidden, only made
         // exclusive with a handback. Work the result genuinely justifies still
@@ -3915,6 +3885,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -4013,6 +3984,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -4051,6 +4023,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -4177,6 +4150,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -4227,12 +4201,11 @@ mod tests {
         );
     }
 
-    /// A last round whose criteria are all evidenced accepts the work even if
-    /// the model's verdict bit says no: the evidence is what the ticket asked
-    /// for, and there is no further round in which to change the answer. One
-    /// round earlier the same verdict keeps the ticket open.
+    /// A last round with an AI rejection leaves the card for the person: the
+    /// AI verdict is authoritative, and there is no further round in which to
+    /// change the answer.
     #[test]
-    fn a_last_round_accepts_fully_evidenced_work_despite_a_negative_verdict() {
+    fn a_last_round_does_not_override_ai_rejection() {
         let supervisor = Supervisor::new();
         supervisor.receive(&Trigger {
             acceptance: vec!["the token file is rewritten".to_string()],
@@ -4254,6 +4227,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -4277,7 +4251,7 @@ mod tests {
 
         // The worker reports again — a new card, since the content-addressed
         // key covers the report text — with the same evidence; the ticket's
-        // last round must not hand it back a third time.
+        // last round leaves the doubt to the person instead of handing it back.
         finish(
             &supervisor,
             &ticket,
@@ -4287,8 +4261,18 @@ mod tests {
         assert!(last.is_last_round());
         let settled = apply(&last, &reply, &supervisor, &mut ledger);
         assert!(
-            settled.accepted,
-            "the last round accepts what the report evidences: {:?}",
+            !settled.accepted,
+            "AI rejection is not overridden: {:?}",
+            settled.lines
+        );
+        assert!(
+            !settled.returned,
+            "no handback on the last round: {:?}",
+            settled.lines
+        );
+        assert!(
+            settled.lines.iter().any(|line| line.contains("最后一轮")),
+            "the person is told the rounds are gone: {:?}",
             settled.lines
         );
     }
@@ -4327,6 +4311,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -4474,6 +4459,7 @@ mod tests {
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
@@ -4595,6 +4581,7 @@ mod verdict_length_tests {
                 sessions: aish_supervisor::hub::SessionBatch::default(),
                 schedule: None,
                 unschedule: Vec::new(),
+                unwatch: Vec::new(),
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },

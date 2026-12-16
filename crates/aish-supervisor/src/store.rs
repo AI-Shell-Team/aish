@@ -69,6 +69,14 @@ pub struct Persisted {
     /// before scopes existed loads with none — every past answer was once-only.
     #[serde(default)]
     pub grants: Vec<crate::decision::ApprovalGrant>,
+    /// Proactive decision-plane runtime state. Defaulted so a store written
+    /// before the proactive plane existed loads as an empty state.
+    #[serde(default)]
+    pub proactive_state: crate::proactive::ProactiveState,
+    /// Proactive audit log, oldest first. Bounded by
+    /// [`crate::proactive::PROACTIVE_LOG_KEEP`].
+    #[serde(default)]
+    pub proactive_log: Vec<crate::proactive::ProactiveLogEntry>,
 }
 
 /// How one timer has been doing: failures in a row, and whether that paused it.
@@ -193,11 +201,23 @@ impl TimerSpec {
     /// `Command` is wrapped in a fixed supervisor instruction so the worker
     /// cannot reinterpret it, and so the mandate the approval gate judges
     /// against names the command itself rather than a paraphrase of it.
+    ///
+    /// A command timer that also carries acceptance criteria cannot honestly
+    /// say "do not run anything else": criteria such as `bash -n` or a `grep`
+    /// count need read-only evidence. In that case the instruction allows only
+    /// the read-only checks required by the criteria, never unrelated work or
+    /// file mutations.
     pub fn trigger_text(&self) -> String {
         match self.kind {
             TimerKind::Goal => self.task.clone(),
-            TimerKind::Command => format!(
+            TimerKind::Command if self.acceptance.is_empty() => format!(
                 "Run exactly this command and report its output. Do not run anything else:\n{}",
+                self.task
+            ),
+            TimerKind::Command => format!(
+                "Run exactly this command and report its output:\n{}\n\
+                 Read-only checks needed to evidence the acceptance criteria below are allowed; \
+                 do not run unrelated commands or modify files.",
                 self.task
             ),
         }
@@ -368,6 +388,8 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
              started_at INTEGER NOT NULL DEFAULT 0,
              attempts INTEGER NOT NULL DEFAULT 0,
              card TEXT,
+             conversing INTEGER NOT NULL DEFAULT 0,
+             origin TEXT,
              next_assignment INTEGER NOT NULL DEFAULT 0,
              next_input INTEGER NOT NULL DEFAULT 0
          );
@@ -432,6 +454,15 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
              tool TEXT NOT NULL,
              target TEXT NOT NULL,
              at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS proactive_log (
+             seq INTEGER PRIMARY KEY AUTOINCREMENT,
+             id TEXT NOT NULL,
+             payload TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS proactive_state (
+             id TEXT PRIMARY KEY,
+             payload TEXT NOT NULL
          );",
     )
     .map_err(|e| format!("create schema: {e}"))
@@ -464,7 +495,7 @@ fn migrate_schema(conn: &Connection) -> Result<(), String> {
     // Columns added after the first release. Each is checked by name and added
     // with `ALTER TABLE`, because `CREATE TABLE IF NOT EXISTS` cannot widen a
     // table that already exists.
-    let added: [(&str, &str); 8] = [
+    let added: [(&str, &str); 9] = [
         (
             "prereqs",
             "ALTER TABLE ticket ADD COLUMN prereqs TEXT NOT NULL DEFAULT '[]';",
@@ -500,6 +531,9 @@ fn migrate_schema(conn: &Connection) -> Result<(), String> {
             "conversing",
             "ALTER TABLE ticket ADD COLUMN conversing INTEGER NOT NULL DEFAULT 0;",
         ),
+        // Proactive provenance is nullable: a ticket created by a person or a
+        // planner has no origin, which is also what a pre-proactive store means.
+        ("origin", "ALTER TABLE ticket ADD COLUMN origin TEXT;"),
     ];
     let existing = ticket_columns(conn)?;
     for (name, statement) in added {
@@ -681,12 +715,16 @@ impl Store {
                 .card
                 .as_ref()
                 .and_then(|card| serde_json::to_string(card).ok());
+            let origin = ticket
+                .origin
+                .as_ref()
+                .and_then(|origin| serde_json::to_string(origin).ok());
             tx.execute(
                 "INSERT INTO ticket
                    (id, title, thread, strength, basis, scope, ended, attention,
                     prereqs, priority, acceptance, last_progress_at, started_at, attempts,
-                    card, next_assignment, next_input, conversing)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                    card, next_assignment, next_input, conversing, origin)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     ticket.id,
                     ticket.title,
@@ -706,6 +744,7 @@ impl Store {
                     ticket.assignments.len() as i64,
                     ticket.inputs.len() as i64,
                     i64::from(ticket.conversing),
+                    origin,
                 ],
             )
             .map_err(|e| format!("insert ticket {}: {e}", ticket.id))?;
@@ -863,6 +902,30 @@ impl Store {
             .map_err(|e| format!("insert approval grant: {e}"))?;
         }
 
+        tx.execute("DELETE FROM proactive_state", [])
+            .map_err(|e| format!("clear proactive state: {e}"))?;
+        if !state.proactive_state.is_empty() {
+            let payload = serde_json::to_string(&state.proactive_state)
+                .map_err(|e| format!("encode proactive state: {e}"))?;
+            tx.execute(
+                "INSERT INTO proactive_state (id, payload) VALUES (?1, ?2)",
+                params!["state", payload],
+            )
+            .map_err(|e| format!("insert proactive state: {e}"))?;
+        }
+
+        tx.execute("DELETE FROM proactive_log", [])
+            .map_err(|e| format!("clear proactive log: {e}"))?;
+        for entry in &state.proactive_log {
+            let payload = serde_json::to_string(entry)
+                .map_err(|e| format!("encode proactive log {}: {e}", entry.seq))?;
+            tx.execute(
+                "INSERT INTO proactive_log (id, payload) VALUES (?1, ?2)",
+                params![entry.signal_id, payload],
+            )
+            .map_err(|e| format!("insert proactive log: {e}"))?;
+        }
+
         tx.commit().map_err(|e| format!("commit: {e}"))
     }
 
@@ -936,7 +999,7 @@ impl Store {
             &conn,
             "SELECT id, title, thread, strength, basis, scope, ended, attention, prereqs,
                     priority, acceptance, last_progress_at, started_at, attempts, card,
-                    conversing
+                    conversing, origin
              FROM ticket ORDER BY rowid",
             (),
             |row| {
@@ -963,6 +1026,9 @@ impl Store {
                         .get::<_, Option<String>>(14)?
                         .and_then(|payload| serde_json::from_str(&payload).ok()),
                     conversing: row.get::<_, i64>(15)? != 0,
+                    origin: row
+                        .get::<_, Option<String>>(16)?
+                        .and_then(|payload| serde_json::from_str(&payload).ok()),
                 })
             },
         ) {
@@ -1001,6 +1067,7 @@ impl Store {
                         inputs: Vec::new(),
                         card: row.card,
                         conversing: row.conversing,
+                        origin: row.origin,
                     });
                 }
 
@@ -1176,6 +1243,38 @@ impl Store {
             Err(rusqlite::Error::QueryReturnedNoRows) => {}
             Err(err) => note_failure(failures, "read explore memory", err.to_string()),
         }
+
+        match conn.query_row(
+            "SELECT payload FROM proactive_state WHERE id = 'state'",
+            (),
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(payload) => match serde_json::from_str(&payload) {
+                Ok(proactive) => state.proactive_state = proactive,
+                Err(err) => tracing::warn!(%err, "supervisor store: bad proactive state payload"),
+            },
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(err) => note_failure(failures, "read proactive state", err.to_string()),
+        }
+
+        match read_rows(
+            &conn,
+            "SELECT payload FROM proactive_log ORDER BY seq",
+            (),
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(payloads) => {
+                for payload in payloads {
+                    match serde_json::from_str(&payload) {
+                        Ok(entry) => state.proactive_log.push(entry),
+                        Err(err) => {
+                            tracing::warn!(%err, "supervisor store: bad proactive log payload")
+                        }
+                    }
+                }
+            }
+            Err(err) => note_failure(failures, "read proactive log", err),
+        }
     }
 
     /// Whether this store actually writes anything.
@@ -1206,6 +1305,7 @@ struct TicketSeed {
     attempts: u8,
     card: Option<crate::card::ResultCard>,
     conversing: bool,
+    origin: Option<crate::domain::ProactiveOrigin>,
 }
 
 /// Collect every row of `sql` that decodes.
@@ -1306,12 +1406,14 @@ fn basis_name(basis: Basis) -> &'static str {
     match basis {
         Basis::Direct => "direct",
         Basis::Followup => "followup",
+        Basis::Proactive => "proactive",
     }
 }
 
 fn parse_basis(raw: &str) -> Basis {
     match raw {
         "direct" => Basis::Direct,
+        "proactive" => Basis::Proactive,
         _ => Basis::Followup,
     }
 }
@@ -1691,6 +1793,7 @@ mod tests {
             at: 7,
             spec: None,
             scope: crate::decision::ApprovalScope::Once,
+            action: None,
         }];
         let mut watch = WatchItem::sample(
             &crate::watch::WatchSpec::new(
@@ -2056,6 +2159,7 @@ mod tests {
             at: 7,
             spec: None,
             scope: crate::decision::ApprovalScope::Once,
+            action: None,
         }];
         persisted.timers = vec![TimerSpec {
             id: "t1".to_string(),
@@ -2337,5 +2441,37 @@ mod tests {
             let side = dir.path().join(format!("supervisor.db{suffix}"));
             assert_eq!(mode(&side), 0o600, "{suffix}: a WAL holds the same rows");
         }
+    }
+
+    #[test]
+    fn a_command_timer_without_criteria_forbids_other_work() {
+        let timer = TimerSpec {
+            id: "timer-command".to_string(),
+            task: "true".to_string(),
+            every_seconds: 60,
+            thread: "s".to_string(),
+            next_due: 0,
+            kind: TimerKind::Command,
+            once: false,
+            acceptance: Vec::new(),
+        };
+        assert!(timer.trigger_text().contains("Do not run anything else"));
+    }
+
+    #[test]
+    fn a_command_timer_with_criteria_allows_read_only_evidence_checks() {
+        let timer = TimerSpec {
+            id: "timer-command-criteria".to_string(),
+            task: "true".to_string(),
+            every_seconds: 60,
+            thread: "s".to_string(),
+            next_due: 0,
+            kind: TimerKind::Command,
+            once: false,
+            acceptance: vec!["bash -n exits 0".to_string()],
+        };
+        let text = timer.trigger_text();
+        assert!(!text.contains("Do not run anything else"), "{text}");
+        assert!(text.contains("Read-only checks"), "{text}");
     }
 }

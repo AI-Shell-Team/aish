@@ -542,6 +542,13 @@ shell:
                 "shell.supervisor.disabled_open",
                 "shell.setting.k.supervisor_enabled.label",
                 "shell.setting.k.supervisor_enabled.desc",
+                "shell.setting.k.supervisor_proactive_mode.label",
+                "shell.setting.k.supervisor_proactive_mode.desc",
+                "shell.setting.k.supervisor_proactive_slow_judge.label",
+                "shell.setting.k.supervisor_proactive_slow_judge.desc",
+                "shell.setting.k.supervisor_proactive_watch.label",
+                "shell.setting.k.supervisor_proactive_watch.desc",
+                "shell.setting.restart_supervisor_daemon_hint",
             ] {
                 assert!(
                     translations.contains_key(key),

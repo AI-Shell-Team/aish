@@ -759,6 +759,7 @@ shell:
     applied_clear: "{label} effacé"
     invalid: "Valeur invalide : {error}"
     restart_hint: "(prend effet après le redémarrage)"
+    restart_supervisor_daemon_hint: "(redémarrez le démon supervisor pour appliquer ; redémarrer le shell seul ne le recharge pas)"
     install_installing: "Installation de '{name}' (source : {source})..."
     install_cancel_hint: "  Appuyez sur Ctrl+C pour annuler"
     install_downloading: "Téléchargement depuis {source} [{secs}s]"
@@ -963,6 +964,15 @@ shell:
       supervisor_enabled:
         label: "Interrupteur principal du superviseur"
         desc: "Désactivé : aucun daemon lancé, aucun ticket distribué, le panneau ne s'ouvre pas et les minuteries ne se déclenchent jamais (après redémarrage)"
+      supervisor_proactive_mode:
+        label: "Mode proactif du superviseur"
+        desc: "legacy = réactif uniquement ; shadow = évalue sans agir ; active = proactif dans les limites par catégorie (après redémarrage)"
+      supervisor_proactive_slow_judge:
+        label: "Jugement lent du superviseur"
+        desc: "Le modèle décide si un signal de surveillance mérite un avis proactif (après redémarrage)"
+      supervisor_proactive_watch:
+        label: "Catégorie de surveillance du superviseur"
+        desc: "Autoriser la catégorie watch à émettre des avis proactifs à partir des signaux de surveillance (après redémarrage)"
 
   session:
     iteration_limit_reached: "{count} iterations d'appels d'outils terminees."

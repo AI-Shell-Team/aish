@@ -226,6 +226,9 @@ pub enum Request {
     /// the only thing that sees the person's commands, so the rate has to come
     /// over the wire rather than from whatever the daemon happens to run.
     RecordCommand { ok: bool },
+    /// Record the person's reaction to one proactive signal: `useful`,
+    /// `not_useful`, `not_now`, `mute_category` or `unmute_category`.
+    ProactiveFeedback { signal: String, kind: String },
     /// Undo an automatic decision within its undo window.
     Undo { auto: String },
     /// Register a periodic task.
@@ -513,6 +516,19 @@ impl DaemonState {
                 self.supervisor.record_command_outcome(*ok);
                 ResponseBody::yes(serde_json::json!({}))
             }
+            Request::ProactiveFeedback { signal, kind } => {
+                let parsed = match kind.parse::<crate::proactive::ProactiveFeedbackKind>() {
+                    Ok(kind) => kind,
+                    Err(err) => return ResponseBody::no(err),
+                };
+                match self.supervisor.record_proactive_feedback(signal, parsed) {
+                    Ok(()) => self.persisted(ResponseBody::yes(serde_json::json!({
+                        "signal": signal,
+                        "kind": kind,
+                    }))),
+                    Err(err) => ResponseBody::no(err),
+                }
+            }
             Request::RemoveWatch { watch } => {
                 if self.supervisor.remove_watch(watch) {
                     self.persisted(ResponseBody::yes(serde_json::json!({ "watch": watch })))
@@ -561,6 +577,27 @@ impl DaemonState {
                 // executor, not re-probed: `PATH` is process-global, so a second
                 // scan could name a different binary than the one a ticket runs.
                 wire.backends = self.agents.backend_chain();
+                let policy = self.supervisor.proactive_policy();
+                let state = self.supervisor.proactive_state();
+                wire.proactive = ProactiveWire {
+                    mode: policy.mode.as_str().to_string(),
+                    categories_enabled: policy
+                        .categories
+                        .iter()
+                        .filter(|(_, category)| category.enabled)
+                        .map(|(category, _)| category.as_str().to_string())
+                        .collect(),
+                    metrics: self.supervisor.proactive_metrics(),
+                    pending_slow: state.pending_slow.len(),
+                    pending_digest: state.pending_digest.len(),
+                    followups: state.followups.len(),
+                    feedback: state.feedback.len(),
+                    muted_categories: state
+                        .muted_categories
+                        .iter()
+                        .map(|category| category.as_str().to_string())
+                        .collect(),
+                };
                 match serde_json::to_value(wire) {
                     Ok(payload) => ResponseBody::yes(payload),
                     Err(err) => ResponseBody::no(err.to_string()),
@@ -669,6 +706,10 @@ pub struct ViewWire {
     /// monitor. A monitor exists only after a person answers a card.
     #[serde(default)]
     pub explore: ExploreWire,
+    /// Read-only proactive-plane summary and counts. Defaulted for older
+    /// clients, which simply do not show the proactive state.
+    #[serde(default)]
+    pub proactive: ProactiveWire,
     /// The worker ladder this daemon can dispatch on, in escalation order
     /// (`claude, omp, aish-exec, aish`).
     ///
@@ -684,6 +725,27 @@ pub struct ViewWire {
     /// projection themselves (a test, a scripted harness).
     #[serde(default)]
     pub backends: String,
+}
+
+/// The proactive plane, as the panel reads it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProactiveWire {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub categories_enabled: Vec<String>,
+    #[serde(default)]
+    pub metrics: crate::proactive::ProactiveMetrics,
+    #[serde(default)]
+    pub pending_slow: usize,
+    #[serde(default)]
+    pub pending_digest: usize,
+    #[serde(default)]
+    pub followups: usize,
+    #[serde(default)]
+    pub feedback: usize,
+    #[serde(default)]
+    pub muted_categories: Vec<String>,
 }
 
 /// The exploration plugin, as the panel reads it.
@@ -737,6 +799,9 @@ pub struct DecisionWire {
     /// condition and its threshold instead of parsing them back out of `tool`.
     #[serde(default)]
     pub watch: Option<crate::watch::WatchSpec>,
+    /// The action a `proactive_action` card would perform on approval.
+    #[serde(default)]
+    pub action: Option<crate::proactive::ProactiveAction>,
 }
 
 impl From<&crate::decision::Decision> for DecisionWire {
@@ -752,6 +817,7 @@ impl From<&crate::decision::Decision> for DecisionWire {
             state: decision.state.as_str().to_string(),
             at: decision.at,
             watch: decision.spec.clone(),
+            action: decision.action.clone(),
         }
     }
 }
@@ -1627,6 +1693,15 @@ impl DaemonClient {
     /// Record one shell command outcome for the `cmdfail` watch.
     pub fn record_command(&self, ok: bool) -> Result<(), ClientError> {
         self.exchange(&Request::RecordCommand { ok })?;
+        Ok(())
+    }
+
+    /// Record the person's reaction to one proactive signal.
+    pub fn proactive_feedback(&self, signal: &str, kind: &str) -> Result<(), ClientError> {
+        self.exchange(&Request::ProactiveFeedback {
+            signal: signal.into(),
+            kind: kind.into(),
+        })?;
         Ok(())
     }
 

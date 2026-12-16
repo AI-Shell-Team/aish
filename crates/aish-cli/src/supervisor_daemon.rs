@@ -104,7 +104,9 @@ pub fn run_supervisor_daemon_with(
         // The exploration memory is the record of what a person removed and
         // refused. Dropping it would reseed every deleted signal on the next
         // start, which is exactly the restart bug the seeding rewrite fixed.
-        || !restored.explore.is_empty();
+        || !restored.explore.is_empty()
+        || !restored.proactive_state.is_empty()
+        || !restored.proactive_log.is_empty();
     let supervisor = if worth_restoring {
         tracing::info!(
             tickets = restored.tickets.len(),
@@ -132,6 +134,9 @@ pub fn run_supervisor_daemon_with(
     supervisor.set_retry_policy(aish_supervisor::RetryPolicy::new(
         config.supervisor.max_attempts,
         config.supervisor.retry_backoff_secs,
+    ));
+    supervisor.set_proactive_policy(aish_shell::board_proactive::effective_proactive_policy(
+        &config.supervisor,
     ));
     let work_root = std::env::var("AISH_SUPERVISOR_WORK_ROOT")
         .map(PathBuf::from)
@@ -305,6 +310,17 @@ pub fn run_supervisor_daemon_with(
         pass_handle.clone(),
         review_enabled,
     );
+    let proactive_cfg =
+        aish_shell::board_proactive::effective_proactive_policy(&pass_supervisor_config);
+    let proactive_enabled = proactive_cfg.mode == aish_supervisor::proactive::ProactiveMode::Active
+        && proactive_cfg.slow_judge.enabled;
+    let mut proactive_runner = DaemonProactive::new(
+        Arc::clone(&supervisor),
+        Arc::new(aish_supervisor_exec::llm_session_from_config(&pass_config)),
+        pass_memory.clone(),
+        pass_handle.clone(),
+        proactive_enabled,
+    );
     // The ladder is shared, not rebuilt: see `DaemonState.agents`.
     let pass_agents = Arc::clone(&agents);
     // The worker's memory, opened once and shared with every pass's executor.
@@ -396,6 +412,7 @@ pub fn run_supervisor_daemon_with(
             .unwrap_or_default()
             .as_secs();
         pass_state.supervisor.fire_due_timers(now);
+        pass_state.supervisor.fire_due_followups(now);
         // The workers' output is the only sign of life between dispatch and
         // report, so the watchdog's clock is advanced from the shared rings
         // first: a turn that just printed — a line or a structured block —
@@ -427,6 +444,8 @@ pub fn run_supervisor_daemon_with(
             .collect();
         let failure = pass_state.supervisor.command_failure_percent();
         let failure_percent = || failure;
+        let proactive = pass_state.supervisor.proactive_policy();
+        let active_mode = proactive.mode == aish_supervisor::proactive::ProactiveMode::Active;
         let pass = crate::supervisor_watch::Pass {
             failure_percent: &failure_percent,
             work_root: Some(pass_work_root_for_watch.clone()),
@@ -434,11 +453,21 @@ pub fn run_supervisor_daemon_with(
         };
         crate::supervisor_watch::publish_if_due(&pass, |samples| {
             for breach in pass_state.supervisor.apply_watch_samples(samples) {
-                // A breach is reported in CHAT and stamped on its own row: the
-                // board never opens a ticket by itself, because a machine
-                // turning busy is not a person asking for work.
-                pass_state.supervisor.note_board(breach.message());
-                pass_state.supervisor.note_watch(&breach.id, "已提醒");
+                let signal =
+                    aish_supervisor::proactive::ProactiveSignal::watch_breach(&breach, now);
+                if active_mode {
+                    // Active mode owns watch decisions. If `categories.watch` is
+                    // disabled the gate logs CategoryDisabled and no notice is
+                    // posted, so the /settings toggle really silences alerts.
+                    pass_state.supervisor.observe_proactive_signal(signal);
+                } else {
+                    // Legacy/shadow keep the existing CHAT path: the board never
+                    // opens a ticket by itself, because a machine turning busy
+                    // is not a person asking for work.
+                    pass_state.supervisor.note_board(breach.message());
+                    pass_state.supervisor.note_watch(&breach.id, "已提醒");
+                    pass_state.supervisor.observe_proactive_signal(signal);
+                }
             }
         });
         // Autonomous exploration runs after the sampling pass, on the readings
@@ -464,6 +493,8 @@ pub fn run_supervisor_daemon_with(
         // to sit on `person/review` forever. At most one round is in flight and
         // at most one card is taken per pass (see [`DaemonReview`]).
         reviewer.tick(now);
+        proactive_runner.tick(now);
+        pass_state.supervisor.flush_proactive_digest(now);
         if let Err(error) = pass_state.supervisor.save(&pass_store) {
             tracing::error!(%error, "supervisor daemon: periodic save failed");
         }
@@ -829,6 +860,23 @@ impl DaemonReview {
         for line in aish_shell::app::review_lines(outcome.lines, accepted, &artifacts) {
             self.supervisor.note_ticket(&event.ticket, line);
         }
+        let verdict = if outcome.accepted {
+            "accepted"
+        } else if outcome.returned {
+            "returned"
+        } else if !outcome.created.is_empty() {
+            "follow_up"
+        } else {
+            "no_action"
+        };
+        self.supervisor.observe_proactive_signal(
+            aish_supervisor::proactive::ProactiveSignal::review_verdict(
+                &event.ticket,
+                verdict,
+                true,
+                aish_supervisor::now_secs(),
+            ),
+        );
         if outcome.accepted || outcome.returned || !outcome.created.is_empty() {
             tracing::info!(
                 ticket = %event.ticket,
@@ -969,6 +1017,124 @@ impl DaemonReview {
     }
 
     /// The durable memory block a round may read.
+    fn memory_block(&self) -> String {
+        let Some(memory) = &self.memory else {
+            return String::new();
+        };
+        memory
+            .lock()
+            .context_block(aish_supervisor::memory::CONTEXT_BLOCK_BYTES)
+    }
+}
+
+/// The daemon's slow proactive planner.
+///
+/// Mirrors [`DaemonReview`]: at most one model call is in flight, a failure
+/// removes the pending signal and pauses new calls for a short backoff, and the
+/// model call runs on the tokio runtime without blocking the 500 ms pass loop.
+/// The prompt is built in `aish_shell::board_proactive` from a snapshot taken
+/// on the pass thread; the supervisor itself owns every state change.
+struct DaemonProactive {
+    supervisor: Arc<Supervisor>,
+    base: Arc<aish_llm::LlmSession>,
+    memory: Option<aish_supervisor::memory::SharedSupervisorMemory>,
+    handle: tokio::runtime::Handle,
+    inflight: Option<(
+        String,
+        std::sync::mpsc::Receiver<Result<aish_supervisor::proactive::ProactiveReply, String>>,
+    )>,
+    retry_at: u64,
+    enabled: bool,
+}
+
+impl DaemonProactive {
+    fn new(
+        supervisor: Arc<Supervisor>,
+        base: Arc<aish_llm::LlmSession>,
+        memory: Option<aish_supervisor::memory::SharedSupervisorMemory>,
+        handle: tokio::runtime::Handle,
+        enabled: bool,
+    ) -> Self {
+        Self {
+            supervisor,
+            base,
+            memory,
+            handle,
+            inflight: None,
+            retry_at: 0,
+            enabled,
+        }
+    }
+
+    fn tick(&mut self, now: u64) {
+        if !self.enabled {
+            return;
+        }
+        if self.settle(now) {
+            return;
+        }
+        if self.retry_at > now {
+            return;
+        }
+        let Some((signal, policy)) = self.supervisor.begin_proactive_candidate() else {
+            return;
+        };
+        let view = self.supervisor.view();
+        let watches = self.supervisor.watch();
+        let sessions = self.supervisor.sessions_overview();
+        let memory = self.memory_block();
+        let base = Arc::clone(&self.base);
+        let signal_id = signal.id.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.inflight = Some((signal_id, rx));
+        self.handle.spawn(async move {
+            let reply = aish_shell::board_proactive::plan(
+                &base,
+                &signal,
+                &policy,
+                &[],
+                &view,
+                &watches,
+                &sessions,
+                &memory,
+            )
+            .await;
+            let _ = tx.send(reply);
+        });
+    }
+
+    fn settle(&mut self, now: u64) -> bool {
+        let outcome = match self.inflight.as_ref() {
+            None => return false,
+            Some((_, rx)) => match rx.try_recv() {
+                Ok(outcome) => outcome,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err("proactive round interrupted".to_string())
+                }
+            },
+        };
+        let Some((signal_id, _)) = self.inflight.take() else {
+            return true;
+        };
+        match outcome {
+            Ok(reply) => {
+                let outcome = self.supervisor.apply_proactive_reply(&signal_id, &reply);
+                tracing::info!(
+                    signal = %signal_id,
+                    ?outcome,
+                    "supervisor daemon: proactive slow judge settled"
+                );
+            }
+            Err(error) => {
+                self.supervisor.fail_proactive_candidate(&signal_id, &error);
+                self.retry_at = now.saturating_add(REVIEW_RETRY_SECS);
+                tracing::warn!(%error, "supervisor daemon: proactive slow judge failed");
+            }
+        }
+        true
+    }
+
     fn memory_block(&self) -> String {
         let Some(memory) = &self.memory else {
             return String::new();

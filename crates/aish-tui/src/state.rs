@@ -39,6 +39,8 @@ pub enum CardKind {
     DangerousTool,
     /// The supervisor proposes a new watch item.
     ProposedWatch,
+    /// The supervisor proposes a proactive action (open work, notify, ...).
+    Proactive,
 }
 
 impl CardKind {
@@ -47,6 +49,7 @@ impl CardKind {
         match self {
             CardKind::DangerousTool => "◆",
             CardKind::ProposedWatch => "◇",
+            CardKind::Proactive => "◇",
         }
     }
 }
@@ -88,6 +91,8 @@ impl CardState {
             (CardKind::DangerousTool, CardState::Denied) => "已拒绝",
             (CardKind::ProposedWatch, CardState::Approved) => "已启用",
             (CardKind::ProposedWatch, CardState::Denied) => "已忽略",
+            (CardKind::Proactive, CardState::Approved) => "已批准",
+            (CardKind::Proactive, CardState::Denied) => "已忽略",
             // `Submitted` is panel-owned: the shell has not reported a verdict
             // yet, so the row must not claim one.
             (_, CardState::Pending | CardState::Submitted) => "",
@@ -136,6 +141,9 @@ impl DecisionCard {
             CardKind::ProposedWatch => {
                 format!("{} watch?  {}", self.kind.headline(), self.what)
             }
+            CardKind::Proactive => {
+                format!("{} 主动  {}", self.kind.headline(), self.what)
+            }
         }
     }
 
@@ -144,6 +152,7 @@ impl DecisionCard {
         match self.kind {
             CardKind::DangerousTool => "y 批准   n 拒绝   ⏎ 详情",
             CardKind::ProposedWatch => "y 启用监视   n 忽略",
+            CardKind::Proactive => "y 批准   n 忽略   ⏎ 详情",
         }
     }
 }

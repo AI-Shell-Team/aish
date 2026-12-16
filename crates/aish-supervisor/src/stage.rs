@@ -453,6 +453,7 @@ mod tests {
             // A live ticket: no result card yet.
             card: None,
             conversing: false,
+            origin: None,
         }
     }
 

@@ -21,6 +21,8 @@ pub use model::{
     compile_remote_danger_patterns, ApiAccountConfig, ConfigModel, InlineCompletionConfig,
     McpConfig, McpServerConfig, MemoryConfig, OutputOffloadConfig, ReasoningEffort, RegistrySource,
     SkillsConfig, SupervisorAutonomy, SupervisorConfig, SupervisorExploreConfig, SupervisorMode,
-    SupervisorWatchConfig, SupervisorWatchItemConfig, TerminalResizeMode, ToolArgPreviewConfig,
-    DEFAULT_SUPERVISOR_MAX_TURNS,
+    SupervisorProactiveCategories, SupervisorProactiveCategoryConfig, SupervisorProactiveConfig,
+    SupervisorProactiveDepth, SupervisorProactiveMode, SupervisorQuietHours,
+    SupervisorSlowJudgeConfig, SupervisorWatchConfig, SupervisorWatchItemConfig,
+    TerminalResizeMode, ToolArgPreviewConfig, DEFAULT_SUPERVISOR_MAX_TURNS,
 };

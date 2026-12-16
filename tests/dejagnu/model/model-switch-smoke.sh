@@ -46,12 +46,14 @@ FIXTURE_LOG="$TMP/fixture.log"
 python3 - "$FIXTURE_PORT" > "$FIXTURE_LOG" 2>&1 <<'PYEOF' &
 import json, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlparse
 
 port = int(sys.argv[1])
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path.rstrip("/").endswith("/models"):
+        path = urlparse(self.path).path
+        if path.rstrip("/").endswith("/models"):
             body = json.dumps({
                 "data": [{"id": m} for m in
                          ["model-a", "model-b", "model-c"]]
@@ -102,8 +104,10 @@ ISOLATED_XDG=(
   "XDG_DATA_HOME=$TMP/data"
   "XDG_STATE_HOME=$TMP/state"
   "XDG_CACHE_HOME=$TMP/cache"
+  "XDG_RUNTIME_DIR=$TMP/run"
 )
-mkdir -p "$TMP/config/aish" "$TMP/data" "$TMP/state" "$TMP/cache"
+mkdir -p "$TMP/config/aish" "$TMP/data" "$TMP/state" "$TMP/cache" "$TMP/run"
+chmod 700 "$TMP/run"
 
 CONFIG="$TMP/config/aish/config.yaml"
 CONFIG_DIR="$TMP/config/aish"
@@ -147,6 +151,11 @@ cleanup() {
   tmux kill-session -t "$SESSION" >/dev/null 2>&1
   [ -n "${PANE_PID:-}" ] && kill "${PANE_PID}" 2>/dev/null
   kill "$FIXTURE_PID" 2>/dev/null
+  local pid
+  for pid in $(pgrep -u "$(id -u)" -f "$AISH_BIN" 2>/dev/null); do
+    [ "$pid" = "$$" ] && continue
+    grep -qaF "$TMP/" "/proc/$pid/environ" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+  done
   chmod -R u+w "$CONFIG_DIR" 2>/dev/null
   echo "artifacts: $TMP"
 }
@@ -189,7 +198,18 @@ else
 fi
 
 # 3. Picker lists the fixture catalogue (fetch path works).
-type_line "/model"
+# Bare `/model` uses EnterPolicy::Fill and the slash popup keeps the line after
+# Enter. Close the popup with Escape, then Enter actually opens the picker.
+tmux send-keys -t "$SESSION" C-u
+sleep 0.3
+for ch in / m o d e l; do
+  tmux send-keys -t "$SESSION" -l "$ch"
+  sleep 0.25
+done
+sleep 0.5
+tmux send-keys -t "$SESSION" Escape
+sleep 0.5
+tmux send-keys -t "$SESSION" Enter
 sleep 3
 if pane | grep -qa "model-c"; then
   ok "picker shows fetched model-c from the fixture endpoint"
@@ -218,10 +238,12 @@ fi
 
 # 5. Writable config restored -> a later direct command persists again.
 #    (The picker already exits on `s`, so no Escape is needed here — a stray
-#    Escape would land in the input line.)
-type_line "/model model-a"
+#    Escape would land in the input line.) Pick the pre-picker live model
+#    `model-c`: step 4 selected a different one, so this is a real change and
+#    must rewrite the default left at `model-b`.
+type_line "/model model-c"
 sleep 3
-if [ "$(config_model)" = "model-a" ]; then
+if [ "$(config_model)" = "model-c" ]; then
   ok "restored config persists a later /model command"
 else
   bad "later /model did not persist: '$(config_model)'"

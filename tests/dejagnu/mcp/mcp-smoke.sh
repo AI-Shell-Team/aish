@@ -47,17 +47,19 @@ fi
 # --- Isolation ---------------------------------------------------------------
 # aish takes its session database and history from XDG_DATA_HOME, its config,
 # logs and markers from XDG_CONFIG_HOME, its builtin-skill cache from
-# XDG_CACHE_HOME and other state from XDG_STATE_HOME. Redirecting only
-# XDG_CONFIG_HOME left every run writing real sessions and history rows into
-# ~/.local/share/aish. HOME itself stays real so that node/npx keep finding
-# their ~/.npm/_npx package cache.
+# XDG_CACHE_HOME, other state from XDG_STATE_HOME and daemon sockets from
+# XDG_RUNTIME_DIR. Redirecting only XDG_CONFIG_HOME left every run writing real
+# sessions and history rows into ~/.local/share/aish. HOME itself stays real so
+# that node/npx keep finding their ~/.npm/_npx package cache.
 ISOLATED_XDG=(
   "XDG_CONFIG_HOME=$TMP/config"
   "XDG_DATA_HOME=$TMP/data"
   "XDG_STATE_HOME=$TMP/state"
   "XDG_CACHE_HOME=$TMP/cache"
+  "XDG_RUNTIME_DIR=$TMP/run"
 )
-mkdir -p "$TMP/config/aish" "$TMP/data" "$TMP/state" "$TMP/cache"
+mkdir -p "$TMP/config/aish" "$TMP/data" "$TMP/state" "$TMP/cache" "$TMP/run"
+chmod 700 "$TMP/run"
 # `uvx`/`npx` resolve their package caches through XDG_CACHE_HOME: keep the uv
 # cache reachable, otherwise an offline run would try to download everything.
 if [ -d "$HOME/.cache/uv" ] && [ ! -e "$TMP/cache/uv" ]; then
@@ -179,7 +181,7 @@ done
 # left running: it starts without this run's isolated environment. Teardown must
 # not touch it (step 7).
 DECOY_PORT="$(free_port)"
-env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME \
+/usr/bin/env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME \
   "$FIXTURE" --mode http --port "$DECOY_PORT" --session > "$TMP/decoy.log" 2>&1 &
 DECOY_PID=$!
 for _ in $(seq 1 40); do
@@ -269,7 +271,7 @@ if pane | grep -qa "MCP 菜单\|MCP menu"; then
 else
   bad "bare /mcp did not open the menu"
 fi
-if pane | grep -qa "添加 MCP server\|Add MCP server"; then
+if pane | grep -qa "添加 MCP server\|Add an MCP server\|Add MCP server"; then
   ok "menu offers the add wizard row"
 else
   bad "menu is missing the add row"

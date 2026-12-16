@@ -164,7 +164,7 @@ fn fresh_sandbox(case: &str) -> PathBuf {
     std::fs::write(
         config.join("config.yaml"),
         "model: probe-model\napi_key: probe-key\napi_base: http://127.0.0.1:9/v1\n\
-         check_update_on_startup: false\n",
+         check_update_on_startup: false\nsupervisor:\n  proactive:\n    mode: legacy\n",
     )
     .expect("config");
     root
@@ -555,7 +555,7 @@ fn the_sent_omp_task_dispatches_to_omp_and_keeps_the_full_report_for_review() {
     std::fs::write(
         &config,
         format!(
-            "model: probe-model\napi_key: probe-key\napi_base: {}\ncheck_update_on_startup: false\n",
+            "model: probe-model\napi_key: probe-key\napi_base: {}\ncheck_update_on_startup: false\nsupervisor:\n  proactive:\n    mode: legacy\n",
             provider.url
         ),
     )
@@ -1636,13 +1636,20 @@ impl ScriptedDaemon {
         std::fs::write(&script_path, script).expect("script");
         if let Some(provider) = provider {
             // The sandbox config names the fake endpoint; the review session is
-            // built from the same config the workers use.
+            // built from the same config the workers use. Proactive default-on
+            // is disabled for these deterministic worker/review tests so its
+            // background model call cannot consume scripted provider replies.
+            let supervisor_extra = if let Some(rest) = config_extra.strip_prefix("supervisor:\n") {
+                format!("supervisor:\n  proactive:\n    mode: legacy\n{rest}")
+            } else {
+                format!("{config_extra}supervisor:\n  proactive:\n    mode: legacy\n")
+            };
             let config_path = root.join("config/aish/config.yaml");
             std::fs::write(
                 &config_path,
                 format!(
                     "model: probe-model\napi_key: probe-key\napi_base: {}\n\
-                     check_update_on_startup: false\n{config_extra}",
+                     check_update_on_startup: false\n{supervisor_extra}",
                     provider.url
                 ),
             )

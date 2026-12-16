@@ -1320,6 +1320,7 @@ shell:
     applied_clear: "Cleared {label}"
     invalid: "Invalid value: {error}"
     restart_hint: "(takes effect after restart)"
+    restart_supervisor_daemon_hint: "(restart the supervisor daemon to apply; restarting the shell alone does not reload it)"
     # Skill install progress
     install_installing: "Installing '{name}' (source: {source})..."
     install_cancel_hint: "  Press Ctrl+C to cancel"
@@ -1526,6 +1527,15 @@ shell:
       supervisor_enabled:
         label: "Supervisor"
         desc: "Master switch: when off, no daemon is spawned, no ticket is dispatched, the board refuses to open and timers never fire (applies after restart)"
+      supervisor_proactive_mode:
+        label: "Supervisor Proactive Mode"
+        desc: "legacy = reactive only; shadow = evaluate without acting; active = proactive within per-category limits (applies after restart)"
+      supervisor_proactive_slow_judge:
+        label: "Supervisor Slow Judge"
+        desc: "Let the model judge whether a monitoring signal deserves a proactive notice (applies after restart)"
+      supervisor_proactive_watch:
+        label: "Supervisor Watch Category"
+        desc: "Allow the watch category to raise proactive notices from monitoring signals (applies after restart)"
 
   skill:
     title: "Skills"

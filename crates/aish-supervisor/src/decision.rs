@@ -67,6 +67,8 @@ pub enum DecisionKind {
     DangerousTool,
     /// A monitor the supervisor proposes to add.
     ProposedWatch,
+    /// A proactive action the supervisor proposes (notify/open ticket/etc.).
+    ProactiveAction,
 }
 
 impl DecisionKind {
@@ -75,6 +77,7 @@ impl DecisionKind {
         match self {
             DecisionKind::DangerousTool => "dangerous_tool",
             DecisionKind::ProposedWatch => "proposed_watch",
+            DecisionKind::ProactiveAction => "proactive_action",
         }
     }
 }
@@ -86,6 +89,7 @@ impl std::str::FromStr for DecisionKind {
         match text.trim().to_ascii_lowercase().as_str() {
             "dangerous_tool" => Ok(DecisionKind::DangerousTool),
             "proposed_watch" => Ok(DecisionKind::ProposedWatch),
+            "proactive_action" => Ok(DecisionKind::ProactiveAction),
             other => Err(format!("unknown decision kind: {other}")),
         }
     }
@@ -185,6 +189,9 @@ pub struct Decision {
     /// scopes existed reads as the one-shot answer it was.
     #[serde(default)]
     pub scope: ApprovalScope,
+    /// For a [`DecisionKind::ProactiveAction`]: what approval will perform.
+    #[serde(default)]
+    pub action: Option<crate::proactive::ProactiveAction>,
 }
 
 impl Decision {
@@ -211,6 +218,8 @@ pub struct NewDecision {
     pub why: String,
     /// The monitor to install, for a watch proposal.
     pub spec: Option<crate::watch::WatchSpec>,
+    /// The proactive action to perform on approval.
+    pub action: Option<crate::proactive::ProactiveAction>,
 }
 
 impl NewDecision {
@@ -253,6 +262,25 @@ impl NewDecision {
             risk: None,
             why: why.into(),
             spec: Some(spec),
+            action: None,
+        }
+    }
+
+    /// A proactive action that needs the person's approval.
+    pub fn proactive_action(
+        action: crate::proactive::ProactiveAction,
+        why: impl Into<String>,
+    ) -> Self {
+        let summary = action.summary();
+        Self {
+            kind: Some(DecisionKind::ProactiveAction),
+            ticket: String::new(),
+            tool: "proactive".to_string(),
+            args_summary: summary,
+            risk: None,
+            why: why.into(),
+            spec: None,
+            action: Some(action),
         }
     }
 }
@@ -852,6 +880,7 @@ mod tests {
             at: 1,
             spec: None,
             scope: ApprovalScope::Once,
+            action: None,
         };
         assert!(decision.is_pending());
         decision.state = DecisionState::Denied;

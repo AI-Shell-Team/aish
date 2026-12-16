@@ -211,6 +211,8 @@ pub trait SupervisorClient: Send + Sync {
     fn remove_watch(&self, watch: &str) -> Result<(), ClientError>;
     /// Record one shell command outcome for the `cmdfail` watch.
     fn record_command(&self, ok: bool) -> Result<(), ClientError>;
+    /// Record the person's reaction to one proactive signal.
+    fn proactive_feedback(&self, signal: &str, kind: &str) -> Result<(), ClientError>;
     /// Start an independent session for `goal`; returns its stable id.
     ///
     /// A session is a ticket with an explicit mandate (`aish_supervisor::hub`),
@@ -349,6 +351,15 @@ impl SupervisorClient for InProcessClient {
     fn record_command(&self, ok: bool) -> Result<(), ClientError> {
         self.supervisor.record_command_outcome(ok);
         Ok(())
+    }
+
+    fn proactive_feedback(&self, signal: &str, kind: &str) -> Result<(), ClientError> {
+        let kind = kind
+            .parse::<aish_supervisor::proactive::ProactiveFeedbackKind>()
+            .map_err(ClientError::Daemon)?;
+        self.supervisor
+            .record_proactive_feedback(signal, kind)
+            .map_err(ClientError::Daemon)
     }
 
     fn create_session(
@@ -879,6 +890,12 @@ impl SupervisorClient for DaemonClientHost {
         Ok(())
     }
 
+    fn proactive_feedback(&self, signal: &str, kind: &str) -> Result<(), ClientError> {
+        self.ipc.proactive_feedback(signal, kind)?;
+        self.refresh_now();
+        Ok(())
+    }
+
     fn create_session(
         &self,
         thread: &aish_supervisor::domain::ThreadKey,
@@ -1050,6 +1067,8 @@ fn console_from_wire(wire: &ViewWire) -> ConsoleData {
                 // approval installs; dropping it would make the card text the
                 // only record of what was proposed.
                 spec: decision.watch.clone(),
+                // The action a proactive card would perform on approval.
+                action: decision.action.clone(),
                 // Scopes are an answer's property, not the card's; the panel
                 // renders a pending card the same either way.
                 scope: aish_supervisor::decision::ApprovalScope::Once,
@@ -1073,6 +1092,7 @@ fn console_from_wire(wire: &ViewWire) -> ConsoleData {
                 // An automatic verdict is only ever reached for a tool call, so
                 // there is never a monitor spec on this side.
                 spec: None,
+                action: None,
                 scope: aish_supervisor::decision::ApprovalScope::Once,
             })
         })
@@ -1427,6 +1447,7 @@ mod tests {
                 state: "pending".into(),
                 at: 20,
                 watch: None,
+                action: None,
             }],
             auto: vec![aish_supervisor::daemon::AutoWire {
                 id: "au-d-2".into(),

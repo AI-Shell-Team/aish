@@ -24,6 +24,7 @@ pub mod judge;
 pub mod memory;
 pub mod notice;
 pub mod plan;
+pub mod proactive;
 pub mod process;
 pub mod runtime;
 pub mod scripted;
@@ -328,6 +329,10 @@ pub(crate) struct State {
     /// not run, or a turn that failed, is the timer's problem to stop repeating,
     /// not the ticket's to carry.
     timer_health: std::collections::HashMap<String, crate::store::TimerHealth>,
+    /// Proactive decision-plane runtime state (dedupe, cooldown, caps).
+    proactive: crate::proactive::ProactiveState,
+    /// Bounded audit log of proactive evaluations, including silence.
+    proactive_log: Vec<crate::proactive::ProactiveLogEntry>,
     /// The stop switch of each ticket's running turn.
     ///
     /// A worker blocked in an approval is parked on a condvar, not polling
@@ -396,6 +401,8 @@ pub struct Supervisor {
     dependency_cards: Mutex<std::collections::HashSet<String>>,
     /// The re-dispatch budget and spacing, installed from config.
     retry_policy: Mutex<RetryPolicy>,
+    /// The proactive policy installed by the host from config.
+    proactive_policy: Mutex<crate::proactive::ProactivePolicy>,
 }
 
 /// How the supervisor budgets re-dispatches and spaces them out.
@@ -663,6 +670,8 @@ impl Supervisor {
                 explore: crate::explore::ExploreMemory::default(),
                 timer_health: std::collections::HashMap::new(),
                 grants: Vec::new(),
+                proactive: crate::proactive::ProactiveState::default(),
+                proactive_log: Vec::new(),
                 cancels: std::collections::HashMap::new(),
             }),
             decide_cv: parking_lot::Condvar::new(),
@@ -675,6 +684,7 @@ impl Supervisor {
             session_generations: crate::session::new_generations(),
             dependency_cards: Mutex::new(std::collections::HashSet::new()),
             retry_policy: Mutex::new(RetryPolicy::default()),
+            proactive_policy: Mutex::new(crate::proactive::ProactivePolicy::default()),
         }
     }
 
@@ -694,6 +704,342 @@ impl Supervisor {
         *self.retry_policy.lock()
     }
 
+    /// Install the proactive policy from the host's configuration.
+    pub fn set_proactive_policy(&self, policy: crate::proactive::ProactivePolicy) {
+        *self.proactive_policy.lock() = policy;
+    }
+
+    /// The installed proactive policy.
+    pub fn proactive_policy(&self) -> crate::proactive::ProactivePolicy {
+        self.proactive_policy.lock().clone()
+    }
+
+    /// Observe one proactive signal, recording the decision in the audit log.
+    ///
+    /// `legacy` mode does nothing. `shadow` evaluates and records only; `active`
+    /// currently records the same way until the daemon wires the action layer.
+    /// The returned decision is `None` solely in legacy mode.
+    pub fn observe_proactive_signal(
+        &self,
+        signal: crate::proactive::ProactiveSignal,
+    ) -> Option<crate::proactive::ProactiveDecision> {
+        let policy = self.proactive_policy();
+        let mut state = self.state.lock();
+        record_proactive_signal_locked(&mut state, &policy, signal)
+    }
+
+    /// The bounded proactive audit log, oldest first.
+    pub fn proactive_log(&self) -> Vec<crate::proactive::ProactiveLogEntry> {
+        self.state.lock().proactive_log.clone()
+    }
+
+    /// The persisted proactive runtime state.
+    pub fn proactive_state(&self) -> crate::proactive::ProactiveState {
+        self.state.lock().proactive.clone()
+    }
+
+    /// Aggregated counts derived from the proactive audit log.
+    pub fn proactive_metrics(&self) -> crate::proactive::ProactiveMetrics {
+        let state = self.state.lock();
+        crate::proactive::ProactiveMetrics::from_log(&state.proactive_log)
+    }
+
+    /// Record the person's reaction to one proactive decision.
+    ///
+    /// Feedback is addressed by the signal id the decision log carries, so a
+    /// caller can react to a notice or a card without knowing the category.
+    /// `not_now` snoozes that dedupe key; `not_useful` stretches the category's
+    /// cooldown; `mute_category` suppresses it until unmuted or config changes.
+    pub fn record_proactive_feedback(
+        &self,
+        signal_id: &str,
+        kind: crate::proactive::ProactiveFeedbackKind,
+    ) -> Result<(), String> {
+        use crate::proactive::{
+            ProactiveFeedback, ProactiveFeedbackKind, PROACTIVE_FEEDBACK_KEEP,
+            PROACTIVE_SNOOZE_SECS,
+        };
+        let mut state = self.state.lock();
+        let Some(entry) = state
+            .proactive_log
+            .iter()
+            .rev()
+            .find(|entry| entry.signal_id == signal_id)
+        else {
+            return Err(format!("unknown proactive signal: {signal_id}"));
+        };
+        let category = entry.category;
+        let dedupe_key = entry.decision.dedupe_key.clone();
+        let subject = dedupe_key
+            .split_once(':')
+            .map(|(_, subject)| subject.to_string())
+            .unwrap_or_else(|| entry.signal_id.clone());
+        let now = now_secs();
+        state.proactive.feedback.push(ProactiveFeedback {
+            signal_id: signal_id.to_string(),
+            category,
+            subject,
+            kind,
+            at: now,
+        });
+        let excess = state
+            .proactive
+            .feedback
+            .len()
+            .saturating_sub(PROACTIVE_FEEDBACK_KEEP);
+        if excess > 0 {
+            state.proactive.feedback.drain(..excess);
+        }
+        match kind {
+            ProactiveFeedbackKind::Useful => {
+                state
+                    .proactive
+                    .feedback_streaks
+                    .insert(category.as_str().to_string(), 0);
+            }
+            ProactiveFeedbackKind::NotUseful => {
+                let streak = state
+                    .proactive
+                    .feedback_streaks
+                    .entry(category.as_str().to_string())
+                    .or_insert(0);
+                *streak = streak.saturating_add(1);
+            }
+            ProactiveFeedbackKind::NotNow => {
+                state
+                    .proactive
+                    .snooze_until
+                    .insert(dedupe_key, now.saturating_add(PROACTIVE_SNOOZE_SECS));
+            }
+            ProactiveFeedbackKind::MuteCategory => {
+                if !state.proactive.muted_categories.contains(&category) {
+                    state.proactive.muted_categories.push(category);
+                }
+            }
+            ProactiveFeedbackKind::UnmuteCategory => {
+                state
+                    .proactive
+                    .muted_categories
+                    .retain(|muted| *muted != category);
+                let prefix = format!("{}:", category.as_str());
+                state
+                    .proactive
+                    .snooze_until
+                    .retain(|key, _| !key.starts_with(&prefix));
+            }
+        }
+        state.proactive.snooze_until.retain(|_, until| *until > now);
+        Ok(())
+    }
+
+    /// The recorded proactive feedback rows, oldest first.
+    pub fn proactive_feedback(&self) -> Vec<crate::proactive::ProactiveFeedback> {
+        self.state.lock().proactive.feedback.clone()
+    }
+
+    /// Flush queued proactive notices into one digest notice when due.
+    ///
+    /// A zero `digest_window_secs` flushes immediately (useful after the
+    /// policy changed); otherwise the batch waits until the oldest item is old
+    /// enough or the pending count reaches `digest_max_items`.
+    pub fn flush_proactive_digest(&self, now: u64) -> Option<String> {
+        use crate::proactive::{PendingDigest, ProactiveCategory};
+        let policy = self.proactive_policy();
+        if policy.mode != crate::proactive::ProactiveMode::Active {
+            return None;
+        }
+        if let Some(quiet) = policy.quiet_hours {
+            if quiet.contains(now) {
+                return None;
+            }
+        }
+        let max_items = if policy.digest_max_items == 0 {
+            8
+        } else {
+            policy
+                .digest_max_items
+                .min(crate::proactive::PROACTIVE_DIGEST_KEEP)
+        };
+        let mut state = self.state.lock();
+        if state.proactive.pending_digest.is_empty() {
+            return None;
+        }
+        let pending: Vec<PendingDigest> = std::mem::take(&mut state.proactive.pending_digest);
+        let items: Vec<PendingDigest> = pending
+            .into_iter()
+            .filter(|item| {
+                let category = policy.category(item.category);
+                let dedupe_key = format!("{}:{}", item.category.as_str(), item.subject);
+                let muted = state.proactive.muted_categories.contains(&item.category);
+                let snoozed = state
+                    .proactive
+                    .snooze_until
+                    .get(&dedupe_key)
+                    .is_some_and(|until| now < *until);
+                category.enabled && !muted && !snoozed
+            })
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        let oldest = items.iter().map(|item| item.at).min().unwrap_or(now);
+        if policy.digest_window_secs > 0
+            && now.saturating_sub(oldest) < policy.digest_window_secs
+            && items.len() < max_items
+        {
+            state.proactive.pending_digest = items;
+            return None;
+        }
+        let lines = items
+            .iter()
+            .map(|item| format!("- {}", item.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = format!("▲ 主动摘要（{} 条）\n{lines}", items.len());
+        let id = format!("n-proactive-digest-{}", items[0].id);
+        post_notice_locked(
+            &mut state,
+            crate::notice::Notice::board(id.clone(), body, now),
+        );
+        for item in &items {
+            if item.category == ProactiveCategory::Watch {
+                if let Some(watch) = state.watch.iter_mut().find(|w| w.id == item.subject) {
+                    watch.note = "已提醒".to_string();
+                }
+            }
+        }
+        Some(id)
+    }
+
+    /// Schedule a bounded internal recheck of an earlier signal.
+    ///
+    /// This is not a user timer: it is never listed under Scheduled tasks,
+    /// must be requested by active proactive policy, and is capped in count,
+    /// checks and delay. The signal is re-evaluated through the normal gate
+    /// when due.
+    pub fn schedule_proactive_followup(
+        &self,
+        signal: crate::proactive::ProactiveSignal,
+        due_at: u64,
+        interval_secs: u64,
+        max_checks: u32,
+        expires_at: u64,
+    ) -> Result<String, String> {
+        use crate::proactive::{
+            ProactiveFollowup, ProactiveMode, PROACTIVE_FOLLOWUP_MAX_CHECKS,
+            PROACTIVE_FOLLOWUP_MAX_DELAY_SECS,
+        };
+        const MAX_PENDING_FOLLOWUPS: usize = 8;
+        let policy = self.proactive_policy();
+        if policy.mode != ProactiveMode::Active {
+            return Err("proactive mode is not active".into());
+        }
+        if !policy.category(signal.category).enabled {
+            return Err("proactive category is disabled".into());
+        }
+        let now = now_secs();
+        if due_at <= now {
+            return Err("followup due time must be in the future".into());
+        }
+        if due_at.saturating_sub(now) > PROACTIVE_FOLLOWUP_MAX_DELAY_SECS {
+            return Err("followup delay exceeds maximum".into());
+        }
+        let interval_secs = interval_secs.min(PROACTIVE_FOLLOWUP_MAX_DELAY_SECS);
+        let max_checks = max_checks.clamp(1, PROACTIVE_FOLLOWUP_MAX_CHECKS);
+        let expires_at = if expires_at == 0 {
+            due_at.saturating_add(PROACTIVE_FOLLOWUP_MAX_DELAY_SECS)
+        } else {
+            expires_at.min(due_at.saturating_add(PROACTIVE_FOLLOWUP_MAX_DELAY_SECS))
+        };
+        let id = format!("pf-{}-{}", signal.id, due_at);
+        let mut state = self.state.lock();
+        if state.proactive.followups.iter().any(|item| item.id == id) {
+            return Ok(id);
+        }
+        if state.proactive.followups.len() >= MAX_PENDING_FOLLOWUPS {
+            return Err("too many pending followups".into());
+        }
+        state.proactive.followups.push(ProactiveFollowup {
+            id: id.clone(),
+            signal,
+            due_at,
+            interval_secs,
+            max_checks,
+            attempts: 0,
+            expires_at,
+        });
+        Ok(id)
+    }
+
+    /// Re-evaluate every due internal follow-up. Returns how many fired.
+    pub fn fire_due_followups(&self, now: u64) -> usize {
+        use crate::proactive::{ProactiveFollowup, ProactiveSignal, SignalEvidence};
+        let mut state = self.state.lock();
+        let mut due = Vec::new();
+        let mut keep = Vec::new();
+        for followup in std::mem::take(&mut state.proactive.followups) {
+            if followup.expires_at != 0 && now >= followup.expires_at {
+                continue;
+            }
+            if followup.due_at > now {
+                keep.push(followup);
+                continue;
+            }
+            if followup.attempts >= followup.max_checks {
+                continue;
+            }
+            let attempts = followup.attempts + 1;
+            // Rebuild from current state so a recheck never acts on a stale
+            // reading. Categories without a current-state source are dropped.
+            let signal = match (&followup.signal.evidence, followup.signal.category) {
+                (SignalEvidence::Watch { .. }, crate::proactive::ProactiveCategory::Watch) => state
+                    .watch
+                    .iter()
+                    .find(|item| item.id == followup.signal.subject && item.is_bad())
+                    .map(|item| {
+                        let breach = crate::watch::WatchBreach {
+                            id: item.id.clone(),
+                            name: item.name.clone(),
+                            value: item.display_value(),
+                            limit: item.display_limit(),
+                            above: item.above_is_bad,
+                        };
+                        ProactiveSignal::watch_breach(&breach, now)
+                    }),
+                (SignalEvidence::Timer { .. }, crate::proactive::ProactiveCategory::Timer) => state
+                    .timer_health
+                    .get(&followup.signal.subject)
+                    .filter(|health| health.failures > 0)
+                    .map(|health| {
+                        ProactiveSignal::timer_health(&followup.signal.subject, health, now)
+                    }),
+                _ => None,
+            };
+            let Some(signal) = signal else {
+                continue;
+            };
+            if attempts < followup.max_checks && followup.interval_secs > 0 {
+                let next_due = now.saturating_add(followup.interval_secs);
+                if followup.expires_at == 0 || next_due < followup.expires_at {
+                    keep.push(ProactiveFollowup {
+                        due_at: next_due,
+                        attempts,
+                        ..followup
+                    });
+                }
+            }
+            due.push(signal);
+        }
+        state.proactive.followups = keep;
+        drop(state);
+        let mut fired = 0;
+        for signal in due {
+            self.observe_proactive_signal(signal);
+            fired += 1;
+        }
+        fired
+    }
+
     /// Take in a trigger: decide, and create a ticket when accepted.
     ///
     /// Returns the accepted decision, or `None` when the trigger was ignored.
@@ -706,6 +1052,530 @@ impl Supervisor {
     /// fire skipped behind a waiting ticket, both of which queue nothing.
     pub fn receive(&self, trigger: &Trigger) -> Option<Decision> {
         Some(self.receive_with_tickets(trigger).decision)
+    }
+
+    /// Take in a proactive ticket request produced by an accepted decision.
+    ///
+    /// This is the only way the proactive plane opens work. It checks the
+    /// category policy, the chain-depth cap and idempotence before handing a
+    /// `TriggerKind::Proactive` trigger to the normal intake path. The ticket's
+    /// mandate is always `Inferred + Proactive`; a proactive decision can never
+    /// widen a person's request.
+    pub fn receive_proactive(
+        &self,
+        request: &crate::proactive::ProactiveTicketRequest,
+    ) -> ReceiveOutcome {
+        self.receive_proactive_inner(request, false)
+    }
+
+    fn receive_proactive_inner(
+        &self,
+        request: &crate::proactive::ProactiveTicketRequest,
+        approved: bool,
+    ) -> ReceiveOutcome {
+        use crate::proactive::{ProactiveDepth, ProactiveMode, PROACTIVE_MAX_CHAIN_DEPTH};
+        let ignore = |reason: &str| ReceiveOutcome {
+            decision: crate::domain::Decision::Ignore(reason.to_string()),
+            effect: IntakeEffect::Ignored,
+            tickets: Vec::new(),
+        };
+        let policy = self.proactive_policy();
+        if policy.mode != ProactiveMode::Active {
+            return ignore("proactive_mode_not_active");
+        }
+        let category = policy.category(request.category);
+        if !category.enabled {
+            return ignore("proactive_action_not_allowed");
+        }
+        if approved {
+            if category.max_depth < ProactiveDepth::Ask {
+                return ignore("proactive_action_not_allowed");
+            }
+        } else if !category.allow_auto_ticket || category.max_depth < ProactiveDepth::Act {
+            return ignore("proactive_action_not_allowed");
+        }
+        if request.chain_depth >= PROACTIVE_MAX_CHAIN_DEPTH {
+            return ignore("proactive_chain_depth");
+        }
+        if request.task.trim().is_empty() {
+            return ignore("proactive_empty_task");
+        }
+        let trigger_id = format!("proactive-{}", request.signal_id);
+        let thread = crate::domain::ThreadKey(format!("proactive:{}", request.subject));
+        {
+            let state = self.state.lock();
+            if let Some(ticket) = state.tickets.iter().find(|ticket| {
+                ticket
+                    .inputs
+                    .iter()
+                    .any(|input| input.trigger_id == trigger_id)
+            }) {
+                return ReceiveOutcome {
+                    decision: crate::domain::Decision::Ignore("duplicate_proactive".to_string()),
+                    effect: IntakeEffect::Duplicate,
+                    tickets: vec![ticket.id.clone()],
+                };
+            }
+            if let Some(ticket) = state
+                .tickets
+                .iter()
+                .find(|ticket| !ticket.ended && ticket.thread == thread)
+            {
+                return ReceiveOutcome {
+                    decision: crate::domain::Decision::Ignore("open_proactive_ticket".to_string()),
+                    effect: IntakeEffect::Duplicate,
+                    tickets: vec![ticket.id.clone()],
+                };
+            }
+        }
+        let trigger = crate::domain::Trigger {
+            id: trigger_id,
+            kind: crate::domain::TriggerKind::Proactive,
+            actor: crate::domain::Actor::System,
+            text: request.task.clone(),
+            thread: thread.clone(),
+            acceptance: request.acceptance.clone(),
+            at: now_secs(),
+        };
+        let outcome = self.receive_with_tickets(&trigger);
+        if outcome.created() {
+            let origin = crate::domain::ProactiveOrigin {
+                signal_id: request.signal_id.clone(),
+                category: request.category,
+                chain_depth: request.chain_depth.saturating_add(1),
+            };
+            let mut state = self.state.lock();
+            if let Some(ticket) = state.tickets.iter_mut().find(|ticket| {
+                outcome
+                    .tickets
+                    .iter()
+                    .any(|id| id.as_str() == ticket.id.as_str())
+            }) {
+                ticket.origin = Some(origin);
+            }
+        }
+        outcome
+    }
+
+    /// Apply one proactive action.
+    fn apply_proactive_action(
+        &self,
+        action: crate::proactive::ProactiveAction,
+        approved: bool,
+    ) -> crate::proactive::ProactiveOutcome {
+        use crate::proactive::{ProactiveAction, ProactiveOutcome, ProactiveTicketRequest};
+        match action {
+            ProactiveAction::Notify { message } => {
+                let id = self.note_board(message);
+                ProactiveOutcome::Notice(id)
+            }
+            ProactiveAction::ProposeWatch { spec, why: _ } => {
+                match self.enable_watch(spec, WatchOrigin::Proposed) {
+                    Ok(item) => ProactiveOutcome::Applied(format!("watch {}", item.id)),
+                    Err(err) => ProactiveOutcome::Refused(err),
+                }
+            }
+            ProactiveAction::OpenTicket {
+                signal_id,
+                category,
+                subject,
+                task,
+                acceptance,
+                chain_depth,
+            } => {
+                let request = ProactiveTicketRequest {
+                    signal_id,
+                    category,
+                    subject,
+                    task,
+                    acceptance,
+                    chain_depth,
+                };
+                let outcome = self.receive_proactive_inner(&request, approved);
+                if outcome.created() {
+                    outcome
+                        .tickets
+                        .first()
+                        .cloned()
+                        .map(ProactiveOutcome::Ticket)
+                        .unwrap_or_else(|| ProactiveOutcome::Refused("no ticket id".to_string()))
+                } else {
+                    let reason = match outcome.decision {
+                        crate::domain::Decision::Ignore(reason) => reason,
+                        crate::domain::Decision::Accept(_) => "not_created".to_string(),
+                        crate::domain::Decision::Stop(reason) => reason,
+                    };
+                    ProactiveOutcome::Refused(reason)
+                }
+            }
+        }
+    }
+
+    /// The first signal waiting for the optional slow planner.
+    ///
+    /// Single-flight is the host's job; this returns the oldest pending signal
+    /// and counts one slow-judge call against the hourly budget. The signal
+    /// stays queued until its reply is applied or failed, so a daemon restart
+    /// retries rather than loses it.
+    pub fn begin_proactive_candidate(
+        &self,
+    ) -> Option<(
+        crate::proactive::ProactiveSignal,
+        crate::proactive::ProactivePolicy,
+    )> {
+        use crate::proactive::ProactiveMode;
+        let policy = self.proactive_policy();
+        if policy.mode != ProactiveMode::Active || !policy.slow_judge.enabled {
+            return None;
+        }
+        let now = now_secs();
+        let hour_key = format!("slow:{}", now / 3600);
+        let mut state = self.state.lock();
+        let signal = state.proactive.pending_slow.first().cloned()?;
+        let used = state
+            .proactive
+            .slow_judge_calls
+            .get(&hour_key)
+            .copied()
+            .unwrap_or(0);
+        if policy.slow_judge.budget_per_hour > 0 && used >= policy.slow_judge.budget_per_hour {
+            return None;
+        }
+        *state
+            .proactive
+            .slow_judge_calls
+            .entry(hour_key)
+            .or_insert(0) += 1;
+        let current_hour = now / 3600;
+        state.proactive.slow_judge_calls.retain(|key, _| {
+            key.strip_prefix("slow:")
+                .and_then(|hour| hour.parse::<u64>().ok())
+                .is_some_and(|hour| hour >= current_hour.saturating_sub(1))
+        });
+        Some((signal, policy))
+    }
+
+    /// Apply one validated slow-planner reply for `signal_id`.
+    ///
+    /// The reply is clamped to the category policy (max depth and auto-ticket
+    /// permission); an `act` the policy forbids becomes an `ask` card or a
+    /// plain observation instead of opening work. Every resulting action still
+    /// goes through the normal decision/ticket/approval paths.
+    pub fn apply_proactive_reply(
+        &self,
+        signal_id: &str,
+        reply: &crate::proactive::ProactiveReply,
+    ) -> crate::proactive::ProactiveOutcome {
+        use crate::proactive::{
+            ProactiveAction, ProactiveDecision, ProactiveDepth, ProactiveOutcome, ProactiveVerdict,
+            PROACTIVE_FOLLOWUP_MAX_CHECKS, PROACTIVE_FOLLOWUP_MAX_DELAY_SECS,
+        };
+        let policy = self.proactive_policy();
+        let now = now_secs();
+        let (signal, chain_depth) = {
+            let mut state = self.state.lock();
+            let Some(index) = state
+                .proactive
+                .pending_slow
+                .iter()
+                .position(|queued| queued.id == signal_id)
+            else {
+                return ProactiveOutcome::Refused("unknown_signal".to_string());
+            };
+            let signal = state.proactive.pending_slow.remove(index);
+            let chain_depth = state
+                .tickets
+                .iter()
+                .find(|ticket| ticket.id == signal.subject)
+                .and_then(|ticket| ticket.origin.as_ref())
+                .map(|origin| origin.chain_depth)
+                .unwrap_or(0);
+            (signal, chain_depth)
+        };
+        let category_policy = policy.category(signal.category);
+        let mut depth = reply.depth.min(category_policy.max_depth);
+        if depth == ProactiveDepth::Act && !category_policy.allow_auto_ticket {
+            depth = ProactiveDepth::Ask.min(category_policy.max_depth);
+        }
+        // The model's dedupe key is advisory only: every cooldown, snooze and
+        // feedback lookup must use the canonical category:subject key so a
+        // different string in the reply cannot bypass suppression.
+        let dedupe_key = signal.dedupe_key();
+        let decision = ProactiveDecision {
+            signal_id: signal.id.clone(),
+            category: signal.category,
+            verdict: reply.verdict,
+            depth,
+            reason: reply.rationale.clone(),
+            evidence: reply.evidence.clone(),
+            dedupe_key: dedupe_key.clone(),
+            suppressed_by: None,
+            evaluated_at: now,
+            next_check_at: reply.next_check_at,
+            expires_at: reply.expires_at,
+        };
+
+        if reply.verdict == ProactiveVerdict::Wait {
+            if reply.next_check_at > now
+                && (reply.expires_at == 0 || reply.next_check_at < reply.expires_at)
+            {
+                let due = reply
+                    .next_check_at
+                    .min(now.saturating_add(PROACTIVE_FOLLOWUP_MAX_DELAY_SECS));
+                let can_schedule = {
+                    let state = self.state.lock();
+                    state
+                        .proactive
+                        .followup_counts
+                        .get(&dedupe_key)
+                        .copied()
+                        .unwrap_or(0)
+                        < PROACTIVE_FOLLOWUP_MAX_CHECKS
+                };
+                if can_schedule
+                    && self
+                        .schedule_proactive_followup(signal.clone(), due, 0, 1, reply.expires_at)
+                        .is_ok()
+                {
+                    let mut state = self.state.lock();
+                    let count = state
+                        .proactive
+                        .followup_counts
+                        .entry(dedupe_key.clone())
+                        .or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+            }
+            return self.finish_proactive_reply(
+                &signal,
+                &decision,
+                None,
+                ProactiveOutcome::Logged,
+                false,
+            );
+        }
+        if reply.verdict != ProactiveVerdict::Act || depth == ProactiveDepth::Observe {
+            return self.finish_proactive_reply(
+                &signal,
+                &decision,
+                None,
+                ProactiveOutcome::Logged,
+                false,
+            );
+        }
+        if reply.expires_at != 0 && now >= reply.expires_at {
+            let mut expired = decision.clone();
+            expired.verdict = ProactiveVerdict::Silent;
+            expired.reason = "reply expired".to_string();
+            return self.finish_proactive_reply(
+                &signal,
+                &expired,
+                None,
+                ProactiveOutcome::Refused("expired".to_string()),
+                false,
+            );
+        }
+        let suppression = {
+            let state = self.state.lock();
+            let open_cards = state
+                .decisions
+                .iter()
+                .filter(|decision| decision.state.is_pending())
+                .count();
+            let thread = crate::domain::ThreadKey(format!("proactive:{}", signal.subject));
+            crate::proactive::action_suppression(
+                &signal,
+                &policy,
+                &state.proactive,
+                depth,
+                open_cards,
+                now,
+            )
+            .or_else(|| {
+                if depth >= ProactiveDepth::Ask
+                    && state
+                        .tickets
+                        .iter()
+                        .any(|ticket| !ticket.ended && ticket.thread == thread)
+                {
+                    Some(crate::proactive::SuppressionReason::OpenTicket)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(reason) = suppression {
+            let mut suppressed = decision.clone();
+            suppressed.verdict = ProactiveVerdict::Silent;
+            suppressed.reason = format!("{reason:?}");
+            suppressed.suppressed_by = Some(reason);
+            return self.finish_proactive_reply(
+                &signal,
+                &suppressed,
+                None,
+                ProactiveOutcome::Logged,
+                false,
+            );
+        }
+        if depth == ProactiveDepth::Notify {
+            let message = if reply.message.trim().is_empty() {
+                signal.evidence.notification()
+            } else {
+                reply.message.clone()
+            };
+            // A muted timer already posted the generic paused-timer notice;
+            // do not double-post it through the proactive path.
+            let timer_already_noticed = matches!(
+                (&signal.evidence, signal.category),
+                (
+                    crate::proactive::SignalEvidence::Timer { muted: true, .. },
+                    crate::proactive::ProactiveCategory::Timer
+                )
+            ) && {
+                let state = self.state.lock();
+                state
+                    .notices
+                    .iter()
+                    .any(|notice| notice.id == format!("n-timer-muted-{}", signal.subject))
+            };
+            if timer_already_noticed {
+                let mut duplicate = decision.clone();
+                duplicate.verdict = ProactiveVerdict::Silent;
+                duplicate.reason = "timer_paused_notice_exists".to_string();
+                duplicate.suppressed_by =
+                    Some(crate::proactive::SuppressionReason::DuplicateSignal);
+                return self.finish_proactive_reply(
+                    &signal,
+                    &duplicate,
+                    None,
+                    ProactiveOutcome::Logged,
+                    false,
+                );
+            }
+            let outcome = {
+                let mut state = self.state.lock();
+                notify_proactive_locked(&mut state, &policy, &signal, &message, now)
+            };
+            let refused = matches!(outcome, ProactiveOutcome::Refused(_));
+            let action = (!refused).then_some(ProactiveAction::Notify { message });
+            return self.finish_proactive_reply(&signal, &decision, action, outcome, !refused);
+        }
+
+        let Some(task) = reply.task.as_ref().filter(|task| !task.trim().is_empty()) else {
+            return self.finish_proactive_reply(
+                &signal,
+                &decision,
+                None,
+                ProactiveOutcome::Refused("missing_task".to_string()),
+                false,
+            );
+        };
+        let action = ProactiveAction::OpenTicket {
+            signal_id: signal.id.clone(),
+            category: signal.category,
+            subject: signal.subject.clone(),
+            task: task.clone(),
+            acceptance: reply.acceptance.clone(),
+            chain_depth,
+        };
+        let outcome = if depth == ProactiveDepth::Ask {
+            let id = self.request_decision(NewDecision::proactive_action(
+                action.clone(),
+                reply.rationale.clone(),
+            ));
+            ProactiveOutcome::Card(id)
+        } else {
+            self.apply_proactive_action(action.clone(), false)
+        };
+        let acted = !matches!(
+            outcome,
+            ProactiveOutcome::Refused(_) | ProactiveOutcome::Logged
+        );
+        self.finish_proactive_reply(&signal, &decision, Some(action), outcome, acted)
+    }
+
+    /// Drop a pending slow-judge signal after a model failure.
+    pub fn fail_proactive_candidate(&self, signal_id: &str, error: &str) {
+        use crate::proactive::{
+            ProactiveDecision, ProactiveDepth, ProactiveOutcome, ProactiveVerdict,
+        };
+        let mut state = self.state.lock();
+        let Some(index) = state
+            .proactive
+            .pending_slow
+            .iter()
+            .position(|queued| queued.id == signal_id)
+        else {
+            return;
+        };
+        let signal = state.proactive.pending_slow.remove(index);
+        let now = now_secs();
+        let decision = ProactiveDecision {
+            signal_id: signal.id.clone(),
+            category: signal.category,
+            verdict: ProactiveVerdict::Silent,
+            depth: ProactiveDepth::Observe,
+            reason: format!("slow judge failed: {}", aish_core::one_line(error, 200)),
+            evidence: signal.evidence.summary(),
+            dedupe_key: signal.dedupe_key(),
+            suppressed_by: None,
+            evaluated_at: now,
+            next_check_at: 0,
+            expires_at: 0,
+        };
+        state.proactive.mark_seen(&signal.id);
+        push_proactive_log(
+            &mut state,
+            signal.id.clone(),
+            signal.category,
+            decision,
+            None,
+            ProactiveOutcome::Refused(error.to_string()),
+            now,
+        );
+    }
+
+    fn finish_proactive_reply(
+        &self,
+        signal: &crate::proactive::ProactiveSignal,
+        decision: &crate::proactive::ProactiveDecision,
+        action: Option<crate::proactive::ProactiveAction>,
+        outcome: crate::proactive::ProactiveOutcome,
+        record_action: bool,
+    ) -> crate::proactive::ProactiveOutcome {
+        let mut state = self.state.lock();
+        if record_action {
+            state
+                .proactive
+                .record_action(decision, decision.evaluated_at);
+        } else {
+            state.proactive.mark_seen(&signal.id);
+        }
+        if signal.category == crate::proactive::ProactiveCategory::Watch
+            && matches!(
+                &action,
+                Some(crate::proactive::ProactiveAction::Notify { .. })
+            )
+            && matches!(&outcome, crate::proactive::ProactiveOutcome::Notice(_))
+        {
+            if let Some(item) = state
+                .watch
+                .iter_mut()
+                .find(|item| item.id == signal.subject)
+            {
+                item.note = "已提醒".to_string();
+            }
+        }
+        push_proactive_log(
+            &mut state,
+            signal.id.clone(),
+            signal.category,
+            decision.clone(),
+            action,
+            outcome.clone(),
+            decision.evaluated_at,
+        );
+        outcome
     }
 
     /// Take in a trigger and report what it did to the ticket list.
@@ -847,6 +1717,7 @@ impl Supervisor {
                         }],
                         card: None,
                         conversing: false,
+                        origin: None,
                     };
                     let id = ticket.id.clone();
                     state.tickets.push(ticket);
@@ -2066,6 +2937,8 @@ impl Supervisor {
             explore: state.explore.clone(),
             timer_health: state.timer_health.clone(),
             grants: state.grants.clone(),
+            proactive_state: state.proactive.clone(),
+            proactive_log: state.proactive_log.clone(),
         }
     }
 
@@ -2286,6 +3159,7 @@ impl Supervisor {
                 }],
                 card: None,
                 conversing: false,
+                origin: None,
             });
             created.push(id);
         }
@@ -2345,6 +3219,7 @@ impl Supervisor {
     /// timer is paused and one notice says so. Other states (progress,
     /// waiting for a person) are not verdicts about the schedule.
     pub fn record_timer_outcome(&self, ticket_id: &str) {
+        let proactive = self.proactive_policy();
         let mut state = self.state.lock();
         let (timer_id, task, failed, ready) = {
             let Some(ticket) = state.tickets.iter().find(|t| t.id == ticket_id) else {
@@ -2382,6 +3257,10 @@ impl Supervisor {
         }
         let at = now_secs();
         note_timer_failure(&mut state, &timer_id, &task, at);
+        if let Some(health) = state.timer_health.get(&timer_id).copied() {
+            let signal = crate::proactive::ProactiveSignal::timer_health(&timer_id, &health, at);
+            record_proactive_signal_locked(&mut state, &proactive, signal);
+        }
     }
 
     /// The registered timers, for the daemon's scheduler.
@@ -2516,6 +3395,7 @@ impl Supervisor {
             at,
             spec: new.spec,
             scope: crate::decision::ApprovalScope::Once,
+            action: new.action,
         });
         trim_decisions(&mut state.decisions);
         id
@@ -2581,6 +3461,12 @@ impl Supervisor {
         } else {
             None
         };
+        let proactive_action =
+            if approve && decision.kind == crate::decision::DecisionKind::ProactiveAction {
+                decision.action.clone()
+            } else {
+                None
+            };
         if let Some(grant) = grant {
             state.grants.push(grant);
             // A grant is tiny; the cap keeps a long-lived board from growing a
@@ -2629,6 +3515,10 @@ impl Supervisor {
             );
         }
         drop(state);
+        if let Some(action) = proactive_action {
+            let outcome = self.apply_proactive_action(action, true);
+            tracing::debug!(?outcome, "supervisor: proactive action applied");
+        }
         self.decide_cv.notify_all();
         Ok(())
     }
@@ -2697,6 +3587,7 @@ impl Supervisor {
             at: now_secs(),
             spec: new.spec,
             scope: crate::decision::ApprovalScope::Once,
+            action: new.action,
         });
         trim_decisions(&mut state.decisions);
         id
@@ -2759,6 +3650,7 @@ impl Supervisor {
             at: now,
             spec: decision.spec,
             scope: decision.scope,
+            action: decision.action,
         });
         Ok(undo_id)
     }
@@ -2884,6 +3776,7 @@ impl Supervisor {
         if !policy.enabled {
             return None;
         }
+        let proactive = self.proactive_policy();
         let mut state = self.state.lock();
         if !policy.interval_elapsed(state.explore.last_at, now) {
             return None;
@@ -2909,6 +3802,35 @@ impl Supervisor {
             return None;
         }
         let candidate = crate::explore::candidate(&state.watch, &pending, &state.explore, policy)?;
+        let spec_for_log = candidate.spec.clone();
+        let why_for_log = candidate.why.clone();
+        let signal = crate::proactive::ProactiveSignal::explore_candidate(
+            &candidate.spec.id,
+            &candidate.spec.name,
+            &candidate.spec.kind.to_string(),
+            candidate.spec.limit,
+            &candidate.why,
+            now,
+        );
+        let signal_id = signal.id.clone();
+        let active_ask = proactive.mode == crate::proactive::ProactiveMode::Active
+            && proactive
+                .category(crate::proactive::ProactiveCategory::Explore)
+                .enabled;
+        let decision = if active_ask {
+            let decision = record_proactive_signal_locked(&mut state, &proactive, signal)?;
+            if decision.verdict != crate::proactive::ProactiveVerdict::Act {
+                // A candidate the gate refused still counts as this plugin's
+                // evaluation for the interval, so a 2 Hz pass cannot fill the
+                // audit log with the same suppressed signal.
+                state.explore.last_at = now;
+                return None;
+            }
+            Some(decision)
+        } else {
+            record_proactive_signal_locked(&mut state, &proactive, signal);
+            None
+        };
         let new = NewDecision::watch(candidate.spec.clone(), candidate.why);
         let id = new_decision_id(&new);
         if state.decisions.iter().any(|decision| decision.id == id) {
@@ -2926,6 +3848,7 @@ impl Supervisor {
             at: now,
             spec: Some(candidate.spec.clone()),
             scope: crate::decision::ApprovalScope::Once,
+            action: None,
         });
         trim_decisions(&mut state.decisions);
         state.explore.record_proposal(
@@ -2936,6 +3859,21 @@ impl Supervisor {
             now,
         );
         state.explore.last_at = now;
+        if let Some(decision) = decision {
+            state.proactive.record_action(&decision, now);
+            if let Some(entry) = state
+                .proactive_log
+                .iter_mut()
+                .rev()
+                .find(|entry| entry.signal_id == signal_id)
+            {
+                entry.action = Some(crate::proactive::ProactiveAction::ProposeWatch {
+                    spec: spec_for_log,
+                    why: why_for_log,
+                });
+                entry.outcome = crate::proactive::ProactiveOutcome::Card(id.clone());
+            }
+        }
         Some(id)
     }
 
@@ -3292,6 +4230,8 @@ impl Supervisor {
         state.explore = persisted.explore;
         state.timer_health = persisted.timer_health;
         state.grants = persisted.grants;
+        state.proactive = persisted.proactive_state;
+        state.proactive_log = persisted.proactive_log;
 
         // Nothing survived the process that was running these assignments, so
         // a persisted `Running` is wrong twice over: the row claims work is in
@@ -3397,6 +4337,225 @@ impl Supervisor {
             _ => None,
         }
     }
+}
+
+/// Post a proactive notice immediately or queue it for the digest.
+///
+/// The caller holds the state lock.
+fn notify_proactive_locked(
+    state: &mut State,
+    policy: &crate::proactive::ProactivePolicy,
+    signal: &crate::proactive::ProactiveSignal,
+    message: &str,
+    now: u64,
+) -> crate::proactive::ProactiveOutcome {
+    if policy.digest_window_secs > 0 {
+        let id = format!("pd-{}", signal.id);
+        let already_queued = state
+            .proactive
+            .pending_digest
+            .iter()
+            .any(|item| item.id == id);
+        if !already_queued {
+            if state.proactive.pending_digest.len() >= crate::proactive::PROACTIVE_DIGEST_KEEP {
+                return crate::proactive::ProactiveOutcome::Refused("digest_full".to_string());
+            }
+            state
+                .proactive
+                .pending_digest
+                .push(crate::proactive::PendingDigest {
+                    id,
+                    signal_id: signal.id.clone(),
+                    category: signal.category,
+                    subject: signal.subject.clone(),
+                    text: message.to_string(),
+                    at: now,
+                });
+        }
+        return crate::proactive::ProactiveOutcome::Digest;
+    }
+    let id = format!("n-proactive-{}", signal.id);
+    post_notice_locked(
+        state,
+        crate::notice::Notice::board(id.clone(), message.to_string(), now),
+    );
+    if signal.category == crate::proactive::ProactiveCategory::Watch {
+        if let Some(item) = state
+            .watch
+            .iter_mut()
+            .find(|item| item.id == signal.subject)
+        {
+            item.note = "已提醒".to_string();
+        }
+    }
+    crate::proactive::ProactiveOutcome::Notice(id)
+}
+
+fn push_proactive_log(
+    state: &mut State,
+    signal_id: String,
+    category: crate::proactive::ProactiveCategory,
+    decision: crate::proactive::ProactiveDecision,
+    action: Option<crate::proactive::ProactiveAction>,
+    outcome: crate::proactive::ProactiveOutcome,
+    created_at: u64,
+) {
+    let seq = state
+        .proactive_log
+        .iter()
+        .map(|entry| entry.seq)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    state
+        .proactive_log
+        .push(crate::proactive::ProactiveLogEntry {
+            seq,
+            signal_id,
+            category,
+            decision,
+            action,
+            outcome,
+            created_at,
+        });
+    let excess = state
+        .proactive_log
+        .len()
+        .saturating_sub(crate::proactive::PROACTIVE_LOG_KEEP);
+    if excess > 0 {
+        state.proactive_log.drain(..excess);
+    }
+}
+
+/// Evaluate a proactive signal and append its decision to the audit log.
+///
+/// The caller holds the state lock and has already cloned the policy, so this
+/// helper performs no locking and no IO.
+fn record_proactive_signal_locked(
+    state: &mut State,
+    policy: &crate::proactive::ProactivePolicy,
+    signal: crate::proactive::ProactiveSignal,
+) -> Option<crate::proactive::ProactiveDecision> {
+    if policy.mode == crate::proactive::ProactiveMode::Legacy {
+        return None;
+    }
+    let now = if signal.observed_at == 0 {
+        now_secs()
+    } else {
+        signal.observed_at
+    };
+    let open_cards = state
+        .decisions
+        .iter()
+        .filter(|decision| decision.state.is_pending())
+        .count();
+    let mut decision =
+        crate::proactive::evaluate(&signal, policy, &state.proactive, open_cards, now);
+    if decision.verdict == crate::proactive::ProactiveVerdict::Act
+        && decision.depth >= crate::proactive::ProactiveDepth::Ask
+    {
+        let thread = crate::domain::ThreadKey(format!("proactive:{}", signal.subject));
+        if state
+            .tickets
+            .iter()
+            .any(|ticket| !ticket.ended && ticket.thread == thread)
+        {
+            decision = crate::proactive::ProactiveDecision::suppressed(
+                &signal,
+                decision.depth,
+                crate::proactive::SuppressionReason::OpenTicket,
+                now,
+            );
+        }
+    }
+    state.proactive.last_evaluated_at = now;
+
+    let signal_id = signal.id.clone();
+    let category = signal.category;
+    let mut outcome = crate::proactive::ProactiveOutcome::Logged;
+    let mut action = None;
+    let queue_slow = policy.mode == crate::proactive::ProactiveMode::Active
+        && decision.verdict == crate::proactive::ProactiveVerdict::Act
+        && policy.slow_judge.enabled
+        && decision.depth >= crate::proactive::ProactiveDepth::Notify
+        && category != crate::proactive::ProactiveCategory::Explore;
+    if queue_slow {
+        let hour_key = format!("slow:{}", now / 3600);
+        let calls = state
+            .proactive
+            .slow_judge_calls
+            .get(&hour_key)
+            .copied()
+            .unwrap_or(0);
+        let queued = state.proactive.pending_slow.len() as u32;
+        let used = calls.saturating_add(queued);
+        let budget = policy.slow_judge.budget_per_hour;
+        let already = state
+            .proactive
+            .pending_slow
+            .iter()
+            .any(|queued| queued.id == signal_id);
+        if budget > 0 && used >= budget {
+            outcome = crate::proactive::ProactiveOutcome::Refused("slow_judge_budget".to_string());
+            state.proactive.mark_seen(&signal_id);
+        } else if already {
+            outcome = crate::proactive::ProactiveOutcome::Logged;
+        } else if state.proactive.pending_slow.len() >= crate::proactive::SLOW_QUEUE_KEEP {
+            outcome =
+                crate::proactive::ProactiveOutcome::Refused("slow_judge_queue_full".to_string());
+            state.proactive.mark_seen(&signal_id);
+        } else {
+            state.proactive.pending_slow.push(signal.clone());
+            state.proactive.mark_seen(&signal_id);
+            outcome = crate::proactive::ProactiveOutcome::Queued;
+        }
+    } else if policy.mode == crate::proactive::ProactiveMode::Active
+        && decision.verdict == crate::proactive::ProactiveVerdict::Act
+    {
+        match decision.depth {
+            crate::proactive::ProactiveDepth::Notify => {
+                // A muted timer already produced its generic paused notice in
+                // note_timer_failure; avoid posting a second line for it.
+                let already_noticed = matches!(
+                    (&signal.evidence, category),
+                    (
+                        crate::proactive::SignalEvidence::Timer { muted: true, .. },
+                        crate::proactive::ProactiveCategory::Timer
+                    )
+                );
+                if already_noticed {
+                    state.proactive.mark_seen(&signal_id);
+                } else {
+                    let message = signal.evidence.notification();
+                    outcome = notify_proactive_locked(state, policy, &signal, &message, now);
+                    if matches!(outcome, crate::proactive::ProactiveOutcome::Refused(_)) {
+                        state.proactive.mark_seen(&signal_id);
+                    } else {
+                        action = Some(crate::proactive::ProactiveAction::Notify { message });
+                        state.proactive.record_action(&decision, now);
+                    }
+                }
+            }
+            crate::proactive::ProactiveDepth::Observe => {
+                state.proactive.mark_seen(&signal_id);
+            }
+            crate::proactive::ProactiveDepth::Ask | crate::proactive::ProactiveDepth::Act => {
+                // Explore builds its ProposedWatch card in `Supervisor::explore`;
+                // other Ask/Act actions go through the slow-judge reply path.
+            }
+        }
+    }
+
+    push_proactive_log(
+        state,
+        signal_id,
+        category,
+        decision.clone(),
+        action,
+        outcome,
+        now,
+    );
+    Some(decision)
 }
 
 /// Whether a queued effect can still run.

@@ -84,11 +84,15 @@ const SYSTEM: &str = concat!(
     r#"{"spec":{"id":"disk-warning","name":"disk usage","kind":"disk","limit":90},"why":"root filesystem is filling up"}"#,
     ". Supported kinds: disk, load, memory, failed_units, command_failures, work_disk. ",
     "Do not invent an unsupported probe. All watches need human approval. ",
+    "To remove existing monitors, add ",
+    r#"unwatch: ["<watch id>"]"#,
+    " using only ids listed under Active monitors. Monitors are platform-side: never resume, stop, create or message a session to remove one. ",
     "To manage an existing session, add a `sessions` array of ",
     r#"{"action":"resume|stop|delete|query","id":"<session id>"}"#,
     " or ",
     r#"{"action":"create","goal":"..."}"#,
     " objects, using only ids listed under Sessions. ",
+    "`resume` is valid only for a session whose lifecycle is idle, done or failed; never resume a running, waiting or conversing session. ",
     "`stop` cancels the running turn and keeps the session resumable; `delete` removes it for good, with no tombstone and no resume afterwards. ",
     "Use `delete` only when the person asks for the session to be removed; a request to stop, cancel or pause is a `stop`. ",
     "At most 8 session operations per reply; a longer list is refused whole and none of it runs, so split a bigger clean-up into several turns. ",
@@ -308,6 +312,12 @@ pub struct Reply {
     /// Only the planner path can fill this: a review has no board to read the
     /// live timers from, and a worker has no access to it at all.
     pub unschedule: Vec<String>,
+    /// Active monitor ids this turn asked to remove.
+    ///
+    /// Filters against active monitors happen at apply time through the
+    /// client's `remove_watch`; unknown ids are reported without failing the
+    /// rest of the turn.
+    pub unwatch: Vec<String>,
     /// Lines for CHAT about something this turn asked for and did not get.
     ///
     /// The turn still runs: these are never actions, so a field the guard
@@ -378,6 +388,9 @@ struct ModelReply {
     /// Timer ids to cancel. Defaulted so an older prompt's reply still parses.
     #[serde(default)]
     unschedule: Vec<String>,
+    /// Active monitor ids to remove. Defaulted for older replies.
+    #[serde(default)]
+    unwatch: Vec<String>,
 }
 
 /// The wire shape of a schedule request.
@@ -1078,6 +1091,36 @@ pub(crate) struct ModelTurn {
     pub tool_calls: Vec<ToolCall>,
 }
 
+/// Sampling for one control-plane completion.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ControlSampling {
+    pub temperature: f64,
+    pub max_tokens: u32,
+}
+
+impl ControlSampling {
+    /// Validate sampling values configured for a control-plane role.
+    ///
+    /// Temperature uses the same `0.0..=2.0` range the settings panel accepts,
+    /// and max_tokens must be positive: zero means "no cap" to the providers and
+    /// would let a control-plane decision run without its finite output bound.
+    /// The high end is capped at the supervisor's ceiling.
+    pub(crate) fn bounded(temperature: f64, max_tokens: u32) -> Result<Self, String> {
+        if !temperature.is_finite() || !(0.0..=2.0).contains(&temperature) {
+            return Err(format!(
+                "control-plane temperature must be between 0.0 and 2.0, got {temperature}"
+            ));
+        }
+        if max_tokens == 0 {
+            return Err("control-plane max_tokens must be greater than 0".into());
+        }
+        Ok(Self {
+            temperature,
+            max_tokens: max_tokens.min(SUPERVISOR_MAX_TOKENS),
+        })
+    }
+}
+
 /// Run one non-streaming completion with optional tools and normalize the
 /// response through [`StreamParser`], so every dialect (OpenAI, Anthropic,
 /// Responses, Gemini) yields the same text/tool/usage shape.
@@ -1088,19 +1131,31 @@ pub(crate) async fn one_shot(
 ) -> Result<ModelTurn, String> {
     // Respect a smaller configured budget; 8192 is the control-plane ceiling,
     // not a request to exceed the person's own cap.
-    let max_tokens = Some(
-        session
-            .max_tokens()
-            .unwrap_or(SUPERVISOR_MAX_TOKENS)
-            .min(SUPERVISOR_MAX_TOKENS),
-    );
+    let max_tokens = session
+        .max_tokens()
+        .unwrap_or(SUPERVISOR_MAX_TOKENS)
+        .min(SUPERVISOR_MAX_TOKENS);
+    let sampling = ControlSampling {
+        temperature: SUPERVISOR_TEMPERATURE,
+        max_tokens,
+    };
+    one_shot_with_sampling(session, messages, tools, sampling).await
+}
+
+/// Run one control-plane completion with explicit, already-bounded sampling.
+pub(crate) async fn one_shot_with_sampling(
+    session: &LlmSession,
+    messages: &[ChatMessage],
+    tools: Option<&[ToolSpec]>,
+    sampling: ControlSampling,
+) -> Result<ModelTurn, String> {
     let response = session
         .chat_completion_raw(
             messages,
             tools,
             false,
-            Some(SUPERVISOR_TEMPERATURE),
-            max_tokens,
+            Some(sampling.temperature),
+            Some(sampling.max_tokens),
         )
         .await
         .map_err(|error| error.to_string())?;
@@ -1216,7 +1271,7 @@ fn fit_sections(sections: &[(&str, String, u8)], max: usize) -> Vec<bool> {
 
 /// Whether an error means the provider rejected the tool declaration, so the
 /// same conversation can be retried with the JSON fallback.
-fn is_tool_rejection(error: &str) -> bool {
+pub(crate) fn is_tool_rejection(error: &str) -> bool {
     let text = error.to_ascii_lowercase();
     let bad_request = text.contains("400")
         || text.contains("422")
@@ -1230,7 +1285,7 @@ fn is_tool_rejection(error: &str) -> bool {
 }
 
 /// The assistant turn that asked for a tool, replayed before its result.
-fn assistant_tool_message(call: &ToolCall) -> ChatMessage {
+pub(crate) fn assistant_tool_message(call: &ToolCall) -> ChatMessage {
     ChatMessage {
         role: "assistant".into(),
         content: None,
@@ -1243,7 +1298,7 @@ fn assistant_tool_message(call: &ToolCall) -> ChatMessage {
 }
 
 /// A structured tool error the model can repair against in the same round.
-fn tool_error_message(call: &ToolCall, error: &str) -> ChatMessage {
+pub(crate) fn tool_error_message(call: &ToolCall, error: &str) -> ChatMessage {
     ChatMessage::tool_result(
         call.id.clone(),
         serde_json::json!({"ok": false, "error": error}).to_string(),
@@ -1279,6 +1334,7 @@ pub(crate) fn planner_tool_result(reply: &Reply, results: &[String], created: &[
         "watch": reply.watch.is_some(),
         "schedule": reply.schedule.is_some(),
         "unschedule": reply.unschedule.len(),
+        "unwatch": reply.unwatch.len(),
         "refused": reply.refused,
         "ignored_deps": reply.ignored_deps,
     })
@@ -1349,7 +1405,8 @@ pub(crate) fn supervisor_tool() -> ToolSpec {
                 },
                 "required": ["task"]
             },
-            "unschedule": {"type": "array", "items": {"type": "string"}}
+            "unschedule": {"type": "array", "items": {"type": "string"}},
+            "unwatch": {"type": "array", "maxItems": 32, "items": {"type": "string"}, "description": "Active monitor ids to remove; use only ids listed under Active monitors."}
         }
     });
     ToolSpec {
@@ -1376,6 +1433,7 @@ async fn ask_planner(
     let mut with_tools = true;
     let mut tool_fallback_used = false;
     let mut repairs = 0usize;
+    let mut empty_retries = 0u8;
 
     loop {
         let tools = if with_tools {
@@ -1400,8 +1458,40 @@ async fn ask_planner(
             .find(|call| call.name == SUPERVISOR_TOOL)
             .cloned()
         else {
+            // A provider can hallucinate a tool name outside the one we
+            // offered. Giving it a tool error to repair against is better than
+            // reading an empty content field as "no answer".
+            if let Some(other) = turn.tool_calls.first().cloned() {
+                if repairs < MAX_TOOL_REPAIRS {
+                    repairs += 1;
+                    let assistant = assistant_tool_message(&other);
+                    let error = tool_error_message(
+                        &other,
+                        &format!(
+                            "unknown tool `{}`; call `{}` with one JSON decision object",
+                            other.name, SUPERVISOR_TOOL
+                        ),
+                    );
+                    messages.push(assistant.clone());
+                    messages.push(error.clone());
+                    transcript.push(assistant);
+                    transcript.push(error);
+                    continue;
+                }
+                return Err(format!(
+                    "supervisor called unknown tool `{}` instead of `{}`",
+                    other.name, SUPERVISOR_TOOL
+                ));
+            }
             let raw = turn.text.unwrap_or_default();
             if raw.trim().is_empty() {
+                if empty_retries == 0 {
+                    empty_retries = 1;
+                    tracing::warn!(
+                        "supervisor returned an empty response; retrying the planning round once"
+                    );
+                    continue;
+                }
                 return Err("supervisor returned no answer".into());
             }
             // The fallback protocol and a plain conversational answer both
@@ -1700,6 +1790,7 @@ fn parse_reply_core(
             sessions: aish_supervisor::hub::SessionBatch::default(),
             schedule: None,
             unschedule: Vec::new(),
+            unwatch: Vec::new(),
             refused: Vec::new(),
             ignored_deps: Vec::new(),
         });
@@ -1776,12 +1867,20 @@ fn parse_reply_core(
         Some(timers) => filter_unschedule(parsed.unschedule, timers, &mut refused),
         None => Vec::new(),
     };
+    // Monitor removal is planner-only, like timer cancellation. The active
+    // watch list is validated at apply time through `remove_watch`, which has
+    // the live state; the strict review path ignores the field entirely.
+    let unwatch = match timers {
+        Some(_) => filter_unwatch(parsed.unwatch),
+        None => Vec::new(),
+    };
     let structured = extra_structure
         || !steps.is_empty()
         || !sessions.is_empty()
         || parsed.watch.is_some()
         || parsed.schedule.is_some()
-        || !unschedule.is_empty();
+        || !unschedule.is_empty()
+        || !unwatch.is_empty();
     let message = reply_message(parsed.message.trim(), structured)?;
     // A schedule is the one reply field that outlives the turn, so it is
     // validated against the person's own words rather than trusted: a model
@@ -1811,6 +1910,7 @@ fn parse_reply_core(
         sessions,
         schedule,
         unschedule,
+        unwatch,
         refused,
         ignored_deps,
     })
@@ -1864,6 +1964,41 @@ pub fn unschedule_line(id: &str, task: &str) -> String {
         format!("◷ 已取消 {id} {head}…")
     } else {
         format!("◷ 已取消 {id} {task}")
+    }
+}
+
+/// Sanitize monitor ids a planner turn asked to remove.
+///
+/// Empty entries are dropped and order-preserving dedup keeps one CHAT line
+/// per monitor. The live set is checked at apply time through `remove_watch`,
+/// which is the one place that knows which monitors exist.
+fn filter_unwatch(ids: Vec<String>) -> Vec<String> {
+    let mut accepted = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in ids {
+        let id = raw.trim();
+        if id.is_empty() || id.chars().count() > 128 || !seen.insert(id.to_string()) {
+            continue;
+        }
+        accepted.push(id.to_string());
+        if accepted.len() >= 32 {
+            break;
+        }
+    }
+    accepted
+}
+
+/// The CHAT line for a removed monitor: its id, then its display name.
+pub fn unwatch_line(id: &str, name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return format!("◌ 已移除监控 {id}");
+    }
+    let head: String = name.chars().take(80).collect();
+    if name.chars().count() > 80 {
+        format!("◌ 已移除监控 {id}（{head}…）")
+    } else {
+        format!("◌ 已移除监控 {id}（{name}）")
     }
 }
 
@@ -2358,7 +2493,8 @@ fn monitor_list(watches: &[WatchItem]) -> String {
     let mut out = String::new();
     for watch in watches.iter().take(32) {
         let line = format!(
-            "{} = {}\n",
+            "{} ({}) = {}\n",
+            bounded(&watch.id, 80),
             bounded(&watch.name, 100),
             watch.display_value()
         );
@@ -2920,6 +3056,7 @@ mod tests {
             sessions: Default::default(),
             schedule: None,
             unschedule: Vec::new(),
+            unwatch: Vec::new(),
             refused: Vec::new(),
             ignored_deps: Vec::new(),
         };
@@ -2993,6 +3130,7 @@ mod tests {
             sessions: Default::default(),
             schedule: None,
             unschedule: Vec::new(),
+            unwatch: Vec::new(),
             refused: Vec::new(),
             ignored_deps: Vec::new(),
         };
@@ -3032,6 +3170,7 @@ mod tests {
             sessions: Default::default(),
             schedule: None,
             unschedule: Vec::new(),
+            unwatch: Vec::new(),
             refused: Vec::new(),
             ignored_deps: Vec::new(),
         };
@@ -3648,6 +3787,87 @@ mod tests {
         }
         assert!(supervisor.timers().is_empty(), "the timer is gone");
         assert_eq!(lines, vec!["◷ 已取消 tm-1 check the CI".to_string()]);
+    }
+
+    #[test]
+    fn a_reply_that_names_live_watches_removes_them() {
+        use crate::supervisor_client::SupervisorClient as _;
+
+        let supervisor = std::sync::Arc::new(aish_supervisor::Supervisor::new());
+        let mut workdisk = watch("work disk");
+        workdisk.id = "workdisk".to_string();
+        let mut work_a = watch("工作盘占用(a-watch 所在盘)");
+        work_a.id = "work-disk-a-watch".to_string();
+        supervisor.set_watch(vec![workdisk, work_a]);
+        let client = crate::supervisor_client::InProcessClient::new(
+            std::sync::Arc::clone(&supervisor),
+            std::sync::Arc::new(parking_lot::Mutex::new(Default::default())),
+        );
+        let view = View::from_parts(Vec::new(), 0);
+        let raw =
+            r#"{"message":"移除这两个监控","unwatch":["work-disk-a-watch","workdisk","workdisk"]}"#;
+        let reply = parse_reply_with_board(raw, &view, &[]).expect("parsed");
+        assert_eq!(
+            reply.unwatch,
+            vec!["work-disk-a-watch".to_string(), "workdisk".to_string()],
+            "deduped while preserving order"
+        );
+        assert!(reply.refused.is_empty(), "{:?}", reply.refused);
+        let names: std::collections::HashMap<_, _> = supervisor
+            .watch()
+            .into_iter()
+            .map(|watch| (watch.id, watch.name))
+            .collect();
+        let mut lines = Vec::new();
+        for id in &reply.unwatch {
+            client.remove_watch(id).expect("live watch is removed");
+            let name = names.get(id).map(String::as_str).unwrap_or("");
+            lines.push(unwatch_line(id, name));
+        }
+        assert!(supervisor.watch().is_empty(), "all named monitors are gone");
+        assert!(
+            lines[0].contains("已移除监控") && lines[0].contains("工作盘占用"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("已移除监控") && lines[1].contains("work disk"),
+            "{lines:?}"
+        );
+
+        // An invented id is refused by the same live-set authority rather
+        // than printed as removed.
+        let error = client.remove_watch("work-disk-ghost").unwrap_err();
+        assert!(
+            error.to_string().contains("unknown watch"),
+            "unknown monitor must be reported: {error}"
+        );
+    }
+
+    #[test]
+    fn the_monitor_list_exposes_ids_for_removal() {
+        let mut item = watch("work disk");
+        item.id = "workdisk".to_string();
+        let rendered = monitor_list(&[item]);
+        assert!(
+            rendered.contains("workdisk (work disk) = 42%"),
+            "the planner needs the id it can name in unwatch: {rendered}"
+        );
+    }
+
+    #[test]
+    fn the_planner_prompt_lists_the_unwatch_action() {
+        assert!(
+            SYSTEM.contains("unwatch: [\"<watch id>\"]"),
+            "planner must know how to remove monitors: {SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("never resume, stop, create or message a session to remove one"),
+            "{SYSTEM}"
+        );
+        assert!(
+            SYSTEM.contains("never resume a running, waiting or conversing session"),
+            "{SYSTEM}"
+        );
     }
 
     #[test]
