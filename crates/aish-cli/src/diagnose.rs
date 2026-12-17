@@ -98,7 +98,8 @@ pub fn run(targets: &[HostTarget], checks: &[String], json: bool) -> Result<(), 
         outcomes,
         results: results_map,
     };
-    let _ = crate::diag_tasks::save(&record);
+    crate::diag_tasks::save(&record)
+        .map_err(|e| format!("diagnostics completed, but failed to save the task: {e}"))?;
     if !json {
         println!("task: {task_id} (saved; see 'aish remote diag status {task_id}')");
     }
