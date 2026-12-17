@@ -54,6 +54,12 @@ impl SkillHotReloader {
     ///
     /// This does **not** start watching — call [`start`](Self::start) afterwards.
     pub fn new(dirs: Vec<PathBuf>, manager: SharedSkillManager) -> Self {
+        // Pin relative configured roots to the working directory at
+        // construction so event filtering matches notify's absolute paths.
+        let dirs = dirs
+            .into_iter()
+            .map(crate::manager::resolve_skill_root)
+            .collect();
         let (cmd_tx, cmd_rx) = mpsc::channel();
 
         let thread_handle = std::thread::Builder::new()
@@ -606,6 +612,53 @@ mod tests {
             observed,
             "recursive root watch lost coverage of the covered ancestor"
         );
+    }
+
+    #[test]
+    fn watcher_reloads_skill_from_relative_configured_root() {
+        let dir = tempfile::Builder::new()
+            .prefix("aish-relative-root-")
+            .tempdir_in(".")
+            .expect("tempdir in cwd");
+        let relative_root =
+            PathBuf::from(dir.path().file_name().expect("tempdir name")).join("skills");
+        let skill_dir = relative_root.join("demo");
+        std::fs::create_dir_all(&skill_dir).expect("skill dir");
+        let path = skill_dir.join("SKILL.md");
+        std::fs::write(&path, "---\nname: demo\ndescription: before\n---\nbody\n").expect("write");
+
+        let manager = std::sync::Arc::new(std::sync::Mutex::new(SkillManager::new()));
+        let mut reloader =
+            SkillHotReloader::new(vec![relative_root], std::sync::Arc::clone(&manager));
+        reloader.start();
+
+        // Wait for initial discovery through the relative root.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while manager.lock().expect("lock").get_skill("demo").is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watcher did not load the relative root"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        std::fs::write(&path, "---\nname: demo\ndescription: after\n---\nbody\n").expect("rewrite");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut updated = false;
+        while std::time::Instant::now() < deadline {
+            let description = manager
+                .lock()
+                .expect("lock")
+                .get_skill("demo")
+                .map(|skill| skill.metadata.description.clone());
+            if description.as_deref() == Some("after") {
+                updated = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        reloader.stop();
+        assert!(updated, "relative root event was dropped");
     }
 
     #[test]
