@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use notify::Watcher;
 
-use crate::SharedSkillManager;
+use crate::{SharedSkillManager, UNTRUSTED_MARKER};
 
 /// Events sent from the filesystem watcher thread to the owner.
 enum WatcherCommand {
@@ -81,30 +81,32 @@ impl SkillHotReloader {
 
 /// Apply one settled batch of paths to the shared manager.
 ///
-/// For each changed path: a created/modified `SKILL.md` is reloaded, a deleted
-/// one is removed by path lookup. Returns the names that were affected.
+/// A created/modified `SKILL.md` is reloaded and a deleted one is removed by
+/// path. Directory changes (including a failed reinstall rolling its stash
+/// back) and quarantine marker changes reconcile the affected subtree.
+/// Returns the names that were affected.
 fn apply_paths(manager: &SharedSkillManager, paths: &[PathBuf]) -> Vec<String> {
     let mut manager = manager.lock().unwrap_or_else(|e| e.into_inner());
     let mut affected = Vec::new();
 
     for path in paths {
-        if !is_skill_file(path) {
-            continue;
-        }
-        if path.exists() {
-            match manager.reload_skill(path) {
-                Ok(()) => {
-                    if let Some(skill) = manager.get_skill_by_path(path) {
-                        affected.push(skill.metadata.name.clone());
+        if is_skill_file(path) {
+            if path.exists() {
+                match manager.reload_skill(path) {
+                    Ok(()) => {
+                        if let Some(skill) = manager.get_skill_by_path(path) {
+                            affected.push(skill.metadata.name.clone());
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to reload skill {:?}: {}", path, e);
                     }
                 }
-                Err(e) => {
-                    tracing::warn!("Failed to reload skill {:?}: {}", path, e);
-                }
+            } else if let Some(name) = manager.remove_skill_by_path(path) {
+                affected.push(name);
             }
-        } else if let Some(name) = manager.find_skill_name_by_path(path) {
-            manager.remove_skill(&name);
-            affected.push(name);
+        } else {
+            affected.extend(manager.resync_dir(path));
         }
     }
 
@@ -173,15 +175,15 @@ fn watcher_loop(
                 // New filesystem events arrived — add to pending set and
                 // reset the debounce timer by draining all available.
                 for p in paths {
-                    if is_skill_file(&p) || is_skill_dir_parent(&p) {
-                        pending.insert(p);
+                    if let Some(relevant) = relevant_path(p) {
+                        pending.insert(relevant);
                     }
                 }
                 // Drain any queued events immediately.
                 while let Ok(extra) = fs_rx.try_recv() {
                     for p in extra {
-                        if is_skill_file(&p) || is_skill_dir_parent(&p) {
-                            pending.insert(p);
+                        if let Some(relevant) = relevant_path(p) {
+                            pending.insert(relevant);
                         }
                     }
                 }
@@ -244,15 +246,34 @@ fn is_skill_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether a path could be a parent directory of skill files.
+fn is_skill_marker(path: &Path) -> bool {
+    path.file_name()
+        .map(|name| name == UNTRUSTED_MARKER)
+        .unwrap_or(false)
+}
+
+/// Map a filesystem event path to the path the manager should reconcile.
 ///
-/// We accept any directory event so that newly created SKILL.md files inside
-/// new subdirectories are discovered.
-fn is_skill_dir_parent(_path: &Path) -> bool {
-    // Be conservative — only react to SKILL.md files.
-    // Directory-level events will naturally trigger child file events
-    // when SKILL.md is created inside them.
-    false
+/// Directory renames/removals carry the directory path rather than a child
+/// `SKILL.md`, so they must be kept: a failed reinstall restores the original
+/// skill tree with a directory rename. Hidden directories are internal
+/// reinstall stash names and are deliberately ignored.
+fn relevant_path(path: PathBuf) -> Option<PathBuf> {
+    if is_skill_file(&path) {
+        return Some(path);
+    }
+    if is_skill_marker(&path) {
+        return path.parent().map(Path::to_path_buf);
+    }
+    let hidden = path
+        .file_name()
+        .map(|name| name.to_string_lossy().starts_with('.'))
+        .unwrap_or(false);
+    if !hidden && (path.is_dir() || !path.exists()) {
+        Some(path)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
