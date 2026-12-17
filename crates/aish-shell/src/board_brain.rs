@@ -1271,6 +1271,86 @@ fn fit_sections(sections: &[(&str, String, u8)], max: usize) -> Vec<bool> {
 
 /// Whether an error means the provider rejected the tool declaration, so the
 /// same conversation can be retried with the JSON fallback.
+/// Run one control-plane tool loop: offer the decision tool, fall back to the
+/// JSON protocol if the provider rejects tools, and return one repaired answer.
+///
+/// The caller owns the prompt, the parser, and the sampling override; this
+/// helper owns the loop shape shared by review and proactive planners.
+pub(crate) async fn run_control_plane_tool<T, P>(
+    session: &LlmSession,
+    mut messages: Vec<ChatMessage>,
+    tool: &ToolSpec,
+    tool_name: &str,
+    role: &str,
+    fields_hint: &str,
+    sampling: Option<ControlSampling>,
+    mut parse: P,
+) -> Result<T, String>
+where
+    P: FnMut(&str) -> Result<T, String>,
+{
+    let mut with_tools = true;
+    let mut tool_fallback_used = false;
+    let mut repairs = 0usize;
+    loop {
+        let tools = if with_tools {
+            Some(std::slice::from_ref(tool) as &[ToolSpec])
+        } else {
+            None
+        };
+        let turn = match sampling {
+            Some(sampling) => one_shot_with_sampling(session, &messages, tools, sampling).await,
+            None => one_shot(session, &messages, tools).await,
+        };
+        let turn = match turn {
+            Ok(turn) => turn,
+            Err(error) if with_tools && !tool_fallback_used && is_tool_rejection(&error) => {
+                tracing::warn!(%error, role, "control-plane provider rejected tools; retrying with the JSON fallback");
+                with_tools = false;
+                tool_fallback_used = true;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+
+        let Some(call) = turn
+            .tool_calls
+            .iter()
+            .find(|call| call.name == tool_name)
+            .cloned()
+        else {
+            return parse(&turn.text.unwrap_or_default());
+        };
+
+        let arguments_are_object = serde_json::from_str::<serde_json::Value>(&call.arguments)
+            .ok()
+            .is_some_and(|value| value.is_object());
+        if !arguments_are_object {
+            let error = format!(
+                "{role} tool arguments must be one JSON object with the {fields_hint} fields"
+            );
+            if repairs < MAX_TOOL_REPAIRS {
+                repairs += 1;
+                messages.push(assistant_tool_message(&call));
+                messages.push(tool_error_message(&call, &error));
+                continue;
+            }
+            return Err(error);
+        }
+
+        match parse(&call.arguments) {
+            Ok(reply) => return Ok(reply),
+            Err(error) if repairs < MAX_TOOL_REPAIRS => {
+                tracing::warn!(%error, role, "control-plane reply rejected; asking for a repair");
+                repairs += 1;
+                messages.push(assistant_tool_message(&call));
+                messages.push(tool_error_message(&call, &error));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(crate) fn is_tool_rejection(error: &str) -> bool {
     let text = error.to_ascii_lowercase();
     let bad_request = text.contains("400")
@@ -1930,20 +2010,39 @@ fn filter_unschedule(
     let known: std::collections::HashSet<&str> =
         timers.iter().map(|timer| timer.id.as_str()).collect();
     let mut accepted = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for raw in ids {
-        let id = raw.trim();
-        if id.is_empty() || !seen.insert(id.to_string()) {
-            continue;
-        }
-        if !known.contains(id) {
+    for id in dedup_trimmed_ids(ids, None, None) {
+        if !known.contains(id.as_str()) {
             refused.push(format!(
                 "· 没有 {id} 这个定时任务（现有 {} 个）",
                 timers.len()
             ));
             continue;
         }
+        accepted.push(id);
+    }
+    accepted
+}
+
+/// Trim, drop empties, dedupe in order, and apply optional per-id and count caps.
+fn dedup_trimmed_ids(
+    ids: Vec<String>,
+    max_chars: Option<usize>,
+    max_count: Option<usize>,
+) -> Vec<String> {
+    let mut accepted = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in ids {
+        let id = raw.trim();
+        if id.is_empty()
+            || max_chars.is_some_and(|max| id.chars().count() > max)
+            || !seen.insert(id.to_string())
+        {
+            continue;
+        }
         accepted.push(id.to_string());
+        if max_count.is_some_and(|max| accepted.len() >= max) {
+            break;
+        }
     }
     accepted
 }
@@ -1973,19 +2072,7 @@ pub fn unschedule_line(id: &str, task: &str) -> String {
 /// per monitor. The live set is checked at apply time through `remove_watch`,
 /// which is the one place that knows which monitors exist.
 fn filter_unwatch(ids: Vec<String>) -> Vec<String> {
-    let mut accepted = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for raw in ids {
-        let id = raw.trim();
-        if id.is_empty() || id.chars().count() > 128 || !seen.insert(id.to_string()) {
-            continue;
-        }
-        accepted.push(id.to_string());
-        if accepted.len() >= 32 {
-            break;
-        }
-    }
-    accepted
+    dedup_trimmed_ids(ids, Some(128), Some(32))
 }
 
 /// The CHAT line for a removed monitor: its id, then its display name.

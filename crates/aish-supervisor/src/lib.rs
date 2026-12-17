@@ -738,12 +738,6 @@ impl Supervisor {
         self.state.lock().proactive.clone()
     }
 
-    /// Aggregated counts derived from the proactive audit log.
-    pub fn proactive_metrics(&self) -> crate::proactive::ProactiveMetrics {
-        let state = self.state.lock();
-        crate::proactive::ProactiveMetrics::from_log(&state.proactive_log)
-    }
-
     /// Record the person's reaction to one proactive decision.
     ///
     /// Feedback is addressed by the signal id the decision log carries, so a

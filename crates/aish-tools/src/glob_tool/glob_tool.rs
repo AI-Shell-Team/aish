@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
+use crate::{unknown_argument, INTERNAL_FILES};
 use aish_i18n;
 use aish_llm::{CancellationToken, LlmSession, Tool, ToolResult};
 use futures::future::FutureExt;
@@ -33,10 +34,6 @@ const DEFAULT_EXCLUDE_DIRS: &[&str] = &[
 
 const DEFAULT_MAX_RESULTS: usize = 200;
 
-/// Internal worker artifacts kept beside the worker's files. A default cwd
-/// search must not treat the conversation log as source code or evidence.
-const DEFAULT_EXCLUDE_FILES: &[&str] = &[".aish-dialog.jsonl", ".aish-worker.log"];
-
 /// Hard wall-clock budget for one traversal. Guarantees the tool returns even
 /// on pathological trees or stalled network filesystems.
 const TRAVERSAL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -44,17 +41,6 @@ const TRAVERSAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Check the stop flag and deadline every N yielded directory entries so the
 /// per-entry overhead stays negligible inside very large directories.
 const STOP_CHECK_INTERVAL: usize = 256;
-
-fn unknown_argument(args: &serde_json::Value, allowed: &[&str]) -> Option<String> {
-    let object = args.as_object()?;
-    let mut unknown: Vec<&str> = object
-        .keys()
-        .map(String::as_str)
-        .filter(|key| !allowed.contains(key))
-        .collect();
-    unknown.sort_unstable();
-    (!unknown.is_empty()).then(|| unknown.join(", "))
-}
 
 /// Tool for enumerating files by glob pattern within a directory.
 pub struct GlobTool;
@@ -236,7 +222,7 @@ fn walk_pattern(
                 }
                 stack.push(path);
             } else {
-                if DEFAULT_EXCLUDE_FILES.contains(&&*name_str) {
+                if INTERNAL_FILES.contains(&&*name_str) {
                     continue;
                 }
                 // Files, symlinks and other non-dir entries match by name.

@@ -310,16 +310,11 @@ pub fn run_supervisor_daemon_with(
         pass_handle.clone(),
         review_enabled,
     );
-    let proactive_cfg =
-        aish_shell::board_proactive::effective_proactive_policy(&pass_supervisor_config);
-    let proactive_enabled = proactive_cfg.mode == aish_supervisor::proactive::ProactiveMode::Active
-        && proactive_cfg.slow_judge.enabled;
     let mut proactive_runner = DaemonProactive::new(
         Arc::clone(&supervisor),
         Arc::new(aish_supervisor_exec::llm_session_from_config(&pass_config)),
         pass_memory.clone(),
         pass_handle.clone(),
-        proactive_enabled,
     );
     // The ladder is shared, not rebuilt: see `DaemonState.agents`.
     let pass_agents = Arc::clone(&agents);
@@ -701,6 +696,16 @@ type ReviewResult = Result<ReviewReply, String>;
 /// One review round waiting on the model: the card it is about and its answer.
 type InflightReview = (ReviewEvent, std::sync::mpsc::Receiver<ReviewResult>);
 
+/// Read the bounded durable-memory block shared by the control-plane roles.
+fn memory_block(memory: &Option<aish_supervisor::memory::SharedSupervisorMemory>) -> String {
+    let Some(memory) = memory else {
+        return String::new();
+    };
+    memory
+        .lock()
+        .context_block(aish_supervisor::memory::CONTEXT_BLOCK_BYTES)
+}
+
 /// How long a review that never reached a verdict waits before it is tried again.
 ///
 /// A round that failed on the provider is not a judgement on the card, so its
@@ -708,7 +713,7 @@ type InflightReview = (ReviewEvent, std::sync::mpsc::Receiver<ReviewResult>);
 /// next tick would hammer a provider that is down — one daemon, one card, 2 Hz —
 /// so the retry is spaced out. A verdict, by contrast, is never retried: the
 /// ledger keeps its key.
-const REVIEW_RETRY_SECS: u64 = 30;
+const CONTROL_PLANE_RETRY_SECS: u64 = 30;
 
 /// The daemon's autonomous review round.
 ///
@@ -832,7 +837,7 @@ impl DaemonReview {
                 // reservation goes back and a later pass can try again after
                 // the backoff.
                 self.ledger.refund(&event);
-                self.retry_at = now.saturating_add(REVIEW_RETRY_SECS);
+                self.retry_at = now.saturating_add(CONTROL_PLANE_RETRY_SECS);
                 self.supervisor
                     .note_ticket(&event.ticket, format!("▲ 复盘未完成：{error}"));
             }
@@ -864,8 +869,6 @@ impl DaemonReview {
             "accepted"
         } else if outcome.returned {
             "returned"
-        } else if !outcome.created.is_empty() {
-            "follow_up"
         } else {
             "no_action"
         };
@@ -877,7 +880,7 @@ impl DaemonReview {
                 aish_supervisor::now_secs(),
             ),
         );
-        if outcome.accepted || outcome.returned || !outcome.created.is_empty() {
+        if outcome.accepted || outcome.returned {
             tracing::info!(
                 ticket = %event.ticket,
                 accepted = outcome.accepted,
@@ -1018,12 +1021,7 @@ impl DaemonReview {
 
     /// The durable memory block a round may read.
     fn memory_block(&self) -> String {
-        let Some(memory) = &self.memory else {
-            return String::new();
-        };
-        memory
-            .lock()
-            .context_block(aish_supervisor::memory::CONTEXT_BLOCK_BYTES)
+        memory_block(&self.memory)
     }
 }
 
@@ -1044,7 +1042,6 @@ struct DaemonProactive {
         std::sync::mpsc::Receiver<Result<aish_supervisor::proactive::ProactiveReply, String>>,
     )>,
     retry_at: u64,
-    enabled: bool,
 }
 
 impl DaemonProactive {
@@ -1053,7 +1050,6 @@ impl DaemonProactive {
         base: Arc<aish_llm::LlmSession>,
         memory: Option<aish_supervisor::memory::SharedSupervisorMemory>,
         handle: tokio::runtime::Handle,
-        enabled: bool,
     ) -> Self {
         Self {
             supervisor,
@@ -1062,14 +1058,10 @@ impl DaemonProactive {
             handle,
             inflight: None,
             retry_at: 0,
-            enabled,
         }
     }
 
     fn tick(&mut self, now: u64) {
-        if !self.enabled {
-            return;
-        }
         if self.settle(now) {
             return;
         }
@@ -1128,7 +1120,7 @@ impl DaemonProactive {
             }
             Err(error) => {
                 self.supervisor.fail_proactive_candidate(&signal_id, &error);
-                self.retry_at = now.saturating_add(REVIEW_RETRY_SECS);
+                self.retry_at = now.saturating_add(CONTROL_PLANE_RETRY_SECS);
                 tracing::warn!(%error, "supervisor daemon: proactive slow judge failed");
             }
         }
@@ -1136,12 +1128,7 @@ impl DaemonProactive {
     }
 
     fn memory_block(&self) -> String {
-        let Some(memory) = &self.memory else {
-            return String::new();
-        };
-        memory
-            .lock()
-            .context_block(aish_supervisor::memory::CONTEXT_BLOCK_BYTES)
+        memory_block(&self.memory)
     }
 }
 

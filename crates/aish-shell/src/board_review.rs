@@ -44,9 +44,7 @@ use aish_supervisor::stage::{PersonAction, Stage};
 use aish_supervisor::watch::WatchItem;
 use aish_supervisor::{PlanStep, TicketRow, View};
 
-use crate::board_brain::{
-    assistant_tool_message, is_tool_rejection, one_shot, tool_error_message, Reply,
-};
+use crate::board_brain::Reply;
 
 /// Rounds one panel session may spend on autonomous review.
 ///
@@ -1103,65 +1101,19 @@ pub async fn review(
     if !session.tool_specs().is_empty() {
         return Err("review session unexpectedly has tools".into());
     }
-    let mut messages = review_messages(event, history, view, watches, sessions, memory);
+    let messages = review_messages(event, history, view, watches, sessions, memory);
     let tool = review_tool();
-    let mut with_tools = true;
-    let mut tool_fallback_used = false;
-    let mut repairs = 0usize;
-
-    loop {
-        let tools = if with_tools {
-            Some(std::slice::from_ref(&tool) as &[ToolSpec])
-        } else {
-            None
-        };
-        let turn = match one_shot(&session, &messages, tools).await {
-            Ok(turn) => turn,
-            Err(error) if with_tools && !tool_fallback_used && is_tool_rejection(&error) => {
-                tracing::warn!(%error, "review provider rejected tools; retrying with the JSON fallback");
-                with_tools = false;
-                tool_fallback_used = true;
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-
-        let Some(call) = turn
-            .tool_calls
-            .iter()
-            .find(|call| call.name == REVIEW_TOOL)
-            .cloned()
-        else {
-            // No tool call is the legacy protocol: `parse_review` accepts one
-            // JSON object or a `json` fence and refuses prose as a decision.
-            return parse_review(&turn.text.unwrap_or_default());
-        };
-
-        let arguments_are_object = serde_json::from_str::<serde_json::Value>(&call.arguments)
-            .ok()
-            .is_some_and(|value| value.is_object());
-        if !arguments_are_object {
-            let error = "review tool arguments must be one JSON object with the verdict fields";
-            if repairs < 1 {
-                repairs += 1;
-                messages.push(assistant_tool_message(&call));
-                messages.push(tool_error_message(&call, error));
-                continue;
-            }
-            return Err(error.into());
-        }
-
-        match parse_review(&call.arguments) {
-            Ok(reply) => return Ok(reply),
-            Err(error) if repairs < 1 => {
-                tracing::warn!(%error, "review tool reply rejected; asking for a repair");
-                repairs += 1;
-                messages.push(assistant_tool_message(&call));
-                messages.push(tool_error_message(&call, &error));
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    crate::board_brain::run_control_plane_tool(
+        &session,
+        messages,
+        &tool,
+        REVIEW_TOOL,
+        "review",
+        "verdict",
+        None,
+        parse_review,
+    )
+    .await
 }
 
 /// Validate one review reply.

@@ -213,7 +213,6 @@ async fn the_proactive_request_is_tool_less_and_state_is_in_the_tail() {
             "depth": "notify",
             "rationale": "disk is above its line",
             "evidence": ["watch disk (disk usage): 95% >= 90%"],
-            "dedupe_key": "watch:disk",
             "message": "disk is at 95%"
         }),
     )]);

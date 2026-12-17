@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
+use crate::{unknown_argument, INTERNAL_FILES};
 use aish_i18n;
 use aish_llm::{CancellationToken, LlmSession, Tool, ToolResult};
 use futures::future::FutureExt;
@@ -35,26 +36,11 @@ const DEFAULT_EXCLUDE_DIRS: &[&str] = &[
 const DEFAULT_MAX_RESULTS: usize = 200;
 const MAX_LINE_LENGTH: usize = 500;
 
-/// Internal worker artifacts kept beside the worker's files. A default cwd
-/// search must not treat the conversation log as source code or evidence.
-const DEFAULT_EXCLUDE_FILES: &[&str] = &[".aish-dialog.jsonl", ".aish-worker.log"];
-
 /// Wall-clock budget for one search, matching GlobTool's traversal budget.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Check the stop flag every N files so the per-file overhead stays small.
 const STOP_CHECK_INTERVAL: usize = 64;
-
-fn unknown_argument(args: &serde_json::Value, allowed: &[&str]) -> Option<String> {
-    let object = args.as_object()?;
-    let mut unknown: Vec<&str> = object
-        .keys()
-        .map(String::as_str)
-        .filter(|key| !allowed.contains(key))
-        .collect();
-    unknown.sort_unstable();
-    (!unknown.is_empty()).then(|| unknown.join(", "))
-}
 
 /// Tool for searching file contents by regex pattern.
 pub struct GrepTool;
@@ -552,7 +538,7 @@ fn is_excluded_dir_name(path: &std::path::Path) -> bool {
 fn is_excluded_file_name(path: &std::path::Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .map(|s| DEFAULT_EXCLUDE_FILES.contains(&s))
+        .map(|s| INTERNAL_FILES.contains(&s))
         .unwrap_or(false)
 }
 

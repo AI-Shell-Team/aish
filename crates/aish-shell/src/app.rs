@@ -3547,36 +3547,7 @@ impl AishShell {
             /// the entry by its words, and a success line that only said an id
             /// would make them check the column to believe it.
             fn apply_unschedule(&mut self, ids: &[String]) {
-                let tasks: std::collections::HashMap<String, String> = self
-                    .console_state()
-                    .1
-                    .schedule
-                    .into_iter()
-                    .map(|timer| (timer.id, timer.task))
-                    .collect();
-                let mut removed = false;
-                let mut seen = std::collections::HashSet::new();
-                for id in ids {
-                    if !seen.insert(id.as_str()) {
-                        continue;
-                    }
-                    let task = tasks.get(id).map(String::as_str).unwrap_or("");
-                    match self.client_command_ok(|client| client.unschedule(id)) {
-                        Ok(true) => {
-                            removed = true;
-                            self.note(crate::board_brain::unschedule_line(id, task));
-                        }
-                        // The parser saw this id on the board, so a miss now
-                        // means it vanished between the round and this line.
-                        // Saying "cancelled" would make the person believe a
-                        // line they can still see is gone.
-                        Ok(false) => self.note(format!("▲ 没有 {id} 这个定时任务")),
-                        Err(error) => self.note(format!("▲ {id} 无法取消：{error}")),
-                    }
-                }
-                if removed {
-                    self.persist();
-                }
+                self.apply_removals(ids, false);
             }
 
             /// Remove the monitors a planner turn asked to drop.
@@ -3586,26 +3557,56 @@ impl AishShell {
             /// exist, so a vanished or invented id is reported rather than
             /// printed as removed.
             fn apply_unwatch(&mut self, ids: &[String]) {
-                let names: std::collections::HashMap<String, String> = self
-                    .console_state()
-                    .1
-                    .watch
-                    .into_iter()
-                    .map(|watch| (watch.id, watch.name))
-                    .collect();
+                self.apply_removals(ids, true);
+            }
+
+            /// Apply the planner's removal ids through the same client command
+            /// the panel and slash commands use, so all paths agree on what
+            /// exists. `unwatch` selects monitors over scheduled tasks.
+            fn apply_removals(&mut self, ids: &[String], unwatch: bool) {
+                let labels: std::collections::HashMap<String, String> = if unwatch {
+                    self.console_state()
+                        .1
+                        .watch
+                        .into_iter()
+                        .map(|watch| (watch.id, watch.name))
+                        .collect()
+                } else {
+                    self.console_state()
+                        .1
+                        .schedule
+                        .into_iter()
+                        .map(|timer| (timer.id, timer.task))
+                        .collect()
+                };
                 let mut removed = false;
                 let mut seen = std::collections::HashSet::new();
                 for id in ids {
                     if !seen.insert(id.as_str()) {
                         continue;
                     }
-                    let name = names.get(id).map(String::as_str).unwrap_or("");
-                    match self.client_command_ok(|client| client.remove_watch(id)) {
-                        Ok(()) => {
-                            removed = true;
-                            self.note(crate::board_brain::unwatch_line(id, name));
+                    let label = labels.get(id).map(String::as_str).unwrap_or("");
+                    if unwatch {
+                        match self.client_command_ok(|client| client.remove_watch(id)) {
+                            Ok(()) => {
+                                removed = true;
+                                self.note(crate::board_brain::unwatch_line(id, label));
+                            }
+                            Err(error) => self.note(format!("▲ {id} 无法移除监控：{error}")),
                         }
-                        Err(error) => self.note(format!("▲ {id} 无法移除监控：{error}")),
+                    } else {
+                        match self.client_command_ok(|client| client.unschedule(id)) {
+                            Ok(true) => {
+                                removed = true;
+                                self.note(crate::board_brain::unschedule_line(id, label));
+                            }
+                            // The parser saw this id on the board, so a miss
+                            // now means it vanished between the round and this
+                            // line. Saying "cancelled" would make the person
+                            // believe a line they can still see is gone.
+                            Ok(false) => self.note(format!("▲ 没有 {id} 这个定时任务")),
+                            Err(error) => self.note(format!("▲ {id} 无法取消：{error}")),
+                        }
                     }
                 }
                 if removed {

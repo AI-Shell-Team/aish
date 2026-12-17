@@ -63,21 +63,6 @@ impl ProactiveMode {
     }
 }
 
-impl std::str::FromStr for ProactiveMode {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "legacy" => Ok(ProactiveMode::Legacy),
-            "shadow" => Ok(ProactiveMode::Shadow),
-            "active" => Ok(ProactiveMode::Active),
-            other => Err(format!(
-                "unknown proactive mode: {other} (legacy|shadow|active)"
-            )),
-        }
-    }
-}
-
 /// What kind of proactive source a signal belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,22 +80,6 @@ impl ProactiveCategory {
             ProactiveCategory::Explore => "explore",
             ProactiveCategory::Review => "review",
             ProactiveCategory::Timer => "timer",
-        }
-    }
-}
-
-impl std::str::FromStr for ProactiveCategory {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "watch" => Ok(ProactiveCategory::Watch),
-            "explore" => Ok(ProactiveCategory::Explore),
-            "review" => Ok(ProactiveCategory::Review),
-            "timer" => Ok(ProactiveCategory::Timer),
-            other => Err(format!(
-                "unknown proactive category: {other} (watch|explore|review|timer)"
-            )),
         }
     }
 }
@@ -414,19 +383,6 @@ impl ProactiveSignal {
     pub fn dedupe_key(&self) -> String {
         format!("{}:{}", self.category.as_str(), self.subject)
     }
-
-    /// The same observation re-evaluated at a later time.
-    ///
-    /// The id is recomputed from the new timestamp so an internal recheck is a
-    /// distinct occurrence (cooldowns still share the dedupe key).
-    pub fn at_time(&self, at: u64) -> Self {
-        Self::new(
-            self.category,
-            self.subject.clone(),
-            self.evidence.clone(),
-            at,
-        )
-    }
 }
 
 /// One decision taken by the proactive gate.
@@ -569,65 +525,6 @@ pub struct ProactiveLogEntry {
     pub created_at: u64,
 }
 
-/// Aggregated counts derived from the proactive audit log.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ProactiveMetrics {
-    #[serde(default)]
-    pub signals: usize,
-    #[serde(default)]
-    pub suppressed: usize,
-    #[serde(default)]
-    pub queued: usize,
-    #[serde(default)]
-    pub digest: usize,
-    #[serde(default)]
-    pub notices: usize,
-    #[serde(default)]
-    pub cards: usize,
-    #[serde(default)]
-    pub tickets: usize,
-    #[serde(default)]
-    pub refused: usize,
-    #[serde(default)]
-    pub logged: usize,
-    #[serde(default)]
-    pub by_category: BTreeMap<String, usize>,
-    #[serde(default)]
-    pub suppressed_by: BTreeMap<String, usize>,
-}
-
-impl ProactiveMetrics {
-    /// Derive counts from a log slice (order independent).
-    pub fn from_log(log: &[ProactiveLogEntry]) -> Self {
-        let mut metrics = Self::default();
-        for entry in log {
-            metrics.signals += 1;
-            *metrics
-                .by_category
-                .entry(entry.category.as_str().to_string())
-                .or_insert(0) += 1;
-            if let Some(reason) = entry.decision.suppressed_by {
-                metrics.suppressed += 1;
-                *metrics
-                    .suppressed_by
-                    .entry(format!("{reason:?}"))
-                    .or_insert(0) += 1;
-            }
-            match &entry.outcome {
-                ProactiveOutcome::Logged => metrics.logged += 1,
-                ProactiveOutcome::Queued => metrics.queued += 1,
-                ProactiveOutcome::Digest => metrics.digest += 1,
-                ProactiveOutcome::Applied(_) => metrics.notices += 1,
-                ProactiveOutcome::Notice(_) => metrics.notices += 1,
-                ProactiveOutcome::Card(_) => metrics.cards += 1,
-                ProactiveOutcome::Ticket(_) => metrics.tickets += 1,
-                ProactiveOutcome::Refused(_) => metrics.refused += 1,
-            }
-        }
-        metrics
-    }
-}
-
 /// A validated slow-planner reply, before policy checks and logging.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProactiveReply {
@@ -636,8 +533,6 @@ pub struct ProactiveReply {
     pub rationale: String,
     #[serde(default)]
     pub evidence: Vec<String>,
-    #[serde(default)]
-    pub dedupe_key: String,
     #[serde(default)]
     pub message: String,
     #[serde(default)]
@@ -659,18 +554,6 @@ pub enum ProactiveFeedbackKind {
     NotNow,
     MuteCategory,
     UnmuteCategory,
-}
-
-impl ProactiveFeedbackKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ProactiveFeedbackKind::Useful => "useful",
-            ProactiveFeedbackKind::NotUseful => "not_useful",
-            ProactiveFeedbackKind::NotNow => "not_now",
-            ProactiveFeedbackKind::MuteCategory => "mute_category",
-            ProactiveFeedbackKind::UnmuteCategory => "unmute_category",
-        }
-    }
 }
 
 impl std::str::FromStr for ProactiveFeedbackKind {
@@ -760,11 +643,6 @@ pub struct QuietHours {
 }
 
 impl QuietHours {
-    /// Parse a pair of `HH:MM` strings in the local timezone.
-    pub fn parse(start: &str, end: &str) -> Option<Self> {
-        Self::parse_with_timezone(start, end, "local").ok()
-    }
-
     /// Parse `HH:MM` bounds plus a supported timezone name.
     ///
     /// Supported timezone values are `local`/empty, `UTC`/`Z`, and fixed
@@ -1050,173 +928,26 @@ fn desired_depth(category: ProactiveCategory) -> ProactiveDepth {
     }
 }
 
-/// Evaluate one signal against the policy and current state.
+/// Shared policy gate for [`evaluate`] and [`action_suppression`].
 ///
-/// Pure and deterministic: it never mutates state or performs IO. The caller
-/// records the returned decision and, in active mode, performs its action.
-pub fn evaluate(
-    signal: &ProactiveSignal,
-    policy: &ProactivePolicy,
-    state: &ProactiveState,
-    open_cards: usize,
-    now: u64,
-) -> ProactiveDecision {
-    let desired = desired_depth(signal.category);
-    if policy.mode == ProactiveMode::Legacy {
-        return ProactiveDecision::suppressed(
-            signal,
-            ProactiveDepth::Observe,
-            SuppressionReason::ModeLegacy,
-            now,
-        );
-    }
-    let category = policy.category(signal.category);
-    if !category.enabled {
-        return ProactiveDecision::suppressed(
-            signal,
-            ProactiveDepth::Observe,
-            SuppressionReason::CategoryDisabled,
-            now,
-        );
-    }
-    if state.muted_categories.contains(&signal.category) {
-        return ProactiveDecision::suppressed(
-            signal,
-            ProactiveDepth::Observe,
-            SuppressionReason::CategoryMuted,
-            now,
-        );
-    }
-    if desired > category.max_depth {
-        return ProactiveDecision::suppressed(
-            signal,
-            category.max_depth,
-            SuppressionReason::DepthCap,
-            now,
-        );
-    }
-    if signal.evidence.is_empty() {
-        return ProactiveDecision::suppressed(signal, desired, SuppressionReason::NoEvidence, now);
-    }
-    if state.seen_signals.iter().any(|id| id == &signal.id) {
-        return ProactiveDecision::suppressed(
-            signal,
-            desired,
-            SuppressionReason::DuplicateSignal,
-            now,
-        );
-    }
-    let dedupe_key = signal.dedupe_key();
-    if state
-        .snooze_until
-        .get(&dedupe_key)
-        .is_some_and(|until| now < *until)
-    {
-        return ProactiveDecision::suppressed(signal, desired, SuppressionReason::Snoozed, now);
-    }
-    if category.cooldown_secs > 0 {
-        let streak = state
-            .feedback_streaks
-            .get(signal.category.as_str())
-            .copied()
-            .unwrap_or(0)
-            .min(3);
-        let cooldown = category.cooldown_secs.saturating_mul(1 + u64::from(streak));
-        if let Some(last) = state.last_action_at.get(&dedupe_key) {
-            if now.saturating_sub(*last) < cooldown {
-                return ProactiveDecision::suppressed(
-                    signal,
-                    desired,
-                    SuppressionReason::Cooldown,
-                    now,
-                );
-            }
-        }
-    }
-    if category.hourly_cap > 0 {
-        let count = state
-            .hourly_counts
-            .get(&hour_bucket(signal.category, now))
-            .copied()
-            .unwrap_or(0);
-        if count >= category.hourly_cap {
-            return ProactiveDecision::suppressed(
-                signal,
-                desired,
-                SuppressionReason::HourlyCap,
-                now,
-            );
-        }
-    }
-    if category.daily_cap > 0 {
-        let count = state
-            .daily_counts
-            .get(&day_bucket(signal.category, now))
-            .copied()
-            .unwrap_or(0);
-        if count >= category.daily_cap {
-            return ProactiveDecision::suppressed(
-                signal,
-                desired,
-                SuppressionReason::DailyCap,
-                now,
-            );
-        }
-    }
-    if desired >= ProactiveDepth::Notify {
-        if let Some(quiet) = policy.quiet_hours {
-            if quiet.contains(now) {
-                return ProactiveDecision::suppressed(
-                    signal,
-                    desired,
-                    SuppressionReason::QuietHours,
-                    now,
-                );
-            }
-        }
-    }
-    if desired >= ProactiveDepth::Ask
-        && policy.max_open_cards > 0
-        && open_cards >= policy.max_open_cards
-    {
-        return ProactiveDecision::suppressed(
-            signal,
-            desired,
-            SuppressionReason::MaxOpenCards,
-            now,
-        );
-    }
-    ProactiveDecision {
-        signal_id: signal.id.clone(),
-        category: signal.category,
-        verdict: ProactiveVerdict::Act,
-        depth: desired,
-        reason: "policy allows".to_string(),
-        evidence: signal.evidence.summary(),
-        dedupe_key,
-        suppressed_by: None,
-        evaluated_at: now,
-        next_check_at: 0,
-        expires_at: 0,
-    }
-}
-
-/// Re-check the policy gates immediately before executing a slow-judge action.
-///
-/// The signal was gated when it entered `pending_slow`, but policy state can
-/// change while the model call is in flight (mute, snooze, cooldown, caps,
-/// quiet hours, open cards). This helper uses the action's effective depth and
-/// intentionally skips the signal-id duplicate check because the signal was
-/// already marked seen at enqueue time.
-pub fn action_suppression(
+/// `active_only` makes the slow-judge recheck reject shadow mode as well as
+/// legacy mode; `check_duplicate` is skipped there because the signal was
+/// already marked seen when it was queued.
+fn suppression_reason(
     signal: &ProactiveSignal,
     policy: &ProactivePolicy,
     state: &ProactiveState,
     depth: ProactiveDepth,
     open_cards: usize,
     now: u64,
+    active_only: bool,
+    check_duplicate: bool,
 ) -> Option<SuppressionReason> {
-    if policy.mode != ProactiveMode::Active {
+    if active_only {
+        if policy.mode != ProactiveMode::Active {
+            return Some(SuppressionReason::ModeLegacy);
+        }
+    } else if policy.mode == ProactiveMode::Legacy {
         return Some(SuppressionReason::ModeLegacy);
     }
     let category = policy.category(signal.category);
@@ -1231,6 +962,9 @@ pub fn action_suppression(
     }
     if signal.evidence.is_empty() {
         return Some(SuppressionReason::NoEvidence);
+    }
+    if check_duplicate && state.seen_signals.iter().any(|id| id == &signal.id) {
+        return Some(SuppressionReason::DuplicateSignal);
     }
     let dedupe_key = signal.dedupe_key();
     if state
@@ -1288,6 +1022,63 @@ pub fn action_suppression(
         return Some(SuppressionReason::MaxOpenCards);
     }
     None
+}
+
+/// Evaluate one signal against the policy and current state.
+///
+/// Pure and deterministic: it never mutates state or performs IO. The caller
+/// records the returned decision and, in active mode, performs its action.
+pub fn evaluate(
+    signal: &ProactiveSignal,
+    policy: &ProactivePolicy,
+    state: &ProactiveState,
+    open_cards: usize,
+    now: u64,
+) -> ProactiveDecision {
+    let desired = desired_depth(signal.category);
+    if let Some(reason) =
+        suppression_reason(signal, policy, state, desired, open_cards, now, false, true)
+    {
+        let depth = match reason {
+            SuppressionReason::ModeLegacy
+            | SuppressionReason::CategoryDisabled
+            | SuppressionReason::CategoryMuted => ProactiveDepth::Observe,
+            SuppressionReason::DepthCap => policy.category(signal.category).max_depth,
+            _ => desired,
+        };
+        return ProactiveDecision::suppressed(signal, depth, reason, now);
+    }
+    ProactiveDecision {
+        signal_id: signal.id.clone(),
+        category: signal.category,
+        verdict: ProactiveVerdict::Act,
+        depth: desired,
+        reason: "policy allows".to_string(),
+        evidence: signal.evidence.summary(),
+        dedupe_key: signal.dedupe_key(),
+        suppressed_by: None,
+        evaluated_at: now,
+        next_check_at: 0,
+        expires_at: 0,
+    }
+}
+
+/// Re-check the policy gates immediately before executing a slow-judge action.
+///
+/// The signal was gated when it entered `pending_slow`, but policy state can
+/// change while the model call is in flight (mute, snooze, cooldown, caps,
+/// quiet hours, open cards). This helper uses the action's effective depth and
+/// intentionally skips the signal-id duplicate check because the signal was
+/// already marked seen at enqueue time.
+pub fn action_suppression(
+    signal: &ProactiveSignal,
+    policy: &ProactivePolicy,
+    state: &ProactiveState,
+    depth: ProactiveDepth,
+    open_cards: usize,
+    now: u64,
+) -> Option<SuppressionReason> {
+    suppression_reason(signal, policy, state, depth, open_cards, now, true, false)
 }
 
 #[cfg(test)]
@@ -1392,7 +1183,7 @@ mod tests {
 
     #[test]
     fn quiet_hours_wrap_midnight() {
-        let quiet = QuietHours::parse("22:00", "08:00").unwrap();
+        let quiet = QuietHours::parse_with_timezone("22:00", "08:00", "local").unwrap();
         // 2026-01-01 23:00:00 UTC; local clock is environment-dependent, so
         // test the minute arithmetic directly through a helper-like boundary.
         let minute = local_minute_of_day(1_767_308_400);
@@ -1625,42 +1416,5 @@ mod tests {
             ),
             Some(SuppressionReason::MaxOpenCards)
         );
-    }
-
-    #[test]
-    fn metrics_aggregate_outcomes_and_suppression_reasons() {
-        let mut log = Vec::new();
-        let signal = signal(100);
-        let decision = evaluate(&signal, &policy(), &ProactiveState::default(), 0, 100);
-        log.push(ProactiveLogEntry {
-            seq: 1,
-            signal_id: signal.id.clone(),
-            category: signal.category,
-            decision,
-            action: None,
-            outcome: ProactiveOutcome::Notice("n1".to_string()),
-            created_at: 100,
-        });
-        let suppressed = ProactiveDecision::suppressed(
-            &signal,
-            ProactiveDepth::Observe,
-            SuppressionReason::Cooldown,
-            101,
-        );
-        log.push(ProactiveLogEntry {
-            seq: 2,
-            signal_id: signal.id,
-            category: signal.category,
-            decision: suppressed,
-            action: None,
-            outcome: ProactiveOutcome::Logged,
-            created_at: 101,
-        });
-        let metrics = ProactiveMetrics::from_log(&log);
-        assert_eq!(metrics.signals, 2);
-        assert_eq!(metrics.notices, 1);
-        assert_eq!(metrics.suppressed, 1);
-        assert_eq!(metrics.suppressed_by.get("Cooldown"), Some(&1));
-        assert_eq!(metrics.by_category.get("watch"), Some(&2));
     }
 }

@@ -396,13 +396,6 @@ pub fn risk_tier(ctx: &aish_llm::PreflightSecurityContext) -> aish_supervisor::d
     let Some(decision) = ctx.decision.as_ref() else {
         return RiskTier::Medium;
     };
-    // `python_exec` runs a program, not a command: there is no target the
-    // analyzer can read. Treat it as MEDIUM so `autonomy: auto` can approve it
-    // instead of forcing every snippet in front of a person; `ask` and `off`
-    // still keep their own policies.
-    if ctx.tool_name == "python_exec" {
-        return RiskTier::Medium;
-    }
     match decision.level {
         aish_security::RiskLevel::Low => RiskTier::Low,
         aish_security::RiskLevel::Medium => RiskTier::Medium,

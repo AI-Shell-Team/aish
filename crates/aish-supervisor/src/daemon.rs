@@ -577,27 +577,6 @@ impl DaemonState {
                 // executor, not re-probed: `PATH` is process-global, so a second
                 // scan could name a different binary than the one a ticket runs.
                 wire.backends = self.agents.backend_chain();
-                let policy = self.supervisor.proactive_policy();
-                let state = self.supervisor.proactive_state();
-                wire.proactive = ProactiveWire {
-                    mode: policy.mode.as_str().to_string(),
-                    categories_enabled: policy
-                        .categories
-                        .iter()
-                        .filter(|(_, category)| category.enabled)
-                        .map(|(category, _)| category.as_str().to_string())
-                        .collect(),
-                    metrics: self.supervisor.proactive_metrics(),
-                    pending_slow: state.pending_slow.len(),
-                    pending_digest: state.pending_digest.len(),
-                    followups: state.followups.len(),
-                    feedback: state.feedback.len(),
-                    muted_categories: state
-                        .muted_categories
-                        .iter()
-                        .map(|category| category.as_str().to_string())
-                        .collect(),
-                };
                 match serde_json::to_value(wire) {
                     Ok(payload) => ResponseBody::yes(payload),
                     Err(err) => ResponseBody::no(err.to_string()),
@@ -706,10 +685,6 @@ pub struct ViewWire {
     /// monitor. A monitor exists only after a person answers a card.
     #[serde(default)]
     pub explore: ExploreWire,
-    /// Read-only proactive-plane summary and counts. Defaulted for older
-    /// clients, which simply do not show the proactive state.
-    #[serde(default)]
-    pub proactive: ProactiveWire,
     /// The worker ladder this daemon can dispatch on, in escalation order
     /// (`claude, omp, aish-exec, aish`).
     ///
@@ -725,27 +700,6 @@ pub struct ViewWire {
     /// projection themselves (a test, a scripted harness).
     #[serde(default)]
     pub backends: String,
-}
-
-/// The proactive plane, as the panel reads it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ProactiveWire {
-    #[serde(default)]
-    pub mode: String,
-    #[serde(default)]
-    pub categories_enabled: Vec<String>,
-    #[serde(default)]
-    pub metrics: crate::proactive::ProactiveMetrics,
-    #[serde(default)]
-    pub pending_slow: usize,
-    #[serde(default)]
-    pub pending_digest: usize,
-    #[serde(default)]
-    pub followups: usize,
-    #[serde(default)]
-    pub feedback: usize,
-    #[serde(default)]
-    pub muted_categories: Vec<String>,
 }
 
 /// The exploration plugin, as the panel reads it.

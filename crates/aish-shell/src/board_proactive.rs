@@ -16,10 +16,7 @@ use aish_supervisor::proactive::{
 use aish_supervisor::watch::WatchItem;
 use aish_supervisor::View;
 
-use crate::board_brain::{
-    assistant_tool_message, is_tool_rejection, one_shot_with_sampling, tool_error_message,
-    ControlSampling,
-};
+use crate::board_brain::ControlSampling;
 
 /// Map the config tree to the supervisor crate's lean proactive policy.
 ///
@@ -114,7 +111,7 @@ pub const PROACTIVE_TOOL: &str = "proactive_reply";
 
 /// Bytes the per-turn `<state>` block may occupy.
 const MAX_STATE: usize = 8_000;
-/// Bytes the immutable `<signal>` packet may occupy.
+/// Characters the immutable `<signal>` packet may occupy.
 const MAX_SIGNAL: usize = 4_000;
 /// Longest rationale string.
 const MAX_RATIONALE: usize = 500;
@@ -130,10 +127,6 @@ const MAX_TASK: usize = 4_000;
 const MAX_ACCEPTANCE: usize = 16;
 /// Longest single acceptance criterion.
 const MAX_ACCEPTANCE_CHARS: usize = 500;
-/// Longest dedupe key.
-const MAX_DEDUPE_KEY: usize = 160;
-/// One repair round after an invalid tool payload.
-const MAX_REPAIRS: usize = 1;
 
 const PROACTIVE_SYSTEM: &str = concat!(
     "You are the user's proactive supervisor in an AI shell: a decision-maker, never an executor. ",
@@ -142,7 +135,7 @@ const PROACTIVE_SYSTEM: &str = concat!(
     "Evidence must come from the current <state> or <signal>. Never invent readings, paths, commands, reminders or prior outcomes. ",
     "When proactive_reply is available, call it exactly once with the decision object; the tool schema is authoritative for field names and limits. ",
     "When the tool is unavailable, return exactly one JSON object: ",
-    r#"{"decision":"silent|wait|act","depth":"observe|notify|ask|act","rationale":"...","evidence":["..."],"dedupe_key":"...","message":"","task":"","acceptance":[]}"#,
+    r#"{"decision":"silent|wait|act","depth":"observe|notify|ask|act","rationale":"...","evidence":["..."],"message":"","task":"","acceptance":[]}"#,
     ". ",
     "Follow the category max depth and allow_auto_ticket values in <state>; never exceed them. ",
     "For silent or wait, leave message and task empty and request no action. ",
@@ -177,11 +170,6 @@ pub fn proactive_tool() -> ToolSpec {
                 "maxItems": MAX_EVIDENCE_ITEMS,
                 "items": {"type": "string", "maxLength": MAX_EVIDENCE_CHARS},
                 "description": "Evidence lines copied from <state> or <signal>; required for act."
-            },
-            "dedupe_key": {
-                "type": "string",
-                "maxLength": MAX_DEDUPE_KEY,
-                "description": "Stable key for this subject so repeats can be suppressed."
             },
             "message": {
                 "type": "string",
@@ -246,63 +234,19 @@ pub async fn plan(
     let sampling =
         ControlSampling::bounded(policy.slow_judge.temperature, policy.slow_judge.max_tokens)
             .map_err(|error| format!("proactive slow_judge: {error}"))?;
-    let mut messages = proactive_messages(signal, policy, history, view, watches, sessions, memory);
+    let messages = proactive_messages(signal, policy, history, view, watches, sessions, memory);
     let tool = proactive_tool();
-    let mut with_tools = true;
-    let mut tool_fallback_used = false;
-    let mut repairs = 0usize;
-
-    loop {
-        let tools = if with_tools {
-            Some(std::slice::from_ref(&tool) as &[ToolSpec])
-        } else {
-            None
-        };
-        let turn = match one_shot_with_sampling(&session, &messages, tools, sampling).await {
-            Ok(turn) => turn,
-            Err(error) if with_tools && !tool_fallback_used && is_tool_rejection(&error) => {
-                tracing::warn!(%error, "proactive provider rejected tools; retrying with the JSON fallback");
-                with_tools = false;
-                tool_fallback_used = true;
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-
-        let Some(call) = turn
-            .tool_calls
-            .iter()
-            .find(|call| call.name == PROACTIVE_TOOL)
-            .cloned()
-        else {
-            return parse_reply(&turn.text.unwrap_or_default());
-        };
-
-        let arguments_are_object = serde_json::from_str::<serde_json::Value>(&call.arguments)
-            .ok()
-            .is_some_and(|value| value.is_object());
-        if !arguments_are_object {
-            let error = "proactive tool arguments must be one JSON object with the decision fields";
-            if repairs < MAX_REPAIRS {
-                repairs += 1;
-                messages.push(assistant_tool_message(&call));
-                messages.push(tool_error_message(&call, error));
-                continue;
-            }
-            return Err(error.into());
-        }
-
-        match parse_reply(&call.arguments) {
-            Ok(reply) => return Ok(reply),
-            Err(error) if repairs < MAX_REPAIRS => {
-                tracing::warn!(%error, "proactive reply rejected; asking for a repair");
-                repairs += 1;
-                messages.push(assistant_tool_message(&call));
-                messages.push(tool_error_message(&call, &error));
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    crate::board_brain::run_control_plane_tool(
+        &session,
+        messages,
+        &tool,
+        PROACTIVE_TOOL,
+        "proactive",
+        "decision",
+        Some(sampling),
+        parse_reply,
+    )
+    .await
 }
 
 /// Validate one proactive reply.
@@ -363,7 +307,6 @@ pub fn parse_reply(raw: &str) -> Result<ProactiveReply, String> {
         }
     }
 
-    let dedupe_key = optional_string(object, "dedupe_key", MAX_DEDUPE_KEY)?;
     let message = optional_string(object, "message", MAX_MESSAGE)?;
     let task = match object.get("task") {
         None | Some(serde_json::Value::Null) => None,
@@ -444,7 +387,6 @@ pub fn parse_reply(raw: &str) -> Result<ProactiveReply, String> {
         depth,
         rationale,
         evidence,
-        dedupe_key,
         message,
         task,
         acceptance,
@@ -587,10 +529,8 @@ fn proactive_state(
     if total > MAX_STATE {
         let brief = agenda_brief(view);
         if brief.len() < agenda_body.len() {
-            total = total.saturating_sub(agenda_body.len() - brief.len());
             agenda_body = brief;
         }
-        let _ = total;
     }
 
     let mut out = String::new();
@@ -769,14 +709,12 @@ mod tests {
             "depth": "notify",
             "rationale": "disk is above its line",
             "evidence": ["watch disk: 95% >= 90%"],
-            "dedupe_key": "watch:disk",
             "message": "disk is at 95%"
         }"#;
         let reply = parse_reply(raw).expect("parses");
         assert_eq!(reply.verdict, ProactiveVerdict::Act);
         assert_eq!(reply.depth, ProactiveDepth::Notify);
         assert_eq!(reply.message, "disk is at 95%");
-        assert_eq!(reply.dedupe_key, "watch:disk");
     }
 
     #[test]
