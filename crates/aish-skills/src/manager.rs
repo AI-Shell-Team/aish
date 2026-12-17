@@ -101,7 +101,9 @@ impl SkillManager {
     ///
     /// Paths that do not exist yet are included: loading skips them, while the
     /// hot-reloader needs them to discover a root created at runtime (for
-    /// example the first skill install).
+    /// example the first skill install). Relative roots are resolved against
+    /// the working directory when this is called so watcher event paths
+    /// (which notify reports as absolute) can be compared with them.
     pub fn scan_skill_roots(&self) -> Vec<(SkillSource, PathBuf)> {
         let mut roots = Vec::new();
 
@@ -122,6 +124,9 @@ impl SkillManager {
         roots.push((SkillSource::Builtin, crate::builtin::cache_root()));
 
         roots
+            .into_iter()
+            .map(|(source, path)| (source, resolve_skill_root(path)))
+            .collect()
     }
 
     /// Load all skills from all sources with priority deduplication.
@@ -459,6 +464,19 @@ impl SkillManager {
         }
         // Default to User if we cannot determine the source.
         SkillSource::User
+    }
+}
+
+/// Resolve a possibly relative configured skill root against the current
+/// working directory without canonicalizing it, so not-yet-created roots stay
+/// valid and match absolute event paths reported by notify.
+pub(crate) fn resolve_skill_root(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&path))
+            .unwrap_or(path)
     }
 }
 
