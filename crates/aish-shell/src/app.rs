@@ -19,7 +19,7 @@ use aish_memory::MemoryManager;
 use aish_security::{load_policy, SecurityManager};
 use aish_session::{SessionContextMessage, SessionRecord, SessionStateSnapshot, SessionStore};
 use aish_skills::hotreload::SkillHotReloader;
-use aish_skills::SkillManager;
+use aish_skills::{SharedSkillManager, SkillManager};
 use aish_supervisor::daemon::DaemonClient as IpcClient;
 use aish_tools::ToolRegistry;
 use aish_tui::app::Submission;
@@ -2337,7 +2337,11 @@ pub struct AishShell {
     audit_user: Option<String>,
     audit_host: Option<String>,
     current_remote_host: Arc<Mutex<Option<String>>>,
-    pub skill_manager: SkillManager,
+    /// Shared skill catalogue; the AI turn, the skill tool and the background
+    /// hot-reloader all access it through its mutex. The prompt loop does not.
+    pub skill_manager: SharedSkillManager,
+    /// Background skill watcher. Held only to keep its thread alive; it
+    /// applies changes itself and is never driven from the prompt loop.
     pub skill_hot_reloader: Option<SkillHotReloader>,
     pub memory_manager: SharedMemoryManager,
     /// The supervisor's own durable memory (task outcomes, decisions,
@@ -6374,44 +6378,49 @@ impl AishShell {
         let skill_count = skill_manager.list_skills().len();
         let seed_migration_notice = skill_manager.take_seed_migration_notice();
 
-        // Start skill hot-reloader if skill directories exist
-        let skill_hot_reloader = {
-            let dirs = skill_manager.get_skill_dirs();
-            if dirs.is_empty() {
-                None
-            } else {
-                let reloader = SkillHotReloader::new(dirs);
-                reloader.start();
-                Some(reloader)
-            }
+        // One shared catalogue: the AI turn reads it, the SkillTool reads it,
+        // and the background hot-reloader updates it on its own thread. The
+        // prompt loop never touches either side of that reload.
+        let skill_dirs = skill_manager.get_skill_dirs();
+        let skill_manager = Arc::new(Mutex::new(skill_manager));
+        let skill_hot_reloader = if skill_dirs.is_empty() {
+            None
+        } else {
+            let reloader = SkillHotReloader::new(skill_dirs, Arc::clone(&skill_manager));
+            reloader.start();
+            Some(reloader)
         };
 
-        // Wire SkillTool with real callbacks that look up skills from the loaded manager
+        // Wire SkillTool to the live manager (not a startup snapshot) so a
+        // hot-reloaded skill is immediately available to the model's tool.
         let skill_tool = {
-            let skills_snapshot: std::collections::HashMap<String, aish_tools::SkillInfo> =
-                skill_manager
+            let lookup_manager = Arc::clone(&skill_manager);
+            let lookup = Box::new(move |name: &str| {
+                let manager = lookup_manager.lock().unwrap_or_else(|e| e.into_inner());
+                manager
+                    .get_skill(name)
+                    .filter(|s| !s.quarantined)
+                    .map(|s| aish_tools::SkillInfo {
+                        name: s.metadata.name.clone(),
+                        content: s.content.clone(),
+                        description: s.metadata.description.clone(),
+                        base_dir: s.base_dir.clone(),
+                        context: s.metadata.context,
+                        agent: s.metadata.agent.clone(),
+                        allowed_tools: s.metadata.allowed_tools.clone(),
+                        quarantined: s.quarantined,
+                    })
+            });
+            let list_manager = Arc::clone(&skill_manager);
+            let list = Box::new(move || {
+                let manager = list_manager.lock().unwrap_or_else(|e| e.into_inner());
+                manager
                     .list_skills()
                     .iter()
                     .filter(|s| !s.quarantined)
-                    .map(|s| {
-                        (
-                            s.metadata.name.clone(),
-                            aish_tools::SkillInfo {
-                                name: s.metadata.name.clone(),
-                                content: s.content.clone(),
-                                description: s.metadata.description.clone(),
-                                base_dir: s.base_dir.clone(),
-                                context: s.metadata.context,
-                                agent: s.metadata.agent.clone(),
-                                allowed_tools: s.metadata.allowed_tools.clone(),
-                                quarantined: s.quarantined,
-                            },
-                        )
-                    })
-                    .collect();
-            let skill_names: Vec<String> = skills_snapshot.keys().cloned().collect();
-            let lookup = Box::new(move |name: &str| skills_snapshot.get(name).cloned());
-            let list = Box::new(move || skill_names.clone());
+                    .map(|s| s.metadata.name.clone())
+                    .collect()
+            });
             aish_tools::SkillTool::new(lookup, list)
         };
         tool_registry.register(Box::new(skill_tool));
@@ -7435,7 +7444,7 @@ impl AishShell {
         let mut ai_handler = AiHandler::new(
             llm_session,
             memory_manager.clone(),
-            skill_manager,
+            Arc::clone(&skill_manager),
             memory_config,
             config.max_llm_messages,
             config.max_shell_messages,
@@ -7610,10 +7619,6 @@ impl AishShell {
             *slot = Some(pty.clone());
         }
 
-        // Placeholder instances for struct fields.  The real subsystems live
-        // inside AiHandler which needs mutable access during each turn.
-        let shell_skill_manager = SkillManager::new();
-
         let secret_check_closure =
             Self::build_secret_check_closure(security_manager.secret_scanner().clone());
 
@@ -7662,7 +7667,7 @@ impl AishShell {
             audit_user,
             audit_host,
             current_remote_host: Arc::new(Mutex::new(None)),
-            skill_manager: shell_skill_manager,
+            skill_manager,
             skill_hot_reloader,
             memory_manager: memory_manager.clone(),
             supervisor_memory,
@@ -8031,15 +8036,6 @@ impl AishShell {
             // Periodic live-session resource check: warn when another
             // detached session hogs CPU or memory.
             self.check_live_session_resources();
-            // Check for skill hot-reload changes
-            if let Some(ref reloader) = self.skill_hot_reloader {
-                let affected = reloader.apply_changes(&mut self.skill_manager);
-                if !affected.is_empty() {
-                    for name in &affected {
-                        tracing::info!("Skill '{}' hot-reloaded", name);
-                    }
-                }
-            }
 
             // One resident pass per prompt iteration: drain effects, start or
             // report workers, then read the next line. Running it here rather

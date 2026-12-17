@@ -15,7 +15,7 @@ pub use aish_memory::SharedMemoryManager;
 use aish_prompts::project_instructions::{ProjectInstructionsLimits, ProjectInstructionsState};
 use aish_prompts::PromptManager;
 use aish_session::SessionContextMessage;
-use aish_skills::SkillManager;
+use aish_skills::SharedSkillManager;
 
 /// Prefix shared by every synthetic turn note.
 ///
@@ -194,7 +194,8 @@ pub struct AiHandler {
     llm_session: LlmSession,
     context_manager: ContextManager,
     memory_manager: SharedMemoryManager,
-    skill_manager: SkillManager,
+    /// Shared with the background hot-reloader and the skill tool.
+    skill_manager: SharedSkillManager,
     memory_config: MemoryConfig,
     prompt_manager: PromptManager,
     token_store: crate::token_store::TokenUsageStore,
@@ -228,7 +229,7 @@ impl AiHandler {
     pub fn new(
         llm_session: LlmSession,
         memory_manager: SharedMemoryManager,
-        skill_manager: SkillManager,
+        skill_manager: SharedSkillManager,
         memory_config: MemoryConfig,
         max_llm_messages: usize,
         max_shell_messages: usize,
@@ -1544,13 +1545,15 @@ impl AiHandler {
     /// Extract @skill_name references and inject skill prefix.
     /// Example: "@grep do this" → "use grep skill to do this.\n\ndo this"
     fn inject_skill_prefix(&self, text: &str) -> String {
-        let available: Vec<String> = self
-            .skill_manager
-            .list_skills()
-            .iter()
-            .filter(|s| !s.quarantined)
-            .map(|s| s.metadata.name.to_lowercase())
-            .collect();
+        let available: Vec<String> = {
+            let skill_manager = self.skill_manager.lock().unwrap_or_else(|e| e.into_inner());
+            skill_manager
+                .list_skills()
+                .iter()
+                .filter(|s| !s.quarantined)
+                .map(|s| s.metadata.name.to_lowercase())
+                .collect()
+        };
 
         if available.is_empty() {
             return text.to_string();
@@ -1711,24 +1714,30 @@ impl AiHandler {
     /// Inject loaded skill descriptions into the context so the AI can use them.
     /// Uses stable injection — only updates when skills actually change.
     fn inject_skills(&mut self) {
-        let skills = self.skill_manager.list_skills();
-        // Quarantined skills (unreviewed registry installs) are deliberately
-        // excluded from AI context: their SKILL.md is untrusted instruction
-        // text that must not be followed until vetted and trusted.
-        let trusted: Vec<_> = skills.iter().filter(|s| !s.quarantined).copied().collect();
-
-        let mut content = String::new();
-
-        if !trusted.is_empty() {
-            let descriptions: Vec<String> = trusted
+        // Snapshot descriptions while holding the shared lock, then release it
+        // before touching the context manager: the background hot-reloader
+        // must never wait on turn preparation.
+        let descriptions: Vec<String> = {
+            let skill_manager = self.skill_manager.lock().unwrap_or_else(|e| e.into_inner());
+            // Quarantined skills (unreviewed registry installs) are
+            // deliberately excluded from AI context: their SKILL.md is
+            // untrusted instruction text that must not be followed until
+            // vetted and trusted.
+            skill_manager
+                .list_skills()
                 .iter()
+                .filter(|s| !s.quarantined)
                 .map(|s| {
                     format!(
                         "## {}\n{}\nPath: {}",
                         s.metadata.name, s.metadata.description, s.file_path
                     )
                 })
-                .collect();
+                .collect()
+        };
+
+        let mut content = String::new();
+        if !descriptions.is_empty() {
             content.push_str("<available-skills>\n");
             content.push_str(&descriptions.join("\n\n"));
             content.push_str("\n</available-skills>");
@@ -2607,6 +2616,7 @@ pub(crate) fn output_language() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aish_skills::SkillManager;
     use chrono::TimeZone;
 
     // Execution counter shared by CountingProbeTool (see the #572 e2e test).
@@ -2665,8 +2675,38 @@ mod tests {
     /// return, so questions without any `@skill` reference got a stray
     /// blank-line prefix prepended when at least one skill was installed.
     #[test]
-    fn inject_skill_prefix_without_references_keeps_text_verbatim() {
+    fn inject_skills_sees_reloads_of_the_shared_manager() {
         let mut handler = test_handler();
+        let shared = Arc::clone(&handler.skill_manager);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SKILL.md");
+        std::fs::write(&path, "---\nname: demo\ndescription: before\n---\nbody\n").unwrap();
+        shared.lock().unwrap().reload_skill(&path).unwrap();
+        handler.inject_skills();
+        let first = handler
+            .context_manager
+            .knowledge_cache()
+            .get("skills")
+            .cloned()
+            .expect("skills injected");
+        assert!(first.contains("before"));
+
+        std::fs::write(&path, "---\nname: demo\ndescription: after\n---\nbody\n").unwrap();
+        shared.lock().unwrap().reload_skill(&path).unwrap();
+        handler.inject_skills();
+        let second = handler
+            .context_manager
+            .knowledge_cache()
+            .get("skills")
+            .cloned()
+            .expect("skills injected");
+        assert!(second.contains("after"));
+        assert!(!second.contains("before"));
+    }
+
+    #[test]
+    fn inject_skill_prefix_without_references_keeps_text_verbatim() {
+        let handler = test_handler();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("SKILL.md");
         std::fs::write(
@@ -2674,7 +2714,12 @@ mod tests {
             "---\nname: grep\ndescription: Grep skill\n---\nDo grep things\n",
         )
         .unwrap();
-        handler.skill_manager.reload_skill(&path).unwrap();
+        handler
+            .skill_manager
+            .lock()
+            .unwrap()
+            .reload_skill(&path)
+            .unwrap();
 
         let question = "plain question with no @reference";
         assert_eq!(handler.inject_skill_prefix(question), question);
@@ -2682,7 +2727,7 @@ mod tests {
 
     #[test]
     fn inject_skill_prefix_with_reference_adds_prefix_once() {
-        let mut handler = test_handler();
+        let handler = test_handler();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("SKILL.md");
         std::fs::write(
@@ -2690,7 +2735,12 @@ mod tests {
             "---\nname: grep\ndescription: Grep skill\n---\nDo grep things\n",
         )
         .unwrap();
-        handler.skill_manager.reload_skill(&path).unwrap();
+        handler
+            .skill_manager
+            .lock()
+            .unwrap()
+            .reload_skill(&path)
+            .unwrap();
 
         let out = handler.inject_skill_prefix("@grep find the config");
         assert_eq!(out, "use grep skill to do this.\n\n@grep find the config");
@@ -3111,7 +3161,7 @@ mod tests {
         AiHandler::new(
             LlmSession::new("http://localhost", "key", "model", None, None),
             Arc::new(Mutex::new(None)),
-            SkillManager::new(),
+            Arc::new(Mutex::new(SkillManager::new())),
             MemoryConfig::default(),
             50,
             50,
@@ -4127,7 +4177,7 @@ mod tests {
         let mut handler = AiHandler::new(
             LlmSession::new(&url, "key", "model", None, None),
             Arc::new(Mutex::new(None)),
-            SkillManager::new(),
+            Arc::new(Mutex::new(SkillManager::new())),
             MemoryConfig::default(),
             50,
             50,
@@ -4205,7 +4255,7 @@ mod tests {
         let mut handler = AiHandler::new(
             LlmSession::new(&url, "key", "model", None, None),
             Arc::new(Mutex::new(None)),
-            SkillManager::new(),
+            Arc::new(Mutex::new(SkillManager::new())),
             MemoryConfig::default(),
             50,
             50,
@@ -4328,7 +4378,7 @@ mod tests {
         let mut handler = AiHandler::new(
             LlmSession::new(&url, "key", "model", None, None),
             Arc::new(Mutex::new(None)),
-            SkillManager::new(),
+            Arc::new(Mutex::new(SkillManager::new())),
             MemoryConfig::default(),
             50,
             50,
@@ -4514,7 +4564,7 @@ mod tests {
         let mut handler = AiHandler::new(
             LlmSession::new(&format!("http://{addr}/v1"), "key", "model", None, None),
             Arc::new(Mutex::new(None)),
-            SkillManager::new(),
+            Arc::new(Mutex::new(SkillManager::new())),
             MemoryConfig::default(),
             400,
             400,
@@ -4643,7 +4693,7 @@ mod tests {
         let handler = AiHandler::new(
             LlmSession::new(&url, "key", "model", None, None),
             Arc::new(Mutex::new(None)),
-            SkillManager::new(),
+            Arc::new(Mutex::new(SkillManager::new())),
             MemoryConfig::default(),
             50,
             50,
