@@ -933,6 +933,12 @@ fn desired_depth(category: ProactiveCategory) -> ProactiveDepth {
 /// `active_only` makes the slow-judge recheck reject shadow mode as well as
 /// legacy mode; `check_duplicate` is skipped there because the signal was
 /// already marked seen when it was queued.
+#[derive(Clone, Copy)]
+struct GateChecks {
+    active_only: bool,
+    check_duplicate: bool,
+}
+
 fn suppression_reason(
     signal: &ProactiveSignal,
     policy: &ProactivePolicy,
@@ -940,10 +946,9 @@ fn suppression_reason(
     depth: ProactiveDepth,
     open_cards: usize,
     now: u64,
-    active_only: bool,
-    check_duplicate: bool,
+    checks: GateChecks,
 ) -> Option<SuppressionReason> {
-    if active_only {
+    if checks.active_only {
         if policy.mode != ProactiveMode::Active {
             return Some(SuppressionReason::ModeLegacy);
         }
@@ -963,7 +968,7 @@ fn suppression_reason(
     if signal.evidence.is_empty() {
         return Some(SuppressionReason::NoEvidence);
     }
-    if check_duplicate && state.seen_signals.iter().any(|id| id == &signal.id) {
+    if checks.check_duplicate && state.seen_signals.iter().any(|id| id == &signal.id) {
         return Some(SuppressionReason::DuplicateSignal);
     }
     let dedupe_key = signal.dedupe_key();
@@ -1036,9 +1041,18 @@ pub fn evaluate(
     now: u64,
 ) -> ProactiveDecision {
     let desired = desired_depth(signal.category);
-    if let Some(reason) =
-        suppression_reason(signal, policy, state, desired, open_cards, now, false, true)
-    {
+    if let Some(reason) = suppression_reason(
+        signal,
+        policy,
+        state,
+        desired,
+        open_cards,
+        now,
+        GateChecks {
+            active_only: false,
+            check_duplicate: true,
+        },
+    ) {
         let depth = match reason {
             SuppressionReason::ModeLegacy
             | SuppressionReason::CategoryDisabled
@@ -1078,7 +1092,18 @@ pub fn action_suppression(
     open_cards: usize,
     now: u64,
 ) -> Option<SuppressionReason> {
-    suppression_reason(signal, policy, state, depth, open_cards, now, true, false)
+    suppression_reason(
+        signal,
+        policy,
+        state,
+        depth,
+        open_cards,
+        now,
+        GateChecks {
+            active_only: true,
+            check_duplicate: false,
+        },
+    )
 }
 
 #[cfg(test)]
