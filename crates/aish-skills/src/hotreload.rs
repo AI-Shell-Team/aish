@@ -41,6 +41,9 @@ pub struct SkillHotReloader {
     cmd_tx: mpsc::Sender<WatcherCommand>,
     /// Handle to the background thread so we can join on stop.
     thread_handle: Option<std::thread::JoinHandle<()>>,
+    /// Signalled once initial watches are registered and the initial resync
+    /// has completed.
+    ready_rx: mpsc::Receiver<()>,
 }
 
 impl SkillHotReloader {
@@ -61,18 +64,26 @@ impl SkillHotReloader {
             .map(crate::manager::resolve_skill_root)
             .collect();
         let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
 
         let thread_handle = std::thread::Builder::new()
             .name("aish-skill-watcher".into())
             .spawn(move || {
-                watcher_loop(dirs, manager, cmd_rx);
+                watcher_loop(dirs, manager, cmd_rx, ready_tx);
             })
             .expect("failed to spawn skill-watcher thread");
 
         Self {
             cmd_tx,
             thread_handle: Some(thread_handle),
+            ready_rx,
         }
+    }
+
+    /// Wait until initial watch registration and the initial catalog resync
+    /// have completed. Returns false if the watcher exited or timed out.
+    pub fn wait_until_ready(&self) -> bool {
+        self.ready_rx.recv_timeout(Duration::from_secs(5)).is_ok()
     }
 
     /// Start watching. This is a no-op if the watcher is already running
@@ -140,6 +151,7 @@ fn watcher_loop(
     dirs: Vec<PathBuf>,
     manager: SharedSkillManager,
     cmd_rx: mpsc::Receiver<WatcherCommand>,
+    ready_tx: mpsc::Sender<()>,
 ) {
     // Create the notify watcher.
     let (fs_tx, fs_rx) = mpsc::channel();
@@ -176,6 +188,7 @@ fn watcher_loop(
         watch_state.roots.len(),
         watch_state.ancestors.len()
     );
+    let _ = ready_tx.send(());
 
     // Event loop: debounce skill path changes and forward settled batches.
     // The quiet deadline is tracked separately from raw filesystem event
@@ -197,6 +210,7 @@ fn watcher_loop(
                 // and reset only the skill-change debounce deadline.
                 let mut queued_relevant = false;
                 for p in paths {
+                    refresh_dir_watch(&mut watcher, &p, &dirs);
                     for relevant in reconcile_paths(p, &dirs) {
                         pending.insert(relevant);
                         queued_relevant = true;
@@ -205,6 +219,7 @@ fn watcher_loop(
                 // Drain any queued events immediately.
                 while let Ok(extra) = fs_rx.try_recv() {
                     for p in extra {
+                        refresh_dir_watch(&mut watcher, &p, &dirs);
                         for relevant in reconcile_paths(p, &dirs) {
                             pending.insert(relevant);
                             queued_relevant = true;
@@ -496,6 +511,20 @@ fn reconcile_paths(path: PathBuf, roots: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Re-register a directory watch inside a configured root when a directory
+/// event arrives. Inotify's recursive traversal silently skips unreadable
+/// subdirectories; restoring permissions on such a directory does not rebuild
+/// watches beneath it, so a fresh recursive watch on that directory is needed
+/// to pick up the newly accessible children.
+fn refresh_dir_watch(watcher: &mut notify::RecommendedWatcher, path: &Path, roots: &[PathBuf]) {
+    if !path.is_dir() || !roots.iter().any(|root| path.starts_with(root)) {
+        return;
+    }
+    if let Err(e) = watcher.watch(path, notify::RecursiveMode::Recursive) {
+        tracing::warn!("Cannot refresh watch {:?}: {}", path, e);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,6 +660,7 @@ mod tests {
         let mut reloader =
             SkillHotReloader::new(vec![relative_root], std::sync::Arc::clone(&manager));
         reloader.start();
+        assert!(reloader.wait_until_ready());
 
         // Wait for initial discovery through the relative root.
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -659,6 +689,66 @@ mod tests {
         }
         reloader.stop();
         assert!(updated, "relative root event was dropped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watcher_rebuilds_coverage_after_directory_permissions_are_restored() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("skills");
+        let restricted = root.join("sub");
+        let inner = restricted.join("inner");
+        std::fs::create_dir_all(&inner).expect("inner dir");
+        let path = inner.join("SKILL.md");
+        std::fs::write(&path, "---\nname: nested\ndescription: before\n---\nbody\n")
+            .expect("write");
+        std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o444))
+            .expect("restrict dir");
+
+        let manager = std::sync::Arc::new(std::sync::Mutex::new(SkillManager::new()));
+        let mut reloader =
+            SkillHotReloader::new(vec![root.clone()], std::sync::Arc::clone(&manager));
+        reloader.start();
+        assert!(reloader.wait_until_ready());
+
+        std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o755))
+            .expect("restore dir permissions");
+
+        // Restoring permissions emits a metadata event; the initial resync
+        // alone is not enough to observe later edits under inner/.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while manager.lock().expect("lock").get_skill("nested").is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watcher did not load the newly accessible nested skill"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        std::fs::write(&path, "---\nname: nested\ndescription: after\n---\nbody\n")
+            .expect("edit nested skill");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut updated = false;
+        while std::time::Instant::now() < deadline {
+            let description = manager
+                .lock()
+                .expect("lock")
+                .get_skill("nested")
+                .map(|skill| skill.metadata.description.clone());
+            if description.as_deref() == Some("after") {
+                updated = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        reloader.stop();
+        let _ = std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o755));
+        assert!(
+            updated,
+            "nested skill edits were not observed after permissions were restored"
+        );
     }
 
     #[test]
@@ -703,22 +793,28 @@ mod tests {
             std::sync::Arc::clone(&manager),
         );
         reloader.start();
-        // Let the watcher register the recursive root and ancestor watches.
-        std::thread::sleep(Duration::from_millis(300));
+        assert!(reloader.wait_until_ready());
 
         // Keep an unrelated file in the watched ancestor busy faster than the
         // debounce interval. This must not starve the pending skill reload.
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let noise_path = dir.path().join("noise.log");
         let stop_noise = std::sync::Arc::clone(&stop);
+        let (noise_started_tx, noise_started_rx) = mpsc::channel();
         let noise = std::thread::spawn(move || {
+            let mut first = true;
             while !stop_noise.load(std::sync::atomic::Ordering::Relaxed) {
                 let _ = std::fs::write(&noise_path, b"noise");
+                if first {
+                    first = false;
+                    let _ = noise_started_tx.send(());
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
-        // Let noise events start flowing before the skill edit arrives.
-        std::thread::sleep(Duration::from_millis(50));
+        noise_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("noise thread did not start");
 
         std::fs::write(&path, "---\nname: demo\ndescription: after\n---\nbody\n").expect("rewrite");
 
@@ -765,8 +861,7 @@ mod tests {
             std::sync::Arc::clone(&manager),
         );
         reloader.start();
-        // Let the watcher thread register its inotify watches before the write.
-        std::thread::sleep(Duration::from_millis(300));
+        assert!(reloader.wait_until_ready());
 
         std::fs::write(&path, "---\nname: demo\ndescription: after\n---\nbody\n").expect("rewrite");
 
@@ -799,8 +894,7 @@ mod tests {
         let mut reloader =
             SkillHotReloader::new(vec![root.clone()], std::sync::Arc::clone(&manager));
         reloader.start();
-        // Let the watcher register its ancestor watch before creating the root.
-        std::thread::sleep(Duration::from_millis(300));
+        assert!(reloader.wait_until_ready());
 
         let skill_dir = root.join("fresh");
         std::fs::create_dir_all(&skill_dir).expect("create missing root");
