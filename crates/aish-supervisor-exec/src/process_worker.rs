@@ -1184,17 +1184,6 @@ impl aish_llm::StepNoticeSource for ChannelSteers {
     }
 }
 
-/// Select the worker contract for this turn. A resumed one-shot worker can
-/// have persisted dialog turns too, so history on disk is enough to require
-/// the history-aware branch.
-fn worker_system_message_for(
-    converse: bool,
-    dialog_turns: &[crate::dialog::Turn],
-    memory: &str,
-) -> String {
-    aish_supervisor::card::worker_system_message(converse || !dialog_turns.is_empty(), memory)
-}
-
 /// [`run_child_turn`], with a say over whether the child waits for follow-ups.
 ///
 /// `converse` is explicit because the two shapes have different lifetimes: a
@@ -1376,12 +1365,6 @@ pub fn run_child_turn_with(
         .unwrap_or_default()
     };
 
-    let dialog = crate::dialog::Dialog::in_dir(dir);
-    let dialog_turns = dialog.read();
-    // A resumed one-shot worker can also have a persisted dialog; its system
-    // prompt must acknowledge that history rather than claim there is none.
-    let system_message = worker_system_message_for(converse, &dialog_turns, &memory);
-
     let loop_config = ToolLoopConfig {
         max_turns,
         // An empty *present* system message: the prompt assembly only emits the
@@ -1390,7 +1373,7 @@ pub fn run_child_turn_with(
         // worker contract is the base the appendix is merged onto, with the
         // person's standing rules after it — the same composition the
         // in-process rung uses, from the same constant.
-        system_message: Some(system_message),
+        system_message: Some(aish_supervisor::card::worker_system_message(&memory)),
         prompt_context: PromptContext::MainChat,
         // The host paints blocks from the channel as they arrive: a long
         // model call shows reasoning and prose instead of a silent spinner.
@@ -1422,6 +1405,7 @@ pub fn run_child_turn_with(
     // everything the worker already learned. Only the text turns are replayed:
     // the tool calls of a past turn are not something this model can re-execute,
     // and replaying them as prose would tell it work happened that did not.
+    let dialog = crate::dialog::Dialog::in_dir(dir);
     // A conversation on disk outlives the process, is replayed into every later
     // turn, and sits in a directory an earlier agent on the same ticket may
     // read. A token the person pasted or a worker quoted is redacted before it
@@ -1431,7 +1415,7 @@ pub fn run_child_turn_with(
         .clone();
     // What the person said for this turn, recorded with the answer it produced.
     let mut first_user_text = prompt.to_string();
-    for turn in dialog_turns {
+    for turn in dialog.read() {
         let message = match turn.role.as_str() {
             "user" => aish_llm::ChatMessage::user(turn.text),
             _ => aish_llm::ChatMessage::assistant(turn.text),
@@ -1788,22 +1772,6 @@ mod tests {
             other => panic!("expected parts, got {other:?}"),
         };
         assert_eq!(parts.len(), 1, "no directory means no environment part");
-    }
-
-    #[test]
-    fn a_resumed_or_conversing_worker_gets_the_history_aware_contract() {
-        let empty: Vec<crate::dialog::Turn> = Vec::new();
-        let one_shot = worker_system_message_for(false, &empty, "");
-        assert!(one_shot.contains("no conversation history"));
-        assert!(one_shot.contains("ask_supervisor"));
-
-        let turns = vec![crate::dialog::Turn::user("earlier")];
-        let resumed = worker_system_message_for(false, &turns, "");
-        assert!(resumed.contains("ongoing worker conversation"));
-        assert!(resumed.contains("ask_supervisor"));
-
-        let converse = worker_system_message_for(true, &empty, "");
-        assert!(converse.contains("ongoing worker conversation"));
     }
 
     /// A `--exec` child is a supervisor worker with no terminal: it must get the

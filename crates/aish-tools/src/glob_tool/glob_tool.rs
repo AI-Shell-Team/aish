@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use crate::{unknown_argument, INTERNAL_FILES};
 use aish_i18n;
 use aish_llm::{CancellationToken, LlmSession, Tool, ToolResult};
 use futures::future::FutureExt;
@@ -222,9 +221,6 @@ fn walk_pattern(
                 }
                 stack.push(path);
             } else {
-                if INTERNAL_FILES.contains(&&*name_str) {
-                    continue;
-                }
                 // Files, symlinks and other non-dir entries match by name.
                 if matches_path(&path) {
                     out.matches.push(path);
@@ -241,33 +237,13 @@ fn walk_pattern(
 /// Run the glob query synchronously. Shared by `execute` and the
 /// cancellable async path.
 fn run_glob(args: &serde_json::Value, cancel: Option<&CancellationToken>) -> ToolResult {
-    if let Some(unknown) = unknown_argument(args, &["pattern", "path", "root"]) {
-        return ToolResult::error(format!(
-            "Error: unknown argument(s): {unknown}; allowed: pattern, path, root"
-        ));
-    }
-
     let pattern = match args.get("pattern").and_then(|p| p.as_str()) {
         Some(p) if !p.trim().is_empty() => p.to_string(),
         _ => return ToolResult::error(aish_i18n::t("tools.glob.missing_pattern")),
     };
 
-    let path_arg = args
-        .get("path")
-        .and_then(|p| p.as_str())
-        .filter(|p| !p.trim().is_empty());
-    let root_arg = args
-        .get("root")
-        .and_then(|p| p.as_str())
-        .filter(|p| !p.trim().is_empty());
-    if path_arg.is_some() && root_arg.is_some() {
-        return ToolResult::error("Error: pass either `path` or `root`, not both");
-    }
-    let root = normalize_root(path_arg.or(root_arg));
-    if !root.exists() {
-        return ToolResult::error(format!("Error: path not found: {}", root.display()));
-    }
-    if !root.is_dir() {
+    let root = normalize_root(args.get("root").and_then(|r| r.as_str()));
+    if !root.exists() || !root.is_dir() {
         return ToolResult::error(format!(
             "Error: root directory not found: {}",
             root.display()
@@ -298,9 +274,7 @@ fn run_glob(args: &serde_json::Value, cancel: Option<&CancellationToken>) -> Too
         }
         (base, None)
     } else {
-        // Preserve the caller's literal root (including symlinks) so results
-        // use the same path style as read_file/grep. Canonicalising here made
-        // `/home/...` come back as `/media/...` and confused path comparisons.
+        let root = root.canonicalize().unwrap_or(root);
         (root.clone(), Some(root))
     };
     if !start.is_dir() {
@@ -509,70 +483,6 @@ mod tests {
             "root": "/definitely/not/a/real/path",
         }));
         assert!(!out.ok);
-    }
-
-    #[test]
-    fn path_alias_searches_the_directory() {
-        let tmp = tempfile::tempdir().unwrap();
-        mk_tree(tmp.path());
-        let out = tool().execute(serde_json::json!({
-            "pattern": "**/*.rs",
-            "path": tmp.path().to_str().unwrap(),
-        }));
-        assert!(out.ok, "{}", out.output);
-        assert!(out.output.contains("a.rs"));
-    }
-
-    #[test]
-    fn unknown_argument_is_rejected_instead_of_defaulting_to_cwd() {
-        let out = tool().execute(serde_json::json!({
-            "pattern": "**/*.rs",
-            "bogus": "/tmp",
-        }));
-        assert!(!out.ok);
-        assert!(
-            out.output.contains("unknown argument") && out.output.contains("bogus"),
-            "{}",
-            out.output
-        );
-    }
-
-    #[test]
-    fn internal_dialog_file_is_skipped_in_directory_walks() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::write(tmp.path().join(".aish-dialog.jsonl"), "{}").unwrap();
-        fs::write(tmp.path().join("target.rs"), "x").unwrap();
-        let out = tool().execute(serde_json::json!({
-            "pattern": "**/*",
-            "root": tmp.path().to_str().unwrap(),
-        }));
-        assert!(out.ok, "{}", out.output);
-        assert!(out.output.contains("target.rs"));
-        assert!(!out.output.contains(".aish-dialog.jsonl"), "{}", out.output);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlinked_root_keeps_the_callers_literal_prefix() {
-        let tmp = tempfile::tempdir().unwrap();
-        let real = tmp.path().join("real");
-        fs::create_dir_all(&real).unwrap();
-        fs::write(real.join("inside.rs"), "x").unwrap();
-        let link = tmp.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-
-        let out = tool().execute(serde_json::json!({
-            "pattern": "**/*.rs",
-            "root": link.to_str().unwrap(),
-        }));
-        assert!(out.ok, "{}", out.output);
-        let expected = link.join("inside.rs");
-        assert!(
-            out.output.contains(expected.to_str().unwrap()),
-            "results must preserve the requested root prefix ({}): {}",
-            expected.display(),
-            out.output
-        );
     }
 
     #[test]

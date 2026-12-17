@@ -87,95 +87,64 @@ fn resolve_budget(raw: Option<&str>) -> u32 {
         .unwrap_or(CARD_TOKEN_BUDGET)
 }
 
-macro_rules! worker_card_contract {
-    () => {
-        "Long evidence — logs, full command output, diffs — goes into `report.md` (or \
-`report.txt`) in this working directory. Your reply is not where it lives.\n\n\
-Your final reply is the result card. It is bounded to a few hundred bytes and it is \
-the only thing the supervisor sees, so lead with the concrete outcome — values, \
-paths, exit codes — at most one decisive line per result, and never paste a \
-transcript there. For code or test work, state the changed files, the exact test \
-command, and its pass/fail counts.\n\n\
-The acceptance criteria listed in the ticket are what you are judged on. Satisfy \
-exactly those, and stop as soon as they are satisfied: do not add self-verification \
-the ticket did not ask for.\n\n\
-A constraint the ticket states explicitly wins over this contract's guidance. When \
-it says not to call a tool — no command, no file write, no network — obey it and \
-answer in your reply instead of saving evidence to a file, even if that makes the \
-reply longer than a card; say in one line that the constraint is why.\n\n\
-When a criterion asks for evidence that would not fit the card, save that evidence \
-to the report file and quote the decisive lines beside its path in your reply.\n\n\
-Create the files the ticket asks for with the file tools (write_file, edit_file) \
-rather than a shell heredoc. The card's artifact list is built from those calls, so \
-a file written through bash is invisible to the person reading the result."
-    };
-}
-
-/// The contract every dispatched one-shot worker runs under.
+/// The contract every dispatched worker runs under.
 ///
-/// A one-shot worker is a full agent loop with no conversation history, so
-/// without this text the model sees only a ticket body and behaves like a chat
-/// partner: it asks questions nobody will answer, and it ends a long turn with
-/// a one-line ack that the bounded result card then reduces to nothing a
-/// reviewer can judge (observed: a 14 KB report on disk and `did: Done.
-/// report.md now contains only …` in the card). The call sites that assemble a
-/// worker's first message pass this as the system prompt, merged with the
-/// person's standing memory block when one exists.
+/// A worker is a full agent loop with no conversation history, so without this
+/// text the model sees only a ticket body and behaves like a chat partner: it
+/// asks questions nobody will answer, and it ends a long turn with a one-line
+/// ack that the bounded result card then reduces to nothing a reviewer can
+/// judge (observed: a 14 KB report on disk and `did: Done. report.md now
+/// contains only …` in the card). The three call sites that assemble a worker's
+/// first message all pass this as the system prompt, merged with the person's
+/// standing memory block when one exists.
 ///
 /// Lives here — the lowest crate both `aish-supervisor-exec` and `aish-shell`
 /// already depend on — so the contract is written once.
-pub const WORKER_SYSTEM: &str = concat!(
-    "\
-You are executing one dispatched ticket. This is not a chat with a person: do not \
-ask questions in prose. If you are blocked on a decision only a person can make, \
-call `ask_supervisor` to end the turn with the question; otherwise run a read-only \
-command that finds a missing fact, and report what you could not determine.
+pub const WORKER_SYSTEM: &str = "\
+You are executing one dispatched ticket. This is not a chat with a person: nobody \
+will answer a question mid-turn, so do not ask one — if a fact is missing, run a \
+read-only command that finds it, and report what you could not determine.
 
 The ticket below is your entire task. You get no conversation history and no \
 sibling steps: do not wait for context that is not in this message, and do not \
 assume another turn will finish the work.
 
-",
-    worker_card_contract!()
-);
+Long evidence — logs, full command output, diffs — goes into `report.md` (or \
+`report.txt`) in this working directory. Your reply is not where it lives.
 
-/// The contract for a worker that keeps a conversation across turns.
-///
-/// Unlike [`WORKER_SYSTEM`], this branch explicitly acknowledges the replay
-/// history and the registered `ask_supervisor` tool. The system prompt must
-/// match the mode: sending prior turns while claiming there is no history is a
-/// context-contract violation.
-pub const CONVERSE_WORKER_SYSTEM: &str = concat!(
-    "\
-You are executing a dispatched ticket in an ongoing worker conversation. Earlier \
-user and assistant turns are history; the current `<environment>` / `<task>` block \
-is this turn's request. Do not treat earlier assistant text as fresh evidence: when \
-a criterion depends on files or command results, re-check them now. Do not ask \
-questions in prose. If you are blocked on a decision only a person can make, call \
-`ask_supervisor` to end the turn with the question; their answer arrives as your \
-next input.
+Your final reply is the result card. It is bounded to a few hundred bytes and it \
+is the only thing the supervisor sees, so lead with the concrete outcome — values, \
+paths, exit codes — at most one decisive line per result, and never paste a \
+transcript there. For code or test work, state the changed files, the exact test \
+command, and its pass/fail counts.
 
-",
-    worker_card_contract!()
-);
+The acceptance criteria listed in the ticket are what you are judged on. Satisfy \
+exactly those, and stop as soon as they are satisfied: do not add self-verification \
+the ticket did not ask for.
+
+A constraint the ticket states explicitly wins over this contract's guidance. When \
+it says not to call a tool — no command, no file write, no network — obey it and \
+answer in your reply instead of saving evidence to a file, even if that makes the \
+reply longer than a card; say in one line that the constraint is why.
+
+When a criterion asks for evidence that would not fit the card, save that evidence \
+to the report file and quote the decisive lines beside its path in your reply.
+
+Create the files the ticket asks for with the file tools (write_file, edit_file) \
+rather than a shell heredoc. The card's artifact list is built from those calls, so \
+a file written through bash is invisible to the person reading the result.";
 
 /// The system prompt one worker turn runs under.
 ///
-/// `converse` selects the history-aware contract; the person's standing rules
-/// follow the base contract when the store has any. The memory block used to
-/// be the whole system prompt, and an empty store therefore left the worker
-/// with none at all.
-pub fn worker_system_message(converse: bool, memory: &str) -> String {
-    let base = if converse {
-        CONVERSE_WORKER_SYSTEM
-    } else {
-        WORKER_SYSTEM
-    };
+/// [`WORKER_SYSTEM`] always comes first; the person's standing rules follow it
+/// when the store has any. The memory block used to be the whole system prompt,
+/// and an empty store therefore left the worker with none at all.
+pub fn worker_system_message(memory: &str) -> String {
     let memory = memory.trim();
     if memory.is_empty() {
-        base.to_string()
+        WORKER_SYSTEM.to_string()
     } else {
-        format!("{base}\n\n{memory}")
+        format!("{WORKER_SYSTEM}\n\n{memory}")
     }
 }
 
@@ -1008,19 +977,6 @@ mod tests {
     fn the_worker_contract_lets_an_explicit_ticket_constraint_win() {
         assert!(WORKER_SYSTEM.contains("wins over this contract's guidance"));
         assert!(WORKER_SYSTEM.contains("obey it and answer in your reply"));
-    }
-
-    #[test]
-    fn one_shot_and_converse_prompts_match_their_history_mode() {
-        let one_shot = worker_system_message(false, "");
-        assert!(one_shot.contains("no conversation history"));
-        assert!(one_shot.contains("ask_supervisor"));
-
-        let converse = worker_system_message(true, "");
-        assert!(!converse.contains("no conversation history"));
-        assert!(converse.contains("Earlier user and assistant turns are history"));
-        assert!(converse.contains("ask_supervisor"));
-        assert_eq!(CONVERSE_WORKER_SYSTEM, converse);
     }
 
     /// The budget is a display bound: a missing, malformed or zero value falls

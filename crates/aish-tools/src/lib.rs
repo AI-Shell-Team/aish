@@ -16,22 +16,6 @@
 
 pub mod registry;
 
-/// Internal worker artifacts kept beside the worker's files; directory walks
-/// must not treat the conversation log as source code or evidence.
-pub(crate) const INTERNAL_FILES: &[&str] = &[".aish-dialog.jsonl", ".aish-worker.log"];
-
-/// Return comma-separated unknown argument names, sorted for stable errors.
-pub(crate) fn unknown_argument(args: &serde_json::Value, allowed: &[&str]) -> Option<String> {
-    let object = args.as_object()?;
-    let mut unknown: Vec<&str> = object
-        .keys()
-        .map(String::as_str)
-        .filter(|key| !allowed.contains(key))
-        .collect();
-    unknown.sort_unstable();
-    (!unknown.is_empty()).then(|| unknown.join(", "))
-}
-
 pub mod ask_supervisor;
 pub mod build;
 pub mod check_command;

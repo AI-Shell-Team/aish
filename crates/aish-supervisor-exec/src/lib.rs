@@ -396,6 +396,13 @@ pub fn risk_tier(ctx: &aish_llm::PreflightSecurityContext) -> aish_supervisor::d
     let Some(decision) = ctx.decision.as_ref() else {
         return RiskTier::Medium;
     };
+    // `python_exec` runs a program, not a command: there is no target the
+    // analyzer can read, so a MEDIUM verdict would be a guess. A worker cannot
+    // show that code to anyone but the person, so it is HIGH here and only the
+    // worker path ever reaches this function (the REPL has its own callback).
+    if ctx.tool_name == "python_exec" {
+        return RiskTier::High;
+    }
     match decision.level {
         aish_security::RiskLevel::Low => RiskTier::Low,
         aish_security::RiskLevel::Medium => RiskTier::Medium,
@@ -1554,7 +1561,6 @@ impl aish_supervisor::Executor for DetachedExecutor {
             // same constant, so a ticket reads identically whichever rung runs
             // it.
             system_message: Some(aish_supervisor::card::worker_system_message(
-                false,
                 &self.worker_memory_block(),
             )),
             prompt_context: PromptContext::MainChat,
@@ -3033,7 +3039,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_python_call_is_medium_risk() {
+    fn a_worker_python_call_is_high_risk() {
         use aish_security::{RiskLevel, SecurityAnalysis, SecurityDecision};
         let ctx = aish_llm::PreflightSecurityContext {
             tool_name: "python_exec".to_string(),
@@ -3041,14 +3047,14 @@ mod tests {
             message: "worker wants to run a python program".to_string(),
             mode: aish_llm::SecurityPanelMode::Confirm,
             decision: Some(SecurityDecision::confirm(
-                RiskLevel::Medium,
+                RiskLevel::High,
                 SecurityAnalysis::default(),
             )),
         };
         assert_eq!(
             risk_tier(&ctx),
-            aish_supervisor::decision::RiskTier::Medium,
-            "a worker's program follows the autonomy policy instead of always asking a person"
+            aish_supervisor::decision::RiskTier::High,
+            "a worker's program needs a person, not the judge"
         );
     }
 

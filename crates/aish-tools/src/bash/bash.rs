@@ -123,9 +123,6 @@ pub struct BashTool {
     secret_vault: VaultSlot,
     /// Live policy from the shell; falls back to `load_policy` when empty.
     policy_slot: PolicySlot,
-    /// Supervisor workers run POSIX commands under bash even when the user's
-    /// interactive `$SHELL` is fish. `None` keeps the interactive behaviour.
-    interpreter: Option<String>,
 }
 
 fn timeout_secs(args: &serde_json::Value) -> Result<Option<u64>, ToolResult> {
@@ -348,13 +345,7 @@ impl BashTool {
             pty_slot: Arc::new(Mutex::new(None)),
             secret_vault: Arc::new(Mutex::new(None)),
             policy_slot: Arc::new(Mutex::new(None)),
-            interpreter: None,
         }
-    }
-
-    /// Run one-shot commands with an explicit interpreter instead of `$SHELL`.
-    pub fn set_interpreter(&mut self, interpreter: impl Into<String>) {
-        self.interpreter = Some(interpreter.into());
     }
 
     /// Whether a command is read-only in the literal shell sense.
@@ -380,7 +371,6 @@ impl BashTool {
         bash.set_pty_slot(Arc::clone(&self.pty_slot));
         bash.set_secret_vault(Arc::clone(&self.secret_vault));
         bash.set_policy_slot(Arc::clone(&self.policy_slot));
-        bash.interpreter = self.interpreter.clone();
         bash
     }
 
@@ -649,9 +639,6 @@ impl BashTool {
         // capture. `cat` streams straight through and exits immediately.
         for var in ["PAGER", "SYSTEMD_PAGER", "GIT_PAGER"] {
             env_vars.insert(var.to_string(), "cat".to_string());
-        }
-        if let Some(interpreter) = &self.interpreter {
-            env_vars.insert("SHELL".to_string(), interpreter.clone());
         }
         let _interactive_guard = interactive.then(InteractiveInputGuard::acquire);
         let result = executor.execute_blocking(command, env_vars, &cancel_token);
@@ -1007,21 +994,6 @@ mod tests {
         assert!(
             result.output.contains("<return_code>\n42\n</return_code>"),
             "output should mention return code 42, got: {}",
-            result.output
-        );
-    }
-
-    #[test]
-    fn worker_interpreter_override_runs_bash() {
-        let mut tool = BashTool::new();
-        tool.set_interpreter("/bin/bash");
-        let result = tool.execute(serde_json::json!({
-            "command": "printf '%s' \"$0\""
-        }));
-        assert!(result.ok, "{}", result.output);
-        assert!(
-            result.output.contains("/bin/bash"),
-            "the override must be the shell that runs the command: {}",
             result.output
         );
     }
