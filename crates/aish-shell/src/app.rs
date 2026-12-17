@@ -6381,6 +6381,9 @@ impl AishShell {
         // One shared catalogue: the AI turn reads it, the SkillTool reads it,
         // and the background hot-reloader updates it on its own thread. The
         // prompt loop never touches either side of that reload.
+        // Watch configured roots even when they do not exist yet: the first
+        // runtime skill install creates the user root, and the watcher must
+        // discover it without requiring a restart.
         let skill_dirs = skill_manager.get_skill_dirs();
         let skill_manager = Arc::new(Mutex::new(skill_manager));
         let skill_hot_reloader = if skill_dirs.is_empty() {
@@ -17816,39 +17819,41 @@ impl AishShell {
         let audit_user_cb = audit_user;
         let usage_merge_cb = usage_merge;
         // Load skills snapshot for SSH sessions (same as local session).
-        let ssh_skills_snapshot: std::sync::Arc<
-            std::collections::HashMap<String, aish_tools::SkillInfo>,
-        > = {
+        let (ssh_skills_snapshot, ssh_skill_names, ssh_skills_description) = {
             let mut sm = aish_skills::SkillManager::new();
             let _ = sm.load_all_skills();
-            std::sync::Arc::new(
-                sm.list_skills()
-                    .iter()
-                    .filter(|s| !s.quarantined)
-                    .map(|s| {
-                        (
-                            s.metadata.name.clone(),
-                            aish_tools::SkillInfo {
-                                name: s.metadata.name.clone(),
-                                content: s.content.clone(),
-                                description: s.metadata.description.clone(),
-                                base_dir: s.base_dir.clone(),
-                                context: s.metadata.context,
-                                agent: s.metadata.agent.clone(),
-                                allowed_tools: s.metadata.allowed_tools.clone(),
-                                quarantined: s.quarantined,
-                            },
-                        )
-                    })
-                    .collect(),
-            )
+            // Keep the prompt catalog in the same deterministic name order as
+            // the local session instead of HashMap iteration order.
+            let ordered: Vec<(String, aish_tools::SkillInfo)> = sm
+                .list_skills()
+                .iter()
+                .filter(|s| !s.quarantined)
+                .map(|s| {
+                    (
+                        s.metadata.name.clone(),
+                        aish_tools::SkillInfo {
+                            name: s.metadata.name.clone(),
+                            content: s.content.clone(),
+                            description: s.metadata.description.clone(),
+                            base_dir: s.base_dir.clone(),
+                            context: s.metadata.context,
+                            agent: s.metadata.agent.clone(),
+                            allowed_tools: s.metadata.allowed_tools.clone(),
+                            quarantined: s.quarantined,
+                        },
+                    )
+                })
+                .collect();
+            let names: Vec<String> = ordered.iter().map(|(name, _)| name.clone()).collect();
+            let description = ordered
+                .iter()
+                .map(|(_, s)| format!("- **{}**: {}", s.name, s.description))
+                .collect::<Vec<String>>()
+                .join("\n");
+            let snapshot: std::sync::Arc<std::collections::HashMap<String, aish_tools::SkillInfo>> =
+                std::sync::Arc::new(ordered.into_iter().collect());
+            (snapshot, names, description)
         };
-        let ssh_skill_names: Vec<String> = ssh_skills_snapshot.keys().cloned().collect();
-        let ssh_skills_description: String = ssh_skills_snapshot
-            .values()
-            .map(|s| format!("- **{}**: {}", s.name, s.description))
-            .collect::<Vec<String>>()
-            .join("\n");
 
         // Build oracle system prompt with remote host context
         let mut prompt_manager = aish_prompts::PromptManager::default_dir();
