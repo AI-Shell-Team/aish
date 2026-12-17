@@ -517,7 +517,14 @@ fn reconcile_paths(path: PathBuf, roots: &[PathBuf]) -> Vec<PathBuf> {
 /// watches beneath it, so a fresh recursive watch on that directory is needed
 /// to pick up the newly accessible children.
 fn refresh_dir_watch(watcher: &mut notify::RecommendedWatcher, path: &Path, roots: &[PathBuf]) {
-    if !path.is_dir() || !roots.iter().any(|root| path.starts_with(root)) {
+    // `is_dir()` follows symlinks. Registering a symlink alias would make
+    // notify map the target directory's inode to the alias path, so later
+    // edits would arrive under the wrong catalog key. Refresh real
+    // directories only.
+    let is_real_dir = std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_dir())
+        .unwrap_or(false);
+    if !is_real_dir || !roots.iter().any(|root| path.starts_with(root)) {
         return;
     }
     if let Err(e) = watcher.watch(path, notify::RecursiveMode::Recursive) {
@@ -748,6 +755,64 @@ mod tests {
         assert!(
             updated,
             "nested skill edits were not observed after permissions were restored"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_watch_does_not_rebind_events_to_a_symlink_alias() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("skills");
+        let skill_dir = root.join("demo");
+        std::fs::create_dir_all(&skill_dir).expect("skill dir");
+        let path = skill_dir.join("SKILL.md");
+        std::fs::write(&path, "---\nname: demo\ndescription: before\n---\nbody\n").expect("write");
+
+        let manager = std::sync::Arc::new(std::sync::Mutex::new(SkillManager::new()));
+        let mut reloader =
+            SkillHotReloader::new(vec![root.clone()], std::sync::Arc::clone(&manager));
+        reloader.start();
+        assert!(reloader.wait_until_ready());
+
+        // Adding a symlink alias must not replace the real directory's watch
+        // path mapping.
+        let alias = root.join("z-alias");
+        std::os::unix::fs::symlink(&skill_dir, &alias).expect("symlink");
+        let alias_skill = alias.join("SKILL.md");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while manager
+            .lock()
+            .expect("lock")
+            .get_skill_by_path(&alias_skill)
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "symlink event was not reconciled"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        std::fs::write(&path, "---\nname: demo\ndescription: after\n---\nbody\n")
+            .expect("edit real path");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut updated = false;
+        while std::time::Instant::now() < deadline {
+            let description = manager
+                .lock()
+                .expect("lock")
+                .get_skill("demo")
+                .map(|skill| skill.metadata.description.clone());
+            if description.as_deref() == Some("after") {
+                updated = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        reloader.stop();
+        assert!(
+            updated,
+            "real skill edit was mapped to the symlink alias and lost"
         );
     }
 
