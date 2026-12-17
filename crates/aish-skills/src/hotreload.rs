@@ -171,28 +171,42 @@ fn watcher_loop(
         watch_state.ancestors.len()
     );
 
-    // Event loop: debounce filesystem events and forward settled batches.
+    // Event loop: debounce skill path changes and forward settled batches.
+    // The quiet deadline is tracked separately from raw filesystem event
+    // arrivals so unrelated ancestor events cannot starve a pending reload.
     let mut pending: HashSet<PathBuf> = HashSet::new();
+    let mut pending_deadline: Option<Instant> = None;
     let mut last_reconcile = Instant::now();
 
     loop {
-        // Use a small timeout so we can check the command channel regularly.
-        match fs_rx.recv_timeout(Duration::from_millis(100)) {
+        // Use a small timeout so we can check the command channel and the
+        // pending debounce deadline regularly.
+        let wait = pending_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(EVENT_DEBOUNCE)
+            .min(EVENT_DEBOUNCE);
+        match fs_rx.recv_timeout(wait) {
             Ok(paths) => {
-                // New filesystem events arrived — add to pending set and
-                // reset the debounce timer by draining all available.
+                // New filesystem events arrived — map them to configured roots
+                // and reset only the skill-change debounce deadline.
+                let mut queued_relevant = false;
                 for p in paths {
-                    if let Some(relevant) = relevant_path(p) {
+                    for relevant in reconcile_paths(p, &dirs) {
                         pending.insert(relevant);
+                        queued_relevant = true;
                     }
                 }
                 // Drain any queued events immediately.
                 while let Ok(extra) = fs_rx.try_recv() {
                     for p in extra {
-                        if let Some(relevant) = relevant_path(p) {
+                        for relevant in reconcile_paths(p, &dirs) {
                             pending.insert(relevant);
+                            queued_relevant = true;
                         }
                     }
+                }
+                if queued_relevant {
+                    pending_deadline = Some(Instant::now() + EVENT_DEBOUNCE);
                 }
                 // Root creation can arrive on an ancestor whose event path is
                 // filtered out (for example `~/.config`). Reconcile watches on
@@ -209,16 +223,6 @@ fn watcher_loop(
                     resync_roots(&manager, newly_watched);
                     last_reconcile = Instant::now();
                 }
-                // Debounce elapsed: apply this batch here, on the watcher
-                // thread. Reloading parses SKILL.md files and is intentionally
-                // never part of the interactive prompt loop.
-                if !pending.is_empty() {
-                    let batch: Vec<PathBuf> = pending.drain().collect();
-                    let affected = apply_paths(&manager, &batch);
-                    for name in affected {
-                        tracing::info!("Skill '{}' hot-reloaded", name);
-                    }
-                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // Watcher dropped — exit.
@@ -226,23 +230,37 @@ fn watcher_loop(
             }
         }
 
+        // Apply a settled batch here, on the watcher thread. Reloading parses
+        // SKILL.md files and is intentionally never part of the prompt loop.
+        if pending_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            flush_pending(&manager, &mut pending);
+            pending_deadline = None;
+        }
+
         // Check for control commands (non-blocking).
         match cmd_rx.try_recv() {
             Ok(WatcherCommand::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
                 // Flush any remaining pending changes before exiting.
-                if !pending.is_empty() {
-                    let batch: Vec<PathBuf> = pending.drain().collect();
-                    let affected = apply_paths(&manager, &batch);
-                    for name in affected {
-                        tracing::info!("Skill '{}' hot-reloaded", name);
-                    }
-                }
+                flush_pending(&manager, &mut pending);
                 tracing::info!("Skill hot-reloader shutting down");
                 return;
             }
             // All events are handled via fs_rx; no other WatcherCommand variants.
             Err(mpsc::TryRecvError::Empty) => {}
         }
+    }
+}
+
+const EVENT_DEBOUNCE: Duration = Duration::from_millis(100);
+
+fn flush_pending(manager: &SharedSkillManager, pending: &mut HashSet<PathBuf>) {
+    if pending.is_empty() {
+        return;
+    }
+    let batch: Vec<PathBuf> = pending.drain().collect();
+    let affected = apply_paths(manager, &batch);
+    for name in affected {
+        tracing::info!("Skill '{}' hot-reloaded", name);
     }
 }
 
@@ -353,7 +371,11 @@ fn sync_watches(
         .collect();
     for ancestor in stale_ancestors {
         state.ancestors.remove(&ancestor);
-        if state.roots.contains_key(&ancestor) {
+        // A recursive root watch already covers this ancestor, and notify has
+        // merged the ancestor's inotify watch into that recursive tree.
+        // Unwatching it here would also remove watches beneath it and silently
+        // punch a hole in the root coverage.
+        if state.roots.keys().any(|root| ancestor.starts_with(root)) {
             continue;
         }
         let _ = watcher.unwatch(&ancestor);
@@ -451,6 +473,23 @@ fn relevant_path(path: PathBuf) -> Option<PathBuf> {
     }
 }
 
+/// Map a raw filesystem event path to the paths the manager should reconcile.
+///
+/// Only paths inside a configured root can affect the catalog. An event above
+/// a root (for example an ancestor directory removed) reconciles the
+/// configured roots beneath it; everything else is ignored so watching an
+/// ancestor like `$HOME` cannot load stray skills from outside the roots.
+fn reconcile_paths(path: PathBuf, roots: &[PathBuf]) -> Vec<PathBuf> {
+    if roots.iter().any(|root| path.starts_with(root)) {
+        return relevant_path(path).into_iter().collect();
+    }
+    roots
+        .iter()
+        .filter(|root| root.starts_with(&path))
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,6 +550,147 @@ mod tests {
             vec!["demo"]
         );
         assert!(manager.lock().expect("lock").get_skill("demo").is_none());
+    }
+
+    #[test]
+    fn covered_ancestor_watch_is_not_unwatched_after_recursive_root_registration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        let ancestor = root.join("sub");
+        std::fs::create_dir_all(&ancestor).expect("ancestor dir");
+        let missing_root = ancestor.join("missing").join("skills");
+
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = notify::RecommendedWatcher::new(
+            move |res: Result<notify::Event, notify::Error>| {
+                if let Ok(event) = res {
+                    if is_change_event(event.kind) {
+                        let _ = tx.send(event.paths);
+                    }
+                }
+            },
+            notify::Config::default(),
+        )
+        .expect("watcher");
+
+        // Simulate a previous fallback: the ancestor was watched
+        // non-recursively while the recursive root registration had failed.
+        watcher
+            .watch(&ancestor, notify::RecursiveMode::NonRecursive)
+            .expect("ancestor watch");
+        let mut state = WatchState::default();
+        state.ancestors.insert(ancestor.clone());
+
+        let newly_watched = sync_watches(&mut watcher, &[root.clone(), missing_root], &mut state);
+        assert!(newly_watched.contains(&root));
+        assert!(state.roots.contains_key(&root));
+        assert!(!state.ancestors.contains(&ancestor));
+
+        let probe = ancestor.join("probe.txt");
+        std::fs::write(&probe, b"probe").expect("write probe");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut observed = false;
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(paths) if paths.iter().any(|path| path == &probe) => {
+                    observed = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        drop(watcher);
+        assert!(
+            observed,
+            "recursive root watch lost coverage of the covered ancestor"
+        );
+    }
+
+    #[test]
+    fn reconcile_paths_ignores_events_outside_configured_roots() {
+        let home = Path::new("/home/tester");
+        let user_root = home.join(".config/aish/skills");
+        let claude_root = home.join(".claude/skills");
+        let roots = vec![user_root.clone(), claude_root.clone()];
+
+        // Direct files and directories under an ancestor such as $HOME are
+        // outside every configured root and must not reach the catalog.
+        assert!(reconcile_paths(home.join("SKILL.md"), &roots).is_empty());
+        assert!(reconcile_paths(home.join("project"), &roots).is_empty());
+
+        // Paths inside a configured root are passed through the normal filter.
+        let inside = user_root.join("demo/SKILL.md");
+        assert_eq!(reconcile_paths(inside.clone(), &roots), vec![inside]);
+
+        // An ancestor removal reconciles only the roots below it.
+        let ancestor = home.join(".config");
+        assert_eq!(reconcile_paths(ancestor, &roots), vec![user_root]);
+    }
+
+    #[test]
+    fn watcher_flushes_pending_skill_changes_during_unrelated_ancestor_noise() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing_root = dir.path().join("existing");
+        let missing_root = dir.path().join("missing").join("skills");
+        let skill_dir = existing_root.join("demo");
+        std::fs::create_dir_all(&skill_dir).expect("skill dir");
+        let path = skill_dir.join("SKILL.md");
+        std::fs::write(&path, "---\nname: demo\ndescription: before\n---\nbody\n").expect("write");
+
+        let manager = std::sync::Arc::new(std::sync::Mutex::new(SkillManager::new()));
+        manager
+            .lock()
+            .expect("lock")
+            .reload_skill(&path)
+            .expect("initial load");
+        let mut reloader = SkillHotReloader::new(
+            vec![existing_root, missing_root],
+            std::sync::Arc::clone(&manager),
+        );
+        reloader.start();
+        // Let the watcher register the recursive root and ancestor watches.
+        std::thread::sleep(Duration::from_millis(300));
+
+        // Keep an unrelated file in the watched ancestor busy faster than the
+        // debounce interval. This must not starve the pending skill reload.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let noise_path = dir.path().join("noise.log");
+        let stop_noise = std::sync::Arc::clone(&stop);
+        let noise = std::thread::spawn(move || {
+            while !stop_noise.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::fs::write(&noise_path, b"noise");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        // Let noise events start flowing before the skill edit arrives.
+        std::thread::sleep(Duration::from_millis(50));
+
+        std::fs::write(&path, "---\nname: demo\ndescription: after\n---\nbody\n").expect("rewrite");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut updated = false;
+        while std::time::Instant::now() < deadline {
+            let description = manager
+                .lock()
+                .expect("lock")
+                .get_skill("demo")
+                .map(|skill| skill.metadata.description.clone());
+            if description.as_deref() == Some("after") {
+                updated = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        noise.join().expect("noise thread");
+        reloader.stop();
+
+        assert!(
+            updated,
+            "unrelated ancestor events starved the skill reload"
+        );
     }
 
     #[test]
