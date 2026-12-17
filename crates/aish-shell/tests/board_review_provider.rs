@@ -1005,6 +1005,7 @@ fn a_verdict_runs_accept_before_plan_and_reports_each_failure() {
             sessions: Default::default(),
             schedule: None,
             unschedule: Vec::new(),
+            unwatch: Vec::new(),
             refused: Vec::new(),
             ignored_deps: Vec::new(),
         },
@@ -1084,4 +1085,45 @@ fn a_session_with_no_budget_left_starts_nothing() {
 
     ledger.set_budget(Budget::default());
     assert!(ledger.next(&supervisor.view(), 2).is_some());
+}
+
+#[tokio::test]
+async fn an_unknown_planner_tool_call_is_repaired_without_no_answer() {
+    let provider = Provider::start(vec![
+        tool_completion("remove_watch", serde_json::json!({"watch": "workdisk"})),
+        tool_completion(
+            "supervisor_reply",
+            serde_json::json!({"message": "已移除", "unwatch": ["workdisk"]}),
+        ),
+    ]);
+    let base = session(&provider);
+    let view = Supervisor::new().view();
+    let user = ChatMessage::user("删掉 workdisk 监控");
+    let planned = aish_shell::board_brain::respond_messages(&base, user, &[], &view, &[])
+        .await
+        .expect("the repair round succeeds");
+    assert_eq!(planned.reply.unwatch, vec!["workdisk".to_string()]);
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 2, "one repair round: {}", bodies.len());
+    assert!(
+        bodies[1].contains("unknown tool `remove_watch`") && bodies[1].contains("supervisor_reply"),
+        "the model is told which tool to call: {}",
+        bodies[1]
+    );
+}
+
+#[tokio::test]
+async fn an_empty_planner_reply_is_retried_once() {
+    let provider = Provider::start(vec![
+        completion(""),
+        completion(r#"{"message":"好的，监控已处理"}"#),
+    ]);
+    let base = session(&provider);
+    let view = Supervisor::new().view();
+    let user = ChatMessage::user("监控");
+    let planned = aish_shell::board_brain::respond_messages(&base, user, &[], &view, &[])
+        .await
+        .expect("the second answer is used");
+    assert_eq!(planned.reply.message, "好的，监控已处理");
+    assert_eq!(provider.bodies().len(), 2, "empty answer retried once");
 }

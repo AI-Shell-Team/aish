@@ -20,11 +20,10 @@ pub fn classify_input(input: &str) -> InputIntent {
         return InputIntent::Help;
     }
     if trimmed.starts_with('/')
-        && trimmed.split_whitespace().next().is_some_and(|cmd| {
-            crate::readline::SLASH_COMMANDS
-                .iter()
-                .any(|c| c.name == cmd)
-        })
+        && trimmed
+            .split_whitespace()
+            .next()
+            .is_some_and(crate::readline::is_slash_command_name)
     {
         return InputIntent::SpecialCommand;
     }
@@ -101,6 +100,8 @@ mod tests {
     #[test]
     fn test_classify_special() {
         assert_eq!(classify_input("/model gpt-4"), InputIntent::SpecialCommand);
+        assert_eq!(classify_input("/setting"), InputIntent::SpecialCommand);
+        assert_eq!(classify_input("/settings"), InputIntent::SpecialCommand);
         assert_eq!(classify_input("/setup"), InputIntent::SpecialCommand);
         assert_eq!(classify_input("/plan"), InputIntent::SpecialCommand);
         assert_eq!(classify_input("/plan start"), InputIntent::SpecialCommand);

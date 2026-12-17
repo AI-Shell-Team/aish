@@ -44,6 +44,9 @@ pub enum TriggerKind {
     /// A timer the user registered fired. Authorized like a user ask: the
     /// person set it up on purpose, even though it fires while nobody types.
     Timer,
+    /// The supervisor's proactive plane decided to open work. Always carried
+    /// with `Actor::System` and an inferred mandate.
+    Proactive,
 }
 
 /// One immutable event.
@@ -106,6 +109,9 @@ pub enum Basis {
     Direct,
     /// A follow-up on a thread that already has an open ticket.
     Followup,
+    /// The supervisor's proactive policy opened the work; the mandate is
+    /// always inferred and cannot broaden beyond the policy's request.
+    Proactive,
 }
 
 /// What an accept grants. Immutable.
@@ -223,6 +229,18 @@ pub struct TicketInput {
     pub read: bool,
 }
 
+/// Provenance of a ticket opened by the proactive plane.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProactiveOrigin {
+    /// The signal that justified this ticket.
+    pub signal_id: String,
+    /// The category policy that allowed it.
+    pub category: crate::proactive::ProactiveCategory,
+    /// How many proactive hops from a person's request this ticket is.
+    #[serde(default)]
+    pub chain_depth: u8,
+}
+
 /// A unit of authorized work.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Ticket {
@@ -304,6 +322,10 @@ pub struct Ticket {
     /// when a person accepts the answer as the result.
     #[serde(default)]
     pub conversing: bool,
+    /// Set when the proactive plane opened this ticket; `None` for person or
+    /// planner work. Defaulted so old tickets load without an origin.
+    #[serde(default)]
+    pub origin: Option<ProactiveOrigin>,
 }
 
 impl Ticket {

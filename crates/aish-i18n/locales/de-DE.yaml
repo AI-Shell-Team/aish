@@ -759,6 +759,7 @@ shell:
     applied_clear: "Gelöscht {label}"
     invalid: "Ungültiger Wert: {error}"
     restart_hint: "(wirksam nach Neustart)"
+    restart_supervisor_daemon_hint: "(Supervisor-Daemon neu starten, damit die Änderung wirksam wird; ein Shell-Neustart allein lädt sie nicht neu)"
     install_installing: "'{name}' wird installiert (Quelle: {source})..."
     install_cancel_hint: "  Strg+C zum Abbrechen drücken"
     install_downloading: "Download von {source} [{secs}s]"
@@ -963,6 +964,15 @@ shell:
       supervisor_enabled:
         label: "Supervisor-Hauptschalter"
         desc: "Aus: kein Daemon-Start, keine Ticket-Vergabe, das Board öffnet nicht und Timer feuern nie (wirkt nach Neustart)"
+      supervisor_proactive_mode:
+        label: "Supervisor-Modus für proaktives Handeln"
+        desc: "legacy = nur reaktiv; shadow = auswerten ohne zu handeln; active = proaktiv innerhalb der Kategoriegrenzen (wirkt nach Neustart)"
+      supervisor_proactive_slow_judge:
+        label: "Supervisor-Langsamrichter"
+        desc: "Modell entscheidet, ob ein Überwachungssignal eine proaktive Meldung verdient (wirkt nach Neustart)"
+      supervisor_proactive_watch:
+        label: "Supervisor-Überwachungskategorie"
+        desc: "Watch-Kategorie darf proaktive Hinweise aus Überwachungssignalen auslösen (wirkt nach Neustart)"
 
   session:
     iteration_limit_reached: "{count} Tool-Aufruf-Iterationen abgeschlossen."

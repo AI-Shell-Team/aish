@@ -2840,6 +2840,8 @@ impl AishShell {
                 explore: restored.explore,
                 timer_health: restored.timer_health,
                 grants: restored.grants,
+                proactive_state: restored.proactive_state,
+                proactive_log: restored.proactive_log,
             };
             self.supervisor =
                 std::sync::Arc::new(aish_supervisor::Supervisor::from_persisted(merged));
@@ -2852,6 +2854,9 @@ impl AishShell {
                     self.config.supervisor.max_attempts,
                     self.config.supervisor.retry_backoff_secs,
                 ));
+            self.supervisor.set_proactive_policy(
+                crate::board_proactive::effective_proactive_policy(&self.config.supervisor),
+            );
         }
         // `supervisor_runtime` is built after this call and captures the new
         // `Arc`, so restoring here reaches the pass loop too. Store and lease
@@ -3542,31 +3547,66 @@ impl AishShell {
             /// the entry by its words, and a success line that only said an id
             /// would make them check the column to believe it.
             fn apply_unschedule(&mut self, ids: &[String]) {
-                let tasks: std::collections::HashMap<String, String> = self
-                    .console_state()
-                    .1
-                    .schedule
-                    .into_iter()
-                    .map(|timer| (timer.id, timer.task))
-                    .collect();
+                self.apply_removals(ids, false);
+            }
+
+            /// Remove the monitors a planner turn asked to drop.
+            ///
+            /// The read of the live watch list is only for the CHAT line's
+            /// display name; `remove_watch` is the authority on which ids
+            /// exist, so a vanished or invented id is reported rather than
+            /// printed as removed.
+            fn apply_unwatch(&mut self, ids: &[String]) {
+                self.apply_removals(ids, true);
+            }
+
+            /// Apply the planner's removal ids through the same client command
+            /// the panel and slash commands use, so all paths agree on what
+            /// exists. `unwatch` selects monitors over scheduled tasks.
+            fn apply_removals(&mut self, ids: &[String], unwatch: bool) {
+                let labels: std::collections::HashMap<String, String> = if unwatch {
+                    self.console_state()
+                        .1
+                        .watch
+                        .into_iter()
+                        .map(|watch| (watch.id, watch.name))
+                        .collect()
+                } else {
+                    self.console_state()
+                        .1
+                        .schedule
+                        .into_iter()
+                        .map(|timer| (timer.id, timer.task))
+                        .collect()
+                };
                 let mut removed = false;
                 let mut seen = std::collections::HashSet::new();
                 for id in ids {
                     if !seen.insert(id.as_str()) {
                         continue;
                     }
-                    let task = tasks.get(id).map(String::as_str).unwrap_or("");
-                    match self.client_command_ok(|client| client.unschedule(id)) {
-                        Ok(true) => {
-                            removed = true;
-                            self.note(crate::board_brain::unschedule_line(id, task));
+                    let label = labels.get(id).map(String::as_str).unwrap_or("");
+                    if unwatch {
+                        match self.client_command_ok(|client| client.remove_watch(id)) {
+                            Ok(()) => {
+                                removed = true;
+                                self.note(crate::board_brain::unwatch_line(id, label));
+                            }
+                            Err(error) => self.note(format!("▲ {id} 无法移除监控：{error}")),
                         }
-                        // The parser saw this id on the board, so a miss now
-                        // means it vanished between the round and this line.
-                        // Saying "cancelled" would make the person believe a
-                        // line they can still see is gone.
-                        Ok(false) => self.note(format!("▲ 没有 {id} 这个定时任务")),
-                        Err(error) => self.note(format!("▲ {id} 无法取消：{error}")),
+                    } else {
+                        match self.client_command_ok(|client| client.unschedule(id)) {
+                            Ok(true) => {
+                                removed = true;
+                                self.note(crate::board_brain::unschedule_line(id, label));
+                            }
+                            // The parser saw this id on the board, so a miss
+                            // now means it vanished between the round and this
+                            // line. Saying "cancelled" would make the person
+                            // believe a line they can still see is gone.
+                            Ok(false) => self.note(format!("▲ 没有 {id} 这个定时任务")),
+                            Err(error) => self.note(format!("▲ {id} 无法取消：{error}")),
+                        }
                     }
                 }
                 if removed {
@@ -4429,6 +4469,9 @@ impl AishShell {
                             if !reply.sessions.is_empty() {
                                 self.apply_session_actions(&reply.sessions);
                             }
+                            if !reply.unwatch.is_empty() {
+                                self.apply_unwatch(&reply.unwatch);
+                            }
                             // A schedule is the one action that outlives the
                             // turn, so it is registered last and reported on
                             // its own line: "scheduled every 30m" is a fact
@@ -5007,6 +5050,7 @@ impl AishShell {
                 let kind = match decision.kind {
                     DecisionKind::DangerousTool => aish_tui::CardKind::DangerousTool,
                     DecisionKind::ProposedWatch => aish_tui::CardKind::ProposedWatch,
+                    DecisionKind::ProactiveAction => aish_tui::CardKind::Proactive,
                 };
                 // A watch proposal carries its monitor, so the card shows the
                 // condition and the line it would cross (`prod token < 7d`)
@@ -5028,7 +5072,10 @@ impl AishShell {
                 let why = match (decision.kind, decision.why.is_empty()) {
                     (_, true) => String::new(),
                     (DecisionKind::DangerousTool, false) => format!("为什么：{}", decision.why),
-                    (DecisionKind::ProposedWatch, false) => format!("依据：{}", decision.why),
+                    (DecisionKind::ProposedWatch, false)
+                    | (DecisionKind::ProactiveAction, false) => {
+                        format!("依据：{}", decision.why)
+                    }
                 };
                 aish_tui::DecisionCard {
                     id: decision.id.clone(),
@@ -5043,6 +5090,7 @@ impl AishShell {
                         // condition, not about running something.
                         aish_tui::CardKind::DangerousTool => risk_label(decision.risk).to_string(),
                         aish_tui::CardKind::ProposedWatch => String::new(),
+                        aish_tui::CardKind::Proactive => String::new(),
                     },
                     what,
                     why,
@@ -5416,20 +5464,34 @@ impl AishShell {
             // no command: what a person is agreeing to is the condition and the
             // threshold, both of which are on the spec.
             let is_watch = decision.kind == DecisionKind::ProposedWatch;
+            let is_proactive = decision.kind == DecisionKind::ProactiveAction;
             let mut lines = vec![(
-                if is_watch { "监视" } else { "会话" }.to_string(),
+                if is_watch {
+                    "监视"
+                } else if is_proactive {
+                    "主动"
+                } else {
+                    "会话"
+                }
+                .to_string(),
                 if is_watch {
                     decision
                         .spec
                         .as_ref()
                         .map(|spec| spec.describe())
                         .unwrap_or_else(|| decision.tool.clone())
+                } else if is_proactive {
+                    decision
+                        .action
+                        .as_ref()
+                        .map(|action| action.summary())
+                        .unwrap_or_else(|| decision.args_summary.clone())
                 } else {
                     session.to_string()
                 },
                 false,
             )];
-            if !is_watch {
+            if !is_watch && !is_proactive {
                 lines.push((
                     "动作".to_string(),
                     if decision.args_summary.is_empty() {
@@ -5444,7 +5506,7 @@ impl AishShell {
                     risk_label(decision.risk).to_string(),
                     false,
                 ));
-            } else {
+            } else if is_watch {
                 if let Some(spec) = &decision.spec {
                     lines.push(("监视项".to_string(), spec.name.clone(), false));
                     lines.push(("阈值".to_string(), spec.describe_limit(), false));
@@ -5470,21 +5532,27 @@ impl AishShell {
                     ));
                 }
                 lines.push(("答复".to_string(), "y 启用监视   n 忽略".to_string(), false));
+            } else {
+                lines.push(("答复".to_string(), "y 批准   n 忽略".to_string(), false));
             }
             if !decision.why.is_empty() {
                 lines.push(("理由".to_string(), decision.why.clone(), true));
             }
             lines.push((
                 "状态".to_string(),
-                // A watch's verdict reads 已启用/已忽略, not 已批准: approving a
-                // monitor switches it on, which is what the card already says.
-                match (is_watch, decision.state) {
-                    (false, DecisionState::Pending) => "待审批",
-                    (false, DecisionState::Approved) => "已批准",
-                    (false, DecisionState::Denied) => "已拒绝",
-                    (true, DecisionState::Pending) => "等你的答复",
-                    (true, DecisionState::Approved) => "已启用",
-                    (true, DecisionState::Denied) => "已忽略",
+                // A watch's verdict reads 已启用/已忽略 and a proactive action's
+                // reads 已批准/已忽略, not 已批准/已拒绝: approving a monitor
+                // switches it on and a proactive action is not a tool call.
+                match (is_watch, is_proactive, decision.state) {
+                    (true, _, DecisionState::Pending) => "等你的答复",
+                    (true, _, DecisionState::Approved) => "已启用",
+                    (true, _, DecisionState::Denied) => "已忽略",
+                    (false, true, DecisionState::Pending) => "待审批",
+                    (false, true, DecisionState::Approved) => "已批准",
+                    (false, true, DecisionState::Denied) => "已忽略",
+                    (false, false, DecisionState::Pending) => "待审批",
+                    (false, false, DecisionState::Approved) => "已批准",
+                    (false, false, DecisionState::Denied) => "已拒绝",
                 }
                 .to_string(),
                 false,
@@ -5493,6 +5561,8 @@ impl AishShell {
             aish_tui::Detail::new(
                 if is_watch {
                     "监视详情"
+                } else if is_proactive {
+                    "主动建议"
                 } else {
                     "审批详情"
                 },
@@ -6584,6 +6654,9 @@ impl AishShell {
         supervisor.set_retry_policy(aish_supervisor::RetryPolicy::new(
             config.supervisor.max_attempts,
             config.supervisor.retry_backoff_secs,
+        ));
+        supervisor.set_proactive_policy(crate::board_proactive::effective_proactive_policy(
+            &config.supervisor,
         ));
         // The result card's token budget is process-wide, so the in-process
         // supervisor installs the same value the daemon does: a config or env
@@ -9273,7 +9346,7 @@ impl AishShell {
             }
             Some("/model") => self.handle_model_command(&parts),
             Some("/effort") => self.handle_effort_command(&parts),
-            Some("/setting") => self.handle_setting_command(),
+            Some("/setting") | Some("/settings") => self.handle_setting_command(),
             Some("/setup") => self.run_setup_wizard(),
             Some("/plan") => self.handle_plan_command(&parts),
             Some("/compact") => self.handle_compact_command(&parts),
@@ -15834,7 +15907,15 @@ impl AishShell {
             );
         }
         if settings_panel::requires_restart(key) {
-            println!("{}", theme::faint(&t("shell.setting.restart_hint")));
+            let hint = match key {
+                crate::settings_panel::SettingKey::SupervisorProactiveMode
+                | crate::settings_panel::SettingKey::SupervisorProactiveSlowJudge
+                | crate::settings_panel::SettingKey::SupervisorProactiveWatch => {
+                    "shell.setting.restart_supervisor_daemon_hint"
+                }
+                _ => "shell.setting.restart_hint",
+            };
+            println!("{}", theme::faint(&t(hint)));
             *restart_changes += 1;
         }
         Ok(())

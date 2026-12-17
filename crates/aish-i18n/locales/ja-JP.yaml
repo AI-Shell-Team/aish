@@ -759,6 +759,7 @@ shell:
     applied_clear: "クリアしました {label}"
     invalid: "無効な値: {error}"
     restart_hint: "（再起動後に反映されます）"
+    restart_supervisor_daemon_hint: "（supervisor デーモンを再起動すると反映されます。シェルのみの再起動では読み込まれません）"
     install_installing: "「{name}」をインストールしています（ソース: {source}）..."
     install_cancel_hint: "  Ctrl+C でキャンセル"
     install_downloading: "{source} からダウンロード中 [{secs}秒]"
@@ -963,6 +964,15 @@ shell:
       supervisor_enabled:
         label: "Supervisor マスタースイッチ"
         desc: "オフにすると daemon を起動せず、チケットを派発せず、ボードは開かず、タイマーも発火しません（再起動後に有効）"
+      supervisor_proactive_mode:
+        label: "Supervisor プロアクティブモード"
+        desc: "legacy=受動のみ、shadow=評価のみ、active=カテゴリ上限内で積極的に通知（再起動後に有効）"
+      supervisor_proactive_slow_judge:
+        label: "Supervisor スロージャッジ"
+        desc: "監視シグナルをプロアクティブに通知すべきかモデルで判断（再起動後に有効）"
+      supervisor_proactive_watch:
+        label: "Supervisor 監視カテゴリ"
+        desc: "watch カテゴリが監視シグナルからプロアクティブ通知を出すことを許可（再起動後に有効）"
 
   session:
     iteration_limit_reached: "{count} 回のツール呼び出しが完了しました。"

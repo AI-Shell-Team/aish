@@ -359,7 +359,7 @@ impl Daemon {
             config.join("config.yaml"),
             format!(
                 "model: mock-model\napi_key: mock-key\napi_base: {provider_url}\n\
-                 check_update_on_startup: false\n"
+                 check_update_on_startup: false\nsupervisor:\n  proactive:\n    mode: legacy\n"
             ),
         )
         .expect("config");

@@ -759,6 +759,7 @@ shell:
     applied_clear: "Borrado {label}"
     invalid: "Valor no válido: {error}"
     restart_hint: "(se aplica tras reiniciar)"
+    restart_supervisor_daemon_hint: "(reinicia el daemon supervisor para aplicar; reiniciar solo la shell no lo recarga)"
     install_installing: "Instalando '{name}' (origen: {source})..."
     install_cancel_hint: "  Pulsa Ctrl+C para cancelar"
     install_downloading: "Descargando desde {source} [{secs}s]"
@@ -963,6 +964,15 @@ shell:
       supervisor_enabled:
         label: "Interruptor maestro del supervisor"
         desc: "Apagado: no se lanza el daemon, no se despachan tickets, el panel no abre y los temporizadores no se disparan (tras reiniciar)"
+      supervisor_proactive_mode:
+        label: "Modo proactivo del supervisor"
+        desc: "legacy = solo reactivo; shadow = evalúa sin actuar; active = proactivo dentro de los límites por categoría (tras reiniciar)"
+      supervisor_proactive_slow_judge:
+        label: "Juicio lento del supervisor"
+        desc: "El modelo decide si una señal de monitorización merece un aviso proactivo (tras reiniciar)"
+      supervisor_proactive_watch:
+        label: "Categoría de vigilancia del supervisor"
+        desc: "Permite que la categoría watch emita avisos proactivos a partir de señales de monitorización (tras reiniciar)"
 
   session:
     iteration_limit_reached: "Se han completado {count} iteraciones de llamadas a herramientas."

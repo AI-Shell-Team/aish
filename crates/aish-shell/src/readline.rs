@@ -314,6 +314,47 @@ pub const SLASH_COMMANDS: &[SlashCommandMeta] = &[
     },
 ];
 
+/// Aliases accepted for built-in slash commands: `(alias, canonical)`.
+/// Aliases behave like their canonical command but add no popup row.
+pub const SLASH_COMMAND_ALIASES: &[(&str, &str)] = &[("/settings", "/setting")];
+
+/// Canonical name for a built-in slash command or one of its aliases.
+pub fn canonical_slash_command(name: &str) -> Option<&'static str> {
+    SLASH_COMMANDS
+        .iter()
+        .find(|c| c.name == name)
+        .map(|c| c.name)
+        .or_else(|| {
+            SLASH_COMMAND_ALIASES
+                .iter()
+                .find(|(alias, _)| *alias == name)
+                .map(|(_, canonical)| *canonical)
+        })
+}
+
+/// True when `name` is a built-in slash command or a known alias.
+pub fn is_slash_command_name(name: &str) -> bool {
+    canonical_slash_command(name).is_some()
+}
+
+/// Text to pre-fill the slash popup with when Tab is pressed on a
+/// `/`-prefixed first word, or `None` when it is not a slash command (or
+/// alias) prefix and normal completion should run. An exact alias pre-fills
+/// its canonical name so the popup filters to the existing row.
+fn slash_tab_prefill(before: &str) -> Option<String> {
+    let query = before.to_lowercase();
+    if SLASH_COMMANDS
+        .iter()
+        .any(|c| c.name.to_lowercase().starts_with(&query))
+    {
+        return Some(before.to_string());
+    }
+    SLASH_COMMAND_ALIASES
+        .iter()
+        .find(|(alias, _)| alias.to_lowercase().starts_with(&query))
+        .map(|(_, canonical)| (*canonical).to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Mode toggle key binding handler
 // ---------------------------------------------------------------------------
@@ -463,12 +504,8 @@ impl ConditionalEventHandler for TabCompletionHandler {
         // and the user backspaced to a partial prefix.
         let before = line.get(..pos).unwrap_or(line);
         if before.starts_with('/') && !before.contains(char::is_whitespace) {
-            let query = before.to_lowercase();
-            if SLASH_COMMANDS
-                .iter()
-                .any(|c| c.name.to_lowercase().starts_with(&query))
-            {
-                set_slash_prefill(before.to_string());
+            if let Some(prefill) = slash_tab_prefill(before) {
+                set_slash_prefill(prefill);
                 SLASH_REQUESTED.store(true, Ordering::SeqCst);
                 return Some(Cmd::Interrupt);
             }
@@ -1131,6 +1168,26 @@ mod tests {
             );
         }
         assert_eq!(SLASH_COMMANDS.len(), 31);
+    }
+
+    #[test]
+    fn slash_command_aliases_resolve_without_duplicating_popup_rows() {
+        assert_eq!(canonical_slash_command("/settings"), Some("/setting"));
+        assert_eq!(canonical_slash_command("/setting"), Some("/setting"));
+        assert!(is_slash_command_name("/settings"));
+        for (alias, canonical) in SLASH_COMMAND_ALIASES {
+            assert!(SLASH_COMMANDS.iter().any(|c| c.name == *canonical));
+            assert!(!SLASH_COMMANDS.iter().any(|c| c.name == *alias));
+        }
+    }
+
+    #[test]
+    fn slash_tab_prefill_handles_settings_alias() {
+        assert_eq!(slash_tab_prefill("/settings").as_deref(), Some("/setting"));
+        assert_eq!(slash_tab_prefill("/setting").as_deref(), Some("/setting"));
+        assert_eq!(slash_tab_prefill("/SETTINGS").as_deref(), Some("/setting"));
+        assert_eq!(slash_tab_prefill("/set").as_deref(), Some("/set"));
+        assert_eq!(slash_tab_prefill("/settingzz"), None);
     }
 
     #[test]
