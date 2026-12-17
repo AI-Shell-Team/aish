@@ -1,7 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use notify::Watcher;
 
@@ -45,6 +46,11 @@ pub struct SkillHotReloader {
 impl SkillHotReloader {
     /// Create a new hot-reloader that watches `dirs` and applies settled
     /// changes to `manager` on the watcher thread.
+    ///
+    /// `dirs` is the set of expected skill roots and may include paths that
+    /// do not exist yet. Missing roots are observed through their nearest
+    /// existing ancestor; once a root appears it is watched recursively and
+    /// its existing skills are loaded into `manager`.
     ///
     /// This does **not** start watching — call [`start`](Self::start) afterwards.
     pub fn new(dirs: Vec<PathBuf>, manager: SharedSkillManager) -> Self {
@@ -154,19 +160,20 @@ fn watcher_loop(
         }
     };
 
-    // Register directories.
-    for dir in &dirs {
-        if dir.is_dir() {
-            if let Err(e) = watcher.watch(dir, notify::RecursiveMode::Recursive) {
-                tracing::warn!("Cannot watch {:?}: {}", dir, e);
-            }
-        }
-    }
-
-    tracing::info!("Skill hot-reloader watching {} directories", dirs.len());
+    // Register watches for existing roots and non-recursive watches on the
+    // nearest existing ancestors of roots that do not exist yet.
+    let mut watch_state = WatchState::default();
+    let initial = sync_watches(&mut watcher, &dirs, &mut watch_state);
+    resync_roots(&manager, initial);
+    tracing::info!(
+        "Skill hot-reloader watching {} roots ({} pending ancestors)",
+        watch_state.roots.len(),
+        watch_state.ancestors.len()
+    );
 
     // Event loop: debounce filesystem events and forward settled batches.
     let mut pending: HashSet<PathBuf> = HashSet::new();
+    let mut last_reconcile = Instant::now();
 
     loop {
         // Use a small timeout so we can check the command channel regularly.
@@ -187,8 +194,21 @@ fn watcher_loop(
                         }
                     }
                 }
+                // Root creation can arrive on an ancestor whose event path is
+                // filtered out (for example `~/.config`). Reconcile watches on
+                // every raw event, before applying the settled skill paths.
+                let newly_watched = sync_watches(&mut watcher, &dirs, &mut watch_state);
+                resync_roots(&manager, newly_watched);
+                last_reconcile = Instant::now();
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Periodically reconcile expected roots to cover a missed
+                // ancestor event or a root recreated in place.
+                if last_reconcile.elapsed() >= ROOT_RECONCILE_INTERVAL {
+                    let newly_watched = sync_watches(&mut watcher, &dirs, &mut watch_state);
+                    resync_roots(&manager, newly_watched);
+                    last_reconcile = Instant::now();
+                }
                 // Debounce elapsed: apply this batch here, on the watcher
                 // thread. Reloading parses SKILL.md files and is intentionally
                 // never part of the interactive prompt loop.
@@ -222,6 +242,161 @@ fn watcher_loop(
             }
             // All events are handled via fs_rx; no other WatcherCommand variants.
             Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+}
+
+const ROOT_RECONCILE_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RootIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+fn root_identity(path: &Path) -> Option<RootIdentity> {
+    std::fs::metadata(path).ok().map(|meta| RootIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+#[derive(Default)]
+struct WatchState {
+    /// Existing expected roots watched recursively, keyed by path and bound to
+    /// the directory identity that was registered so an in-place replacement
+    /// (`rm -rf root && mkdir root`) re-registers the watch.
+    roots: HashMap<PathBuf, RootIdentity>,
+    /// Nearest existing ancestors watched non-recursively while waiting for a
+    /// missing expected root to be created.
+    ancestors: HashSet<PathBuf>,
+}
+
+/// Bring watcher registrations in line with the expected roots and return the
+/// roots that became available in this pass.
+fn sync_watches(
+    watcher: &mut notify::RecommendedWatcher,
+    expected_roots: &[PathBuf],
+    state: &mut WatchState,
+) -> Vec<PathBuf> {
+    // A removed or replaced root cannot keep its old registration: inotify
+    // binds the watch to the directory inode, so an in-place recreation would
+    // otherwise leave a watch pointing at the unlinked directory.
+    let vanished: Vec<(PathBuf, bool)> = state
+        .roots
+        .iter()
+        .filter_map(|(root, identity)| {
+            let current = root_identity(root);
+            if current.as_ref() == Some(identity) {
+                None
+            } else {
+                Some((root.clone(), current.is_some()))
+            }
+        })
+        .collect();
+    for (root, replaced) in vanished {
+        let _ = watcher.unwatch(&root);
+        state.roots.remove(&root);
+        if replaced {
+            tracing::info!("Skill root {:?} was replaced; re-registering watch", root);
+        } else {
+            tracing::info!(
+                "Skill root {:?} disappeared; waiting for it to be recreated",
+                root
+            );
+        }
+    }
+
+    let mut newly_watched = Vec::new();
+    for root in expected_roots {
+        if state.roots.contains_key(root) {
+            continue;
+        }
+        let Some(identity) = root_identity(root) else {
+            continue;
+        };
+        // An ancestor watch for this same path (from a nested expected root)
+        // must not linger alongside the recursive watch.
+        if state.ancestors.remove(root) {
+            let _ = watcher.unwatch(root);
+        }
+        match watcher.watch(root, notify::RecursiveMode::Recursive) {
+            Ok(()) => {
+                state.roots.insert(root.clone(), identity);
+                newly_watched.push(root.clone());
+            }
+            Err(e) => tracing::warn!("Cannot watch {:?}: {}", root, e),
+        }
+    }
+
+    let mut wanted_ancestors = HashSet::new();
+    for root in expected_roots {
+        if state.roots.contains_key(root) {
+            continue;
+        }
+        if let Some(ancestor) = nearest_existing_ancestor(root) {
+            // A recursively watched root already covers everything below it.
+            let covered = state
+                .roots
+                .keys()
+                .any(|watched| ancestor.starts_with(watched));
+            if !covered {
+                wanted_ancestors.insert(ancestor);
+            }
+        }
+    }
+
+    let stale_ancestors: Vec<PathBuf> = state
+        .ancestors
+        .difference(&wanted_ancestors)
+        .cloned()
+        .collect();
+    for ancestor in stale_ancestors {
+        state.ancestors.remove(&ancestor);
+        if state.roots.contains_key(&ancestor) {
+            continue;
+        }
+        let _ = watcher.unwatch(&ancestor);
+    }
+    for ancestor in wanted_ancestors {
+        if state.ancestors.contains(&ancestor) || state.roots.contains_key(&ancestor) {
+            continue;
+        }
+        match watcher.watch(&ancestor, notify::RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                state.ancestors.insert(ancestor);
+            }
+            Err(e) => tracing::warn!("Cannot watch skill-root ancestor {:?}: {}", ancestor, e),
+        }
+    }
+
+    newly_watched
+}
+
+fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut current = absolute.parent();
+    while let Some(dir) = current {
+        if dir.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+fn resync_roots(manager: &SharedSkillManager, roots: Vec<PathBuf>) {
+    if roots.is_empty() {
+        return;
+    }
+    let mut manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+    for root in roots {
+        for name in manager.resync_dir(&root) {
+            tracing::info!("Skill '{}' hot-reloaded", name);
         }
     }
 }
@@ -375,6 +550,41 @@ mod tests {
             assert!(
                 std::time::Instant::now() < deadline,
                 "watcher did not reload the skill; last description: {description:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        reloader.stop();
+    }
+
+    #[test]
+    fn watcher_discovers_missing_root_and_loads_new_skill() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Mirror the real user root shape: the missing root has a hidden
+        // ancestor whose own creation event is filtered as an internal path.
+        let root = dir.path().join(".config").join("aish").join("skills");
+        let manager = std::sync::Arc::new(std::sync::Mutex::new(SkillManager::new()));
+        let mut reloader =
+            SkillHotReloader::new(vec![root.clone()], std::sync::Arc::clone(&manager));
+        reloader.start();
+        // Let the watcher register its ancestor watch before creating the root.
+        std::thread::sleep(Duration::from_millis(300));
+
+        let skill_dir = root.join("fresh");
+        std::fs::create_dir_all(&skill_dir).expect("create missing root");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: fresh\ndescription: newly installed\n---\nbody\n",
+        )
+        .expect("write skill");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if manager.lock().expect("lock").get_skill("fresh").is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watcher did not discover the created skill root"
             );
             std::thread::sleep(Duration::from_millis(25));
         }

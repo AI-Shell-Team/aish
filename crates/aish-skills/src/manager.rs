@@ -96,8 +96,12 @@ impl SkillManager {
         dirs::home_dir().map(|h| h.join(".config").join("aish").join("skills"))
     }
 
-    /// Scan and return skill root directories in priority order:
+    /// Return all configured skill roots in priority order:
     /// USER > CLAUDE > Builtin (embedded packaged skills, materialized to cache).
+    ///
+    /// Paths that do not exist yet are included: loading skips them, while the
+    /// hot-reloader needs them to discover a root created at runtime (for
+    /// example the first skill install).
     pub fn scan_skill_roots(&self) -> Vec<(SkillSource, PathBuf)> {
         let mut roots = Vec::new();
 
@@ -115,12 +119,9 @@ impl SkillManager {
         }
 
         // 3. Builtin: versioned cache of compile-time embedded skills/
-        let builtin_root = crate::builtin::cache_root();
-        if builtin_root.is_dir() {
-            roots.push((SkillSource::Builtin, builtin_root));
-        }
+        roots.push((SkillSource::Builtin, crate::builtin::cache_root()));
 
-        roots.into_iter().filter(|(_, p)| p.is_dir()).collect()
+        roots
     }
 
     /// Load all skills from all sources with priority deduplication.
@@ -276,9 +277,15 @@ impl SkillManager {
         self.skills.get(name)
     }
 
-    /// Return references to all loaded skills.
+    /// Return references to all loaded skills in stable name order.
+    ///
+    /// Context injection and tool prompts depend on this order being
+    /// deterministic across restarts and hot reloads; `HashMap` iteration
+    /// order is not, so the catalog is sorted on every read.
     pub fn list_skills(&self) -> Vec<&Skill> {
-        self.skills.values().collect()
+        let mut skills: Vec<&Skill> = self.skills.values().collect();
+        skills.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+        skills
     }
 
     /// Return the current version counter (bumped on each reload).
@@ -286,11 +293,11 @@ impl SkillManager {
         self.skills_version
     }
 
-    /// Return the list of skill root directories that should be watched.
+    /// Return all configured skill root directories, including ones that do
+    /// not exist yet.
     pub fn get_skill_dirs(&self) -> Vec<PathBuf> {
         self.scan_skill_roots()
             .into_iter()
-            .filter(|(_, p)| p.is_dir())
             .map(|(_, p)| p)
             .collect()
     }
@@ -802,6 +809,39 @@ mod tests {
                 .description,
             "new"
         );
+    }
+
+    #[test]
+    fn list_skills_is_sorted_by_name_after_reloads() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut manager = SkillManager::new();
+        for (folder, name, description) in [
+            ("z", "zeta", "last"),
+            ("a", "alpha", "first"),
+            ("m", "middle", "middle"),
+        ] {
+            let path = dir.path().join(folder).join("SKILL.md");
+            write_test_skill(&path, name, description);
+            manager.reload_skill(&path).expect("load skill");
+        }
+
+        let names: Vec<&str> = manager
+            .list_skills()
+            .iter()
+            .map(|s| s.metadata.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["alpha", "middle", "zeta"]);
+
+        // A reload rebuilds the winning catalog; its sort order must stay stable.
+        let beta_path = dir.path().join("b").join("SKILL.md");
+        write_test_skill(&beta_path, "beta", "inserted");
+        manager.reload_skill(&beta_path).expect("reload beta");
+        let names: Vec<&str> = manager
+            .list_skills()
+            .iter()
+            .map(|s| s.metadata.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["alpha", "beta", "middle", "zeta"]);
     }
 
     fn write_test_skill(path: &Path, name: &str, description: &str) {
