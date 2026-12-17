@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -9,10 +10,46 @@ use crate::models::*;
 /// Regex to extract YAML frontmatter from markdown files.
 const FRONTMATTER_REGEX: &str = r"(?s)^---\s*\n(.*?)\n---\s*\n";
 
+/// Identity of the file being loaded.
+///
+/// Captured from the open handle and compared with the path around the read
+/// and quarantine check. A registry reinstall swaps the whole skill directory
+/// by rename, so the bytes read and the `.untrusted` state must be bound to
+/// the same file identity rather than sampled independently from the path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+impl FileIdentity {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        }
+    }
+
+    fn of(path: &Path) -> std::io::Result<Self> {
+        let meta = std::fs::metadata(path)?;
+        Ok(Self::from_metadata(&meta))
+    }
+}
+
 /// Discovers, loads, and manages skill plugins from filesystem directories.
 pub struct SkillManager {
+    /// Winning skill per name: the live catalog AI consumers read.
     skills: HashMap<String, Skill>,
-    skill_lists: Vec<SkillList>,
+    /// Every parsed skill keyed by file path, including shadowed candidates.
+    /// `skills` is derived from this by source precedence, so reloading or
+    /// deleting one file cannot corrupt which candidate wins.
+    candidates: HashMap<String, Skill>,
     skills_version: u64,
     /// Set when this process ran the one-shot legacy seed migration and moved
     /// at least one skill. Consumed by the interactive shell for a tip.
@@ -29,7 +66,7 @@ impl SkillManager {
     pub fn new() -> Self {
         Self {
             skills: HashMap::new(),
-            skill_lists: Vec::new(),
+            candidates: HashMap::new(),
             skills_version: 0,
             seed_migration_notice: None,
         }
@@ -102,21 +139,18 @@ impl SkillManager {
             tracing::warn!("Failed to materialize embedded builtin skills: {}", err);
         }
 
-        let mut loaded_skills: HashMap<String, Skill> = HashMap::new();
-        let mut skill_lists: Vec<SkillList> = Vec::new();
+        let mut candidates: HashMap<String, Skill> = HashMap::new();
 
         for (source, root_path) in self.scan_skill_roots() {
-            let skill_list = self.load_skills(source, &root_path)?;
-            skill_lists.push(skill_list);
-
-            for skill in &skill_lists.last().unwrap().skills {
-                let name = skill.metadata.name.clone();
-                loaded_skills.entry(name).or_insert_with(|| skill.clone());
+            for skill in self.load_skills(source, &root_path)?.skills {
+                // Roots can overlap (e.g. AISH_CONFIG_DIR under ~/.claude/skills).
+                // Keep the first scan: it carries the higher-priority source.
+                candidates.entry(skill.file_path.clone()).or_insert(skill);
             }
         }
 
-        self.skills = loaded_skills;
-        self.skill_lists = skill_lists;
+        self.candidates = candidates;
+        self.rebuild_catalog();
         self.skills_version += 1;
         Ok(())
     }
@@ -135,11 +169,7 @@ impl SkillManager {
 
         // Find all SKILL.md files recursively
         for entry in walk_dir(skill_root) {
-            if entry
-                .file_name()
-                .map(|n| n.to_string_lossy().to_uppercase() == "SKILL.MD")
-                .unwrap_or(false)
-            {
+            if is_skill_md(&entry) {
                 match self.parse_skill_file(source.clone(), &entry) {
                     Ok(skill) => skills.push(skill),
                     Err(e) => {
@@ -160,7 +190,31 @@ impl SkillManager {
     ///
     /// The file must start with a YAML frontmatter block delimited by `---`.
     fn parse_skill_file(&self, source: SkillSource, skill_path: &Path) -> aish_core::Result<Skill> {
-        let content = std::fs::read_to_string(skill_path)?;
+        // Read through one handle and bind both the bytes and the quarantine
+        // state to that handle's file identity. Sampling the path before and
+        // after a read is not enough: a reinstall can swap A -> B -> A and
+        // restore the original inode while the read in the middle returned B.
+        let mut file = std::fs::File::open(skill_path)?;
+        let identity = FileIdentity::from_metadata(&file.metadata()?);
+        let quarantined_before = Self::is_quarantined_under(skill_path);
+        let mut content = String::new();
+        file.read_to_string(&mut content)?;
+
+        let handle_after = FileIdentity::from_metadata(&file.metadata()?);
+        let path_identity = FileIdentity::of(skill_path)?;
+        let quarantined_after = Self::is_quarantined_under(skill_path);
+        let path_identity_final = FileIdentity::of(skill_path)?;
+        if handle_after != identity
+            || path_identity != identity
+            || path_identity_final != identity
+            || quarantined_before != quarantined_after
+        {
+            return Err(aish_core::AishError::Skill(format!(
+                "Skill file changed while loading ({}); reload deferred to the next filesystem event",
+                skill_path.display()
+            )));
+        }
+
         let (metadata, body) = parse_skill_metadata(&content)?;
         let skill_content = body.trim();
 
@@ -185,7 +239,7 @@ impl SkillManager {
         // trusted and bypass the review gate). Markers can only ever exist
         // inside a skill dir (validate_install_slug rejects empty/traversal
         // slugs), so this never over-quarantines unrelated skills.
-        let quarantined = Self::is_quarantined_under(skill_path);
+        let quarantined = quarantined_after;
 
         Ok(Skill {
             metadata,
@@ -243,47 +297,149 @@ impl SkillManager {
 
     /// Find a skill by its file path.
     pub fn get_skill_by_path(&self, path: &Path) -> Option<&Skill> {
-        let path_str = path.to_string_lossy();
-        self.skills.values().find(|s| s.file_path == path_str)
+        self.candidates.get(&path.to_string_lossy().to_string())
     }
 
     /// Find a skill name by its file path.
     pub fn find_skill_name_by_path(&self, path: &Path) -> Option<String> {
-        let path_str = path.to_string_lossy();
-        self.skills
-            .iter()
-            .find(|(_, s)| s.file_path == path_str)
-            .map(|(name, _)| name.clone())
+        self.candidates
+            .get(&path.to_string_lossy().to_string())
+            .map(|skill| skill.metadata.name.clone())
     }
 
     /// Reload a single skill from its file path.
     ///
-    /// If the file can be parsed successfully, the skill is inserted (or
-    /// replaced) in the cache.  On failure the old entry is kept and the
-    /// error is returned.
+    /// The candidate is keyed by file path, so a renamed `SKILL.md` replaces
+    /// the old entry owned by that file instead of leaving both names
+    /// callable. On parse failure the old entry is kept and the error is
+    /// returned.
     pub fn reload_skill(&mut self, path: &Path) -> aish_core::Result<()> {
-        // Determine which source owns this path.
         let source = self.source_for_path(path);
+        self.reload_skill_from_source(source, path)
+    }
 
+    fn reload_skill_from_source(
+        &mut self,
+        source: SkillSource,
+        path: &Path,
+    ) -> aish_core::Result<()> {
         let skill = self.parse_skill_file(source, path)?;
         let name = skill.metadata.name.clone();
         tracing::info!("Reloaded skill '{}' from {:?}", name, path);
-        self.skills.insert(name.clone(), skill);
+        self.candidates.insert(skill.file_path.clone(), skill);
+        self.rebuild_catalog();
         self.skills_version += 1;
         Ok(())
     }
 
-    /// Remove a skill from the cache by name.
+    /// Remove the skill file at `path` from the live catalog.
     ///
-    /// Returns `true` if the skill was present and removed.
+    /// Recomputes the winning candidate so deleting a shadowing skill restores
+    /// the next source in priority order. Returns the removed skill's name.
+    pub fn remove_skill_by_path(&mut self, path: &Path) -> Option<String> {
+        let path_str = path.to_string_lossy().to_string();
+        let removed = self.candidates.remove(&path_str)?;
+        let name = removed.metadata.name;
+        tracing::info!("Removed skill '{}' from cache", name);
+        self.rebuild_catalog();
+        self.skills_version += 1;
+        Some(name)
+    }
+
+    /// Remove every candidate for a skill name from the cache.
+    ///
+    /// Returns `true` if any candidate was present and removed.
     pub fn remove_skill(&mut self, name: &str) -> bool {
-        if self.skills.remove(name).is_some() {
-            tracing::info!("Removed skill '{}' from cache", name);
-            self.skills_version += 1;
-            true
-        } else {
-            false
+        let before = self.candidates.len();
+        self.candidates
+            .retain(|_, skill| skill.metadata.name != name);
+        if self.candidates.len() == before {
+            return false;
         }
+        tracing::info!("Removed skill '{}' from cache", name);
+        self.rebuild_catalog();
+        self.skills_version += 1;
+        true
+    }
+
+    /// Re-read every `SKILL.md` under `dir`, replacing candidates previously
+    /// owned by that subtree.
+    ///
+    /// Used when a directory is renamed or removed (for example a failed
+    /// registry reinstall rolling its stash back), which does not produce a
+    /// `SKILL.md` event of its own.
+    pub fn resync_dir(&mut self, dir: &Path) -> Vec<String> {
+        let mut affected = Vec::new();
+        let stale: Vec<String> = self
+            .candidates
+            .keys()
+            .filter(|path| {
+                Path::new(path.as_str()).starts_with(dir) && !Path::new(path.as_str()).is_file()
+            })
+            .cloned()
+            .collect();
+        for path in stale {
+            if let Some(skill) = self.candidates.remove(&path) {
+                affected.push(skill.metadata.name);
+            }
+        }
+        if dir.is_dir() {
+            for entry in walk_dir(dir) {
+                if !is_skill_md(&entry) {
+                    continue;
+                }
+                let source = self.source_for_path(&entry);
+                match self.parse_skill_file(source, &entry) {
+                    Ok(skill) => {
+                        affected.push(skill.metadata.name.clone());
+                        self.candidates.insert(skill.file_path.clone(), skill);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to reload skill {:?}: {}", entry, e);
+                    }
+                }
+            }
+        }
+        affected.sort();
+        affected.dedup();
+        if !affected.is_empty() {
+            self.rebuild_catalog();
+            self.skills_version += 1;
+        }
+        affected
+    }
+
+    /// Recompute the live catalog from all known candidates.
+    ///
+    /// Precedence matches startup loading: higher-priority sources shadow
+    /// lower-priority ones (`User > Claude > Builtin`), and within one source
+    /// the lexicographically first path wins, the same order `walk_dir` loads
+    /// them in. A trusted candidate wins over a quarantined one, so an
+    /// unreviewed registry install cannot hide a trusted skill of the same
+    /// name.
+    fn rebuild_catalog(&mut self) {
+        let mut ordered: Vec<&Skill> = self.candidates.values().collect();
+        ordered.sort_by(|a, b| {
+            source_priority(&a.source)
+                .cmp(&source_priority(&b.source))
+                .then_with(|| a.file_path.cmp(&b.file_path))
+        });
+        let mut winners: HashMap<String, Skill> = HashMap::new();
+        let mut quarantined: HashMap<String, Skill> = HashMap::new();
+        for skill in ordered {
+            let target = if skill.quarantined {
+                &mut quarantined
+            } else {
+                &mut winners
+            };
+            target
+                .entry(skill.metadata.name.clone())
+                .or_insert_with(|| skill.clone());
+        }
+        for (name, skill) in quarantined {
+            winners.entry(name).or_insert(skill);
+        }
+        self.skills = winners;
     }
 
     /// Try to determine which [`SkillSource`] owns the given path.
@@ -296,6 +452,14 @@ impl SkillManager {
         }
         // Default to User if we cannot determine the source.
         SkillSource::User
+    }
+}
+
+fn source_priority(source: &SkillSource) -> u8 {
+    match source {
+        SkillSource::Local | SkillSource::User => 0,
+        SkillSource::Claude => 1,
+        SkillSource::Builtin => 2,
     }
 }
 
@@ -331,6 +495,12 @@ pub fn parse_skill_metadata(content: &str) -> aish_core::Result<(SkillMetadata, 
         )));
     }
     Ok((metadata, body))
+}
+
+fn is_skill_md(path: &Path) -> bool {
+    path.file_name()
+        .map(|name| name.to_string_lossy().eq_ignore_ascii_case("SKILL.md"))
+        .unwrap_or(false)
 }
 
 /// Walk a directory recursively, following symlinks while detecting cycles.
@@ -530,6 +700,119 @@ mod tests {
 
         std::env::remove_var("AISH_BUILTIN_SKILLS_CACHE");
         std::env::remove_var("AISH_CONFIG_DIR");
+    }
+
+    #[test]
+    fn reload_preserves_source_precedence_and_restores_the_next_candidate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let user_path = dir.path().join("user/demo/SKILL.md");
+        let claude_path = dir.path().join("claude/demo/SKILL.md");
+        write_test_skill(&user_path, "demo", "user");
+        write_test_skill(&claude_path, "demo", "claude");
+        let mut manager = SkillManager::new();
+        manager
+            .reload_skill_from_source(SkillSource::User, &user_path)
+            .expect("user load");
+        manager
+            .reload_skill_from_source(SkillSource::Claude, &claude_path)
+            .expect("claude load");
+
+        assert_eq!(
+            manager.get_skill("demo").expect("skill").source,
+            SkillSource::User
+        );
+
+        // A quarantined higher-priority install must not hide the trusted one.
+        let user_marker = user_path.parent().expect("user dir").join(UNTRUSTED_MARKER);
+        std::fs::write(&user_marker, b"untrusted").expect("marker");
+        manager
+            .reload_skill_from_source(SkillSource::User, &user_path)
+            .expect("quarantined user reload");
+        assert_eq!(
+            manager.get_skill("demo").expect("skill").source,
+            SkillSource::Claude
+        );
+        std::fs::remove_file(&user_marker).expect("trust user");
+        manager
+            .reload_skill_from_source(SkillSource::User, &user_path)
+            .expect("trusted user reload");
+        assert_eq!(
+            manager.get_skill("demo").expect("skill").source,
+            SkillSource::User
+        );
+
+        // A change to the shadowed lower-priority file must not take over.
+        write_test_skill(&claude_path, "demo", "claude-updated");
+        manager
+            .reload_skill_from_source(SkillSource::Claude, &claude_path)
+            .expect("claude reload");
+        let winner = manager.get_skill("demo").expect("skill");
+        assert_eq!(winner.source, SkillSource::User);
+        assert_eq!(winner.metadata.description, "user");
+
+        // Deleting the shadowed lower-priority file leaves the winner alone.
+        std::fs::remove_file(&claude_path).expect("remove claude");
+        assert_eq!(
+            manager.remove_skill_by_path(&claude_path),
+            Some("demo".into())
+        );
+        assert_eq!(
+            manager.get_skill("demo").expect("skill").source,
+            SkillSource::User
+        );
+
+        // Recreate the lower candidate, then delete the winner: the surviving
+        // Claude candidate must become visible again.
+        write_test_skill(&claude_path, "demo", "claude");
+        manager
+            .reload_skill_from_source(SkillSource::Claude, &claude_path)
+            .expect("claude reload");
+        std::fs::remove_file(&user_path).expect("remove user");
+        assert_eq!(
+            manager.remove_skill_by_path(&user_path),
+            Some("demo".into())
+        );
+        let restored = manager.get_skill("demo").expect("restored claude skill");
+        assert_eq!(restored.source, SkillSource::Claude);
+        assert_eq!(restored.metadata.description, "claude");
+
+        // Deleting the last candidate removes the name entirely.
+        std::fs::remove_file(&claude_path).expect("remove claude");
+        assert_eq!(
+            manager.remove_skill_by_path(&claude_path),
+            Some("demo".into())
+        );
+        assert!(manager.get_skill("demo").is_none());
+
+        // Renaming a SKILL.md retires the old name owned by that path.
+        write_test_skill(&user_path, "before-rename", "old");
+        manager
+            .reload_skill_from_source(SkillSource::User, &user_path)
+            .expect("load before rename");
+        write_test_skill(&user_path, "after-rename", "new");
+        manager
+            .reload_skill_from_source(SkillSource::User, &user_path)
+            .expect("rename reload");
+        assert!(manager.get_skill("before-rename").is_none());
+        assert_eq!(
+            manager
+                .get_skill("after-rename")
+                .expect("renamed skill")
+                .metadata
+                .description,
+            "new"
+        );
+    }
+
+    fn write_test_skill(path: &Path, name: &str, description: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("skill dir");
+        }
+        std::fs::write(
+            path,
+            format!("---\nname: {name}\ndescription: {description}\n---\nbody\n"),
+        )
+        .expect("write skill");
     }
 
     #[test]
