@@ -444,11 +444,14 @@ impl Runtime {
     /// single-threaded loop. A caller that wants concurrency drives several
     /// runtimes, which is how the shell keeps its own loop responsive.
     fn spawn_worker(&self, ticket_id: &str, executor: &dyn Executor) {
+        let direct_command = self.supervisor.direct_command(ticket_id);
         let Some(prompt) = self.take_prompt(ticket_id) else {
             return;
         };
 
-        Self::prime_mandate(&self.supervisor, executor, ticket_id);
+        if direct_command.is_none() {
+            Self::prime_mandate(&self.supervisor, executor, ticket_id);
+        }
         let cancel = CancelToken::new();
         self.workers.lock().insert(
             ticket_id.to_string(),
@@ -463,7 +466,14 @@ impl Runtime {
         // cancel effect — which it cannot do while it is inside this very call.
         self.supervisor.register_cancel(ticket_id, cancel.clone());
 
-        let result = executor.run(ticket_id, &prompt, &cancel);
+        let delivery = dispatch_turn(
+            &self.supervisor,
+            ticket_id,
+            &prompt,
+            executor,
+            direct_command,
+            &cancel,
+        );
         if cancel.is_cancelled() {
             // A stopped turn delivers nothing; the ticket is over, so the
             // steered text is dropped with it rather than queued again.
@@ -479,23 +489,6 @@ impl Runtime {
             return;
         }
 
-        let delivery = match result {
-            Ok(delivery) => delivery,
-            Err(error) => Delivery {
-                report: Report {
-                    state: ReportState::Failed,
-                    summary: error,
-                    question: None,
-                    reviewed: false,
-                },
-                // Nothing ran, so there is no worker to name; the reason in the
-                // summary lists who was tried.
-                worker: String::new(),
-                relay: None,
-                result_body: None,
-                conversing: false,
-            },
-        };
         Self::recover_steers(
             &self.supervisor,
             &self.workers,
@@ -639,11 +632,14 @@ impl Runtime {
                 outcome.deferred += 1;
                 continue;
             }
+            let direct_command = self.supervisor.direct_command(&ticket_id);
             let Some(prompt) = self.take_prompt(&ticket_id) else {
                 continue;
             };
 
-            Self::prime_mandate(&self.supervisor, executor.as_ref(), &ticket_id);
+            if direct_command.is_none() {
+                Self::prime_mandate(&self.supervisor, executor.as_ref(), &ticket_id);
+            }
             let cancel = CancelToken::new();
             self.workers.lock().insert(
                 ticket_id.clone(),
@@ -668,23 +664,14 @@ impl Runtime {
             let on_report = Arc::clone(&self.on_report);
             let ticket = ticket_id.clone();
             std::thread::spawn(move || {
-                let delivery = match executor.run(&ticket, &prompt, &cancel) {
-                    Ok(delivery) => delivery,
-                    Err(error) => Delivery {
-                        report: Report {
-                            state: ReportState::Failed,
-                            summary: error,
-                            question: None,
-                            reviewed: false,
-                        },
-                        // Nothing ran, so there is no worker to name; the
-                        // summary lists who was tried.
-                        worker: String::new(),
-                        relay: None,
-                        result_body: None,
-                        conversing: false,
-                    },
-                };
+                let delivery = dispatch_turn(
+                    &supervisor,
+                    &ticket,
+                    &prompt,
+                    executor.as_ref(),
+                    direct_command,
+                    &cancel,
+                );
                 // A turn that failed never delivered the person's mid-turn
                 // message to the model; re-queue it so the next dispatch
                 // carries it. A stopped turn drops it with the ticket.
@@ -919,6 +906,171 @@ impl Runtime {
     }
 }
 
+/// Run one turn through either the direct command runner or the worker.
+fn dispatch_turn(
+    supervisor: &Supervisor,
+    ticket_id: &str,
+    prompt: &str,
+    executor: &dyn Executor,
+    direct_command: Option<String>,
+    cancel: &CancelToken,
+) -> Delivery {
+    if let Some(command) = direct_command {
+        return run_direct_command(
+            &command,
+            supervisor.ticket_workdir(ticket_id).as_deref(),
+            supervisor.direct_command_approved(ticket_id),
+            cancel,
+        );
+    }
+    executor
+        .run(ticket_id, prompt, cancel)
+        .unwrap_or_else(|error| Delivery {
+            report: Report {
+                state: ReportState::Failed,
+                summary: error,
+                question: None,
+                reviewed: false,
+            },
+            // Nothing ran, so there is no worker to name; the summary lists who
+            // was tried.
+            worker: String::new(),
+            relay: None,
+            result_body: None,
+            conversing: false,
+        })
+}
+
+/// Longest a literal command timer may run before it is killed.
+const DIRECT_COMMAND_TIMEOUT_SECS: u64 = 60;
+/// Retained stdout/stderr bytes per stream.
+const DIRECT_COMMAND_OUTPUT_BYTES: usize = 8192;
+
+fn run_direct_command(
+    command: &str,
+    cwd: Option<&std::path::Path>,
+    approved: bool,
+    cancel: &CancelToken,
+) -> Delivery {
+    use std::time::Duration;
+
+    fn failure(summary: String) -> Delivery {
+        Delivery {
+            report: Report {
+                state: ReportState::Failed,
+                summary: summary.clone(),
+                question: None,
+                reviewed: false,
+            },
+            worker: "shell".to_string(),
+            relay: None,
+            result_body: Some(summary),
+            conversing: false,
+        }
+    }
+    fn clip(text: &str, max: usize) -> String {
+        if text.chars().count() <= max {
+            return text.to_string();
+        }
+        let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+
+    let actual_cwd = cwd
+        .filter(|dir| dir.is_dir())
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::path::PathBuf::from("/"));
+    let request = aish_security::SecurityRequest::ai_command()
+        .with_cwd(actual_cwd.clone())
+        .with_repo_root(actual_cwd.clone());
+    let decision = aish_security::SecurityManager::new(aish_security::load_policy(None))
+        .decide_with_request(command, &request);
+    if !decision.allow || matches!(decision.level, aish_security::RiskLevel::High) {
+        return failure("command blocked by security policy".to_string());
+    }
+    if decision.require_confirmation && !approved {
+        return failure("command requires confirmation; not run unattended".to_string());
+    }
+
+    let run = match crate::process::run_shell_command(
+        command,
+        &actual_cwd,
+        Duration::from_secs(DIRECT_COMMAND_TIMEOUT_SECS),
+        DIRECT_COMMAND_OUTPUT_BYTES,
+        true,
+        || cancel.is_cancelled(),
+    ) {
+        Ok(run) => run,
+        Err(error) => return failure(format!("command failed: {error}")),
+    };
+    let mut combined = run.stdout;
+    if !run.stderr.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&run.stderr);
+    }
+    let combined = combined.trim().to_string();
+    let Some(status) = run.status else {
+        let reason = match run.aborted {
+            Some(crate::process::ShellAbort::Cancelled) => "command cancelled",
+            Some(crate::process::ShellAbort::TimedOut) => "command timed out",
+            None => "command did not finish",
+        };
+        return failure(if combined.is_empty() {
+            reason.to_string()
+        } else {
+            let first = combined
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("");
+            format!("{reason}: {}", clip(first.trim(), 160))
+        });
+    };
+    let exit = status.code().unwrap_or(-1);
+    let output = combined;
+    let first = output
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    let summary = if exit == 0 {
+        if first.is_empty() {
+            "exit 0".to_string()
+        } else {
+            clip(first.trim(), 180)
+        }
+    } else if first.is_empty() {
+        format!("exit {exit}")
+    } else {
+        format!("exit {exit}: {}", clip(first.trim(), 160))
+    };
+    let body = if output.is_empty() {
+        format!("exit {exit}")
+    } else if exit == 0 {
+        output
+    } else {
+        format!("exit {exit}\n{output}")
+    };
+    Delivery {
+        report: Report {
+            state: if exit == 0 {
+                ReportState::Ready
+            } else {
+                ReportState::Failed
+            },
+            summary,
+            question: None,
+            reviewed: false,
+        },
+        worker: "shell".to_string(),
+        relay: None,
+        result_body: Some(body),
+        conversing: false,
+    }
+}
+
 enum Dispatch {
     Done {
         took_slot: bool,
@@ -1036,6 +1188,76 @@ mod tests {
         assert!(
             prompt.contains("1. the parser test passes"),
             "a user phrase must not suppress the real criteria list: {prompt}"
+        );
+    }
+
+    #[test]
+    fn a_command_timer_runs_without_calling_the_executor() {
+        use crate::store::{TimerKind, TimerSpec};
+        let supervisor = Arc::new(Supervisor::new());
+        supervisor.schedule(TimerSpec {
+            id: "timer-echo".to_string(),
+            task: "echo direct-42".to_string(),
+            every_seconds: 60,
+            thread: "th1".to_string(),
+            next_due: 5,
+            kind: TimerKind::Command,
+            once: true,
+            acceptance: Vec::new(),
+        });
+        assert_eq!(supervisor.fire_due_timers(10), 1);
+        let executor = RecordingExecutor::new(ready());
+        let runtime = Runtime::new(Arc::clone(&supervisor));
+
+        let outcome = runtime.pass(&executor);
+
+        assert_eq!(outcome.dispatched, 1);
+        assert!(
+            executor.prompts.lock().is_empty(),
+            "a literal command timer must not call an LLM executor"
+        );
+        let view = supervisor.view();
+        let runs = supervisor.timer_runs("timer-echo");
+        assert_eq!(runs.len(), 1, "the direct run is recorded on its timer");
+        assert_eq!(runs[0].title, "echo direct-42");
+        assert!(
+            runs[0].detail.contains("direct-42"),
+            "the run detail carries the output: {runs:?}"
+        );
+        assert!(
+            view.pending_effects() == 0,
+            "no work is left queued after the direct run"
+        );
+        assert!(
+            supervisor
+                .notices()
+                .iter()
+                .any(|notice| notice.text.contains("echo direct-42")
+                    && notice.text.contains("direct-42")),
+            "CHAT carries the command and its output: {:?}",
+            supervisor.notices()
+        );
+    }
+
+    #[test]
+    fn a_command_followup_does_not_reclassify_a_normal_ticket() {
+        let supervisor = Arc::new(Supervisor::new());
+        supervisor.receive(&ask("fix the parser", "th1"));
+        let followup = Trigger {
+            id: "timer-command-x-1".to_string(),
+            kind: TriggerKind::Timer,
+            actor: Actor::User,
+            text: "echo not-direct".to_string(),
+            thread: ThreadKey("th1".to_string()),
+            acceptance: Vec::new(),
+            at: 0,
+        };
+        supervisor.receive(&followup);
+        let view = supervisor.view();
+        assert_eq!(view.rows().len(), 1);
+        assert!(
+            supervisor.direct_command(&view.rows()[0].id).is_none(),
+            "only a ticket created as direct command may execute directly"
         );
     }
 

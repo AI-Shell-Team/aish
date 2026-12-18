@@ -627,7 +627,8 @@ async fn a_plain_text_planner_answer_over_http_plans_nothing() {
     assert_eq!(reply.message, answer);
     assert!(reply.steps.is_empty(), "prose cannot plan");
     assert!(reply.sessions.is_empty(), "prose cannot touch a session");
-    assert!(reply.watch.is_none(), "prose cannot propose a watch");
+    assert!(reply.watches.is_empty(), "prose cannot propose a watch");
+    assert!(reply.remember.is_empty(), "prose cannot write memory");
     assert!(reply.schedule.is_none(), "prose cannot register a timer");
     assert!(reply.refused.is_empty());
 
@@ -1001,7 +1002,8 @@ fn a_verdict_runs_accept_before_plan_and_reports_each_failure() {
         reply: aish_shell::board_brain::Reply {
             message: "done, verify".to_string(),
             steps: vec![step("verify", "check it", &[])],
-            watch: None,
+            watches: Vec::new(),
+            remember: Vec::new(),
             sessions: Default::default(),
             schedule: None,
             unschedule: Vec::new(),
@@ -1029,6 +1031,7 @@ fn a_verdict_runs_accept_before_plan_and_reports_each_failure() {
         blocked_by: String::new(),
         dependency_held: false,
         waiting_on: Vec::new(),
+        workdir: String::new(),
     };
     let event = ReviewEvent::for_row(&row, 1, 0).expect("reviewable");
 

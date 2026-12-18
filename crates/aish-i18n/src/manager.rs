@@ -542,6 +542,8 @@ shell:
                 "shell.supervisor.disabled_open",
                 "shell.setting.k.supervisor_enabled.label",
                 "shell.setting.k.supervisor_enabled.desc",
+                "shell.setting.k.supervisor_proactive_preset.label",
+                "shell.setting.k.supervisor_proactive_preset.desc",
                 "shell.setting.k.supervisor_proactive_mode.label",
                 "shell.setting.k.supervisor_proactive_mode.desc",
                 "shell.setting.k.supervisor_proactive_slow_judge.label",

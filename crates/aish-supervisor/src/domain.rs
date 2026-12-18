@@ -326,6 +326,12 @@ pub struct Ticket {
     /// planner work. Defaulted so old tickets load without an origin.
     #[serde(default)]
     pub origin: Option<ProactiveOrigin>,
+    /// Whether a person approved this direct command (proactive ask card).
+    /// A ticket is direct only when its creating input carries a direct-command
+    /// trigger prefix; approval may pass a confirmation-required security
+    /// decision, while High/blocked commands are still refused.
+    #[serde(default)]
+    pub direct_command_approved: bool,
 }
 
 impl Ticket {

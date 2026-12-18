@@ -396,13 +396,6 @@ pub fn risk_tier(ctx: &aish_llm::PreflightSecurityContext) -> aish_supervisor::d
     let Some(decision) = ctx.decision.as_ref() else {
         return RiskTier::Medium;
     };
-    // `python_exec` runs a program, not a command: there is no target the
-    // analyzer can read, so a MEDIUM verdict would be a guess. A worker cannot
-    // show that code to anyone but the person, so it is HIGH here and only the
-    // worker path ever reaches this function (the REPL has its own callback).
-    if ctx.tool_name == "python_exec" {
-        return RiskTier::High;
-    }
     match decision.level {
         aish_security::RiskLevel::Low => RiskTier::Low,
         aish_security::RiskLevel::Medium => RiskTier::Medium,
@@ -1533,8 +1526,10 @@ impl aish_supervisor::Executor for DetachedExecutor {
         }
 
         // State the directory in the prompt: a session has no working
-        // directory of its own, the shell tool does.
-        let full_prompt = match &dir {
+        // directory of its own, the shell tool does. Prefer the ticket's named
+        // project directory over the scratch tree, matching the process rung.
+        let execution_dir = work_dir.as_deref().or(dir.as_deref());
+        let full_prompt = match execution_dir {
             Some(dir) => format!("Work in this directory only: {}\n\n{prompt}", dir.display()),
             None => prompt.to_string(),
         };
@@ -1577,7 +1572,7 @@ impl aish_supervisor::Executor for DetachedExecutor {
         // answer, and a question left over from an earlier turn would be
         // reported as if this turn had asked it.
         let questions = self.open_questions(ticket_id);
-        let worker_pty = self.worker_pty(dir.as_deref());
+        let worker_pty = self.worker_pty(execution_dir);
         // Recorded before the turn so a failure can escalate next time.
         self.attempted
             .lock()
@@ -1973,7 +1968,7 @@ impl DetachedExecutor {
                 .insert(ticket_id.to_string(), tried.clone());
             self.note_dispatch(ticket_id, agent, &why);
             if agent == aish_supervisor::Agent::AishExec {
-                match self.run_process_worker(ticket_id, prompt, dir, cancel, turn) {
+                match self.run_process_worker(ticket_id, prompt, dir, work_dir, cancel, turn) {
                     Ok(delivery) => {
                         self.end_episode(ticket_id);
                         return Dispatch::Delivered(delivery);
@@ -2186,6 +2181,7 @@ impl DetachedExecutor {
         ticket_id: &str,
         prompt: &str,
         dir: Option<&std::path::Path>,
+        work_dir: Option<&std::path::Path>,
         cancel: &aish_supervisor::runtime::CancelToken,
         turn: &aish_supervisor::session::TurnToken,
     ) -> Result<aish_supervisor::Delivery, String> {
@@ -2225,6 +2221,7 @@ impl DetachedExecutor {
             ticket: turn.ticket(),
             prompt,
             dir,
+            work_dir,
             max_turns: self.max_turns,
             gate,
             token: turn.clone(),
@@ -2828,6 +2825,70 @@ mod tests {
     }
 
     #[test]
+    fn the_built_in_worker_runs_in_the_named_project_directory_not_scratch() {
+        let provider = ContractProvider::start("done: project work finished");
+        let output: WorkerOutput = Arc::new(Mutex::new(HashMap::new()));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let handle = runtime.handle().clone();
+        let base = Arc::new(LlmSession::new(&provider.url, "key", "model", None, None));
+        let scratch = tempfile::tempdir().expect("scratch root");
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&project).expect("project dir");
+        let executor = DetachedExecutor::new(
+            base,
+            Arc::new(Vec::new()),
+            handle,
+            Some(scratch.path().to_path_buf()),
+            Arc::new(
+                aish_supervisor::escalate::EscalatingExecutor::with_installed(Vec::new(), None),
+            ),
+            Arc::new(Vec::new()),
+            output,
+            None,
+        )
+        .with_exec_program(None);
+        aish_supervisor::Executor::set_workdir(&executor, "tk-project-1", Some(project.clone()));
+
+        let cancel = aish_supervisor::runtime::CancelToken::new();
+        let delivery =
+            aish_supervisor::Executor::run(&executor, "tk-project-1", "probe it", &cancel)
+                .expect("the in-process turn runs");
+        assert_eq!(
+            delivery.report.state,
+            aish_supervisor::domain::ReportState::Ready
+        );
+        drop(runtime);
+
+        let bodies = provider.bodies();
+        let request = bodies.first().expect("the turn reached the provider");
+        let parsed: serde_json::Value = serde_json::from_str(request).expect("request JSON");
+        let user = parsed["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["role"] == "user")
+            .and_then(|message| message["content"].as_str())
+            .expect("a user turn reaches the worker");
+        assert!(
+            user.contains(&format!(
+                "Work in this directory only: {}\n",
+                project.display()
+            )),
+            "the built-in worker is told the effective project directory: {user}"
+        );
+        assert!(
+            !user.contains(&format!(
+                "Work in this directory only: {}\n",
+                scratch.path().display()
+            )),
+            "the scratch directory must not be the worker's cwd: {user}"
+        );
+    }
+
+    #[test]
     fn report_truncation_stays_on_one_line() {
         let long = "a b\n c ".repeat(80);
         let cut = truncate_for_report(&long);
@@ -3039,7 +3100,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_python_call_is_high_risk() {
+    fn a_worker_python_call_preserves_high_risk() {
         use aish_security::{RiskLevel, SecurityAnalysis, SecurityDecision};
         let ctx = aish_llm::PreflightSecurityContext {
             tool_name: "python_exec".to_string(),
@@ -3054,8 +3115,42 @@ mod tests {
         assert_eq!(
             risk_tier(&ctx),
             aish_supervisor::decision::RiskTier::High,
-            "a worker's program needs a person, not the judge"
+            "an unrestricted Python program must keep the High approval boundary"
         );
+    }
+
+    #[test]
+    fn a_worker_python_call_requires_person_under_auto_autonomy() {
+        use aish_llm::ApprovalChoice;
+        use aish_supervisor::decision::ApprovalOutcome;
+
+        let sink = Arc::new(RecordingSink::new(ApprovalOutcome::Denied));
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        let table = aish_supervisor::session::new_table();
+        install_approval_callback(
+            &mut session,
+            turn_token(&table, "tk-python"),
+            Some(sink.clone()),
+            aish_supervisor::decision::AutonomyMode::Auto,
+            None,
+            None,
+        );
+        let program = "print('ok')";
+        let ctx = aish_llm::PreflightSecurityContext {
+            tool_name: "python_exec".to_string(),
+            target: Some(program.to_string()),
+            message: "worker wants to run a python program: print('ok')".to_string(),
+            mode: aish_llm::SecurityPanelMode::Confirm,
+            decision: Some(aish_security::SecurityDecision::confirm(
+                aish_security::RiskLevel::High,
+                aish_security::SecurityAnalysis::default(),
+            )),
+        };
+        assert_eq!(session.confirm(&ctx), ApprovalChoice::Deny);
+        let asked = sink.asked.lock();
+        assert_eq!(asked.len(), 1, "High-risk python must ask a person");
+        assert_eq!(asked[0].risk, aish_supervisor::decision::RiskTier::High);
+        assert!(sink.auto.lock().is_empty(), "High is never auto-approved");
     }
 
     #[test]

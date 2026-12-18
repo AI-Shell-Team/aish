@@ -406,6 +406,103 @@ fn a_ticket_runs_in_its_own_process_and_reports_through_the_channel() {
 }
 
 #[test]
+fn a_process_worker_runs_in_the_named_project_directory_while_log_stays_in_scratch() {
+    let provider = RefusingProvider::start();
+    let sandbox = Sandbox::new(&provider.url);
+    let work_root = sandbox.work_root();
+    let project = sandbox.path().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let scratch = work_root.join("tk-proj-1");
+    let scratch_log = scratch.join(".aish-worker.log");
+    let cwd_file = sandbox.path().join("cwd.txt");
+    let argv_file = sandbox.path().join("argv.txt");
+    let log_file = sandbox.path().join("log.txt");
+    let script = r#"#!/usr/bin/env python3
+import json, os, socket, sys
+open("@CWD@", "w").write(os.getcwd())
+open("@ARGV@", "w").write(" ".join(sys.argv))
+open("@LOG@", "w").write("yes" if os.path.exists("@SCRATCH_LOG@") else "no")
+s = socket.socket(socket.AF_UNIX)
+s.connect(os.environ['AISH_WORKER_CHANNEL'])
+s.sendall(json.dumps({"kind":"ready","ticket":os.environ['AISH_WORKER_TICKET'],"pid":os.getpid()}).encode()+b'\n')
+s.sendall(json.dumps({"kind":"finished","ok":True,"text":"project done"}).encode()+b'\n')
+sys.exit(0)
+"#
+    .replace("@CWD@", &cwd_file.display().to_string())
+    .replace("@ARGV@", &argv_file.display().to_string())
+    .replace("@LOG@", &log_file.display().to_string())
+    .replace("@SCRATCH_LOG@", &scratch_log.display().to_string());
+    let program = stub(sandbox.path(), &script);
+    let output: OutputRing = Arc::new(parking_lot::Mutex::new(Default::default()));
+    let sessions = aish_supervisor::session::new_table();
+    let executor = executor_with(
+        &sandbox.config(),
+        &work_root,
+        Arc::clone(&output),
+        Arc::clone(&sessions),
+        Some(program),
+    );
+
+    let supervisor = Arc::new(Supervisor::new());
+    let runtime = Runtime::new(Arc::clone(&supervisor));
+    supervisor.receive(&ask(
+        "proj-1",
+        &format!("working directory: {} fix it", project.display()),
+        "proj-thread",
+    ));
+    runtime.pass_detached(executor);
+
+    assert!(
+        wait_for(
+            || matches!(
+                row_stage(&supervisor, "tk-proj-1"),
+                Some(Stage::Person(PersonAction::Review)) | Some(Stage::Ended)
+            ),
+            Duration::from_secs(20)
+        ),
+        "ticket never finished: rows={:?} output={:?}",
+        supervisor
+            .view()
+            .rows()
+            .iter()
+            .map(|r| (r.id.clone(), r.stage, r.detail.clone()))
+            .collect::<Vec<_>>(),
+        output.lock().get("tk-proj-1").cloned().unwrap_or_default()
+    );
+    let row = supervisor.view().rows()[0].clone();
+    assert_eq!(row.worker, "aish-exec");
+    assert!(
+        row.detail.contains("project done"),
+        "the child's own text reaches the ticket: {}",
+        row.detail
+    );
+    let cwd = std::fs::read_to_string(&cwd_file).expect("cwd proof");
+    assert_eq!(
+        std::fs::canonicalize(cwd.trim()).unwrap(),
+        std::fs::canonicalize(&project).unwrap(),
+        "the child works in the named project directory"
+    );
+    let argv = std::fs::read_to_string(&argv_file).expect("argv proof");
+    assert!(
+        argv.contains(&format!("--exec-cwd {}", project.display())),
+        "the effective project directory is forwarded as --exec-cwd: {argv}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log_file).expect("log proof"),
+        "yes",
+        "the worker log is created in the ticket scratch directory while the child runs"
+    );
+    assert!(
+        !project.join(".aish-worker.log").exists(),
+        "the project directory must not receive worker bookkeeping"
+    );
+    assert!(
+        !scratch_log.exists(),
+        "the scratch log is cleaned up once the turn ends"
+    );
+}
+
+#[test]
 fn a_process_worker_with_no_approval_channel_refuses_before_running_anything() {
     // The regression this guards: a child process must not be a way around the
     // approval gate. With no sink the gate refuses every tier, so the child's

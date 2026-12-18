@@ -15,6 +15,8 @@
 
 use std::collections::HashMap;
 
+use crate::state::{ProactiveDecision, ProactiveFeedbackKind, ProactiveView};
+
 /// One translated line, with `{name}` placeholders substituted.
 fn line(key: &str, args: &[(&str, &str)]) -> String {
     if args.is_empty() {
@@ -53,6 +55,17 @@ pub fn hint(focus: crate::state::Focus) -> String {
     aish_i18n::t(key)
 }
 
+/// The narrow-terminal hint row: the same keys, shortened to fit 80 columns.
+pub fn hint_narrow(focus: crate::state::Focus) -> String {
+    use crate::state::Focus;
+    let key = match focus {
+        Focus::Input => "shell.board.hint_input_narrow",
+        Focus::Chat => "shell.board.hint_chat_narrow",
+        Focus::Side => "shell.board.hint_side_narrow",
+    };
+    aish_i18n::t(key)
+}
+
 /// CHAT's standing "someone needs you" notice.
 pub fn chat_pending() -> String {
     aish_i18n::t("shell.board.chat_pending")
@@ -77,6 +90,44 @@ pub fn card_submitted() -> String {
 /// a person had to know it was there to find it.
 pub fn hub_chord() -> String {
     aish_i18n::t("shell.board.hub_chord")
+}
+
+/// The proactive-panel chord and label for the fixed right-hand hint block.
+pub fn proactive_chord() -> String {
+    aish_i18n::t("shell.board.proactive_chord")
+}
+
+/// Friendly title/hints for an empty supervisor board.
+pub fn empty_chat_title() -> String {
+    aish_i18n::t("shell.board.empty_chat_title")
+}
+
+pub fn empty_chat_hint() -> String {
+    aish_i18n::t("shell.board.empty_chat_hint")
+}
+
+pub fn empty_chat_proactive() -> String {
+    aish_i18n::t("shell.board.empty_chat_proactive")
+}
+
+pub fn empty_chat_keys() -> String {
+    aish_i18n::t("shell.board.empty_chat_keys")
+}
+
+pub fn empty_auto() -> String {
+    aish_i18n::t("shell.board.empty_auto")
+}
+
+pub fn empty_agenda() -> String {
+    aish_i18n::t("shell.board.empty_agenda")
+}
+
+pub fn empty_sessions() -> String {
+    aish_i18n::t("shell.board.empty_sessions")
+}
+
+pub fn empty_watch() -> String {
+    aish_i18n::t("shell.board.empty_watch")
 }
 
 /// CHAT's off-bottom navigation signal: how many rows newer than the window,
@@ -273,6 +324,278 @@ pub fn accept_criteria(work: &str, count: usize) -> String {
     )
 }
 
+/// Bound a user-visible detail without cutting a UTF-8 scalar.
+fn bounded_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn proactive_map(raw: &str, key: &str) -> String {
+    if raw.trim().is_empty() {
+        return proactive_none();
+    }
+    let translated = aish_i18n::t(key);
+    if translated == key {
+        raw.to_string()
+    } else {
+        translated
+    }
+}
+
+/// Panel and title-bar translation keys for a proactive mode.
+fn proactive_mode_keys(mode: &str) -> Option<(&'static str, &'static str)> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "active" => Some((
+            "shell.board.proactive_mode_active",
+            "shell.board.header_proactive_active",
+        )),
+        "shadow" => Some((
+            "shell.board.proactive_mode_shadow",
+            "shell.board.header_proactive_shadow",
+        )),
+        "legacy" => Some((
+            "shell.board.proactive_mode_legacy",
+            "shell.board.header_proactive_legacy",
+        )),
+        _ => None,
+    }
+}
+
+/// Friendly mode label shown in the proactive panel.
+pub fn proactive_mode_label(mode: &str) -> String {
+    match proactive_mode_keys(mode) {
+        Some((panel_key, _)) => proactive_map(mode, panel_key),
+        None => mode.to_string(),
+    }
+}
+
+/// Friendly label for the title-bar proactive status.
+pub fn proactive_header_label(mode: &str) -> String {
+    match proactive_mode_keys(mode) {
+        Some((_, header_key)) => aish_i18n::t(header_key),
+        None => format!("proactive {mode}"),
+    }
+}
+
+/// Friendly category label used by summaries, attention rows and decisions.
+pub fn proactive_category_label(category: &str) -> String {
+    let key = match category.trim().to_ascii_lowercase().as_str() {
+        "watch" => "shell.board.proactive_category_watch",
+        "explore" => "shell.board.proactive_category_explore",
+        "review" => "shell.board.proactive_category_review",
+        "timer" => "shell.board.proactive_category_timer",
+        _ => return category.to_string(),
+    };
+    proactive_map(category, key)
+}
+
+fn proactive_outcome_label(outcome: &str) -> String {
+    let text = outcome.trim();
+    if text.starts_with("notice: ") {
+        return aish_i18n::t("shell.board.proactive_outcome_notice");
+    }
+    if text.starts_with("card: ") {
+        return aish_i18n::t("shell.board.proactive_outcome_card");
+    }
+    if text.starts_with("ticket: ") {
+        return aish_i18n::t("shell.board.proactive_outcome_ticket");
+    }
+    if let Some(detail) = text.strip_prefix("applied: ") {
+        let detail = bounded_chars(detail, 60);
+        return line(
+            "shell.board.proactive_outcome_applied",
+            &[("detail", &detail)],
+        );
+    }
+    if let Some(detail) = text.strip_prefix("refused: ") {
+        let detail = match detail.trim() {
+            "slow_judge_budget" => aish_i18n::t("shell.board.proactive_suppressed_hourly_cap"),
+            "slow_judge_queue_full" => aish_i18n::t("shell.board.proactive_pending"),
+            other => bounded_chars(other, 60),
+        };
+        return line(
+            "shell.board.proactive_outcome_refused",
+            &[("detail", &detail)],
+        );
+    }
+    match text {
+        "logged" => aish_i18n::t("shell.board.proactive_outcome_logged"),
+        "queued" => aish_i18n::t("shell.board.proactive_outcome_queued"),
+        "digest" => aish_i18n::t("shell.board.proactive_outcome_digest"),
+        other => bounded_chars(other, 120),
+    }
+}
+
+fn proactive_suppressed_label(reason: &str) -> String {
+    let key = match reason.trim().to_ascii_lowercase().as_str() {
+        "mode_legacy" => "shell.board.proactive_suppressed_mode_legacy",
+        "category_disabled" => "shell.board.proactive_suppressed_category_disabled",
+        "duplicate_signal" => "shell.board.proactive_suppressed_duplicate_signal",
+        "cooldown" => "shell.board.proactive_suppressed_cooldown",
+        "hourly_cap" => "shell.board.proactive_suppressed_hourly_cap",
+        "daily_cap" => "shell.board.proactive_suppressed_daily_cap",
+        "quiet_hours" => "shell.board.proactive_suppressed_quiet_hours",
+        "max_open_cards" => "shell.board.proactive_suppressed_max_open_cards",
+        "depth_cap" => "shell.board.proactive_suppressed_depth_cap",
+        "no_evidence" => "shell.board.proactive_suppressed_no_evidence",
+        "category_muted" => "shell.board.proactive_suppressed_category_muted",
+        "snoozed" => "shell.board.proactive_suppressed_snoozed",
+        "open_ticket" => "shell.board.proactive_suppressed_open_ticket",
+        _ => return reason.to_string(),
+    };
+    proactive_map(reason, key)
+}
+
+/// Short explanation shown at the top of a roomy proactive panel.
+pub fn proactive_intro() -> String {
+    aish_i18n::t("shell.board.proactive_intro")
+}
+
+/// What signals will appear in the panel before any decision exists.
+pub fn proactive_empty_hint() -> String {
+    aish_i18n::t("shell.board.proactive_empty_hint")
+}
+
+/// The proactive panel's title.
+pub fn proactive_title() -> String {
+    aish_i18n::t("shell.board.proactive_title")
+}
+
+/// The mode field label.
+pub fn proactive_mode() -> String {
+    aish_i18n::t("shell.board.proactive_mode")
+}
+
+/// The enabled-categories field label.
+pub fn proactive_enabled_categories() -> String {
+    aish_i18n::t("shell.board.proactive_enabled_categories")
+}
+
+/// The muted-categories field label.
+pub fn proactive_muted_categories() -> String {
+    aish_i18n::t("shell.board.proactive_muted_categories")
+}
+
+/// The pending-work field label.
+pub fn proactive_pending() -> String {
+    aish_i18n::t("shell.board.proactive_pending")
+}
+
+/// The recent-decisions section heading.
+pub fn proactive_recent() -> String {
+    aish_i18n::t("shell.board.proactive_recent")
+}
+
+/// The placeholder used when a proactive list or field is empty.
+pub fn proactive_none() -> String {
+    aish_i18n::t("shell.board.proactive_none")
+}
+
+/// The empty recent-decisions row.
+pub fn proactive_no_decisions() -> String {
+    aish_i18n::t("shell.board.proactive_no_decisions")
+}
+
+/// The panel's key hint.
+pub fn proactive_hint() -> String {
+    aish_i18n::t("shell.board.proactive_hint")
+}
+
+/// A feedback key pressed with no proactive decision selected.
+pub fn proactive_no_decision_selected() -> String {
+    aish_i18n::t("shell.board.proactive_no_decision_selected")
+}
+
+/// A host without proactive feedback support.
+pub fn proactive_unavailable() -> String {
+    aish_i18n::t("shell.board.proactive_unavailable")
+}
+
+/// The label for one proactive feedback action.
+pub fn proactive_feedback_label(kind: ProactiveFeedbackKind) -> String {
+    let key = match kind {
+        ProactiveFeedbackKind::Useful => "shell.board.proactive_feedback_useful",
+        ProactiveFeedbackKind::NotUseful => "shell.board.proactive_feedback_not_useful",
+        ProactiveFeedbackKind::NotNow => "shell.board.proactive_feedback_not_now",
+        ProactiveFeedbackKind::MuteCategory => "shell.board.proactive_feedback_mute",
+        ProactiveFeedbackKind::UnmuteCategory => "shell.board.proactive_feedback_unmute",
+    };
+    aish_i18n::t(key)
+}
+
+/// The pending-work summary line's value.
+pub fn proactive_pending_value(view: &ProactiveView) -> String {
+    line(
+        "shell.board.proactive_pending_value",
+        &[
+            ("pending_slow", &view.pending_slow.to_string()),
+            ("pending_digest", &view.pending_digest.to_string()),
+            ("followups", &view.followups.to_string()),
+        ],
+    )
+}
+
+/// One recent proactive decision in user-facing terms. Technical signal ids,
+/// verdict/depth pairs and raw outcome details stay out of the primary row.
+pub fn proactive_decision_line(decision: &ProactiveDecision) -> String {
+    let category = proactive_category_label(&decision.category);
+    let mut outcome = proactive_outcome_label(&decision.outcome);
+    if !decision.suppressed_by.is_empty() {
+        let reason = proactive_suppressed_label(&decision.suppressed_by);
+        outcome = format!("{outcome} · {reason}");
+    }
+    line(
+        "shell.board.proactive_decision_line",
+        &[
+            ("category", &category),
+            ("outcome", &outcome),
+            ("created_at", &decision.created_at),
+        ],
+    )
+}
+
+/// Why one proactive decision was taken, when the host reported it.
+///
+/// Long provider errors are bounded here: a URL that wraps over three rows
+/// crowds out the decision list without telling the person anything more.
+pub fn proactive_why(decision: &ProactiveDecision) -> String {
+    let raw = decision.why.trim();
+    let raw = [
+        "提醒：",
+        "沉默：",
+        "等待：",
+        "记录：",
+        "建议：",
+        "自动处理：",
+    ]
+    .iter()
+    .find_map(|prefix| raw.strip_prefix(prefix))
+    .unwrap_or(raw);
+    let why = bounded_chars(raw, 180);
+    line("shell.board.proactive_why", &[("why", &why)])
+}
+
+/// Confirmation line after proactive feedback was recorded.
+pub fn proactive_feedback_ok(kind: ProactiveFeedbackKind) -> String {
+    line(
+        "shell.board.proactive_feedback_ok",
+        &[("kind", &proactive_feedback_label(kind))],
+    )
+}
+
+/// Refusal line when proactive feedback could not be recorded.
+pub fn proactive_feedback_failed(error: &str) -> String {
+    let error = bounded_chars(error, 120);
+    line(
+        "shell.board.proactive_feedback_failed",
+        &[("error", &error)],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +611,9 @@ mod tests {
             "shell.board.hint_input",
             "shell.board.hint_chat",
             "shell.board.hint_side",
+            "shell.board.hint_input_narrow",
+            "shell.board.hint_chat_narrow",
+            "shell.board.hint_side_narrow",
             "shell.board.chat_pending",
             "shell.board.chat_newer_input",
             "shell.board.chat_newer_chat",
@@ -358,6 +684,73 @@ mod tests {
             "shell.board.answering_prompt",
             "shell.board.empty_answer",
             "shell.board.answer_needs_wait_row",
+            // The proactive panel's labels, placeholders and feedback lines.
+            "shell.board.proactive_title",
+            "shell.board.proactive_mode",
+            "shell.board.proactive_enabled_categories",
+            "shell.board.proactive_muted_categories",
+            "shell.board.proactive_pending",
+            "shell.board.proactive_pending_value",
+            "shell.board.proactive_recent",
+            "shell.board.proactive_no_decisions",
+            "shell.board.proactive_no_decision_selected",
+            "shell.board.proactive_decision_line",
+            "shell.board.proactive_why",
+            "shell.board.proactive_none",
+            "shell.board.proactive_hint",
+            "shell.board.proactive_feedback_useful",
+            "shell.board.proactive_feedback_not_useful",
+            "shell.board.proactive_feedback_not_now",
+            "shell.board.proactive_feedback_mute",
+            "shell.board.proactive_feedback_unmute",
+            "shell.board.proactive_feedback_ok",
+            "shell.board.proactive_feedback_failed",
+            "shell.board.proactive_unavailable",
+            "shell.board.proactive_help_key",
+            "shell.board.proactive_help",
+            "shell.board.proactive_chord",
+            "shell.board.proactive_intro",
+            "shell.board.proactive_empty_hint",
+            "shell.board.proactive_mode_active",
+            "shell.board.proactive_mode_shadow",
+            "shell.board.proactive_mode_legacy",
+            "shell.board.proactive_category_watch",
+            "shell.board.proactive_category_explore",
+            "shell.board.proactive_category_review",
+            "shell.board.proactive_category_timer",
+            "shell.board.proactive_outcome_logged",
+            "shell.board.proactive_outcome_queued",
+            "shell.board.proactive_outcome_digest",
+            "shell.board.proactive_outcome_notice",
+            "shell.board.proactive_outcome_card",
+            "shell.board.proactive_outcome_ticket",
+            "shell.board.proactive_outcome_applied",
+            "shell.board.proactive_outcome_refused",
+            "shell.board.proactive_suppressed_mode_legacy",
+            "shell.board.proactive_suppressed_category_disabled",
+            "shell.board.proactive_suppressed_duplicate_signal",
+            "shell.board.proactive_suppressed_cooldown",
+            "shell.board.proactive_suppressed_hourly_cap",
+            "shell.board.proactive_suppressed_daily_cap",
+            "shell.board.proactive_suppressed_quiet_hours",
+            "shell.board.proactive_suppressed_max_open_cards",
+            "shell.board.proactive_suppressed_depth_cap",
+            "shell.board.proactive_suppressed_no_evidence",
+            "shell.board.proactive_suppressed_category_muted",
+            "shell.board.proactive_suppressed_snoozed",
+            "shell.board.proactive_suppressed_open_ticket",
+            "shell.board.header_proactive_active",
+            "shell.board.header_proactive_shadow",
+            "shell.board.header_proactive_legacy",
+            "shell.board.empty_chat_title",
+            "shell.board.empty_chat_hint",
+            "shell.board.empty_chat_proactive",
+            "shell.board.empty_chat_keys",
+            "shell.board.empty_auto",
+            "shell.board.empty_agenda",
+            "shell.board.empty_sessions",
+            "shell.board.empty_watch",
+            "shell.slash.proactive",
         ];
         for locale in ["en-US", "zh-CN", "ja-JP", "de-DE", "es-ES", "fr-FR"] {
             aish_i18n::set_locale(locale);
@@ -372,33 +765,97 @@ mod tests {
 
     /// Every hint must fit the narrowest supported terminal.
     ///
-    /// The layout draws one row with 100 columns at its floor (§2), and the
-    /// focus tag plus the exit hint take a fixed bite out of it. A translation
-    /// that overran that budget would be silently truncated mid-key — which
-    /// reads as a key that does not exist — so the widths are asserted here
-    /// rather than discovered on a narrow screen in German.
+    /// Full hints are drawn from 100 columns up; below that the compact hints
+    /// are used, and they must fit the 80-column floor. The focus tag plus the
+    /// exit hint take a fixed bite out of the row. A translation that overran
+    /// its budget would be silently truncated mid-key — which reads as a key
+    /// that does not exist — so the widths are asserted here rather than
+    /// discovered on a narrow screen in German.
     #[test]
     fn every_hint_fits_the_narrowest_layout() {
         use crate::render::visible_width;
+        const WIDE_MIN_WIDTH: u16 = 100;
         for locale in ["en-US", "zh-CN", "ja-JP", "de-DE", "es-ES", "fr-FR"] {
             aish_i18n::set_locale(locale);
             let exit = aish_i18n::t("shell.board.exit_hint");
-            for (tag, key) in [
-                ("[INPUT]", "shell.board.hint_input"),
-                ("[CHAT]", "shell.board.hint_chat"),
-                ("[SIDE]", "shell.board.hint_side"),
+            for (tag, wide_key, narrow_key) in [
+                (
+                    "[INPUT]",
+                    "shell.board.hint_input",
+                    "shell.board.hint_input_narrow",
+                ),
+                (
+                    "[CHAT]",
+                    "shell.board.hint_chat",
+                    "shell.board.hint_chat_narrow",
+                ),
+                (
+                    "[SIDE]",
+                    "shell.board.hint_side",
+                    "shell.board.hint_side_narrow",
+                ),
             ] {
-                let budget =
-                    crate::view::MIN_WIDTH - visible_width(&exit) - visible_width(tag) - 4 - 2;
-                let text = aish_i18n::t(key);
+                let fixed = visible_width(&exit) + visible_width(tag) + 4 + 2;
+                let wide_budget = WIDE_MIN_WIDTH.saturating_sub(fixed);
+                let wide = aish_i18n::t(wide_key);
                 assert!(
-                    visible_width(&text) <= budget,
-                    "{locale} {key} is {} cells, budget {budget}: {text:?}",
-                    visible_width(&text)
+                    visible_width(&wide) <= wide_budget,
+                    "{locale} {wide_key} is {} cells, budget {wide_budget}: {wide:?}",
+                    visible_width(&wide)
+                );
+                let hub = visible_width(&hub_chord());
+                let narrow_fixed = visible_width(&exit) + visible_width(tag) + hub + 8;
+                let narrow_budget = crate::view::MIN_WIDTH.saturating_sub(narrow_fixed);
+                let narrow = aish_i18n::t(narrow_key);
+                assert!(
+                    visible_width(&narrow) <= narrow_budget,
+                    "{locale} {narrow_key} is {} cells, budget {narrow_budget}: {narrow:?}",
+                    visible_width(&narrow)
                 );
             }
         }
         aish_i18n::set_locale("en-US");
+    }
+
+    #[test]
+    fn proactive_labels_are_friendly_and_bound_long_errors() {
+        aish_i18n::set_locale("zh-CN");
+        let decision = ProactiveDecision {
+            signal_id: "sig-1".to_string(),
+            category: "watch".to_string(),
+            verdict: "silent".to_string(),
+            silent: true,
+            depth: "observe".to_string(),
+            outcome: "logged".to_string(),
+            suppressed_by: "quiet_hours".to_string(),
+            why: "z".repeat(300),
+            created_at: "12-17 16:28".to_string(),
+        };
+        let row = proactive_decision_line(&decision);
+        assert!(row.contains("监控项"), "{row}");
+        assert!(row.contains("未打扰"), "{row}");
+        assert!(row.contains("静默时段"), "{row}");
+        assert!(
+            !row.contains("sig-1") && !row.contains("保持沉默"),
+            "technical ids and verdict/depth stay out of the primary row: {row}"
+        );
+        let why = proactive_why(&decision);
+        assert!(
+            why.chars().count() < 220,
+            "long rationale must be bounded: {why}"
+        );
+        let mut long = decision.clone();
+        long.outcome = "refused: LLM error: ".to_string() + &"x".repeat(300);
+        long.suppressed_by.clear();
+        let long_row = proactive_decision_line(&long);
+        assert!(long_row.contains("本次未处理"), "{long_row}");
+        assert!(
+            long_row.chars().count() < 200,
+            "long error must be bounded: {long_row}"
+        );
+        let mut clean = decision.clone();
+        clean.suppressed_by.clear();
+        assert!(!proactive_decision_line(&clean).contains("静默时段"));
     }
 
     /// The placeholders are the contract: a template that dropped `{id}` would

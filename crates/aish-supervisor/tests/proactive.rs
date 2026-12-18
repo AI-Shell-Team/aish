@@ -4,13 +4,13 @@
 use std::collections::BTreeMap;
 
 use aish_supervisor::decision::{DecisionKind, NewDecision};
-use aish_supervisor::domain::{Basis, Strength};
+use aish_supervisor::domain::{Basis, Report, ReportState, Strength};
 use aish_supervisor::proactive::{
     CategoryPolicy, ProactiveAction, ProactiveCategory, ProactiveDepth, ProactiveFeedbackKind,
     ProactiveMode, ProactiveOutcome, ProactivePolicy, ProactiveReply, ProactiveSignal,
     ProactiveState, ProactiveTicketRequest, ProactiveVerdict, SlowJudgePolicy,
 };
-use aish_supervisor::store::{Location, Store};
+use aish_supervisor::store::{Location, Store, TimerKind, TimerSpec};
 use aish_supervisor::watch::{WatchBreach, WatchKind, WatchSpec};
 use aish_supervisor::{ExplorePolicy, IntakeEffect, Persisted, Supervisor};
 
@@ -352,6 +352,7 @@ fn approved_proactive_action_opens_a_ticket_and_denial_does_not() {
         task: "clean cache".to_string(),
         acceptance: Vec::new(),
         chain_depth: 0,
+        direct_command: false,
     };
     let id = supervisor.request_decision(NewDecision::proactive_action(action, "disk is full"));
     let card = supervisor.decision(&id).expect("card raised");
@@ -377,6 +378,7 @@ fn approved_proactive_action_opens_a_ticket_and_denial_does_not() {
         task: "delete old logs".to_string(),
         acceptance: Vec::new(),
         chain_depth: 0,
+        direct_command: false,
     };
     let denied =
         supervisor.request_decision(NewDecision::proactive_action(denied_action, "disk is full"));
@@ -458,6 +460,9 @@ fn slow_judge_queues_a_signal_and_applies_a_notify_reply() {
         message: "disk is at 95%".to_string(),
         task: None,
         acceptance: Vec::new(),
+        remember: Vec::new(),
+        watch: None,
+        command: None,
         next_check_at: 0,
         expires_at: 0,
     };
@@ -486,6 +491,9 @@ fn slow_judge_ask_creates_a_card_and_approval_opens_the_ticket() {
         message: String::new(),
         task: Some("clean old build artifacts".to_string()),
         acceptance: vec!["disk usage is below 80%".to_string()],
+        remember: Vec::new(),
+        watch: None,
+        command: None,
         next_check_at: 0,
         expires_at: 0,
     };
@@ -508,6 +516,89 @@ fn slow_judge_ask_creates_a_card_and_approval_opens_the_ticket() {
 }
 
 #[test]
+fn slow_judge_watch_proposal_only_installs_after_approval() {
+    use aish_supervisor::watch::WatchProposal;
+    let supervisor = Supervisor::new();
+    supervisor.set_proactive_policy(slow_policy(ProactiveDepth::Ask, false));
+    supervisor.observe_proactive_signal(ProactiveSignal::watch_breach(&breach(), 100));
+    let (signal, _) = supervisor.begin_proactive_candidate().expect("candidate");
+    let reply = ProactiveReply {
+        verdict: ProactiveVerdict::Act,
+        depth: ProactiveDepth::Ask,
+        rationale: "an api health monitor is missing".to_string(),
+        evidence: vec!["watch disk: 95% >= 90%".to_string()],
+        message: String::new(),
+        task: None,
+        acceptance: Vec::new(),
+        remember: Vec::new(),
+        watch: Some(WatchProposal {
+            spec: WatchSpec::command("api-http", "api http", "printf 200", "", 500.0, true, 30),
+            why: "would catch a failing endpoint".to_string(),
+        }),
+        command: None,
+        next_check_at: 0,
+        expires_at: 0,
+    };
+    let outcome = supervisor.apply_proactive_reply(&signal.id, &reply);
+    let ProactiveOutcome::Card(card_id) = outcome else {
+        panic!("watch proposal must create an approval card: {outcome:?}");
+    };
+    assert!(
+        supervisor.watch_item("api-http").is_none(),
+        "proposal must not install before consent"
+    );
+    supervisor
+        .decide(&card_id, true)
+        .expect("approve watch card");
+    let item = supervisor.watch_item("api-http").expect("installed watch");
+    assert_eq!(item.kind, WatchKind::Command);
+    assert_eq!(item.command, "printf 200");
+    assert_eq!(item.origin, aish_supervisor::watch::WatchOrigin::Proposed);
+}
+
+#[test]
+fn slow_judge_command_action_requires_approval_then_queues_direct_ticket() {
+    let supervisor = Supervisor::new();
+    supervisor.set_proactive_policy(slow_policy(ProactiveDepth::Ask, false));
+    supervisor.observe_proactive_signal(ProactiveSignal::watch_breach(&breach(), 100));
+    let (signal, _) = supervisor.begin_proactive_candidate().expect("candidate");
+    let reply = ProactiveReply {
+        verdict: ProactiveVerdict::Act,
+        depth: ProactiveDepth::Ask,
+        rationale: "check free disk directly".to_string(),
+        evidence: vec!["watch disk: 95% >= 90%".to_string()],
+        message: String::new(),
+        task: None,
+        acceptance: Vec::new(),
+        remember: Vec::new(),
+        watch: None,
+        command: Some("echo proactive-42".to_string()),
+        next_check_at: 0,
+        expires_at: 0,
+    };
+    let outcome = supervisor.apply_proactive_reply(&signal.id, &reply);
+    let ProactiveOutcome::Card(card_id) = outcome else {
+        panic!("command action must create an approval card: {outcome:?}");
+    };
+    assert!(
+        supervisor.export().tickets.is_empty(),
+        "no ticket before approval"
+    );
+    supervisor
+        .decide(&card_id, true)
+        .expect("approve command card");
+    let tickets = supervisor.export().tickets;
+    assert_eq!(tickets.len(), 1);
+    let ticket_id = &tickets[0].id;
+    assert_eq!(tickets[0].title, "echo proactive-42");
+    assert_eq!(
+        supervisor.direct_command(ticket_id).as_deref(),
+        Some("echo proactive-42"),
+        "the runtime must execute the command directly, not via aish-exec"
+    );
+}
+
+#[test]
 fn slow_judge_act_is_clamped_when_auto_ticket_is_disallowed() {
     let supervisor = Supervisor::new();
     supervisor.set_proactive_policy(slow_policy(ProactiveDepth::Act, false));
@@ -521,6 +612,9 @@ fn slow_judge_act_is_clamped_when_auto_ticket_is_disallowed() {
         message: String::new(),
         task: Some("clean old build artifacts".to_string()),
         acceptance: vec!["disk usage is below 80%".to_string()],
+        remember: Vec::new(),
+        watch: None,
+        command: None,
         next_check_at: 0,
         expires_at: 0,
     };
@@ -541,9 +635,12 @@ fn slow_judge_budget_stops_queueing_after_the_hourly_limit() {
     supervisor.observe_proactive_signal(ProactiveSignal::watch_breach(&breach(), now));
     let _ = supervisor.begin_proactive_candidate().expect("first call");
     // The candidate stays pending until applied; observe another signal in the
-    // same hour and verify the budget refuses it before queueing.
+    // same hour for a different subject and verify the budget refuses it
+    // before queueing. (A same-subject signal is a duplicate pending signal,
+    // covered separately.)
     let mut second_breach = breach();
-    second_breach.value = "96%".to_string();
+    second_breach.id = "mem".to_string();
+    second_breach.name = "mem free".to_string();
     supervisor.observe_proactive_signal(ProactiveSignal::watch_breach(
         &second_breach,
         now.saturating_add(10),
@@ -555,6 +652,40 @@ fn slow_judge_budget_stops_queueing_after_the_hourly_limit() {
             ProactiveOutcome::Refused(reason) if reason == "slow_judge_budget"
         )),
         "budget refusal is logged: {entries:?}"
+    );
+}
+
+#[test]
+fn a_pending_duplicate_signal_is_suppressed_before_the_slow_judge_budget() {
+    let supervisor = Supervisor::new();
+    let mut policy = slow_policy(ProactiveDepth::Notify, false);
+    policy.slow_judge.budget_per_hour = 2;
+    supervisor.set_proactive_policy(policy);
+
+    let now = aish_supervisor::now_secs();
+    supervisor.observe_proactive_signal(ProactiveSignal::watch_breach(&breach(), now));
+    let _ = supervisor.begin_proactive_candidate().expect("first call");
+    let mut repeat = breach();
+    repeat.value = "96%".to_string();
+    let second = supervisor
+        .observe_proactive_signal(ProactiveSignal::watch_breach(&repeat, now + 5))
+        .expect("duplicate evaluates");
+    assert_eq!(
+        second.suppressed_by,
+        Some(aish_supervisor::proactive::SuppressionReason::DuplicateSignal)
+    );
+    assert_eq!(
+        supervisor.proactive_state().pending_slow.len(),
+        1,
+        "the pending subject keeps one slow-judge candidate"
+    );
+    assert!(
+        !supervisor
+            .proactive_log()
+            .iter()
+            .any(|entry| matches!(&entry.outcome, ProactiveOutcome::Refused(_))),
+        "a duplicate must not burn the slow-judge budget: {:?}",
+        supervisor.proactive_log()
     );
 }
 
@@ -720,6 +851,9 @@ fn a_wait_reply_schedules_one_recheck() {
         message: String::new(),
         task: None,
         acceptance: Vec::new(),
+        remember: Vec::new(),
+        watch: None,
+        command: None,
         next_check_at: now + 120,
         expires_at: 0,
     };
@@ -749,6 +883,9 @@ fn slow_judge_reply_uses_canonical_dedupe_key() {
         message: "disk is at 95%".to_string(),
         task: None,
         acceptance: Vec::new(),
+        remember: Vec::new(),
+        watch: None,
+        command: None,
         next_check_at: 0,
         expires_at: 0,
     };
@@ -791,6 +928,9 @@ fn a_muted_category_suppresses_a_queued_slow_judge_reply() {
         message: "disk is at 95%".to_string(),
         task: None,
         acceptance: Vec::new(),
+        remember: Vec::new(),
+        watch: None,
+        command: None,
         next_check_at: 0,
         expires_at: 0,
     };
@@ -823,6 +963,9 @@ fn an_expired_slow_judge_reply_does_not_act() {
         message: "disk is at 95%".to_string(),
         task: None,
         acceptance: Vec::new(),
+        remember: Vec::new(),
+        watch: None,
+        command: None,
         next_check_at: 0,
         expires_at: now.saturating_sub(1),
     };
@@ -920,12 +1063,110 @@ fn timer_notify_path_posts_a_notice_with_slow_judge_disabled() {
         muted: false,
     };
     let decision = supervisor
-        .observe_proactive_signal(ProactiveSignal::timer_health("timer-1", &health, now))
+        .observe_proactive_signal(ProactiveSignal::timer_health(
+            "timer-1",
+            "nightly backup",
+            &health,
+            now,
+        ))
         .expect("evaluates");
     assert_eq!(decision.verdict, ProactiveVerdict::Act);
+    assert!(
+        decision
+            .evidence
+            .iter()
+            .any(|line| line.contains("nightly backup") && line.contains("failures=1")),
+        "the timer evidence must name the scheduled task: {:?}",
+        decision.evidence
+    );
     let notices = supervisor.notices();
     assert_eq!(notices.len(), 1);
     assert!(notices[0].text.contains("定时任务"));
+    assert!(
+        notices[0].text.contains("nightly backup"),
+        "the fallback notice must name the scheduled task: {}",
+        notices[0].text
+    );
+}
+
+#[test]
+fn a_failed_timer_turn_queues_slow_judge_with_its_task() {
+    let supervisor = Supervisor::new();
+    let mut p = policy(ProactiveMode::Active);
+    p.categories.insert(
+        ProactiveCategory::Timer,
+        CategoryPolicy {
+            enabled: true,
+            max_depth: ProactiveDepth::Notify,
+            cooldown_secs: 0,
+            hourly_cap: 10,
+            daily_cap: 10,
+            allow_auto_ticket: false,
+        },
+    );
+    p.slow_judge = SlowJudgePolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    supervisor.set_proactive_policy(p);
+    supervisor.schedule(TimerSpec {
+        id: "tm-backup".to_string(),
+        task: "run nightly backup".to_string(),
+        every_seconds: 60,
+        thread: "th-backup".to_string(),
+        next_due: 60,
+        kind: TimerKind::Goal,
+        once: false,
+        acceptance: Vec::new(),
+    });
+    assert_eq!(supervisor.fire_due_timers(60), 1);
+    let id = supervisor.view().rows()[0].id.clone();
+    supervisor
+        .report(
+            &id,
+            Report {
+                state: ReportState::Failed,
+                summary: "backup failed".to_string(),
+                question: None,
+                reviewed: true,
+            },
+        )
+        .expect("report");
+    supervisor.record_timer_outcome(&id);
+    let pending = supervisor.proactive_state().pending_slow;
+    assert_eq!(pending.len(), 1, "a failed timer turn waits for slow judge");
+    let evidence = pending[0].evidence.summary();
+    assert!(
+        evidence
+            .iter()
+            .any(|line| line.contains("run nightly backup") && line.contains("failures=1")),
+        "slow-judge evidence must carry the task and failure count: {evidence:?}"
+    );
+    let (signal, _) = supervisor
+        .begin_proactive_candidate()
+        .expect("slow judge candidate");
+    let reply = ProactiveReply {
+        verdict: ProactiveVerdict::Act,
+        depth: ProactiveDepth::Notify,
+        rationale: "the scheduled backup failed".to_string(),
+        evidence,
+        message: "nightly backup failed".to_string(),
+        task: None,
+        acceptance: Vec::new(),
+        remember: Vec::new(),
+        watch: None,
+        command: None,
+        next_check_at: 0,
+        expires_at: 0,
+    };
+    assert!(matches!(
+        supervisor.apply_proactive_reply(&signal.id, &reply),
+        ProactiveOutcome::Notice(_)
+    ));
+    assert!(supervisor
+        .notices()
+        .iter()
+        .any(|notice| notice.text == "nightly backup failed"));
 }
 
 #[test]
@@ -972,6 +1213,9 @@ fn wait_replies_cannot_rearm_followups_forever() {
             message: String::new(),
             task: None,
             acceptance: Vec::new(),
+            remember: Vec::new(),
+            watch: None,
+            command: None,
             next_check_at: now + 60,
             expires_at: 0,
         };
@@ -1005,6 +1249,9 @@ fn wait_next_check_at_is_clamped_to_the_followup_limit() {
         message: String::new(),
         task: None,
         acceptance: Vec::new(),
+        remember: Vec::new(),
+        watch: None,
+        command: None,
         next_check_at: now + 10_000,
         expires_at: 0,
     };

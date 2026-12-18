@@ -219,6 +219,13 @@ pub const SLASH_COMMANDS: &[SlashCommandMeta] = &[
         enter: EnterPolicy::Execute,
     },
     SlashCommandMeta {
+        name: "/proactive",
+        desc: "Open the proactive supervisor panel",
+        group: SlashGroup::Sessions,
+        keywords: &["proactive", "supervisor", "notifications"],
+        enter: EnterPolicy::Execute,
+    },
+    SlashCommandMeta {
         name: "/schedule",
         desc: "Register a periodic task with the supervisor daemon",
         group: SlashGroup::Sessions,
@@ -1167,7 +1174,21 @@ mod tests {
                 cmd.name
             );
         }
-        assert_eq!(SLASH_COMMANDS.len(), 31);
+        assert_eq!(SLASH_COMMANDS.len(), 32);
+    }
+
+    #[test]
+    fn proactive_slash_command_opens_with_enter() {
+        let cmd = SLASH_COMMANDS
+            .iter()
+            .find(|cmd| cmd.name == "/proactive")
+            .expect("/proactive is registered");
+        assert_eq!(cmd.enter, EnterPolicy::Execute);
+        assert!(cmd.keywords.contains(&"proactive"));
+        assert!(cmd.keywords.contains(&"supervisor"));
+        assert!(cmd.keywords.contains(&"notifications"));
+        assert_eq!(canonical_slash_command("/proactive"), Some("/proactive"));
+        assert!(is_slash_command_name("/proactive"));
     }
 
     #[test]

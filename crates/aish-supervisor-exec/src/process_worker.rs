@@ -56,6 +56,8 @@ pub const WORKER_ENV: &str = "AISH_SUPERVISOR_WORKER";
 /// and the ticket travel that way: argv is world-readable in the process list,
 /// and this is not a secret but it is not a thing a person types either.
 pub const CONVERSE_ENV: &str = "AISH_WORKER_CONVERSE";
+/// Scratch directory for the child's conversation log, separate from its cwd.
+pub const WORKER_STATE_DIR_ENV: &str = "AISH_WORKER_STATE_DIR";
 
 /// Hidden flag carrying the ticket id into the child.
 ///
@@ -293,14 +295,20 @@ impl Drop for ExecWorker {
 /// The channel is bound *before* the spawn: a child that connects immediately
 /// must find a listener waiting, not a race.
 ///
-/// The child's output goes to a file in the ticket's directory rather than a
-/// pipe: a worker can print for half an hour, and an undrained pipe would block
-/// it at 64 KiB.
+/// The child's output goes to a file in the ticket's scratch directory rather
+/// than a pipe: a worker can print for half an hour, and an undrained pipe would
+/// block it at 64 KiB.
+///
+/// `work_dir` is the effective project directory a ticket named, when it named
+/// one. The child's cwd and `--exec-cwd` follow it; the log and other scratch
+/// artifacts stay in `dir`, so the project tree is never polluted by worker
+/// bookkeeping.
 pub fn spawn_exec_worker(
     program: &Path,
     ticket: &str,
     prompt: &str,
     dir: &Path,
+    work_dir: Option<&Path>,
     max_turns: u32,
     converse: bool,
 ) -> std::io::Result<(Arc<ExecWorker>, Arc<WorkerChannel>)> {
@@ -309,6 +317,7 @@ pub fn spawn_exec_worker(
     let log_path = dir.join(".aish-worker.log");
     let log = std::fs::File::create(&log_path)?;
     let log_err = log.try_clone()?;
+    let cwd = work_dir.unwrap_or(dir);
 
     let mut command = Command::new(program);
     command
@@ -318,7 +327,7 @@ pub fn spawn_exec_worker(
         // the worker were broken.
         .arg(format!("--exec={prompt}"))
         .arg("--exec-cwd")
-        .arg(dir)
+        .arg(cwd)
         // The turn budget travels as argv, not a default: the child is a
         // separate process and cannot read this config, so a person who raised
         // `supervisor.max_turns` must see it applied to the child rung too.
@@ -326,9 +335,10 @@ pub fn spawn_exec_worker(
         // in-process loop used the configured number.
         .arg("--exec-turns")
         .arg(max_turns.to_string())
-        // The child starts in its own directory: a worker that writes a
-        // relative path must land in the ticket's tree, never in the shell's.
-        .current_dir(dir)
+        // The child starts in the effective project directory: a worker that
+        // writes a relative path must land in the project tree (or, when no
+        // directory was named, the ticket's scratch tree), never in the shell's.
+        .current_dir(cwd)
         // The channel and the ticket travel in the environment; argv is
         // world-readable in the process list, and the rule that keeps every
         // other handoff out of argv is worth keeping uniform.
@@ -336,6 +346,7 @@ pub fn spawn_exec_worker(
         .env(aish_supervisor::worker_channel::TICKET_ENV, ticket)
         .env(WORKER_ENV, "1")
         .env(CONVERSE_ENV, if converse { "1" } else { "0" })
+        .env(WORKER_STATE_DIR_ENV, dir)
         // A worker must never start a PTY daemon or another supervisor: it is
         // one turn, and both would outlive it.
         .env("AISH_PTY_DAEMON", "0")
@@ -482,8 +493,11 @@ pub struct ProcessTurn<'a> {
     pub ticket: &'a str,
     /// The prompt the child receives.
     pub prompt: &'a str,
-    /// The ticket's working directory.
+    /// The ticket's scratch directory: the worker log and artifacts live here.
     pub dir: &'a Path,
+    /// The effective project directory to run the child in; `None` falls back to
+    /// [`Self::dir`].
+    pub work_dir: Option<&'a Path>,
     /// Model turns the child may spend before it reports incomplete.
     ///
     /// Forwarded as `--exec-turns`: the child is a separate process, so the
@@ -525,6 +539,7 @@ pub fn run_process_turn(turn: ProcessTurn<'_>) -> Result<TurnOutcome, String> {
         ticket,
         prompt,
         dir,
+        work_dir,
         max_turns,
         gate,
         output,
@@ -534,8 +549,9 @@ pub fn run_process_turn(turn: ProcessTurn<'_>) -> Result<TurnOutcome, String> {
         token,
         converse,
     } = turn;
-    let (worker, channel) = spawn_exec_worker(program, ticket, prompt, dir, max_turns, converse)
-        .map_err(|err| format!("aish --exec could not start: {err}"))?;
+    let (worker, channel) =
+        spawn_exec_worker(program, ticket, prompt, dir, work_dir, max_turns, converse)
+            .map_err(|err| format!("aish --exec could not start: {err}"))?;
     // The turn's own stop switch is the *real* stop path, not a fallback for
     // the runtime's control handle. A person's Stop signals this token
     // synchronously, and the runtime's `Cancel` effect only reaches the process
@@ -1405,7 +1421,10 @@ pub fn run_child_turn_with(
     // everything the worker already learned. Only the text turns are replayed:
     // the tool calls of a past turn are not something this model can re-execute,
     // and replaying them as prose would tell it work happened that did not.
-    let dialog = crate::dialog::Dialog::in_dir(dir);
+    let dialog_dir = std::env::var_os(WORKER_STATE_DIR_ENV)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dir.to_path_buf());
+    let dialog = crate::dialog::Dialog::in_dir(&dialog_dir);
     // A conversation on disk outlives the process, is replayed into every later
     // turn, and sits in a directory an earlier agent on the same ticket may
     // read. A token the person pasted or a worker quoted is redacted before it
@@ -1850,7 +1869,9 @@ mod tests {
                  printf '%s' \"$AISH_WORKER_CHANNEL\" > '{}/channel.txt'\n\
                  printf '%s' \"$AISH_WORKER_TICKET\" > '{}/ticket.txt'\n\
                  printf '%s' \"$*\" > '{}/argv.txt'\n\
+                 pwd -P > '{}/cwd.txt'\n\
                  exit 0\n",
+                tmp.path().display(),
                 tmp.path().display(),
                 tmp.path().display(),
                 tmp.path().display()
@@ -1861,6 +1882,7 @@ mod tests {
             "tk-1",
             "do it",
             tmp.path(),
+            None,
             crate::WORKER_MAX_TURNS,
             false,
         )
@@ -1877,8 +1899,18 @@ mod tests {
             std::fs::read_to_string(tmp.path().join("ticket.txt")).unwrap(),
             "tk-1"
         );
+        let cwd = std::fs::read_to_string(tmp.path().join("cwd.txt")).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(cwd.trim()).unwrap(),
+            std::fs::canonicalize(tmp.path()).unwrap(),
+            "without a named workdir the child runs in its scratch directory"
+        );
         let argv = std::fs::read_to_string(tmp.path().join("argv.txt")).unwrap();
         assert!(argv.contains("--exec"), "{argv}");
+        assert!(
+            argv.contains(&format!("--exec-cwd {}", tmp.path().display())),
+            "the fallback cwd is forwarded as --exec-cwd: {argv}"
+        );
         // The turn budget is forwarded: the child is a separate process, so
         // `supervisor.max_turns` only reaches it as argv.
         assert!(
@@ -1892,6 +1924,61 @@ mod tests {
         assert!(
             !argv.contains("tk-1"),
             "the ticket must not ride on argv: {argv}"
+        );
+        channel.close();
+    }
+
+    #[test]
+    fn a_named_workdir_is_the_childs_cwd_while_the_log_stays_in_scratch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = tmp.path().join("scratch");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let cwd_file = tmp.path().join("cwd.txt");
+        let argv_file = tmp.path().join("argv.txt");
+        let program = stub_program(
+            tmp.path(),
+            &format!(
+                "#!/bin/sh\n\
+                 pwd -P > '{}'\n\
+                 printf '%s' \"$*\" > '{}'\n\
+                 exit 0\n",
+                cwd_file.display(),
+                argv_file.display()
+            ),
+        );
+        let (worker, channel) = spawn_exec_worker(
+            &program,
+            "tk-1",
+            "do it",
+            &scratch,
+            Some(&project),
+            crate::WORKER_MAX_TURNS,
+            false,
+        )
+        .unwrap();
+        assert!(
+            wait_for_exit(&worker, Duration::from_secs(10)).is_some(),
+            "the stub exits"
+        );
+        let cwd = std::fs::read_to_string(&cwd_file).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(cwd.trim()).unwrap(),
+            std::fs::canonicalize(&project).unwrap(),
+            "the child runs in the named project directory"
+        );
+        let argv = std::fs::read_to_string(&argv_file).unwrap();
+        assert!(
+            argv.contains(&format!("--exec-cwd {}", project.display())),
+            "the effective project directory is forwarded as --exec-cwd: {argv}"
+        );
+        assert!(
+            scratch.join(".aish-worker.log").exists(),
+            "the worker log stays in the ticket scratch directory"
+        );
+        assert!(
+            !project.join(".aish-worker.log").exists(),
+            "the project directory must not receive worker bookkeeping"
         );
         channel.close();
     }
@@ -1921,6 +2008,7 @@ mod tests {
             ticket: "tk-1",
             prompt: "do it",
             dir: tmp.path(),
+            work_dir: None,
             max_turns: crate::WORKER_MAX_TURNS,
             gate: gate_for(token.clone()),
             token,
@@ -1939,6 +2027,73 @@ mod tests {
         assert_eq!(row.tools.last().map(|t| t.name.as_str()), Some("bash"));
         assert_eq!(row.tools.last().and_then(|t| t.ok), Some(true));
         assert!(output.lock().get("tk-1").is_some());
+    }
+
+    #[test]
+    fn a_process_turn_runs_in_the_named_workdir_and_cleans_the_scratch_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = tmp.path().join("scratch");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let cwd_file = tmp.path().join("cwd.txt");
+        let log_file = tmp.path().join("log.txt");
+        let scratch_log = scratch.join(".aish-worker.log");
+        let program = stub_program(
+            tmp.path(),
+            &format!(
+                "#!/usr/bin/env python3\n\
+                 import json, os, socket, sys\n\
+                 open({cwd:?}, 'w').write(os.getcwd())\n\
+                 open({log:?}, 'w').write('yes' if os.path.exists({scratch_log:?}) else 'no')\n\
+                 s = socket.socket(socket.AF_UNIX)\n\
+                 s.connect(os.environ['AISH_WORKER_CHANNEL'])\n\
+                 s.sendall(b'{{\"kind\":\"ready\",\"ticket\":\"tk-1\",\"pid\":1}}\\n')\n\
+                 s.sendall(json.dumps({{\"kind\":\"finished\",\"ok\":True,\"text\":\"project done\"}}).encode()+b'\\n')\n\
+                 sys.exit(0)\n",
+                cwd = cwd_file.display().to_string(),
+                log = log_file.display().to_string(),
+                scratch_log = scratch_log.display().to_string(),
+            ),
+        );
+        let sessions = aish_supervisor::session::new_table();
+        let token = turn_for(&sessions, "tk-1");
+        let output: WorkerOutput = Arc::new(parking_lot::Mutex::new(Default::default()));
+        let outcome = run_process_turn(ProcessTurn {
+            program: &program,
+            ticket: "tk-1",
+            prompt: "do it",
+            dir: &scratch,
+            work_dir: Some(&project),
+            max_turns: crate::WORKER_MAX_TURNS,
+            gate: gate_for(token.clone()),
+            token,
+            output: Arc::clone(&output),
+            blocks: None,
+            cancel: &aish_supervisor::runtime::CancelToken::new(),
+            on_spawn: None,
+            converse: false,
+        })
+        .expect("turn runs");
+        assert_eq!(outcome.text, "project done");
+        let cwd = std::fs::read_to_string(&cwd_file).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(cwd.trim()).unwrap(),
+            std::fs::canonicalize(&project).unwrap(),
+            "the child runs in the named project directory"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log_file).unwrap(),
+            "yes",
+            "the worker log is created in the ticket scratch directory while the child runs"
+        );
+        assert!(
+            !scratch_log.exists(),
+            "the scratch log is cleaned up once the turn ends"
+        );
+        assert!(
+            !project.join(".aish-worker.log").exists(),
+            "the project directory must not receive worker bookkeeping"
+        );
     }
 
     /// A conversing child answers, waits, and answers again in the same session.
@@ -1980,6 +2135,7 @@ mod tests {
             ticket: "tk-1",
             prompt: "do it",
             dir: tmp.path(),
+            work_dir: None,
             max_turns: crate::WORKER_MAX_TURNS,
             gate: gate_for(token.clone()),
             token,
@@ -2040,6 +2196,7 @@ mod tests {
             ticket: "tk-1",
             prompt: "do it",
             dir: tmp.path(),
+            work_dir: None,
             max_turns: crate::WORKER_MAX_TURNS,
             gate: gate_for(token.clone()),
             token,
@@ -2081,6 +2238,7 @@ mod tests {
             ticket: "tk-1",
             prompt: "do it",
             dir: tmp.path(),
+            work_dir: None,
             max_turns: crate::WORKER_MAX_TURNS,
             gate: gate_for(token.clone()),
             token,
@@ -2127,6 +2285,7 @@ mod tests {
             ticket: "tk-1",
             prompt: "do it",
             dir: tmp.path(),
+            work_dir: None,
             max_turns: crate::WORKER_MAX_TURNS,
             gate: gate_for(token.clone()),
             token,
@@ -2184,6 +2343,7 @@ mod tests {
             ticket: "tk-1",
             prompt: "do it",
             dir: tmp.path(),
+            work_dir: None,
             max_turns: crate::WORKER_MAX_TURNS,
             gate: gate_for(token.clone()),
             token,
@@ -2228,6 +2388,7 @@ mod tests {
             ticket: "tk-1",
             prompt: "do it",
             dir: tmp.path(),
+            work_dir: None,
             max_turns: crate::WORKER_MAX_TURNS,
             gate: gate_for(token.clone()),
             token,
@@ -2282,6 +2443,7 @@ mod tests {
             ticket: "tk-1",
             prompt: "do it",
             dir: tmp.path(),
+            work_dir: None,
             max_turns: crate::WORKER_MAX_TURNS,
             gate: gate_for(turn_token.clone()),
             token: turn_token,
@@ -2316,6 +2478,7 @@ mod tests {
             ticket: "tk-1",
             prompt: "do it",
             dir: tmp.path(),
+            work_dir: None,
             max_turns: crate::WORKER_MAX_TURNS,
             gate: gate_for(token.clone()),
             token,
@@ -2352,6 +2515,7 @@ mod tests {
             ticket: "tk-1",
             prompt: "do it",
             dir: tmp.path(),
+            work_dir: None,
             max_turns: crate::WORKER_MAX_TURNS,
             gate: gate_for(token.clone()),
             token,

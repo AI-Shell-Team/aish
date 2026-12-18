@@ -14,11 +14,12 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use aish_llm::{ChatMessage, LlmSession};
-use aish_shell::board_proactive::{parse_reply, plan, PROACTIVE_TOOL};
+use aish_shell::board_proactive::{parse_reply, plan, ProactiveHostContext, PROACTIVE_TOOL};
 use aish_supervisor::domain::{Actor, ThreadKey, Trigger, TriggerKind};
 use aish_supervisor::proactive::{
-    CategoryPolicy, ProactiveCategory, ProactiveDepth, ProactiveMode, ProactivePolicy,
-    ProactiveSignal, ProactiveVerdict, SlowJudgePolicy,
+    CategoryPolicy, ProactiveCategory, ProactiveDecision, ProactiveDepth, ProactiveFeedback,
+    ProactiveFeedbackKind, ProactiveLogEntry, ProactiveMode, ProactiveOutcome, ProactivePolicy,
+    ProactiveSignal, ProactiveState, ProactiveVerdict, SlowJudgePolicy,
 };
 use aish_supervisor::watch::{WatchBreach, WatchItem, WatchKind, WatchSpec};
 use aish_supervisor::Supervisor;
@@ -144,6 +145,72 @@ fn session(provider: &Provider) -> LlmSession {
     LlmSession::new(&provider.base, "test-key", "mock-model", None, None)
 }
 
+fn host_context() -> ProactiveHostContext {
+    ProactiveHostContext {
+        now: 100,
+        ..Default::default()
+    }
+}
+
+fn populated_context(signal: &ProactiveSignal) -> ProactiveHostContext {
+    let mut state = ProactiveState::default();
+    state.feedback.push(ProactiveFeedback {
+        signal_id: "ps-old".into(),
+        category: ProactiveCategory::Watch,
+        subject: "old subject".into(),
+        kind: ProactiveFeedbackKind::NotNow,
+        at: 80,
+    });
+    let decision = ProactiveDecision {
+        signal_id: "ps-old".into(),
+        category: ProactiveCategory::Watch,
+        verdict: ProactiveVerdict::Silent,
+        depth: ProactiveDepth::Notify,
+        reason: "earlier reason".into(),
+        evidence: Vec::new(),
+        dedupe_key: "watch:old".into(),
+        suppressed_by: None,
+        evaluated_at: 80,
+        next_check_at: 0,
+        expires_at: 0,
+    };
+    let mut recent_log = vec![ProactiveLogEntry {
+        seq: 1,
+        signal_id: "ps-old".into(),
+        category: ProactiveCategory::Watch,
+        decision,
+        action: None,
+        outcome: ProactiveOutcome::Logged,
+        created_at: 80,
+    }];
+    recent_log.push(ProactiveLogEntry {
+        seq: 2,
+        signal_id: signal.id.clone(),
+        category: ProactiveCategory::Watch,
+        decision: ProactiveDecision {
+            signal_id: signal.id.clone(),
+            category: ProactiveCategory::Watch,
+            verdict: ProactiveVerdict::Act,
+            depth: ProactiveDepth::Notify,
+            reason: "policy allows".into(),
+            evidence: signal.evidence.summary(),
+            dedupe_key: signal.dedupe_key(),
+            suppressed_by: None,
+            evaluated_at: signal.observed_at,
+            next_check_at: 0,
+            expires_at: 0,
+        },
+        action: None,
+        outcome: ProactiveOutcome::Queued,
+        created_at: signal.observed_at,
+    });
+    ProactiveHostContext {
+        state,
+        recent_log,
+        now: signal.observed_at + 50,
+    }
+}
+
 fn policy() -> ProactivePolicy {
     let mut categories = BTreeMap::new();
     categories.insert(
@@ -226,6 +293,7 @@ async fn the_proactive_request_is_tool_less_and_state_is_in_the_tail() {
         &base,
         &signal(),
         &policy(),
+        &populated_context(&signal()),
         &history,
         &view,
         &watches,
@@ -265,7 +333,24 @@ async fn the_proactive_request_is_tool_less_and_state_is_in_the_tail() {
     let signal = blocks[1]["text"].as_str().expect("signal text");
     assert!(state.starts_with("<state>") && state.contains("Proactive policy:"));
     assert!(state.contains("never disturb during meetings"));
+    assert!(
+        state.contains("Recent proactive decisions")
+            && state.contains("earlier reason")
+            && state.contains("User feedback summary")
+            && state.contains("old subject")
+            && state.contains("not_now"),
+        "host state must carry recent decisions and feedback: {state}"
+    );
+    assert!(
+        !state.contains("outcome=Queued") && !state.contains("policy allows"),
+        "the slow judge must not see its own queued request as a prior decision: {state}"
+    );
+    assert!(
+        state.contains("current local time") && state.contains("quiet hours"),
+        "host state must carry local time and quiet hours: {state}"
+    );
     assert!(signal.starts_with("<signal>") && signal.contains("Signal id: ps-"));
+    assert!(signal.contains("Dedupe key: watch:"));
 
     let tools = parsed["tools"].as_array().expect("tools");
     assert_eq!(tools.len(), 1, "only the control-plane tool is declared");
@@ -298,6 +383,7 @@ async fn configured_slow_judge_sampling_reaches_the_provider_request() {
         &base,
         &signal(),
         &configured,
+        &host_context(),
         &[],
         &view,
         &watches,
@@ -352,6 +438,7 @@ async fn an_invalid_tool_reply_is_repaired_with_a_paired_tool_result() {
         &base,
         &signal(),
         &policy(),
+        &host_context(),
         &[],
         &view,
         &watches,
@@ -399,6 +486,7 @@ async fn a_plain_json_reply_is_accepted_when_tools_are_unavailable() {
         &base,
         &signal(),
         &policy(),
+        &host_context(),
         &[],
         &view,
         &watches,

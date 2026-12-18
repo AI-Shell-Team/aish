@@ -573,6 +573,7 @@ pub fn resume_input(card: Option<&ResultCard>) -> String {
 impl crate::Supervisor {
     /// Every session the supervisor knows, newest last.
     pub fn sessions_overview(&self) -> Vec<crate::hub::HubSession> {
+        self.prune_history(crate::now_secs());
         // Locks are taken one at a time, in the same order everywhere: the
         // live table first, then the state. Nesting them here would be the
         // only place that holds two, and one reversed call site is all a
@@ -684,6 +685,7 @@ impl crate::Supervisor {
             card: None,
             conversing: false,
             origin: None,
+            direct_command_approved: false,
         });
         crate::launch_once(&mut state, &id);
         // An id is content-addressed, so the same goal in the same thread is the
@@ -1015,6 +1017,7 @@ mod tests {
             card: None,
             conversing: false,
             origin: None,
+            direct_command_approved: false,
         }
     }
 

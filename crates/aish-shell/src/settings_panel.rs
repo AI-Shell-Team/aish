@@ -181,6 +181,7 @@ pub enum SettingKey {
     EnableScripts,
     PtyDaemonEnabled,
     SupervisorEnabled,
+    SupervisorProactivePreset,
     SupervisorProactiveMode,
     SupervisorProactiveSlowJudge,
     SupervisorProactiveWatch,
@@ -244,6 +245,7 @@ impl SettingKey {
             SettingKey::EnableScripts => "enable_scripts",
             SettingKey::PtyDaemonEnabled => "pty_daemon_enabled",
             SettingKey::SupervisorEnabled => "supervisor_enabled",
+            SettingKey::SupervisorProactivePreset => "supervisor_proactive_preset",
             SettingKey::SupervisorProactiveMode => "supervisor_proactive_mode",
             SettingKey::SupervisorProactiveSlowJudge => "supervisor_proactive_slow_judge",
             SettingKey::SupervisorProactiveWatch => "supervisor_proactive_watch",
@@ -533,6 +535,11 @@ pub const SETTINGS: &[SettingDef] = &[
         key: SettingKey::SupervisorEnabled,
         category: SettingCategory::Advanced,
         kind: SettingKind::Bool,
+    },
+    SettingDef {
+        key: SettingKey::SupervisorProactivePreset,
+        category: SettingCategory::Advanced,
+        kind: SettingKind::Choice(&["quiet", "balanced", "active", "custom"]),
     },
     SettingDef {
         key: SettingKey::SupervisorProactiveMode,
@@ -832,6 +839,9 @@ pub fn current_raw(cfg: &ConfigModel, key: SettingKey) -> String {
         SettingKey::SessionDbPath => cfg.session_db_path.clone().unwrap_or_default(),
         SettingKey::PtyDaemonEnabled => bool_str(cfg.pty_daemon_enabled),
         SettingKey::SupervisorEnabled => bool_str(cfg.supervisor_enabled()),
+        SettingKey::SupervisorProactivePreset => {
+            proactive_preset_name(&cfg.supervisor.proactive).to_string()
+        }
         SettingKey::SupervisorProactiveMode => cfg.supervisor.proactive.mode.as_str().to_string(),
         SettingKey::SupervisorProactiveSlowJudge => {
             bool_str(cfg.supervisor.proactive.slow_judge.enabled)
@@ -995,6 +1005,15 @@ pub fn apply(cfg: &mut ConfigModel, key: SettingKey, value: &str) -> Result<(), 
         SettingKey::EnableScripts => cfg.enable_scripts = parse_bool(value)?,
         SettingKey::PtyDaemonEnabled => cfg.pty_daemon_enabled = parse_bool(value)?,
         SettingKey::SupervisorEnabled => cfg.supervisor.enabled = parse_bool(value)?,
+        SettingKey::SupervisorProactivePreset => {
+            // "custom" keeps every granular field untouched; the concrete
+            // presets replace the whole proactive block with a deterministic
+            // profile so matching in `current_raw` is an exact comparison.
+            if value != "custom" {
+                cfg.supervisor.proactive = proactive_preset_config(value)
+                    .ok_or_else(|| format!("unknown proactive preset: {value}"))?;
+            }
+        }
         SettingKey::SupervisorProactiveMode => {
             cfg.supervisor.proactive.mode =
                 value.parse::<aish_config::SupervisorProactiveMode>()?;
@@ -1058,6 +1077,111 @@ pub fn requires_restart(key: SettingKey) -> bool {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Deterministic high-level proactive profiles exposed by
+/// `SettingKey::SupervisorProactivePreset`.
+///
+/// All presets keep `allow_auto_ticket = false` (opening tickets remains an
+/// explicit opt-in), use `mode = active`, and never touch the supervisor
+/// master switch. Matching against the live config is exact: any manual edit
+/// to a granular field makes the panel report `custom`.
+fn proactive_category(
+    enabled: bool,
+    max_depth: aish_config::SupervisorProactiveDepth,
+    cooldown_secs: u64,
+    hourly_cap: u32,
+    daily_cap: u32,
+) -> aish_config::SupervisorProactiveCategoryConfig {
+    aish_config::SupervisorProactiveCategoryConfig {
+        enabled,
+        max_depth,
+        cooldown_secs,
+        hourly_cap,
+        daily_cap,
+        allow_auto_ticket: false,
+    }
+}
+
+fn quiet_proactive_config() -> aish_config::SupervisorProactiveConfig {
+    use aish_config::SupervisorProactiveDepth::*;
+    aish_config::SupervisorProactiveConfig {
+        mode: aish_config::SupervisorProactiveMode::Active,
+        max_open_cards: 1,
+        quiet_hours: None,
+        categories: aish_config::SupervisorProactiveCategories {
+            watch: proactive_category(true, Notify, 600, 2, 6),
+            explore: proactive_category(false, Observe, 600, 2, 6),
+            timer: proactive_category(false, Notify, 600, 2, 6),
+            review: proactive_category(false, Observe, 600, 2, 6),
+        },
+        slow_judge: aish_config::SupervisorSlowJudgeConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        digest_window_secs: 300,
+        digest_max_items: 4,
+    }
+}
+
+fn balanced_proactive_config() -> aish_config::SupervisorProactiveConfig {
+    use aish_config::SupervisorProactiveDepth::*;
+    aish_config::SupervisorProactiveConfig {
+        mode: aish_config::SupervisorProactiveMode::Active,
+        max_open_cards: 1,
+        quiet_hours: Some(aish_config::SupervisorQuietHours::default()),
+        categories: aish_config::SupervisorProactiveCategories {
+            watch: proactive_category(true, Notify, 300, 4, 20),
+            explore: proactive_category(true, Ask, 600, 2, 8),
+            timer: proactive_category(false, Notify, 300, 4, 20),
+            review: proactive_category(false, Observe, 300, 4, 20),
+        },
+        slow_judge: aish_config::SupervisorSlowJudgeConfig::default(),
+        digest_window_secs: 60,
+        digest_max_items: 8,
+    }
+}
+
+fn active_proactive_config() -> aish_config::SupervisorProactiveConfig {
+    use aish_config::SupervisorProactiveDepth::*;
+    aish_config::SupervisorProactiveConfig {
+        mode: aish_config::SupervisorProactiveMode::Active,
+        max_open_cards: 2,
+        quiet_hours: None,
+        categories: aish_config::SupervisorProactiveCategories {
+            watch: proactive_category(true, Notify, 120, 8, 40),
+            explore: proactive_category(true, Ask, 300, 4, 20),
+            timer: proactive_category(true, Notify, 300, 4, 16),
+            review: proactive_category(false, Observe, 300, 4, 20),
+        },
+        slow_judge: aish_config::SupervisorSlowJudgeConfig {
+            budget_per_hour: 20,
+            ..Default::default()
+        },
+        digest_window_secs: 30,
+        digest_max_items: 12,
+    }
+}
+
+fn proactive_preset_config(name: &str) -> Option<aish_config::SupervisorProactiveConfig> {
+    match name {
+        "quiet" => Some(quiet_proactive_config()),
+        "balanced" => Some(balanced_proactive_config()),
+        "active" => Some(active_proactive_config()),
+        _ => None,
+    }
+}
+
+fn proactive_preset_name(cfg: &aish_config::SupervisorProactiveConfig) -> &'static str {
+    if cfg == &quiet_proactive_config() {
+        "quiet"
+    } else if cfg == &balanced_proactive_config() {
+        "balanced"
+    } else if cfg == &active_proactive_config() {
+        "active"
+    } else {
+        "custom"
+    }
+}
 
 fn bool_str(b: bool) -> String {
     if b {
@@ -1225,6 +1349,7 @@ mod tests {
             SettingKey::EnableScripts,
             SettingKey::PtyDaemonEnabled,
             SettingKey::SupervisorEnabled,
+            SettingKey::SupervisorProactivePreset,
             SettingKey::SupervisorProactiveMode,
             SettingKey::SupervisorProactiveSlowJudge,
             SettingKey::SupervisorProactiveWatch,
@@ -1469,6 +1594,136 @@ mod tests {
             current_raw(&cfg, SettingKey::SupervisorProactiveWatch),
             "false"
         );
+    }
+
+    #[test]
+    fn supervisor_proactive_preset_profiles_match_contract() {
+        // Factory defaults are not one of the curated profiles.
+        let mut cfg = default_cfg();
+        assert_eq!(
+            current_raw(&cfg, SettingKey::SupervisorProactivePreset),
+            "custom"
+        );
+        assert!(requires_restart(SettingKey::SupervisorProactivePreset));
+
+        // quiet: watch-only notify, slow judge off, tight caps/digest, no
+        // quiet hours, and never auto-tickets.
+        apply(&mut cfg, SettingKey::SupervisorProactivePreset, "quiet").unwrap();
+        assert_eq!(
+            current_raw(&cfg, SettingKey::SupervisorProactivePreset),
+            "quiet"
+        );
+        let proactive = &cfg.supervisor.proactive;
+        assert_eq!(proactive.mode, aish_config::SupervisorProactiveMode::Active);
+        assert!(!proactive.slow_judge.enabled);
+        assert!(proactive.quiet_hours.is_none());
+        assert!(proactive.categories.watch.enabled);
+        assert_eq!(
+            proactive.categories.watch.max_depth,
+            aish_config::SupervisorProactiveDepth::Notify
+        );
+        assert!(!proactive.categories.explore.enabled);
+        assert!(!proactive.categories.timer.enabled);
+        assert_eq!(proactive.digest_window_secs, 300);
+        assert_eq!(proactive.digest_max_items, 4);
+        for category in [
+            proactive.categories.watch,
+            proactive.categories.explore,
+            proactive.categories.timer,
+            proactive.categories.review,
+        ] {
+            assert!(!category.allow_auto_ticket);
+        }
+
+        // balanced: watch notify + explore ask, timer off, slow judge on,
+        // default 22:00-08:00 quiet hours, no auto-ticket.
+        apply(&mut cfg, SettingKey::SupervisorProactivePreset, "balanced").unwrap();
+        assert_eq!(
+            current_raw(&cfg, SettingKey::SupervisorProactivePreset),
+            "balanced"
+        );
+        let proactive = &cfg.supervisor.proactive;
+        assert_eq!(proactive.mode, aish_config::SupervisorProactiveMode::Active);
+        assert!(proactive.slow_judge.enabled);
+        let quiet_hours = proactive.quiet_hours.as_ref().expect("quiet hours");
+        assert_eq!(quiet_hours.start, "22:00");
+        assert_eq!(quiet_hours.end, "08:00");
+        assert_eq!(
+            proactive.categories.watch.max_depth,
+            aish_config::SupervisorProactiveDepth::Notify
+        );
+        assert!(proactive.categories.explore.enabled);
+        assert_eq!(
+            proactive.categories.explore.max_depth,
+            aish_config::SupervisorProactiveDepth::Ask
+        );
+        assert!(!proactive.categories.timer.enabled);
+        for category in [
+            proactive.categories.watch,
+            proactive.categories.explore,
+            proactive.categories.timer,
+            proactive.categories.review,
+        ] {
+            assert!(!category.allow_auto_ticket);
+        }
+
+        // active: watch notify + explore ask + timer notify, slow judge on,
+        // higher caps, no auto-ticket.
+        apply(&mut cfg, SettingKey::SupervisorProactivePreset, "active").unwrap();
+        assert_eq!(
+            current_raw(&cfg, SettingKey::SupervisorProactivePreset),
+            "active"
+        );
+        let proactive = &cfg.supervisor.proactive;
+        assert_eq!(proactive.mode, aish_config::SupervisorProactiveMode::Active);
+        assert!(proactive.slow_judge.enabled);
+        assert!(proactive.quiet_hours.is_none());
+        assert!(proactive.categories.watch.enabled);
+        assert_eq!(
+            proactive.categories.watch.max_depth,
+            aish_config::SupervisorProactiveDepth::Notify
+        );
+        assert!(proactive.categories.explore.enabled);
+        assert_eq!(
+            proactive.categories.explore.max_depth,
+            aish_config::SupervisorProactiveDepth::Ask
+        );
+        assert!(proactive.categories.timer.enabled);
+        assert_eq!(
+            proactive.categories.timer.max_depth,
+            aish_config::SupervisorProactiveDepth::Notify
+        );
+        assert!(proactive.categories.watch.hourly_cap >= 8);
+        assert!(proactive.digest_max_items >= 12);
+        for category in [
+            proactive.categories.watch,
+            proactive.categories.explore,
+            proactive.categories.timer,
+            proactive.categories.review,
+        ] {
+            assert!(!category.allow_auto_ticket);
+        }
+    }
+
+    #[test]
+    fn supervisor_proactive_preset_custom_is_noop_and_granular_edits_become_custom() {
+        let mut cfg = default_cfg();
+        apply(&mut cfg, SettingKey::SupervisorProactivePreset, "balanced").unwrap();
+        // A granular edit after selecting a preset must surface as custom.
+        apply(&mut cfg, SettingKey::SupervisorProactiveWatch, "off").unwrap();
+        assert_eq!(
+            current_raw(&cfg, SettingKey::SupervisorProactivePreset),
+            "custom"
+        );
+
+        let before = cfg.supervisor.proactive.clone();
+        apply(&mut cfg, SettingKey::SupervisorProactivePreset, "custom").unwrap();
+        assert_eq!(cfg.supervisor.proactive, before);
+        assert_eq!(
+            current_raw(&cfg, SettingKey::SupervisorProactivePreset),
+            "custom"
+        );
+        assert!(apply(&mut cfg, SettingKey::SupervisorProactivePreset, "turbo").is_err());
     }
 
     #[test]
