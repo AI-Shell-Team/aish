@@ -1545,13 +1545,15 @@ impl AiHandler {
     /// Extract @skill_name references and inject skill prefix.
     /// Example: "@grep do this" → "use grep skill to do this.\n\ndo this"
     fn inject_skill_prefix(&self, text: &str) -> String {
-        let available: Vec<String> = {
+        // Match case-insensitively, but emit the canonical loaded name so the
+        // injected instruction matches the skill catalog the model sees.
+        let available: std::collections::BTreeMap<String, String> = {
             let skill_manager = self.skill_manager.lock().unwrap_or_else(|e| e.into_inner());
             skill_manager
                 .list_skills()
                 .iter()
                 .filter(|s| !s.quarantined)
-                .map(|s| s.metadata.name.to_lowercase())
+                .map(|s| (s.metadata.name.to_lowercase(), s.metadata.name.clone()))
                 .collect()
         };
 
@@ -1559,15 +1561,16 @@ impl AiHandler {
             return text.to_string();
         }
 
-        // Find all @word references
-        let re = regex::Regex::new(r"@(\w+)").unwrap();
-        let mut refs = std::collections::HashSet::new();
+        // Skill names may contain '-' and '_' (see validator.rs), so matching
+        // only \w would truncate names such as `@my-skill`.
+        let re = regex::Regex::new(r"@([\w-]+)").unwrap();
+        let mut refs = std::collections::BTreeSet::new();
 
         for cap in re.captures_iter(text) {
             if let Some(name) = cap.get(1) {
                 let name_lower = name.as_str().to_lowercase();
-                if available.contains(&name_lower) {
-                    refs.insert(name_lower);
+                if let Some(canonical) = available.get(&name_lower) {
+                    refs.insert(canonical.clone());
                 }
             }
         }
@@ -2744,6 +2747,30 @@ mod tests {
 
         let out = handler.inject_skill_prefix("@grep find the config");
         assert_eq!(out, "use grep skill to do this.\n\n@grep find the config");
+    }
+
+    #[test]
+    fn inject_skill_prefix_supports_hyphenated_names_case_insensitively() {
+        let handler = test_handler();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SKILL.md");
+        std::fs::write(
+            &path,
+            "---\nname: My-Skill\ndescription: Hyphen skill\n---\nDo things\n",
+        )
+        .unwrap();
+        handler
+            .skill_manager
+            .lock()
+            .unwrap()
+            .reload_skill(&path)
+            .unwrap();
+
+        let out = handler.inject_skill_prefix("@my-skill do the thing");
+        assert_eq!(
+            out,
+            "use My-Skill skill to do this.\n\n@my-skill do the thing"
+        );
     }
 
     #[test]
