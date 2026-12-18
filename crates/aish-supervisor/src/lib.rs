@@ -3994,7 +3994,7 @@ impl Supervisor {
     /// The monitored values, highest priority first; ties keep sampler order.
     pub fn watch(&self) -> Vec<WatchItem> {
         let mut items = self.state.lock().watch.clone();
-        items.sort_by(|left, right| right.priority.cmp(&left.priority));
+        items.sort_by_key(|right| std::cmp::Reverse(right.priority));
         items
     }
 
@@ -9975,8 +9975,10 @@ mod tests {
             let mut state = supervisor.state.lock();
             let ticket = state.tickets.first_mut().expect("timer ticket");
             ticket.ended = true;
-            let mut card = crate::card::ResultCard::default();
-            card.body = "deploy finished\nmore detail".to_string();
+            let card = crate::card::ResultCard {
+                body: "deploy finished\nmore detail".to_string(),
+                ..Default::default()
+            };
             ticket.card = Some(card);
             (ticket.id.clone(), ticket.started_at)
         };

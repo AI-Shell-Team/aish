@@ -615,7 +615,7 @@ fn evidence_line_grounded(line: &str, grounding: &str) -> bool {
     let compact: Vec<char> = line.chars().filter(|c| !c.is_whitespace()).collect();
     compact.windows(2).any(|pair| {
         let pair: String = pair.iter().collect();
-        pair.chars().any(|c| !c.is_ascii()) && haystack.contains(&pair)
+        !pair.is_ascii() && haystack.contains(&pair)
     })
 }
 
