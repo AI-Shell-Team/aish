@@ -270,6 +270,15 @@ mod tests {
                     Some(program),
                     "the card names the program it is asking about"
                 );
+                assert_eq!(
+                    security
+                        .decision
+                        .as_ref()
+                        .expect("the preflight carries a security decision")
+                        .level,
+                    aish_security::RiskLevel::Medium,
+                    "worker python is medium risk so autonomy can decide it"
+                );
             }
             other => panic!("worker python must ask: {other:?}"),
         }

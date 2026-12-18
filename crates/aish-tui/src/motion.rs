@@ -863,6 +863,7 @@ mod tests {
                     why: "why".to_string(),
                     state: CardState::Pending,
                     at: "12:01".to_string(),
+                    proactive_signal: None,
                 }),
             ],
             auto: Vec::new(),
@@ -901,6 +902,7 @@ mod tests {
                 note: String::new(),
                 at: "12:01".to_string(),
             }],
+            proactive: Default::default(),
         });
         panel.focus = Focus::Input;
         panel
@@ -1218,9 +1220,9 @@ mod tests {
             (140, 40),
             (120, 30),
             (100, 24),
-            (99, 30),
+            (80, 24),
+            (79, 30),
             (200, 60),
-            (100, 24),
         ] {
             let mut screen = Screen::new(w, h);
             view::draw_with(&panel, &Palette::default(), &mut screen, true);

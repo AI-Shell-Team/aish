@@ -1,4 +1,4 @@
-//! Signalling a worker's whole process group.
+//! Signalling a worker's whole process group and running bounded shell probes.
 //!
 //! A worker is spawned in a group of its own (`Command::process_group(0)`), so
 //! its pid is also its pgid. Killing the pid alone is not enough: a worker that
@@ -29,4 +29,114 @@ pub fn kill_group(pid: u32) {
     unsafe {
         libc::killpg(pid as libc::pid_t, libc::SIGKILL);
     }
+}
+
+/// Why a bounded shell command stopped before exiting on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellAbort {
+    Cancelled,
+    TimedOut,
+}
+
+/// Result of one bounded `/bin/sh -c` execution.
+#[derive(Debug)]
+pub struct ShellRun {
+    pub status: Option<std::process::ExitStatus>,
+    pub stdout: String,
+    pub stderr: String,
+    pub aborted: Option<ShellAbort>,
+}
+
+/// Run one literal shell command in its own process group, with a deadline,
+/// optional cancellation and bounded retained output (per stream).
+///
+/// Both direct-command tickets and custom watch probes share this runner so
+/// process-group cleanup, pipe draining and timeout semantics cannot drift.
+pub fn run_shell_command(
+    command: &str,
+    cwd: &std::path::Path,
+    timeout: std::time::Duration,
+    max_output: usize,
+    capture_stderr: bool,
+    cancelled: impl Fn() -> bool,
+) -> std::io::Result<ShellRun> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn drain<R: Read + Send + 'static>(mut reader: R, max_output: usize) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let room = max_output.saturating_sub(out.len());
+                        if room > 0 {
+                            out.extend_from_slice(&chunk[..room.min(n)]);
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&out).trim().to_string());
+        });
+        rx
+    }
+    fn finish(rx: Option<mpsc::Receiver<String>>) -> String {
+        rx.and_then(|rx| rx.recv_timeout(Duration::from_millis(250)).ok())
+            .unwrap_or_default()
+    }
+
+    let mut command_builder = std::process::Command::new("/bin/sh");
+    command_builder
+        .arg("-c")
+        .arg(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .process_group(0)
+        .current_dir(cwd);
+    let mut child = command_builder.spawn()?;
+    let stdout = child.stdout.take().map(|pipe| drain(pipe, max_output));
+    let stderr = child.stderr.take().map(|pipe| drain(pipe, max_output));
+
+    let deadline = Instant::now() + timeout;
+    let mut aborted = None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if cancelled() => {
+                kill_group(child.id());
+                let _ = child.wait();
+                aborted = Some(ShellAbort::Cancelled);
+                break None;
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                kill_group(child.id());
+                let _ = child.wait();
+                aborted = Some(ShellAbort::TimedOut);
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                kill_group(child.id());
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    };
+    Ok(ShellRun {
+        status,
+        stdout: finish(stdout),
+        stderr: finish(stderr),
+        aborted,
+    })
 }

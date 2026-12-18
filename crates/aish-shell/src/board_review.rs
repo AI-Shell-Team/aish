@@ -779,7 +779,7 @@ pub fn apply(
                 outcome.lines.push(format!(
                     "✓ {} 完成：{}",
                     bounded_display(&event.title, MAX_TITLE_IN_LINE),
-                    first_line(&event.card)
+                    aish_supervisor::card::ResultCard::chat_headline(&event.card, 180)
                 ));
             }
             Err(error) => outcome
@@ -924,28 +924,26 @@ pub fn apply(
     // round (the ticket was already accepted) or a refused command already has
     // its own `▲` line above, and a verdict there would claim a decision nobody
     // made.
-    if outcome.accepted || outcome.returned {
+    // The acceptance line already states the verdict and result; a second
+    // "复盘通过" notice would repeat it. A hand-back still gets its explanatory
+    // verdict line because no acceptance line exists for it.
+    if outcome.returned {
         outcome
             .lines
             .push(reply.verdict_line(event, outcome.accepted));
     }
-    if outcome.accepted && !reply.criteria.is_empty() {
-        // A passing verdict is only auditable if the person can see what each
-        // criterion was checked against. Keep each line bounded: this is a
-        // receipt for the criteria, not a second copy of the report.
-        for (index, criterion) in reply.criteria.iter().enumerate() {
-            if !criterion.met {
-                continue;
-            }
-            let evidence = criterion.evidence.trim();
-            outcome.lines.push(format!(
-                "· 验收 {}/{} ✓ {} — {}",
-                index + 1,
-                reply.criteria.len(),
-                bounded_display(criterion.criterion.trim(), 80),
-                bounded_display(evidence, 140)
-            ));
-        }
+    if outcome.accepted && reply.criteria.len() > 1 {
+        // A passing verdict should stay one glance, not one notice per
+        // criterion: the card and detail overlay keep the full verdicts, while
+        // CHAT only needs the pass count.
+        let met = reply
+            .criteria
+            .iter()
+            .filter(|criterion| criterion.met)
+            .count();
+        outcome
+            .lines
+            .push(format!("· 验收 {met}/{} 项通过", reply.criteria.len()));
     }
     // A round that reached no verdict at all — an exception the model did not
     // accept (it cannot) and did not answer, with no steps to follow up and no
@@ -1880,6 +1878,7 @@ mod tests {
             blocked_by: String::new(),
             dependency_held: false,
             waiting_on: Vec::new(),
+            workdir: String::new(),
         }
     }
 
@@ -2001,6 +2000,10 @@ mod tests {
             origin: WatchOrigin::Default,
             kind: WatchKind::Disk,
             note: String::new(),
+            command: String::new(),
+            interval_secs: 0,
+            priority: 0,
+            failed: false,
         }
     }
 
@@ -2222,7 +2225,8 @@ mod tests {
             reply: Reply {
                 message: "done".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -2317,7 +2321,8 @@ mod tests {
             reply: Reply {
                 message: "done".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -2360,7 +2365,8 @@ mod tests {
             reply: Reply {
                 message: String::new(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -2385,7 +2391,8 @@ mod tests {
             reply: Reply {
                 message: "looks done".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -2423,7 +2430,8 @@ mod tests {
             reply: Reply {
                 message: "done".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -2465,7 +2473,8 @@ mod tests {
             reply: Reply {
                 message: "done".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -2513,7 +2522,8 @@ mod tests {
             reply: Reply {
                 message: "done".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -2574,7 +2584,8 @@ mod tests {
             reply: Reply {
                 message: "done".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -2625,7 +2636,8 @@ mod tests {
             reply: Reply {
                 message: "evidence is in report.md".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -3228,7 +3240,8 @@ mod tests {
             reply: Reply {
                 message: "the worker ran out of turns".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -3336,7 +3349,8 @@ mod tests {
             reply: Reply {
                 message: String::new(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -3833,7 +3847,8 @@ mod tests {
             reply: Reply {
                 message: message.to_string(),
                 steps,
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -3914,7 +3929,7 @@ mod tests {
     }
 
     #[test]
-    fn an_accepted_review_shows_each_criterion_evidence_line() {
+    fn an_accepted_review_summarizes_criteria_without_a_notice_per_item() {
         let supervisor = Supervisor::new();
         supervisor.receive(&Trigger {
             acceptance: vec!["the parser test passes".to_string()],
@@ -3932,7 +3947,8 @@ mod tests {
             reply: Reply {
                 message: "done".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -3940,20 +3956,33 @@ mod tests {
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
-            criteria: vec![CriterionVerdict {
-                criterion: "the parser test passes".to_string(),
-                met: true,
-                evidence: "cargo test: 38 passed / 0 failed".to_string(),
-            }],
+            criteria: vec![
+                CriterionVerdict {
+                    criterion: "the parser test passes".to_string(),
+                    met: true,
+                    evidence: "cargo test: 38 passed / 0 failed".to_string(),
+                },
+                CriterionVerdict {
+                    criterion: "the linter is clean".to_string(),
+                    met: true,
+                    evidence: "cargo clippy exit 0".to_string(),
+                },
+            ],
         };
         let mut ledger = ReviewLedger::new();
         let outcome = apply(&event, &reply, &supervisor, &mut ledger);
         assert!(outcome.accepted, "lines: {:?}", outcome.lines);
         assert!(
-            outcome.lines.iter().any(|line| line.contains("验收 1/1 ✓")
-                && line.contains("the parser test passes")
-                && line.contains("cargo test: 38 passed / 0 failed")),
-            "accepted review must show per-criterion evidence: {:?}",
+            outcome.lines.iter().any(|line| line == "· 验收 2/2 项通过"),
+            "accepted review should summarize criteria once: {:?}",
+            outcome.lines
+        );
+        assert!(
+            !outcome
+                .lines
+                .iter()
+                .any(|line| line.contains("cargo test: 38 passed")),
+            "per-criterion evidence stays out of CHAT: {:?}",
             outcome.lines
         );
     }
@@ -3971,7 +4000,8 @@ mod tests {
             reply: Reply {
                 message: "the ask was a test, not a helper".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -4098,7 +4128,8 @@ mod tests {
             reply: Reply {
                 message: "not enough".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -4175,7 +4206,8 @@ mod tests {
             reply: Reply {
                 message: "I am not fully sure".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -4259,7 +4291,8 @@ mod tests {
             reply: Reply {
                 message: "no return code in the report".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -4407,7 +4440,8 @@ mod tests {
             reply: Reply {
                 message: "this is not what was asked".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -4529,7 +4563,8 @@ mod verdict_length_tests {
             reply: Reply {
                 message: thesis,
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: aish_supervisor::hub::SessionBatch::default(),
                 schedule: None,
                 unschedule: Vec::new(),

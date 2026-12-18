@@ -19,11 +19,11 @@
 //!    signal with an empty `history`, and the supervisor appends it to its own
 //!    8-point ring. A sampler that kept its own history would be a second source
 //!    of truth for the trend line.
-//! 2. **Nothing here runs a command the person did not approve.** The sampler
-//!    reads files and system calls; `systemctl --failed` is the only child it
-//!    spawns, and it is a fixed read-only query with a hard timeout. A watch
-//!    proposal cannot add a reading to this set — that is why `WatchKind` is a
-//!    closed enum and not a command string.
+//! 2. **Only approved or configured commands run.** Built-in readings use files
+//!    and system calls; `systemctl --failed` is a fixed read-only query with a
+//!    hard timeout. A `command` monitor runs only after explicit config or a
+//!    person-approved card, and is bounded in length, cadence and run time. The
+//!    explore plugin never proposes one.
 //!
 //! Every value is a pure function of the inputs it documents, so the maths is
 //! unit-tested against synthetic fixtures instead of whatever this machine
@@ -130,16 +130,18 @@ pub fn plan(
                 }
                 if let Some(kind) = &entry.kind {
                     match kind.parse::<WatchKind>() {
-                        Ok(kind) => spec.kind = kind,
+                        Ok(kind) => {
+                            if kind != spec.kind {
+                                spec = WatchSpec::for_kind(id, spec.name.clone(), kind, spec.limit);
+                            }
+                        }
                         Err(err) => {
                             plan.problems.push(format!("supervisor.watch: {id}: {err}"));
                             continue;
                         }
                     }
                 }
-                if let Some(limit) = entry.limit {
-                    spec.limit = limit;
-                }
+                apply_watch_overrides(&mut spec, entry);
                 let spec = spec.trimmed();
                 if let Err(err) = spec.validate() {
                     plan.problems.push(format!("supervisor.watch: {id}: {err}"));
@@ -177,7 +179,9 @@ pub fn plan(
                     continue;
                 };
                 let name = entry.name.clone().unwrap_or_else(|| id.to_string());
-                let spec = WatchSpec::for_kind(id, name, kind, limit).trimmed();
+                let mut spec = WatchSpec::for_kind(id, name, kind, limit);
+                apply_watch_overrides(&mut spec, entry);
+                let spec = spec.trimmed();
                 if let Err(err) = spec.validate() {
                     plan.problems.push(format!("supervisor.watch: {id}: {err}"));
                     continue;
@@ -188,6 +192,28 @@ pub fn plan(
         }
     }
     plan
+}
+
+/// Apply the optional fields a `supervisor.watch.items` entry overrides.
+fn apply_watch_overrides(spec: &mut WatchSpec, entry: &aish_config::SupervisorWatchItemConfig) {
+    if let Some(limit) = entry.limit {
+        spec.limit = limit;
+    }
+    if let Some(unit) = &entry.unit {
+        spec.unit = Some(unit.clone());
+    }
+    if let Some(above_is_bad) = entry.above_is_bad {
+        spec.above_is_bad = Some(above_is_bad);
+    }
+    if let Some(command) = &entry.command {
+        spec.command = command.clone();
+    }
+    if let Some(interval_secs) = entry.interval_secs {
+        spec.interval_secs = interval_secs;
+    }
+    if let Some(priority) = entry.priority {
+        spec.priority = priority;
+    }
 }
 
 /// Percent of a filesystem's blocks that are in use.
@@ -269,6 +295,8 @@ pub struct Pass<'a> {
     pub work_root: Option<std::path::PathBuf>,
     /// The specs the board should currently measure, as the supervisor has them.
     pub specs: Vec<WatchSpec>,
+    /// Current board rows, used to respect a command probe's own cadence.
+    pub existing: &'a [WatchItem],
 }
 
 /// Samples every due signal and hands the readings to `publish`.
@@ -302,25 +330,40 @@ pub fn sample_if_due(pass: &Pass<'_>) -> Option<Vec<WatchItem>> {
 /// One reading of every requested signal, stamped with the sample time.
 ///
 /// Each item's history contains only this reading; the supervisor merges trends.
+/// A custom command probe is skipped while its own interval has not elapsed,
+/// returning its existing row unchanged so the merge keeps the old reading.
 pub fn sample_specs(pass: &Pass<'_>, at: u64) -> Vec<WatchItem> {
-    pass.specs
-        .iter()
-        .map(|spec| {
-            let value = match spec.kind {
-                WatchKind::Disk => root_disk_used_percent(),
-                WatchKind::Load => System::load_average().one,
-                WatchKind::Memory => memory_free_percent(),
-                WatchKind::FailedUnits => failed_unit_count(),
-                WatchKind::CommandFailures => (pass.failure_percent)(),
-                WatchKind::WorkDisk => pass
-                    .work_root
-                    .as_deref()
-                    .map(disk_used_percent_at)
-                    .unwrap_or(0.0),
-            };
-            WatchItem::sample(spec, value, at)
-        })
-        .collect()
+    let mut samples = Vec::with_capacity(pass.specs.len());
+    for spec in &pass.specs {
+        if spec.kind == WatchKind::Command {
+            let interval = spec.effective_interval_secs();
+            if let Some(old) = pass.existing.iter().find(|item| item.id == spec.id) {
+                let has_reading = !old.history.is_empty() || old.failed;
+                if old.at > 0 && at >= old.at && has_reading && at.saturating_sub(old.at) < interval
+                {
+                    continue;
+                }
+            }
+            let value = run_command_probe(&spec.command).unwrap_or(f64::NAN);
+            samples.push(WatchItem::sample(spec, value, at));
+            continue;
+        }
+        let value = match spec.kind {
+            WatchKind::Disk => root_disk_used_percent(),
+            WatchKind::Load => System::load_average().one,
+            WatchKind::Memory => memory_free_percent(),
+            WatchKind::FailedUnits => failed_unit_count(),
+            WatchKind::CommandFailures => (pass.failure_percent)(),
+            WatchKind::WorkDisk => pass
+                .work_root
+                .as_deref()
+                .map(disk_used_percent_at)
+                .unwrap_or(0.0),
+            WatchKind::Command => unreachable!("command probes are handled above"),
+        };
+        samples.push(WatchItem::sample(spec, value, at));
+    }
+    samples
 }
 
 /// One reading of every default signal, for callers without a `Pass`.
@@ -329,6 +372,7 @@ pub fn sample_now() -> Vec<WatchItem> {
         failure_percent: &|| 0.0,
         work_root: None,
         specs: default_specs(None),
+        existing: &[],
     };
     sample_specs(&pass, now_secs())
 }
@@ -429,6 +473,57 @@ fn run_systemctl_failed(timeout: Duration) -> Option<String> {
     }
 }
 
+/// Parses the first whitespace-separated token of a probe's stdout as a finite
+/// number. Anything else (`true`, empty output, NaN, inf) is unreadable.
+fn parse_probe_number(output: &str) -> Option<f64> {
+    let token = output.split_whitespace().next()?;
+    let value: f64 = token.parse().ok()?;
+    value.is_finite().then_some(value)
+}
+
+/// Runs one configured or approved custom probe with the default timeout.
+fn run_command_probe(command: &str) -> Option<f64> {
+    run_command_probe_with_timeout(
+        command,
+        Duration::from_secs(aish_supervisor::watch::COMMAND_PROBE_TIMEOUT_SECS),
+    )
+}
+
+/// Runs `/bin/sh -c command`, returning the first numeric stdout token.
+///
+/// Spawn failure, non-zero exit, timeout, or unparseable output all read as
+/// `None` (the caller stores a non-finite reading, never a false alarm). Output
+/// is drained continuously with a 4 KiB retained byte cap so a chatty command
+/// can neither fill memory nor deadlock on a full pipe.
+fn run_command_probe_with_timeout(command: &str, timeout: Duration) -> Option<f64> {
+    const MAX_RETAINED_OUTPUT: usize = 4096;
+    let actual_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+    let request = aish_security::SecurityRequest::ai_command()
+        .with_cwd(actual_cwd.clone())
+        .with_repo_root(actual_cwd.clone());
+    let decision = aish_security::SecurityManager::new(aish_security::load_policy(None))
+        .decide_with_request(command, &request);
+    if !decision.allow || decision.require_confirmation {
+        return None;
+    }
+    let run = aish_supervisor::process::run_shell_command(
+        command,
+        &actual_cwd,
+        timeout,
+        MAX_RETAINED_OUTPUT,
+        false,
+        || false,
+    )
+    .ok()?;
+    if run.aborted.is_some() {
+        return None;
+    }
+    if !run.status?.success() {
+        return None;
+    }
+    parse_probe_number(&run.stdout)
+}
+
 /// Unix seconds, the timestamp unit the board uses.
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -446,6 +541,7 @@ mod tests {
             failure_percent: failure,
             work_root: None,
             specs: default_specs(None),
+            existing: &[],
         }
     }
 
@@ -701,6 +797,7 @@ mod tests {
             failure_percent: &|| 0.0,
             work_root: None,
             specs: Vec::new(),
+            existing: &[],
         };
         // The cadence is not consumed either, so the next real pass is due.
         assert!(sample_if_due(&empty).is_none());
@@ -724,6 +821,7 @@ mod tests {
             failure_percent: &|| 0.0,
             work_root: Some(std::path::PathBuf::from("/")),
             specs: default_specs(Some(std::path::Path::new("/"))),
+            existing: &[],
         };
         let samples = sample_specs(&pass, 5);
         let work = samples
@@ -731,5 +829,124 @@ mod tests {
             .find(|i| i.kind == WatchKind::WorkDisk)
             .expect("work disk");
         assert!((0.0..=100.0).contains(&work.value), "{}", work.value);
+    }
+
+    #[test]
+    fn a_custom_command_monitor_is_resolved_and_validated() {
+        let resolved = plan(
+            &watch_config(
+                "items:\n  - id: http-health\n    name: http 503\n    kind: command\n    command: \"printf '200'\"\n    limit: 500\n    interval_secs: 15\n    priority: 7\n",
+            ),
+            None,
+        );
+        assert!(resolved.problems.is_empty(), "{:?}", resolved.problems);
+        let spec = resolved
+            .specs
+            .iter()
+            .find(|spec| spec.id == "http-health")
+            .expect("custom monitor");
+        assert_eq!(spec.kind, WatchKind::Command);
+        assert_eq!(spec.command, "printf '200'");
+        assert_eq!(spec.limit, 500.0);
+        assert_eq!(spec.interval_secs, 15);
+        assert_eq!(spec.priority, 7);
+        assert_eq!(spec.resolved().interval_secs, 15);
+        assert_eq!(spec.unit_or_kind(), "");
+
+        // Missing command or an out-of-range cadence is reported, not installed.
+        let invalid = plan(
+            &watch_config(
+                "items:\n  - id: no-command\n    kind: command\n    limit: 1\n  - id: too-fast\n    kind: command\n    command: echo 1\n    interval_secs: 2\n    limit: 1\n",
+            ),
+            None,
+        );
+        assert_eq!(invalid.problems.len(), 2, "{:?}", invalid.problems);
+        assert!(!invalid.specs.iter().any(|spec| spec.id == "no-command"));
+        assert!(!invalid.specs.iter().any(|spec| spec.id == "too-fast"));
+    }
+
+    #[test]
+    fn switching_a_shipped_monitor_to_command_resets_kind_defaults() {
+        let resolved = plan(
+            &watch_config(
+                "items:\n  - id: disk\n    kind: command\n    command: \"printf 42\"\n    limit: 1\n",
+            ),
+            None,
+        );
+        assert!(resolved.problems.is_empty(), "{:?}", resolved.problems);
+        let spec = resolved
+            .specs
+            .iter()
+            .find(|spec| spec.id == "disk")
+            .expect("disk spec");
+        assert_eq!(spec.kind, WatchKind::Command);
+        assert_eq!(spec.unit_or_kind(), "");
+        assert!(spec.above_is_bad_or_kind());
+        assert_eq!(
+            spec.effective_interval_secs(),
+            aish_supervisor::watch::DEFAULT_COMMAND_INTERVAL_SECS
+        );
+    }
+
+    #[test]
+    fn probe_number_parsing_rejects_non_finite_or_non_numeric() {
+        assert_eq!(parse_probe_number("42\n"), Some(42.0));
+        assert_eq!(parse_probe_number("  -3.5 ms\n"), Some(-3.5));
+        assert_eq!(parse_probe_number("NaN"), None);
+        assert_eq!(parse_probe_number("inf"), None);
+        assert_eq!(parse_probe_number("ok"), None);
+        assert_eq!(parse_probe_number(""), None);
+    }
+
+    #[test]
+    fn a_command_probe_reads_stdout_and_honors_timeout() {
+        assert_eq!(
+            run_command_probe_with_timeout("printf '7.5\\n'", Duration::from_secs(1)),
+            Some(7.5)
+        );
+        assert_eq!(
+            run_command_probe_with_timeout("printf 'not-a-number'", Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            run_command_probe_with_timeout("exit 3", Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            run_command_probe_with_timeout("sleep 2", Duration::from_millis(80)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_command_probe_respects_its_interval_and_returns_old_row_when_skipped() {
+        let spec = WatchSpec::command("custom", "custom", "printf '7\\n'", "", 10.0, true, 10);
+        let pass = Pass {
+            failure_percent: &|| 0.0,
+            work_root: None,
+            specs: vec![spec.clone()],
+            existing: &[],
+        };
+        let first = sample_specs(&pass, 100);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].value, 7.0);
+        assert_eq!(first[0].at, 100);
+
+        let old = WatchItem::sample(&spec, 5.0, 100);
+        let existing = [old];
+        let waiting = Pass {
+            failure_percent: &|| 0.0,
+            work_root: None,
+            specs: vec![spec.clone()],
+            existing: &existing,
+        };
+        let skipped = sample_specs(&waiting, 105);
+        assert!(skipped.is_empty(), "not due yet: no sample emitted");
+        let merged = aish_supervisor::watch::merge_samples(existing.to_vec(), skipped);
+        assert_eq!(merged[0].at, 100);
+        assert_eq!(merged[0].value, 5.0, "the existing command row is kept");
+        let due = sample_specs(&waiting, 110);
+        assert_eq!(due[0].at, 110);
+        assert_eq!(due[0].value, 7.0, "due again: run the probe");
     }
 }

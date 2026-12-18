@@ -113,12 +113,12 @@ Long evidence — logs, full command output, diffs — goes into `report.md` (or
 `report.txt`) in this working directory. Your reply is not where it lives.
 
 Your final reply is the result card. It is bounded to a few hundred bytes and it \
-is the only thing the supervisor sees, so lead with the concrete outcome — values, \
-paths, exit codes — at most one decisive line per result, and never paste a \
-transcript there. For code or test work, state the changed files, the exact test \
-command, and its pass/fail counts.
-
-The acceptance criteria listed in the ticket are what you are judged on. Satisfy \
+is the only thing the supervisor shows in CHAT, so lead with the concrete outcome — \
+values, changed files, exit codes, pass/fail counts — at most one decisive line per \
+result, and never paste a transcript there. Never reply only with an acknowledgement \
+such as 'done' or only with a report.md path: state what happened and the number or \
+fact that proves it, putting any report path after the conclusion. The acceptance \
+criteria listed in the ticket are what you are judged on. Satisfy \
 exactly those, and stop as soon as they are satisfied: do not add self-verification \
 the ticket did not ask for.
 
@@ -375,6 +375,39 @@ impl ResultCard {
             kept.push(line);
         }
         kept
+    }
+
+    /// One bounded CHAT headline from raw closing text.
+    ///
+    /// Reuses the same thin-line promotion as [`ResultCard::from_turn`], so a
+    /// worker that opens with "done" or a report path still shows the
+    /// substantive conclusion it stated later.
+    pub fn chat_headline(body: &str, max_chars: usize) -> String {
+        let useful: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !is_tool_noise_line(line))
+            .collect();
+        let fallback = body
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        let line = useful
+            .iter()
+            .copied()
+            .find(|line| !is_thin_chat_line(line))
+            .unwrap_or(if useful.is_empty() {
+                fallback
+            } else {
+                useful[0]
+            });
+        if line.chars().count() <= max_chars {
+            return line.to_string();
+        }
+        let mut out: String = line.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
     }
 
     /// The CHAT line a finished ticket posts: outcome first, then the file.
@@ -744,6 +777,15 @@ const WRITES_A_FILE: [&str; 6] = [
     "patch",
 ];
 
+/// The alphanumeric, path-free text a line carries, lowercased.
+fn meaningful_text(line: &str) -> String {
+    strip_paths(line)
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .collect::<String>()
+        .to_lowercase()
+}
+
 /// Whether a `did` line says nothing a reviewer can judge.
 ///
 /// Two shapes are thin: an acknowledgement (`done`, `ok`, `finished`) and a
@@ -752,11 +794,7 @@ const WRITES_A_FILE: [&str; 6] = [
 /// on the words left after the paths are removed, so a line that names its file
 /// and then says what the file proves passes.
 fn is_thin(line: &str) -> bool {
-    let meaningful = strip_paths(line)
-        .chars()
-        .filter(|ch| ch.is_alphanumeric())
-        .count();
-    meaningful < MIN_SUBSTANTIVE_CHARS
+    meaningful_text(line).chars().count() < MIN_SUBSTANTIVE_CHARS
 }
 
 /// `line` with its path-like tokens removed.
@@ -804,6 +842,40 @@ fn last_substantive_line(body: &str) -> Option<String> {
         .map(|raw| raw.trim().trim_start_matches(['-', '*', '•', '#']).trim())
         .find(|line| line.chars().count() >= PROMOTED_LINE_CHARS && !is_thin(line))
         .map(str::to_string)
+}
+
+/// Whether a line is only an ack or a report pointer for CHAT purposes.
+///
+/// Slightly looser than [`is_thin`]: a concise action like `rewrote
+/// src/parse.rs` is useful (7 meaningful chars after dropping the path), while
+/// `完成，这是 report.md` is not.
+fn is_thin_chat_line(line: &str) -> bool {
+    let meaningful = meaningful_text(line);
+    if meaningful.chars().count() < 6 {
+        return true;
+    }
+    matches!(
+        meaningful.as_str(),
+        "done" | "finished" | "complete" | "completed" | "success" | "ok" | "已完成" | "完成了"
+    )
+}
+
+/// Whether a card line is chatter about execution rather than about the work.
+///
+/// Kept narrow: an internal job handle (`bg_1`), a worker log line, or a line
+/// that opens with a status marker. A line that names a path or a value is
+/// never noise, however it starts.
+fn is_tool_noise_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let head = trimmed.trim_start_matches(['`', '*', '"', '\'']);
+    if let Some(rest) = head.strip_prefix("bg_") {
+        let handle: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        if !handle.is_empty() {
+            return true;
+        }
+    }
+    const OPENERS: [&str; 5] = ["[worker]", "→ ", "✓ ", "✗ ", ".aish-omp.log"];
+    OPENERS.iter().any(|opener| trimmed.starts_with(opener))
 }
 
 /// The `did` lines of a card: the first few non-empty lines of a summary.
@@ -1074,6 +1146,23 @@ mod tests {
             "{:?}",
             bare.chat_line()
         );
+    }
+
+    #[test]
+    fn a_chat_headline_skips_path_only_openers_and_tool_noise() {
+        let body = "完成了，这是 report.md\n`bg_1` 只是先前那条 grep 的收尾\n\
+                    test suite: 38 passed, 0 failed; binary at target/release/aish";
+        let headline = ResultCard::chat_headline(body, 120);
+        assert!(
+            headline.contains("38 passed"),
+            "the substantive result is promoted: {headline}"
+        );
+        assert!(!headline.contains("bg_1"), "{headline}");
+        assert!(!headline.starts_with("完成了"), "{headline}");
+
+        let trimmed = ResultCard::chat_headline(&"验收".repeat(200), 20);
+        assert!(trimmed.chars().count() <= 20, "{trimmed}");
+        assert!(trimmed.ends_with('…'), "{trimmed}");
     }
 
     #[test]

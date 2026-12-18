@@ -115,6 +115,11 @@ pub enum Key {
     Delete,
     /// `Alt+A` / `Ctrl+S`: open the Agent Hub.
     OpenHub,
+    /// `Ctrl+P`: open the proactive panel.
+    ///
+    /// `p` also opens it from CHAT and SIDE; INPUT keeps `p` as text so typing
+    /// a word that begins with it never opens an overlay.
+    OpenProactive,
     /// Ctrl+O: unfold or fold the tool card under the hub's cursor.
     ///
     /// The chord the PTY card's fold line names. `e` does the same thing for
@@ -144,6 +149,7 @@ impl Key {
                 // stays, because a chord cannot be typed while the dialog
                 // composer has focus.
                 KeyCode::Char('o') => Key::Expand,
+                KeyCode::Char('p') | KeyCode::Char('P') => Key::OpenProactive,
                 _ => Key::Ignore,
             };
         }
@@ -399,6 +405,20 @@ pub trait AppHooks {
     /// item, a session or a watch item). `None` when the shell has nothing more
     /// to say.
     fn open_detail(&self, id: &str) -> Option<Detail>;
+
+    /// Record the person's reaction to one proactive decision.
+    ///
+    /// The shell maps the action onto [`aish_supervisor::proactive::ProactiveFeedbackKind`]
+    /// and returns the line the panel shows. The default explains that this
+    /// host cannot send one instead of pretending the feedback was recorded.
+    fn proactive_feedback(
+        &mut self,
+        signal: &str,
+        kind: crate::state::ProactiveFeedbackKind,
+    ) -> String {
+        let _ = (signal, kind);
+        crate::text::proactive_feedback_failed(&crate::text::proactive_unavailable())
+    }
 }
 
 /// One incremental change between snapshots.
@@ -487,7 +507,17 @@ impl ConfirmWindow {
 }
 
 /// Run the fullscreen mode on the real terminal until the user leaves.
-pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
+pub fn run<H: AppHooks>(hooks: H) -> io::Result<()> {
+    run_loop(hooks, false)
+}
+
+/// Run the fullscreen mode with the proactive panel open, returning to the
+/// caller when that panel is closed.
+pub fn run_proactive<H: AppHooks>(hooks: H) -> io::Result<()> {
+    run_loop(hooks, true)
+}
+
+fn run_loop<H: AppHooks>(mut hooks: H, start_proactive: bool) -> io::Result<()> {
     let palette = Palette::default();
 
     // Raw mode is what makes a key press reach the loop at all: cooked mode
@@ -519,6 +549,9 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
         let (mut width, mut height) = terminal::size()?;
         let mut panel = Panel::default();
         panel.apply_snapshot(hooks.snapshot());
+        if start_proactive {
+            panel.open_proactive();
+        }
         refresh(&mut panel, width, height);
         let mut screen = Screen::new(width, height);
         let mut shown = Screen::new(1, 1);
@@ -572,6 +605,11 @@ pub fn run<H: AppHooks>(mut hooks: H) -> io::Result<()> {
                             let key = Key::from_key_event(key_event);
                             match apply_key(key, &mut panel, &mut hooks, width, height) {
                                 Outcome::Continue => {
+                                    // `run_proactive` returns to its caller as
+                                    // soon as the panel that opened it closes.
+                                    if start_proactive && panel.proactive_panel.is_none() {
+                                        break 'panel;
+                                    }
                                     // One clock serves every confirmation, and
                                     // it never extends itself.
                                     confirms.observe(&panel, Instant::now());
@@ -817,6 +855,21 @@ fn apply_key<H: AppHooks>(
         // this key to correct it.
         sync_hub_output(&mut hub, &panel.snapshot, hooks);
         panel.hub = Some(hub);
+        return Outcome::Continue;
+    }
+
+    // The proactive panel owns the keyboard while it is open: its keys must
+    // never decide a card or move the focus behind it.
+    if panel.proactive_panel.is_some() {
+        proactive_key(key, panel, hooks);
+        refresh(panel, width, height);
+        return Outcome::Continue;
+    }
+
+    // Ctrl+P opens the proactive panel from any pane, closing any smaller
+    // overlay first rather than stacking two overlays.
+    if key == Key::OpenProactive {
+        panel.open_proactive();
         return Outcome::Continue;
     }
 
@@ -1541,6 +1594,19 @@ fn text_of(key: Key) -> Option<char> {
 
 /// CHAT's keys (§3).
 fn chat_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H) {
+    // A selected proactive card owns its feedback keys inline. With no selected
+    // proactive card the keys fall through to the existing pane behaviour
+    // (typing in INPUT, or card deny for `n`).
+    if let Some(kind) = inline_feedback_kind(key) {
+        if let Some(signal) = panel
+            .selected_card()
+            .and_then(|card| card.proactive_signal.clone())
+        {
+            let reply = hooks.proactive_feedback(&signal, kind);
+            say(panel, &reply);
+            return;
+        }
+    }
     match key {
         Key::Up | Key::Char('k') => panel.scroll_chat(1),
         Key::Down | Key::Char('j') => panel.scroll_chat(-1),
@@ -1607,6 +1673,7 @@ fn chat_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H) {
         Key::Stop => say(panel, &crate::text::stop_only_side()),
         Key::Remove => say(panel, &crate::text::delete_only_side()),
         Key::Help => panel.help = true,
+        Key::Char('p') => panel.open_proactive(),
         // A printable character pulls the keyboard back to INPUT and types
         // there, so typing never dead-ends in a scrollable pane. The action
         // keys above are matched first, which is what keeps `y`/`n`/`u`/`x`
@@ -1616,6 +1683,19 @@ fn chat_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H) {
             panel.insert_char(ch);
         }
         _ => {}
+    }
+}
+
+/// The inline proactive-feedback action a CHAT key means, if any.
+fn inline_feedback_kind(key: Key) -> Option<crate::state::ProactiveFeedbackKind> {
+    use crate::state::ProactiveFeedbackKind;
+    match key {
+        Key::Char('u') => Some(ProactiveFeedbackKind::Useful),
+        Key::Char('N') => Some(ProactiveFeedbackKind::NotUseful),
+        Key::Char('s') => Some(ProactiveFeedbackKind::NotNow),
+        Key::Char('m') => Some(ProactiveFeedbackKind::MuteCategory),
+        Key::Char('M') => Some(ProactiveFeedbackKind::UnmuteCategory),
+        _ => None,
     }
 }
 
@@ -1896,6 +1976,7 @@ fn side_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H) {
             }
         }
         Key::Help => panel.help = true,
+        Key::Char('p') => panel.open_proactive(),
         Key::PrevCard | Key::NextCard => {
             // `[`/`]` are text here: pull the keyboard back to INPUT.
             panel.focus = Focus::Input;
@@ -1907,6 +1988,48 @@ fn side_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H) {
         }
         _ => {}
     }
+}
+
+/// The proactive panel's keys.
+///
+/// The panel always has one selected decision when the bounded log is
+/// non-empty (newest by default), so `u`/`n`/`s`/`m`/`M` act on that row.
+/// With no decisions every feedback key only explains itself and never calls
+/// the shell: a reaction without a signal id has nothing to attach to.
+fn proactive_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H) {
+    use crate::state::ProactiveFeedbackKind;
+    match key {
+        Key::Cancel | Key::Submit | Key::Help | Key::Char('q') | Key::OpenProactive => {
+            panel.close_overlays();
+        }
+        Key::Up | Key::Char('k') => panel.step_proactive(-1),
+        Key::Down | Key::Char('j') => panel.step_proactive(1),
+        Key::PageUp => panel.step_proactive(-5),
+        Key::PageDown => panel.step_proactive(5),
+        Key::Char('u') => proactive_feedback(panel, hooks, ProactiveFeedbackKind::Useful),
+        // `n` is translated to `Key::Deny` globally; in this overlay it is the
+        // not-useful feedback key rather than a card denial.
+        Key::Deny => proactive_feedback(panel, hooks, ProactiveFeedbackKind::NotUseful),
+        Key::Char('s') => proactive_feedback(panel, hooks, ProactiveFeedbackKind::NotNow),
+        Key::Char('m') => proactive_feedback(panel, hooks, ProactiveFeedbackKind::MuteCategory),
+        Key::Char('M') => proactive_feedback(panel, hooks, ProactiveFeedbackKind::UnmuteCategory),
+        _ => {}
+    }
+}
+
+/// Send one feedback action for the selected proactive decision.
+fn proactive_feedback<H: AppHooks>(
+    panel: &mut Panel,
+    hooks: &mut H,
+    kind: crate::state::ProactiveFeedbackKind,
+) {
+    let Some(decision) = panel.selected_proactive() else {
+        say(panel, &crate::text::proactive_no_decision_selected());
+        return;
+    };
+    let signal = decision.signal_id.clone();
+    let reply = hooks.proactive_feedback(&signal, kind);
+    say(panel, &reply);
 }
 
 /// What one key means for the loop.
@@ -2280,6 +2403,8 @@ mod tests {
         conversed: Vec<(String, String)>,
         /// What `converse_session` answers: a worker that cannot take one.
         can_converse: bool,
+        /// Proactive feedback actions the panel dispatched.
+        proactive_feedback: Vec<(String, crate::state::ProactiveFeedbackKind)>,
     }
 
     impl AppHooks for FakeHooks {
@@ -2348,6 +2473,14 @@ mod tests {
             self.conversed.push((id.to_string(), text.to_string()));
             self.can_converse
         }
+        fn proactive_feedback(
+            &mut self,
+            signal: &str,
+            kind: crate::state::ProactiveFeedbackKind,
+        ) -> String {
+            self.proactive_feedback.push((signal.to_string(), kind));
+            crate::text::proactive_feedback_ok(kind)
+        }
     }
 
     fn card(id: &str, state: CardState) -> TimelineItem {
@@ -2360,6 +2493,21 @@ mod tests {
             why: "why".to_string(),
             state,
             at: "14:05".to_string(),
+            proactive_signal: None,
+        })
+    }
+
+    fn proactive_card(id: &str, signal: Option<&str>) -> TimelineItem {
+        TimelineItem::Card(DecisionCard {
+            id: id.to_string(),
+            kind: CardKind::Proactive,
+            ticket: String::new(),
+            risk: String::new(),
+            what: "打开工单".to_string(),
+            why: "依据：磁盘接近上限".to_string(),
+            state: CardState::Pending,
+            at: "14:05".to_string(),
+            proactive_signal: signal.map(str::to_string),
         })
     }
 
@@ -2390,6 +2538,7 @@ mod tests {
                     idle: String::new(),
                 }],
                 watch: Vec::new(),
+                proactive: Default::default(),
                 auto: Vec::new(),
                 agenda: Vec::new(),
                 agenda_hidden: 0,
@@ -4671,5 +4820,209 @@ mod tests {
         assert!(panel.hub.as_ref().unwrap().narrow_detail, "Tab shows it");
         narrow(Key::Next, &mut panel, &mut hooks);
         assert!(!panel.hub.as_ref().unwrap().narrow_detail, "Tab hides it");
+    }
+
+    fn proactive_decision(id: &str) -> crate::state::ProactiveDecision {
+        crate::state::ProactiveDecision {
+            signal_id: id.to_string(),
+            category: "watch".to_string(),
+            verdict: "act".to_string(),
+            silent: false,
+            depth: "notify".to_string(),
+            outcome: "logged".to_string(),
+            suppressed_by: String::new(),
+            why: String::new(),
+            created_at: "12:00".to_string(),
+        }
+    }
+
+    fn proactive_hooks(ids: &[&str]) -> FakeHooks {
+        let mut hooks = busy();
+        hooks.snapshot.proactive = crate::state::ProactiveView {
+            mode: "active".to_string(),
+            categories_enabled: vec!["watch".to_string()],
+            recent_log: ids.iter().map(|id| proactive_decision(id)).collect(),
+            ..crate::state::ProactiveView::default()
+        };
+        hooks
+    }
+
+    #[test]
+    fn ctrl_p_opens_the_proactive_panel_and_input_keeps_p_as_text() {
+        let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert_eq!(Key::from_key_event(ctrl_p), Key::OpenProactive);
+
+        let mut hooks = proactive_hooks(&["sig-1"]);
+        let mut panel = start(&mut hooks);
+        type_str("please", &mut panel, &mut hooks);
+        assert_eq!(panel.draft, "please");
+        assert!(
+            panel.proactive_panel.is_none(),
+            "typing p in INPUT must not open an overlay"
+        );
+        press(Key::OpenProactive, &mut panel, &mut hooks);
+        assert!(panel.proactive_panel.is_some());
+        press(Key::Cancel, &mut panel, &mut hooks);
+        assert!(panel.proactive_panel.is_none());
+
+        // `p` opens it from SIDE too; the composer keeps its parked draft.
+        panel.focus = Focus::Side;
+        press(Key::Char('p'), &mut panel, &mut hooks);
+        assert!(panel.proactive_panel.is_some());
+        assert_eq!(panel.draft, "please");
+        press(Key::Cancel, &mut panel, &mut hooks);
+        assert!(!panel.overlay_open());
+    }
+
+    #[test]
+    fn proactive_feedback_keys_dispatch_the_selected_decision() {
+        let mut hooks = proactive_hooks(&["sig-old", "sig-new"]);
+        let mut panel = start(&mut hooks);
+        press(Key::OpenProactive, &mut panel, &mut hooks);
+
+        press(Key::Char('u'), &mut panel, &mut hooks);
+        assert_eq!(
+            hooks.proactive_feedback,
+            vec![(
+                "sig-new".to_string(),
+                crate::state::ProactiveFeedbackKind::Useful
+            )]
+        );
+        assert!(
+            panel.hint.as_deref().is_some_and(|hint| hint
+                == crate::text::proactive_feedback_ok(crate::state::ProactiveFeedbackKind::Useful)),
+            "the confirmation is shown without a raw signal id: {:?}",
+            panel.hint
+        );
+
+        // Move to the older decision; every action now targets it.
+        press(Key::Up, &mut panel, &mut hooks);
+        assert_eq!(
+            Key::from_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+            Key::Deny,
+            "the real `n` key arrives as Deny"
+        );
+        for (key, kind) in [
+            (Key::Deny, crate::state::ProactiveFeedbackKind::NotUseful),
+            (Key::Char('s'), crate::state::ProactiveFeedbackKind::NotNow),
+            (
+                Key::Char('m'),
+                crate::state::ProactiveFeedbackKind::MuteCategory,
+            ),
+            (
+                Key::Char('M'),
+                crate::state::ProactiveFeedbackKind::UnmuteCategory,
+            ),
+        ] {
+            press(key, &mut panel, &mut hooks);
+            let (signal, got) = hooks.proactive_feedback.last().unwrap();
+            assert_eq!(signal, "sig-old");
+            assert_eq!(*got, kind);
+        }
+        assert_eq!(hooks.proactive_feedback.len(), 5);
+    }
+
+    #[test]
+    fn proactive_feedback_without_a_decision_never_reaches_the_shell() {
+        let mut hooks = proactive_hooks(&[]);
+        let mut panel = start(&mut hooks);
+        press(Key::OpenProactive, &mut panel, &mut hooks);
+        for key in [
+            Key::Char('u'),
+            Key::Deny,
+            Key::Char('s'),
+            Key::Char('m'),
+            Key::Char('M'),
+        ] {
+            press(key, &mut panel, &mut hooks);
+        }
+        assert!(
+            hooks.proactive_feedback.is_empty(),
+            "no decision selected means no feedback call"
+        );
+        let expected = crate::text::proactive_no_decision_selected();
+        assert_eq!(panel.hint.as_deref(), Some(expected.as_str()));
+        assert!(
+            panel.proactive_panel.is_some(),
+            "the panel stays open to say why"
+        );
+    }
+
+    /// Feedback keys outside the panel are ordinary keys, not silent actions.
+    #[test]
+    fn feedback_keys_do_not_fire_outside_the_proactive_panel() {
+        let mut hooks = proactive_hooks(&["sig-1"]);
+        let mut panel = start(&mut hooks);
+        press(Key::Char('u'), &mut panel, &mut hooks);
+        assert!(hooks.proactive_feedback.is_empty());
+        assert_eq!(panel.draft, "u");
+    }
+
+    #[test]
+    fn proactive_card_inline_feedback_dispatches_the_selected_signal() {
+        let mut hooks = busy();
+        hooks.snapshot.timeline = vec![proactive_card("d-pro", Some("sig-7"))];
+        let mut panel = start(&mut hooks);
+        panel.focus_chat();
+
+        for (key, kind) in [
+            (Key::Char('u'), crate::state::ProactiveFeedbackKind::Useful),
+            (
+                Key::Char('N'),
+                crate::state::ProactiveFeedbackKind::NotUseful,
+            ),
+            (Key::Char('s'), crate::state::ProactiveFeedbackKind::NotNow),
+            (
+                Key::Char('m'),
+                crate::state::ProactiveFeedbackKind::MuteCategory,
+            ),
+            (
+                Key::Char('M'),
+                crate::state::ProactiveFeedbackKind::UnmuteCategory,
+            ),
+        ] {
+            press(key, &mut panel, &mut hooks);
+            assert_eq!(
+                hooks.proactive_feedback.last(),
+                Some(&("sig-7".to_string(), kind))
+            );
+            assert!(
+                panel
+                    .hint
+                    .as_deref()
+                    .is_some_and(|hint| hint.contains(&crate::text::proactive_feedback_label(kind))),
+                "the confirmation is shown: {:?}",
+                panel.hint
+            );
+            assert!(panel.draft.is_empty(), "feedback keys must not become text");
+        }
+        assert_eq!(hooks.proactive_feedback.len(), 5);
+        assert_eq!(panel.focus, Focus::Chat);
+    }
+
+    #[test]
+    fn proactive_card_keeps_deny_and_without_a_signal_falls_back_to_typing() {
+        let mut hooks = busy();
+        hooks.snapshot.timeline = vec![proactive_card("d-pro", None)];
+        let mut panel = start(&mut hooks);
+        panel.focus_chat();
+
+        for ch in ['u', 'N', 's', 'm', 'M'] {
+            press(Key::Char(ch), &mut panel, &mut hooks);
+        }
+        assert!(hooks.proactive_feedback.is_empty());
+        assert_eq!(panel.draft, "uNsmM");
+        assert_eq!(panel.focus, Focus::Input);
+
+        let mut hooks = busy();
+        hooks.snapshot.timeline = vec![proactive_card("d-pro", Some("sig-7"))];
+        let mut panel = start(&mut hooks);
+        panel.focus_chat();
+        press(Key::Deny, &mut panel, &mut hooks);
+        assert_eq!(hooks.decided, vec![("d-pro".to_string(), false)]);
+        assert!(
+            hooks.proactive_feedback.is_empty(),
+            "`n` stays the card's deny key"
+        );
     }
 }

@@ -229,6 +229,12 @@ pub enum Request {
     /// Record the person's reaction to one proactive signal: `useful`,
     /// `not_useful`, `not_now`, `mute_category` or `unmute_category`.
     ProactiveFeedback { signal: String, kind: String },
+    /// Debug/test entry point: inject one normalized proactive signal through
+    /// the same gate as production signals. The daemon still applies all
+    /// policy limits and approval rules.
+    SimulateProactiveSignal {
+        signal: crate::proactive::ProactiveSignal,
+    },
     /// Undo an automatic decision within its undo window.
     Undo { auto: String },
     /// Register a periodic task.
@@ -529,6 +535,14 @@ impl DaemonState {
                     Err(err) => ResponseBody::no(err),
                 }
             }
+            Request::SimulateProactiveSignal { signal } => {
+                let signal_id = signal.id.clone();
+                let decision = self.supervisor.observe_proactive_signal(signal.clone());
+                self.persisted(ResponseBody::yes(serde_json::json!({
+                    "signal": signal_id,
+                    "decision": decision,
+                })))
+            }
             Request::RemoveWatch { watch } => {
                 if self.supervisor.remove_watch(watch) {
                     self.persisted(ResponseBody::yes(serde_json::json!({ "watch": watch })))
@@ -577,6 +591,7 @@ impl DaemonState {
                 // executor, not re-probed: `PATH` is process-global, so a second
                 // scan could name a different binary than the one a ticket runs.
                 wire.backends = self.agents.backend_chain();
+                wire.proactive = ProactiveWire::from_supervisor(&self.supervisor);
                 match serde_json::to_value(wire) {
                     Ok(payload) => ResponseBody::yes(payload),
                     Err(err) => ResponseBody::no(err.to_string()),
@@ -685,6 +700,10 @@ pub struct ViewWire {
     /// monitor. A monitor exists only after a person answers a card.
     #[serde(default)]
     pub explore: ExploreWire,
+    /// Read-only proactive-plane summary and recent audit rows. Defaulted so
+    /// older clients simply do not show it.
+    #[serde(default)]
+    pub proactive: ProactiveWire,
     /// The worker ladder this daemon can dispatch on, in escalation order
     /// (`claude, omp, aish-exec, aish`).
     ///
@@ -700,6 +719,65 @@ pub struct ViewWire {
     /// projection themselves (a test, a scripted harness).
     #[serde(default)]
     pub backends: String,
+}
+
+/// The proactive plane, as the board and slow judge read it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ProactiveWire {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub categories_enabled: Vec<String>,
+    #[serde(default)]
+    pub pending_slow: usize,
+    #[serde(default)]
+    pub pending_digest: usize,
+    #[serde(default)]
+    pub followups: usize,
+    #[serde(default)]
+    pub feedback: usize,
+    #[serde(default)]
+    pub muted_categories: Vec<String>,
+    /// Bounded recent proactive audit rows, oldest first.
+    #[serde(default)]
+    pub recent_log: Vec<crate::proactive::ProactiveLogEntry>,
+    /// Grouped per-signal history, oldest signal update first.
+    #[serde(default)]
+    pub timeline: Vec<crate::proactive::ProactiveTimelineEntry>,
+}
+
+impl ProactiveWire {
+    /// Project the supervisor's live proactive state into the wire shape.
+    pub fn from_supervisor(supervisor: &crate::Supervisor) -> Self {
+        let policy = supervisor.proactive_policy();
+        let state = supervisor.proactive_state();
+        let mut recent_log = supervisor.proactive_log();
+        let timeline = crate::proactive::timeline_from_log(&recent_log, 10);
+        let keep = 10usize;
+        if recent_log.len() > keep {
+            recent_log.drain(..recent_log.len() - keep);
+        }
+        Self {
+            mode: policy.mode.as_str().to_string(),
+            categories_enabled: policy
+                .categories
+                .iter()
+                .filter(|(_, category)| category.enabled)
+                .map(|(category, _)| category.as_str().to_string())
+                .collect(),
+            pending_slow: state.pending_slow.len(),
+            pending_digest: state.pending_digest.len(),
+            followups: state.followups.len(),
+            feedback: state.feedback.len(),
+            muted_categories: state
+                .muted_categories
+                .iter()
+                .map(|category| category.as_str().to_string())
+                .collect(),
+            recent_log,
+            timeline,
+        }
+    }
 }
 
 /// The exploration plugin, as the panel reads it.
@@ -819,6 +897,13 @@ pub struct ScheduleWire {
     /// than the field reads every row as the periodic timer it was.
     #[serde(default)]
     pub once: bool,
+    /// How many times this timer has run. Defaulted for older clients.
+    #[serde(default)]
+    pub runs: usize,
+    /// The detail of the most recent run, or empty when it never ran.
+    /// Defaulted for older clients.
+    #[serde(default)]
+    pub last_run: String,
 }
 
 /// One live session row.
@@ -939,6 +1024,18 @@ pub struct WatchWire {
     /// formats a watch the same way.
     #[serde(default)]
     pub display: String,
+    /// The latest custom probe failed or timed out; `value` stays finite.
+    #[serde(default)]
+    pub failed: bool,
+    /// Custom command definition; empty for built-in kinds.
+    #[serde(default)]
+    pub command: String,
+    /// Custom command cadence in seconds; 0 for built-in kinds.
+    #[serde(default)]
+    pub interval_secs: u64,
+    /// Panel ordering weight.
+    #[serde(default)]
+    pub priority: i32,
 }
 
 impl From<&crate::watch::WatchItem> for WatchWire {
@@ -958,6 +1055,10 @@ impl From<&crate::watch::WatchItem> for WatchWire {
             note: item.note.clone(),
             pending: item.is_pending(),
             display: item.display_value(),
+            failed: item.failed,
+            command: item.command.clone(),
+            interval_secs: item.interval_secs,
+            priority: item.priority,
         }
     }
 }
@@ -980,6 +1081,9 @@ pub struct TicketRowWire {
     /// The ticket's creating ask, as the detail zone shows it.
     #[serde(default)]
     pub goal: String,
+    /// Project directory named by the ticket's history; empty when none.
+    #[serde(default)]
+    pub workdir: String,
     /// Acceptance contract for this ticket.
     #[serde(default)]
     pub acceptance: Vec<String>,
@@ -1163,14 +1267,22 @@ impl ViewWire {
         self.schedule = supervisor
             .scheduled()
             .into_iter()
-            .map(|timer| ScheduleWire {
-                id: timer.id.clone(),
-                task: timer.task.clone(),
-                kind: timer.kind.as_str().to_string(),
-                period: timer.period_label(),
-                due_in: timer.next_due.saturating_sub(now),
-                thread: timer.thread.clone(),
-                once: timer.once,
+            .map(|timer| {
+                let runs = supervisor.timer_runs(&timer.id);
+                ScheduleWire {
+                    id: timer.id.clone(),
+                    task: timer.task.clone(),
+                    kind: timer.kind.as_str().to_string(),
+                    period: timer.period_label(),
+                    due_in: timer.next_due.saturating_sub(now),
+                    thread: timer.thread.clone(),
+                    once: timer.once,
+                    runs: runs.len(),
+                    last_run: runs
+                        .last()
+                        .map(|run| run.detail.clone())
+                        .unwrap_or_default(),
+                }
             })
             .collect();
         self.hub = supervisor.sessions_overview();
@@ -1207,6 +1319,7 @@ impl From<&crate::TicketRow> for TicketRowWire {
             thread: row.thread.clone(),
             worker: row.worker.clone(),
             goal: row.goal.clone(),
+            workdir: row.workdir.clone(),
             acceptance: row.acceptance.clone(),
             review_body: row.review_body.clone(),
             priority: row.priority,

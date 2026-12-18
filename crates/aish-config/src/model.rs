@@ -658,10 +658,11 @@ impl SupervisorExploreConfig {
 /// person changes their thresholds, adds a monitor of their own, or switches a
 /// shipped one off. An empty section keeps the shipped set exactly as it is.
 ///
-/// The set of *readings* stays closed (`aish_supervisor::watch::WatchKind`):
-/// an entry names a kind and a threshold, never a command. A monitor is
-/// sampled every two seconds for as long as the daemon lives, so an arbitrary
-/// command here would be an execution loop the security layer never sees again.
+/// The built-in readings stay a closed set, but an entry may add a
+/// `kind: command` probe for anything else (an HTTP status code, a service's
+/// own health number). A command monitor is explicit config, bounded in length
+/// and cadence, and bounded per sample by a timeout; the supervisor can propose
+/// one only as an approval card.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SupervisorWatchConfig {
@@ -701,10 +702,23 @@ pub struct SupervisorWatchItemConfig {
     /// id.
     pub name: Option<String>,
     /// What it measures: `disk`, `load`, `memory`, `failed_units`,
-    /// `command_failures` or `work_disk`. Default: the shipped kind.
+    /// `command_failures`, `work_disk` or `command`. Default: the shipped kind.
     pub kind: Option<String>,
     /// The threshold, in the reading's own unit. Default: the shipped limit.
     pub limit: Option<f64>,
+    /// Unit suffix for a custom signal (for example `%`, `MB`, `ms`, `s`).
+    /// Default: the kind's own unit.
+    pub unit: Option<String>,
+    /// Whether crossing upward is the problem; false means lower is worse.
+    /// Default: the shipped or kind's own direction.
+    pub above_is_bad: Option<bool>,
+    /// Shell command for `kind: command`; stdout's first whitespace token must
+    /// be a finite number.
+    pub command: Option<String>,
+    /// Seconds between samples for `kind: command` (5..=86400, default 30).
+    pub interval_secs: Option<u64>,
+    /// Panel ordering weight: higher appears first (-100..=100).
+    pub priority: Option<i32>,
 }
 
 impl Default for SupervisorWatchItemConfig {
@@ -715,6 +729,11 @@ impl Default for SupervisorWatchItemConfig {
             name: None,
             kind: None,
             limit: None,
+            unit: None,
+            above_is_bad: None,
+            command: None,
+            interval_secs: None,
+            priority: None,
         }
     }
 }
@@ -1008,6 +1027,7 @@ impl Default for SupervisorProactiveCategories {
                 ..SupervisorProactiveCategoryConfig::default()
             },
             timer: SupervisorProactiveCategoryConfig {
+                enabled: true,
                 max_depth: SupervisorProactiveDepth::Notify,
                 ..SupervisorProactiveCategoryConfig::default()
             },
@@ -1855,15 +1875,20 @@ api_key: sk-test
     #[test]
     fn a_watch_entry_round_trips_every_field() {
         let config: ConfigModel = serde_yaml::from_str(
-            "supervisor:\n  watch:\n    items:\n      - id: workdisk\n        enabled: true\n        name: work disk\n        kind: work_disk\n        limit: 85.5\n",
+            "supervisor:\n  watch:\n    items:\n      - id: api-http\n        enabled: true\n        name: api http\n        kind: command\n        command: printf 200\n        limit: 500\n        unit: ''\n        above_is_bad: true\n        interval_secs: 15\n        priority: 9\n",
         )
         .expect("watch entry parses");
         let item = &config.supervisor.watch.items[0];
-        assert_eq!(item.id, "workdisk");
+        assert_eq!(item.id, "api-http");
         assert!(item.enabled);
-        assert_eq!(item.name.as_deref(), Some("work disk"));
-        assert_eq!(item.kind.as_deref(), Some("work_disk"));
-        assert_eq!(item.limit, Some(85.5));
+        assert_eq!(item.name.as_deref(), Some("api http"));
+        assert_eq!(item.kind.as_deref(), Some("command"));
+        assert_eq!(item.command.as_deref(), Some("printf 200"));
+        assert_eq!(item.limit, Some(500.0));
+        assert_eq!(item.unit.as_deref(), Some(""));
+        assert_eq!(item.above_is_bad, Some(true));
+        assert_eq!(item.interval_secs, Some(15));
+        assert_eq!(item.priority, Some(9));
 
         // A wrong type is a load error, not a silent fallback: a string limit
         // would otherwise be dropped and the entry would silently keep the
@@ -2339,6 +2364,10 @@ mcp:
             "watch self-decision is on by default"
         );
         assert!(
+            config.supervisor.proactive.categories.timer.enabled,
+            "timer self-decision is on by default"
+        );
+        assert!(
             !config.supervisor.proactive.categories.explore.enabled,
             "other categories stay opt-in"
         );
@@ -2387,6 +2416,7 @@ mcp:
             SupervisorProactiveMode::Active
         );
         assert!(config.supervisor.proactive.categories.watch.enabled);
+        assert!(config.supervisor.proactive.categories.timer.enabled);
         assert!(!config.supervisor.proactive.categories.explore.enabled);
     }
 
@@ -2406,6 +2436,7 @@ mcp:
         let categories = &config.supervisor.proactive.categories;
         assert!(!categories.explore.enabled);
         assert_eq!(categories.explore.max_depth, SupervisorProactiveDepth::Ask);
+        assert!(categories.timer.enabled, "timer defaults to enabled");
         assert_eq!(categories.timer.max_depth, SupervisorProactiveDepth::Notify);
         assert_eq!(
             categories.review.max_depth,

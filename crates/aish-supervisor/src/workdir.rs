@@ -54,6 +54,57 @@ fn ascii_boundary(text: &str, start: usize, end: usize) -> bool {
     !wordish(before) && !wordish(after)
 }
 
+/// Characters that end an unquoted directory token.
+fn breaks_unquoted_directory(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '。' | '，'
+                | ','
+                | '；'
+                | ';'
+                | '、'
+                | '）'
+                | ')'
+                | '('
+                | '（'
+                | ']'
+                | '}'
+                | '」'
+                | '』'
+                | '”'
+                | '"'
+                | '\''
+                | '`'
+        )
+}
+
+/// Append the project directory as a worker hint when `text` names no
+/// explicit working directory.
+///
+/// The parser ignores relative paths, so an unusable cwd leaves the text
+/// untouched rather than inventing an ambiguous directory. The user's own
+/// text is preserved verbatim ahead of the hint.
+pub fn with_working_directory_hint(text: &str, cwd: &str) -> String {
+    if text.trim().is_empty()
+        || cwd.is_empty()
+        || !std::path::Path::new(cwd).is_absolute()
+        || working_directory_from_text(text).is_some()
+    {
+        return text.to_string();
+    }
+    let path = if cwd.chars().any(breaks_unquoted_directory) {
+        let quote = ['"', '\'', '`']
+            .into_iter()
+            .find(|quote| !cwd.contains(*quote))
+            .unwrap_or('"');
+        format!("{quote}{cwd}{quote}")
+    } else {
+        cwd.to_string()
+    };
+    format!("{}\n\n工作目录：{path}", text.trim_end())
+}
+
 fn parse_directory_after(text: &str, index: usize) -> Option<String> {
     let mut rest = text.get(index..)?.trim_start();
     if let Some(ch) = rest.chars().next() {
@@ -69,29 +120,7 @@ fn parse_directory_after(text: &str, index: usize) -> Option<String> {
     } else {
         let end = rest
             .char_indices()
-            .find(|(_, ch)| {
-                ch.is_whitespace()
-                    || matches!(
-                        ch,
-                        '。' | '，'
-                            | ','
-                            | '；'
-                            | ';'
-                            | '、'
-                            | '）'
-                            | ')'
-                            | '('
-                            | '（'
-                            | ']'
-                            | '}'
-                            | '」'
-                            | '』'
-                            | '”'
-                            | '"'
-                            | '\''
-                            | '`'
-                    )
-            })
+            .find(|(_, ch)| breaks_unquoted_directory(*ch))
             .map(|(i, _)| i)
             .unwrap_or(rest.len());
         (&rest[..end], false)
