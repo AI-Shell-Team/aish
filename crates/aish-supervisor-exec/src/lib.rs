@@ -396,13 +396,6 @@ pub fn risk_tier(ctx: &aish_llm::PreflightSecurityContext) -> aish_supervisor::d
     let Some(decision) = ctx.decision.as_ref() else {
         return RiskTier::Medium;
     };
-    // `python_exec` runs a program, not a command: there is no target the
-    // analyzer can read. Treat it as MEDIUM so `autonomy: auto` can approve it
-    // instead of forcing every snippet in front of a person; `ask` and `off`
-    // still keep their own policies.
-    if ctx.tool_name == "python_exec" {
-        return RiskTier::Medium;
-    }
     match decision.level {
         aish_security::RiskLevel::Low => RiskTier::Low,
         aish_security::RiskLevel::Medium => RiskTier::Medium,
@@ -3107,7 +3100,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_python_call_is_medium_risk() {
+    fn a_worker_python_call_preserves_high_risk() {
         use aish_security::{RiskLevel, SecurityAnalysis, SecurityDecision};
         let ctx = aish_llm::PreflightSecurityContext {
             tool_name: "python_exec".to_string(),
@@ -3115,19 +3108,19 @@ mod tests {
             message: "worker wants to run a python program".to_string(),
             mode: aish_llm::SecurityPanelMode::Confirm,
             decision: Some(SecurityDecision::confirm(
-                RiskLevel::Medium,
+                RiskLevel::High,
                 SecurityAnalysis::default(),
             )),
         };
         assert_eq!(
             risk_tier(&ctx),
-            aish_supervisor::decision::RiskTier::Medium,
-            "a worker's program follows the autonomy policy instead of always asking a person"
+            aish_supervisor::decision::RiskTier::High,
+            "an unrestricted Python program must keep the High approval boundary"
         );
     }
 
     #[test]
-    fn a_worker_python_call_is_auto_approved_under_auto_autonomy() {
+    fn a_worker_python_call_requires_person_under_auto_autonomy() {
         use aish_llm::ApprovalChoice;
         use aish_supervisor::decision::ApprovalOutcome;
 
@@ -3153,15 +3146,11 @@ mod tests {
                 aish_security::SecurityAnalysis::default(),
             )),
         };
-        assert_eq!(session.confirm(&ctx), ApprovalChoice::Once);
-        assert!(
-            sink.asked.lock().is_empty(),
-            "a worker python call must not open an approval card under auto"
-        );
-        let auto = sink.auto.lock();
-        assert_eq!(auto.len(), 1);
-        assert_eq!(auto[0].0, "python_exec");
-        assert_eq!(auto[0].1, ApprovalOutcome::Approved);
+        assert_eq!(session.confirm(&ctx), ApprovalChoice::Deny);
+        let asked = sink.asked.lock();
+        assert_eq!(asked.len(), 1, "High-risk python must ask a person");
+        assert_eq!(asked[0].risk, aish_supervisor::decision::RiskTier::High);
+        assert!(sink.auto.lock().is_empty(), "High is never auto-approved");
     }
 
     #[test]

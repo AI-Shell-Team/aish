@@ -490,9 +490,18 @@ impl SupervisorMemory {
     /// Reload entries from disk so a long-lived daemon sees writes made by the
     /// shell or another process. A missing file is an empty store, not an error.
     pub fn reload(&mut self) -> Result<(), String> {
-        if !self.path.exists() {
-            self.entries.clear();
-            return Ok(());
+        match std::fs::metadata(&self.path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.entries.clear();
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect supervisor memory {}: {error}",
+                    self.path.display()
+                ));
+            }
         }
         let (entries, _) = self.load()?;
         self.entries = entries;
@@ -1062,13 +1071,6 @@ pub fn requested_facts(text: &str) -> Vec<(MemoryKind, String)> {
             return facts;
         }
     }
-    for marker in ["关注一下", "监控一下"] {
-        if lower.contains(marker) {
-            push_fact(&mut facts, MemoryKind::Focus, trimmed);
-            return facts;
-        }
-    }
-
     // Environment facts: a statement about this machine or deployment.
     for marker in [
         "is on port",
@@ -1124,7 +1126,12 @@ fn push_fact(facts: &mut Vec<(MemoryKind, String)>, kind: MemoryKind, value: &st
 /// Collapse a fact to one line and escape the memory file's section marker so
 /// a draft cannot forge a new entry header on reload.
 fn normalize_fact(text: &str) -> String {
-    let mut line = collapse_whitespace(text);
+    let trimmed = text.trim();
+    let mut line = if trimmed.contains(['\n', '\r', '\t']) {
+        collapse_whitespace(trimmed)
+    } else {
+        trimmed.to_string()
+    };
     if line.starts_with("## [") {
         line.insert_str(0, "· ");
     }
@@ -1880,6 +1887,21 @@ mod tests {
         let focus = requested_facts("请盯住 nightly 构建和部署");
         assert_eq!(focus.len(), 1, "{focus:?}");
         assert_eq!(focus[0].0, MemoryKind::Focus);
+        assert!(
+            requested_facts("你能监控一下吗？").is_empty(),
+            "a question without a target is not a focus instruction"
+        );
+
+        let draft = MemoryDraft {
+            kind: MemoryKind::Focus,
+            text: "watch:httpd-130-running -> printf '%s' 'a  b'".to_string(),
+        }
+        .validated()
+        .expect("valid draft");
+        assert_eq!(
+            draft.text, "watch:httpd-130-running -> printf '%s' 'a  b'",
+            "single-line memory must preserve literal command whitespace"
+        );
     }
 
     #[test]

@@ -278,6 +278,8 @@ pub async fn plan(
     let state_text = proactive_state(signal, policy, context, view, watches, sessions, memory);
     let signal_text = signal_packet(signal);
     let grounding = format!("{state_text}\n{signal_text}");
+    let watch_subject =
+        (signal.category == ProactiveCategory::Watch).then(|| signal.subject.clone());
     let messages = proactive_messages(&state_text, &signal_text, history);
     let tool = proactive_tool();
     crate::board_brain::run_control_plane_tool(
@@ -290,7 +292,7 @@ pub async fn plan(
         Some(sampling),
         move |raw| {
             let reply = parse_reply(raw)?;
-            validate_evidence_grounding(&reply, &grounding)?;
+            validate_evidence_grounding(&reply, &grounding, watch_subject.as_deref())?;
             Ok(reply)
         },
     )
@@ -546,7 +548,11 @@ fn optional_u64(
 /// Validate that an `act` reply's evidence is grounded in the supplied state
 /// or signal packet. This is intentionally token-based: the model may quote or
 /// paraphrase the packet, but a line with no matching fact is rejected.
-fn validate_evidence_grounding(reply: &ProactiveReply, grounding: &str) -> Result<(), String> {
+fn validate_evidence_grounding(
+    reply: &ProactiveReply,
+    grounding: &str,
+    watch_subject: Option<&str>,
+) -> Result<(), String> {
     if reply.verdict != ProactiveVerdict::Act {
         return Ok(());
     }
@@ -560,7 +566,38 @@ fn validate_evidence_grounding(reply: &ProactiveReply, grounding: &str) -> Resul
             ));
         }
     }
-    if let Some(command) = reply
+    if let Some(subject) = watch_subject {
+        if reply.depth == ProactiveDepth::Act
+            && !grounding.lines().any(|line| {
+                let line = line.trim_start();
+                line.starts_with("- [") && line.contains(subject)
+            })
+        {
+            return Err(format!(
+                "proactive act for watch `{subject}` requires a memory binding naming that watch"
+            ));
+        }
+        if let Some(command) = reply
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+        {
+            if !command_grounded(command, grounding) {
+                return Err(format!(
+                    "proactive command is not grounded in the supplied state or signal: `{command}`"
+                ));
+            }
+            if !grounding.lines().any(|line| {
+                let line = line.trim_start();
+                line.starts_with("- [") && line.contains(subject) && command_grounded(command, line)
+            }) {
+                return Err(format!(
+                    "proactive command for watch `{subject}` requires a memory binding naming that watch and the exact command"
+                ));
+            }
+        }
+    } else if let Some(command) = reply
         .command
         .as_deref()
         .map(str::trim)
@@ -575,13 +612,21 @@ fn validate_evidence_grounding(reply: &ProactiveReply, grounding: &str) -> Resul
     Ok(())
 }
 
-/// Whether `command` appears verbatim (ignoring whitespace runs) in the supplied
-/// state/signal. This keeps the slow judge from inventing a destructive command
-/// when the user only supplied the instruction that a command may run.
-fn command_grounded(command: &str, grounding: &str) -> bool {
-    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let command = normalize(command);
-    !command.is_empty() && normalize(grounding).contains(&command)
+/// Whether `command` appears verbatim (with shell-meaningful whitespace kept)
+/// in `text`, bounded by non-shell-token characters.
+fn command_grounded(command: &str, text: &str) -> bool {
+    let command = command.trim();
+    if command.is_empty() {
+        return true;
+    }
+    text.match_indices(command).any(|(start, _)| {
+        let before = text[..start].chars().next_back();
+        let after = text[start + command.len()..].chars().next();
+        let boundary = |ch: Option<char>| {
+            ch.is_none_or(|ch| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/')))
+        };
+        boundary(before) && boundary(after)
+    })
 }
 
 fn evidence_line_grounded(line: &str, grounding: &str) -> bool {
@@ -1133,17 +1178,28 @@ mod tests {
     fn proactive_commands_must_come_from_state_or_signal() {
         let command = "/tmp/httpd-watch/stop-httpd.sh --apply";
         let packet = format!(
-            "Supervisor memory:\nwatch:httpd-130-running trigger -> {command}\nSignal: watch httpd-130-running = 1 (limit 0.5)"
+            "Supervisor memory:\n- [focus] watch:httpd-130-running trigger -> {command}\nSignal: watch httpd-130-running = 1 (limit 0.5)"
         );
         let mut reply = parse_reply(&format!(
             r#"{{"decision":"act","depth":"act","rationale":"user instruction matches the triggered watch","evidence":["watch httpd-130-running = 1 (limit 0.5)","Supervisor memory: {command}"],"command":"{command}"}}"#
         ))
         .expect("valid act reply");
-        assert!(validate_evidence_grounding(&reply, &packet).is_ok());
+        assert!(validate_evidence_grounding(&reply, &packet, Some("httpd-130-running")).is_ok());
 
         reply.command = Some("rm -rf /tmp/httpd-watch".to_string());
-        let error = validate_evidence_grounding(&reply, &packet).unwrap_err();
+        let error =
+            validate_evidence_grounding(&reply, &packet, Some("httpd-130-running")).unwrap_err();
         assert!(error.contains("not grounded"), "{error}");
+
+        // A command mentioned for a different watch is not a binding for this one.
+        let other = format!(
+            "Supervisor memory:\n- [focus] watch:other-watch trigger -> {command}\nSignal: watch httpd-130-running = 1 (limit 0.5)"
+        );
+        let original = parse_reply(&format!(
+            r#"{{"decision":"act","depth":"act","rationale":"x","evidence":["watch httpd-130-running = 1 (limit 0.5)"],"command":"{command}"}}"#
+        ))
+        .expect("valid act reply");
+        assert!(validate_evidence_grounding(&original, &other, Some("httpd-130-running")).is_err());
     }
 
     #[test]

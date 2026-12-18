@@ -560,8 +560,13 @@ impl DaemonState {
                 }
             }
             Request::Schedule { timer } => {
+                if timer.kind == crate::store::TimerKind::Goal && timer.id.starts_with("command-") {
+                    return ResponseBody::no(
+                        "goal timer id must not start with 'command-'".to_string(),
+                    );
+                }
                 self.supervisor.schedule(timer.clone());
-                self.persisted(ResponseBody::yes(serde_json::json!({ "id": timer.id })))
+                self.persisted(ResponseBody::yes(serde_json::json!({"id": timer.id})))
             }
             Request::Unschedule { timer_id } => {
                 // A typo is not a success: the payload says whether a timer

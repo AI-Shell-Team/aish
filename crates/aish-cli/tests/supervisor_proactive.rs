@@ -1561,7 +1561,7 @@ fn real_cmdfail_watch_breach_reaches_slow_judge_and_timeline() {
             "decision": "act",
             "depth": "notify",
             "rationale": "recent shell commands failed above the cmdfail threshold",
-            "evidence": ["watch cmd fail (cmdfail): 60% >= 50%"],
+            "evidence": ["watch cmd fail (cmdfail): 60% >= 60%"],
             "message": "real cmdfail breach notice"
         })
         .to_string()
@@ -1569,7 +1569,7 @@ fn real_cmdfail_watch_breach_reaches_slow_judge_and_timeline() {
     let daemon = Daemon::start(
         "real-cmdfail-watch",
         provider.url(),
-        "  auto_review: false\n  explore:\n    enabled: false\n  watch:\n    items:\n      - {id: disk, enabled: false}\n      - {id: load, enabled: false}\n      - {id: mem, enabled: false}\n      - {id: units, enabled: false}\n      - {id: workdisk, enabled: false}\n  proactive:\n    mode: active\n    slow_judge:\n      enabled: true\n    categories:\n      watch:\n        enabled: true\n        max_depth: notify\n        allow_auto_ticket: false\n        cooldown_secs: 0\n",
+        "  auto_review: false\n  explore:\n    enabled: false\n  watch:\n    items:\n      - {id: disk, enabled: false}\n      - {id: load, enabled: false}\n      - {id: mem, enabled: false}\n      - {id: units, enabled: false}\n      - {id: workdisk, enabled: false}\n      - {id: cmdfail, limit: 60}\n  proactive:\n    mode: active\n    slow_judge:\n      enabled: true\n    categories:\n      watch:\n        enabled: true\n        max_depth: notify\n        allow_auto_ticket: false\n        cooldown_secs: 0\n",
         None,
     );
     let mut client = daemon.client();
@@ -1589,8 +1589,9 @@ fn real_cmdfail_watch_breach_reaches_slow_judge_and_timeline() {
         "the daemon must take its initial watch sample before outcomes are recorded"
     );
 
-    // 10 outcomes with 6 failures: 60%, above the shipped 50% cmdfail line.
-    // Successes come first so an unlucky mid-recording sample cannot breach early.
+    // 10 outcomes with 6 failures: 60%, the configured 60% cmdfail line.
+    // Only the final outcome crosses the threshold, so an earlier sample
+    // cannot change the evidence this test asserts.
     for ok in [
         true, true, true, true, false, false, false, false, false, false,
     ] {
@@ -1662,7 +1663,7 @@ fn real_cmdfail_watch_breach_reaches_slow_judge_and_timeline() {
     let request = &bodies[0];
     assert!(request.contains("Category: watch"), "request: {request}");
     assert!(
-        request.contains("watch cmd fail (cmdfail): 60% >= 50%"),
+        request.contains("watch cmd fail (cmdfail): 60% >= 60%"),
         "the slow judge must receive the real watch breach evidence: {request}"
     );
     assert!(

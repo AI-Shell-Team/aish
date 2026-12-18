@@ -56,6 +56,8 @@ pub const WORKER_ENV: &str = "AISH_SUPERVISOR_WORKER";
 /// and the ticket travel that way: argv is world-readable in the process list,
 /// and this is not a secret but it is not a thing a person types either.
 pub const CONVERSE_ENV: &str = "AISH_WORKER_CONVERSE";
+/// Scratch directory for the child's conversation log, separate from its cwd.
+pub const WORKER_STATE_DIR_ENV: &str = "AISH_WORKER_STATE_DIR";
 
 /// Hidden flag carrying the ticket id into the child.
 ///
@@ -344,6 +346,7 @@ pub fn spawn_exec_worker(
         .env(aish_supervisor::worker_channel::TICKET_ENV, ticket)
         .env(WORKER_ENV, "1")
         .env(CONVERSE_ENV, if converse { "1" } else { "0" })
+        .env(WORKER_STATE_DIR_ENV, dir)
         // A worker must never start a PTY daemon or another supervisor: it is
         // one turn, and both would outlive it.
         .env("AISH_PTY_DAEMON", "0")
@@ -1418,7 +1421,10 @@ pub fn run_child_turn_with(
     // everything the worker already learned. Only the text turns are replayed:
     // the tool calls of a past turn are not something this model can re-execute,
     // and replaying them as prose would tell it work happened that did not.
-    let dialog = crate::dialog::Dialog::in_dir(dir);
+    let dialog_dir = std::env::var_os(WORKER_STATE_DIR_ENV)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dir.to_path_buf());
+    let dialog = crate::dialog::Dialog::in_dir(&dialog_dir);
     // A conversation on disk outlives the process, is replayed into every later
     // turn, and sits in a directory an earlier agent on the same ticket may
     // read. A token the person pasted or a worker quoted is redacted before it

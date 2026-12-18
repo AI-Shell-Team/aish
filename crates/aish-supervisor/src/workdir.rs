@@ -93,15 +93,16 @@ pub fn with_working_directory_hint(text: &str, cwd: &str) -> String {
     {
         return text.to_string();
     }
-    let path = if cwd.chars().any(breaks_unquoted_directory) {
-        let quote = ['"', '\'', '`']
-            .into_iter()
-            .find(|quote| !cwd.contains(*quote))
-            .unwrap_or('"');
-        format!("{quote}{cwd}{quote}")
-    } else {
-        cwd.to_string()
-    };
+    let path =
+        if cwd.chars().any(breaks_unquoted_directory) || cwd.ends_with('.') || cwd.ends_with(':') {
+            let quote = ['"', '\'', '`']
+                .into_iter()
+                .find(|quote| !cwd.contains(*quote))
+                .unwrap_or('"');
+            format!("{quote}{cwd}{quote}")
+        } else {
+            cwd.to_string()
+        };
     format!("{}\n\n工作目录：{path}", text.trim_end())
 }
 
@@ -195,6 +196,11 @@ mod tests {
         assert_eq!(
             working_directory_from_text("workdir: /tmp/repo。"),
             Some(PathBuf::from("/tmp/repo"))
+        );
+        let dotted = with_working_directory_hint("do the work", "/tmp/repo.");
+        assert_eq!(
+            working_directory_from_text(&dotted),
+            Some(PathBuf::from("/tmp/repo."))
         );
     }
 }

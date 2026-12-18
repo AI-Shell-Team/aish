@@ -91,6 +91,15 @@ pub fn run_shell_command(
             .unwrap_or_default()
     }
 
+    if cancelled() {
+        return Ok(ShellRun {
+            status: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            aborted: Some(ShellAbort::Cancelled),
+        });
+    }
+
     let mut command_builder = std::process::Command::new("/bin/sh");
     command_builder
         .arg("-c")
@@ -112,7 +121,13 @@ pub fn run_shell_command(
     let mut aborted = None;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+            Ok(Some(status)) => {
+                // The shell may have left background children holding the
+                // stdout pipe open; close the group before draining so probes
+                // get their output and no descendants survive the run.
+                kill_group(child.id());
+                break Some(status);
+            }
             Ok(None) if cancelled() => {
                 kill_group(child.id());
                 let _ = child.wait();

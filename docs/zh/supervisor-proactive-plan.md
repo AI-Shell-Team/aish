@@ -805,7 +805,8 @@ current user:
 - **supervisor 记忆与总结**：`MemoryKind` 新增 `focus`（关注的项目/主机/服务/skill/持续检查），
   无过期；planner 的 `remember` 与 slow judge 的 `remember` 最多 4 条、单条 400 字，经脱敏
   后写入 `SUPERVISOR_MEMORY.md`；daemon 每次读 prompt 前 reload，review 接受后写入 task 摘要，
-  解决跨进程陈旧。用户显式“关注/盯住/check/keep an eye on”即使模型轮失败也会先落一条 focus。
+  解决跨进程陈旧。用户显式“关注/盯住/监控（带具体目标）”等，即使模型轮失败也会先落一条 focus；
+  `check` 这类不在 marker 列表中的说法不会走兜底。
 - **主动决策与直接执行**：slow judge 可在 ask/act 深度提出 `watch`（审批卡）或 `command`
   （ask 建审批卡，act 按策略直接执行）；直接命令通过 `proactive-command-` ticket 标记，
   runtime 在 `run_direct_command` 中经 `aish_security` 低风险检查后 fork `/bin/sh -c`，不调用

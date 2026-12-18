@@ -16084,7 +16084,8 @@ impl AishShell {
             let hint = match key {
                 crate::settings_panel::SettingKey::SupervisorProactiveMode
                 | crate::settings_panel::SettingKey::SupervisorProactiveSlowJudge
-                | crate::settings_panel::SettingKey::SupervisorProactiveWatch => {
+                | crate::settings_panel::SettingKey::SupervisorProactiveWatch
+                | crate::settings_panel::SettingKey::SupervisorProactivePreset => {
                     "shell.setting.restart_supervisor_daemon_hint"
                 }
                 _ => "shell.setting.restart_hint",

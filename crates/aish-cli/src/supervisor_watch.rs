@@ -333,6 +333,20 @@ pub fn sample_if_due(pass: &Pass<'_>) -> Option<Vec<WatchItem>> {
 /// A custom command probe is skipped while its own interval has not elapsed,
 /// returning its existing row unchanged so the merge keeps the old reading.
 pub fn sample_specs(pass: &Pass<'_>, at: u64) -> Vec<WatchItem> {
+    let policy = pass
+        .specs
+        .iter()
+        .any(|spec| spec.kind == WatchKind::Command)
+        .then(|| aish_security::try_load_policy(None).ok())
+        .flatten();
+    sample_specs_with_policy(pass, at, policy.as_ref())
+}
+
+fn sample_specs_with_policy(
+    pass: &Pass<'_>,
+    at: u64,
+    policy: Option<&aish_security::SecurityPolicy>,
+) -> Vec<WatchItem> {
     let mut samples = Vec::with_capacity(pass.specs.len());
     for spec in &pass.specs {
         if spec.kind == WatchKind::Command {
@@ -344,7 +358,10 @@ pub fn sample_specs(pass: &Pass<'_>, at: u64) -> Vec<WatchItem> {
                     continue;
                 }
             }
-            let value = run_command_probe(&spec.command).unwrap_or(f64::NAN);
+            let timeout = Duration::from_secs(aish_supervisor::watch::COMMAND_PROBE_TIMEOUT_SECS);
+            let value = policy
+                .and_then(|policy| run_command_probe_with_policy(&spec.command, timeout, policy))
+                .unwrap_or(f64::NAN);
             samples.push(WatchItem::sample(spec, value, at));
             continue;
         }
@@ -481,28 +498,24 @@ fn parse_probe_number(output: &str) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-/// Runs one configured or approved custom probe with the default timeout.
-fn run_command_probe(command: &str) -> Option<f64> {
-    run_command_probe_with_timeout(
-        command,
-        Duration::from_secs(aish_supervisor::watch::COMMAND_PROBE_TIMEOUT_SECS),
-    )
-}
-
 /// Runs `/bin/sh -c command`, returning the first numeric stdout token.
 ///
 /// Spawn failure, non-zero exit, timeout, or unparseable output all read as
 /// `None` (the caller stores a non-finite reading, never a false alarm). Output
 /// is drained continuously with a 4 KiB retained byte cap so a chatty command
 /// can neither fill memory nor deadlock on a full pipe.
-fn run_command_probe_with_timeout(command: &str, timeout: Duration) -> Option<f64> {
+fn run_command_probe_with_policy(
+    command: &str,
+    timeout: Duration,
+    policy: &aish_security::SecurityPolicy,
+) -> Option<f64> {
     const MAX_RETAINED_OUTPUT: usize = 4096;
     let actual_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
     let request = aish_security::SecurityRequest::ai_command()
         .with_cwd(actual_cwd.clone())
         .with_repo_root(actual_cwd.clone());
-    let decision = aish_security::SecurityManager::new(aish_security::load_policy(None))
-        .decide_with_request(command, &request);
+    let decision =
+        aish_security::SecurityManager::new(policy.clone()).decide_with_request(command, &request);
     if !decision.allow || decision.require_confirmation {
         return None;
     }
@@ -900,26 +913,28 @@ mod tests {
 
     #[test]
     fn a_command_probe_reads_stdout_and_honors_timeout() {
+        let policy = aish_security::SecurityPolicy::default();
         assert_eq!(
-            run_command_probe_with_timeout("printf '7.5\\n'", Duration::from_secs(1)),
+            run_command_probe_with_policy("printf '7.5\\n'", Duration::from_secs(1), &policy),
             Some(7.5)
         );
         assert_eq!(
-            run_command_probe_with_timeout("printf 'not-a-number'", Duration::from_secs(1)),
+            run_command_probe_with_policy("printf 'not-a-number'", Duration::from_secs(1), &policy),
             None
         );
         assert_eq!(
-            run_command_probe_with_timeout("exit 3", Duration::from_secs(1)),
+            run_command_probe_with_policy("exit 3", Duration::from_secs(1), &policy),
             None
         );
         assert_eq!(
-            run_command_probe_with_timeout("sleep 2", Duration::from_millis(80)),
+            run_command_probe_with_policy("sleep 2", Duration::from_millis(80), &policy),
             None
         );
     }
 
     #[test]
     fn a_command_probe_respects_its_interval_and_returns_old_row_when_skipped() {
+        let policy = aish_security::SecurityPolicy::default();
         let spec = WatchSpec::command("custom", "custom", "printf '7\\n'", "", 10.0, true, 10);
         let pass = Pass {
             failure_percent: &|| 0.0,
@@ -927,7 +942,7 @@ mod tests {
             specs: vec![spec.clone()],
             existing: &[],
         };
-        let first = sample_specs(&pass, 100);
+        let first = sample_specs_with_policy(&pass, 100, Some(&policy));
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].value, 7.0);
         assert_eq!(first[0].at, 100);
@@ -940,12 +955,12 @@ mod tests {
             specs: vec![spec.clone()],
             existing: &existing,
         };
-        let skipped = sample_specs(&waiting, 105);
+        let skipped = sample_specs_with_policy(&waiting, 105, Some(&policy));
         assert!(skipped.is_empty(), "not due yet: no sample emitted");
         let merged = aish_supervisor::watch::merge_samples(existing.to_vec(), skipped);
         assert_eq!(merged[0].at, 100);
         assert_eq!(merged[0].value, 5.0, "the existing command row is kept");
-        let due = sample_specs(&waiting, 110);
+        let due = sample_specs_with_policy(&waiting, 110, Some(&policy));
         assert_eq!(due[0].at, 110);
         assert_eq!(due[0].value, 7.0, "due again: run the probe");
     }

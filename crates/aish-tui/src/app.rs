@@ -1602,6 +1602,12 @@ fn chat_key<H: AppHooks>(key: Key, panel: &mut Panel, hooks: &mut H) {
             .selected_card()
             .and_then(|card| card.proactive_signal.clone())
         {
+            if panel.card_hidden {
+                panel.card_pin = true;
+                panel.free_scroll = false;
+                say(panel, &crate::text::card_out_of_view());
+                return;
+            }
             let reply = hooks.proactive_feedback(&signal, kind);
             say(panel, &reply);
             return;

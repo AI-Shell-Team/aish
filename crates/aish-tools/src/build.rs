@@ -276,8 +276,8 @@ mod tests {
                         .as_ref()
                         .expect("the preflight carries a security decision")
                         .level,
-                    aish_security::RiskLevel::Medium,
-                    "worker python is medium risk so autonomy can decide it"
+                    aish_security::RiskLevel::High,
+                    "worker python is high risk and requires a person"
                 );
             }
             other => panic!("worker python must ask: {other:?}"),

@@ -2070,7 +2070,7 @@ fn parse_reply_core(
         || !steps.is_empty()
         || !sessions.is_empty()
         || !parsed.watches.is_empty()
-        || !remember.is_empty()
+        || (agenda.is_some() && !remember.is_empty())
         || parsed.schedule.is_some()
         || !unschedule.is_empty()
         || !unwatch.is_empty();

@@ -1161,27 +1161,12 @@ impl Supervisor {
             acceptance: request.acceptance.clone(),
             at: now_secs(),
         };
-        let outcome = self.receive_with_tickets(&trigger);
-        if outcome.created() {
-            let origin = crate::domain::ProactiveOrigin {
-                signal_id: request.signal_id.clone(),
-                category: request.category,
-                chain_depth: request.chain_depth.saturating_add(1),
-            };
-            let mut state = self.state.lock();
-            if let Some(ticket) = state.tickets.iter_mut().find(|ticket| {
-                outcome
-                    .tickets
-                    .iter()
-                    .any(|id| id.as_str() == ticket.id.as_str())
-            }) {
-                ticket.origin = Some(origin);
-                // Whether this is a direct command is derived from its first
-                // input trigger id; only the approval bit needs persisting.
-                ticket.direct_command_approved = direct_command && approved;
-            }
-        }
-        outcome
+        let origin = crate::domain::ProactiveOrigin {
+            signal_id: request.signal_id.clone(),
+            category: request.category,
+            chain_depth: request.chain_depth.saturating_add(1),
+        };
+        self.receive_with_tickets_inner(&trigger, Some(origin), direct_command && approved)
     }
 
     /// Apply one proactive action.
@@ -1377,7 +1362,7 @@ impl Supervisor {
         };
         let policy = self.proactive_policy();
         let now = now_secs();
-        let (signal, chain_depth) = {
+        let (signal, chain_depth, stale_watch) = {
             let mut state = self.state.lock();
             let Some(index) = state
                 .proactive
@@ -1388,6 +1373,12 @@ impl Supervisor {
                 return ProactiveOutcome::Refused("unknown_signal".to_string());
             };
             let signal = state.proactive.pending_slow.remove(index);
+            let stale_watch = signal.category == crate::proactive::ProactiveCategory::Watch
+                && state
+                    .watch
+                    .iter()
+                    .find(|item| item.id == signal.subject)
+                    .is_some_and(|item| !item.is_bad());
             let chain_depth = state
                 .tickets
                 .iter()
@@ -1395,8 +1386,30 @@ impl Supervisor {
                 .and_then(|ticket| ticket.origin.as_ref())
                 .map(|origin| origin.chain_depth)
                 .unwrap_or(0);
-            (signal, chain_depth)
+            (signal, chain_depth, stale_watch)
         };
+        if stale_watch {
+            let decision = ProactiveDecision {
+                signal_id: signal.id.clone(),
+                category: signal.category,
+                verdict: ProactiveVerdict::Silent,
+                depth: ProactiveDepth::Observe,
+                reason: "watch recovered or was removed before the decision settled".to_string(),
+                evidence: signal.evidence.summary(),
+                dedupe_key: signal.dedupe_key(),
+                suppressed_by: None,
+                evaluated_at: now,
+                next_check_at: 0,
+                expires_at: 0,
+            };
+            return self.finish_proactive_reply(
+                &signal,
+                &decision,
+                None,
+                ProactiveOutcome::Refused("stale_watch".to_string()),
+                false,
+            );
+        }
         let category_policy = policy.category(signal.category);
         let mut depth = reply.depth.min(category_policy.max_depth);
         if depth == ProactiveDepth::Act && !category_policy.allow_auto_ticket {
@@ -1482,11 +1495,17 @@ impl Supervisor {
         }
         let suppression = {
             let state = self.state.lock();
-            let open_cards = state
-                .decisions
-                .iter()
-                .filter(|decision| decision.state.is_pending())
-                .count();
+            // Only actions that will actually raise a card are capped by the
+            // open-card budget; an auto-executed ticket/command does not add one.
+            let open_cards = if depth == ProactiveDepth::Ask || reply.watch.is_some() {
+                state
+                    .decisions
+                    .iter()
+                    .filter(|decision| decision.state.is_pending())
+                    .count()
+            } else {
+                0
+            };
             let thread = crate::domain::ThreadKey(format!("proactive:{}", signal.subject));
             crate::proactive::action_suppression(
                 &signal,
@@ -1546,7 +1565,9 @@ impl Supervisor {
                         if let Some(record) =
                             state.decisions.iter_mut().find(|record| record.id == id)
                         {
-                            record.action = Some(action.clone());
+                            if record.spec.as_ref() == Some(&watch.spec) {
+                                record.action = Some(action.clone());
+                            }
                         }
                     }
                     self.finish_proactive_reply(
@@ -1758,6 +1779,15 @@ impl Supervisor {
     /// printed "delegated" for either would be wrong, so the effect and the
     /// touched ticket ids travel with the decision.
     pub fn receive_with_tickets(&self, trigger: &Trigger) -> ReceiveOutcome {
+        self.receive_with_tickets_inner(trigger, None, false)
+    }
+
+    fn receive_with_tickets_inner(
+        &self,
+        trigger: &Trigger,
+        origin: Option<crate::domain::ProactiveOrigin>,
+        direct_command_approved: bool,
+    ) -> ReceiveOutcome {
         let mut state = self.state.lock();
         let has_open = state
             .tickets
@@ -1897,8 +1927,8 @@ impl Supervisor {
                         }],
                         card: None,
                         conversing: false,
-                        origin: None,
-                        direct_command_approved: false,
+                        origin,
+                        direct_command_approved,
                     };
                     let id = ticket.id.clone();
                     state.tickets.push(ticket);
@@ -4018,6 +4048,17 @@ impl Supervisor {
     pub fn apply_watch_samples(&self, samples: Vec<WatchItem>) -> Vec<WatchBreach> {
         let mut state = self.state.lock();
         let before = std::mem::take(&mut state.watch);
+        // A watch removed while its probe was in flight must not come back as
+        // a fresh default row. When the board is still empty (first sample or
+        // unit tests seeding a signal), keep accepting the initial readings.
+        let samples: Vec<WatchItem> = if before.is_empty() {
+            samples
+        } else {
+            samples
+                .into_iter()
+                .filter(|sample| before.iter().any(|old| old.id == sample.id))
+                .collect()
+        };
         let after = crate::watch::merge_samples(before.clone(), samples);
         let breaches = crate::watch::breach_transitions(&before, &after);
         state.watch = after;
@@ -4050,9 +4091,16 @@ impl Supervisor {
         // A monitor the config switched off leaves the board. This is not
         // recorded in the removal memory: the config is the declaration, so
         // dropping the entry brings the shipped signal back.
-        state
-            .watch
-            .retain(|item| !plan.disabled.iter().any(|id| id == &item.id));
+        state.watch.retain(|item| {
+            if plan.disabled.iter().any(|id| id == &item.id) {
+                return false;
+            }
+            if item.origin == WatchOrigin::Default && item.kind == crate::watch::WatchKind::Command
+            {
+                return plan.specs.iter().any(|spec| spec.id == item.id);
+            }
+            true
+        });
         // An id the config names is a later decision than a row deleted from
         // the board, so the delete no longer blocks it.
         for id in &plan.explicit {
@@ -4220,6 +4268,24 @@ impl Supervisor {
                 existing.display_value()
             ));
         }
+        {
+            let state = self.state.lock();
+            if let Some(open) = state.decisions.iter().find(|decision| {
+                decision.state == crate::decision::DecisionState::Pending
+                    && decision.kind == crate::decision::DecisionKind::ProposedWatch
+                    && decision.args_summary == spec.id
+            }) {
+                if let Some(existing) = &open.spec {
+                    if existing == &spec {
+                        return Ok(open.id.clone());
+                    }
+                    return Err(format!(
+                        "watch {} already has a different pending proposal",
+                        spec.id
+                    ));
+                }
+            }
+        }
         Ok(self.request_decision(NewDecision::watch(spec, why)))
     }
 
@@ -4261,6 +4327,9 @@ impl Supervisor {
         if before == state.watch.len() {
             return false;
         }
+        state.proactive.pending_slow.retain(|signal| {
+            !(signal.category == crate::proactive::ProactiveCategory::Watch && signal.subject == id)
+        });
         if let Some((origin, spec)) = removed {
             match origin {
                 WatchOrigin::Default => state.explore.mark_removed(&spec.id),

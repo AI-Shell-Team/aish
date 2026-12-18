@@ -160,7 +160,7 @@ impl Tool for PythonTool {
                 message,
                 mode: aish_llm::SecurityPanelMode::Confirm,
                 decision: Some(aish_security::SecurityDecision::confirm(
-                    aish_security::RiskLevel::Medium,
+                    aish_security::RiskLevel::High,
                     aish_security::SecurityAnalysis::default(),
                 )),
             }),
