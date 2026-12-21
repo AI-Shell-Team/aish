@@ -5200,15 +5200,11 @@ impl AishShell {
                 if self.client.is_some() {
                     return self.accept(&event.ticket);
                 }
-                self.supervisor
-                    .accept_review_with_criteria(
-                        &event.ticket,
-                        &event.card,
-                        event.card_truncated,
-                        &event.acceptance,
-                        card_acceptance,
-                    )
-                    .map_err(|refusal| refusal.to_string())
+                crate::board_review::accept_review_on(
+                    self.supervisor.as_ref(),
+                    event,
+                    card_acceptance,
+                )
             }
         }
 

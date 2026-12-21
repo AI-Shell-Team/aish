@@ -562,9 +562,9 @@ pub fn proactive_decision_line(decision: &ProactiveDecision) -> String {
 ///
 /// Long provider errors are bounded here: a URL that wraps over three rows
 /// crowds out the decision list without telling the person anything more. The
-/// supervisor still emits a few fixed Chinese prefix/fallback strings in older
-/// data; strip the prefix and replace a bare fallback with a locale key so a
-/// non-Chinese board never displays a hard-coded Chinese sentence.
+/// host renders an empty rationale as the structural prefix alone; when the
+/// stripped tail is empty this maps to a locale wording from the structured
+/// verdict/depth.
 pub fn proactive_why(decision: &ProactiveDecision) -> String {
     let raw = decision.why.trim();
     let raw = [
@@ -579,13 +579,7 @@ pub fn proactive_why(decision: &ProactiveDecision) -> String {
     .find_map(|prefix| raw.strip_prefix(prefix))
     .unwrap_or(raw)
     .trim();
-    let fallback = match decision.verdict.as_str() {
-        "silent" => raw.is_empty() || raw == "未触发",
-        "wait" => raw.is_empty() || raw == "等待后续评估",
-        "act" => raw.is_empty() || raw == "已评估",
-        _ => raw.is_empty(),
-    };
-    let why = if fallback {
+    let why = if raw.is_empty() {
         proactive_why_fallback(decision)
     } else {
         bounded_chars(raw, 180)
@@ -884,20 +878,8 @@ mod tests {
             (
                 "silent",
                 "observe",
-                "沉默：未触发",
-                "shell.board.proactive_why_silent",
-            ),
-            (
-                "silent",
-                "observe",
                 "沉默：",
                 "shell.board.proactive_why_silent",
-            ),
-            (
-                "wait",
-                "observe",
-                "等待后续评估",
-                "shell.board.proactive_why_wait",
             ),
             (
                 "wait",
@@ -908,27 +890,23 @@ mod tests {
             (
                 "act",
                 "observe",
-                "记录：已评估",
+                "记录：",
                 "shell.board.proactive_why_act_observe",
             ),
             (
                 "act",
                 "notify",
-                "提醒：已评估",
+                "提醒：",
                 "shell.board.proactive_why_act_notify",
             ),
-            (
-                "act",
-                "ask",
-                "建议：已评估",
-                "shell.board.proactive_why_act_ask",
-            ),
+            ("act", "ask", "建议：", "shell.board.proactive_why_act_ask"),
             (
                 "act",
                 "act",
-                "自动处理：已评估",
+                "自动处理：",
                 "shell.board.proactive_why_act_act",
             ),
+            ("silent", "observe", "", "shell.board.proactive_why_silent"),
             ("act", "ask", "", "shell.board.proactive_why_act_ask"),
             (
                 "unknown",
@@ -955,12 +933,12 @@ mod tests {
         let observe = proactive_why(&ProactiveDecision {
             verdict: "act".to_string(),
             depth: "observe".to_string(),
-            why: "记录：已评估".to_string(),
+            why: "记录：".to_string(),
             ..base.clone()
         });
         let notify = proactive_why(&ProactiveDecision {
             depth: "notify".to_string(),
-            why: "提醒：已评估".to_string(),
+            why: "提醒：".to_string(),
             ..base
         });
         assert_ne!(observe, notify, "act depth must stay distinguishable");
