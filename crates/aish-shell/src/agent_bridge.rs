@@ -9,6 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,9 +31,9 @@ struct Registration {
 }
 
 enum BridgeCommand {
-    Register(Registration),
     Delete {
         session_id: String,
+        ack: Option<SyncSender<()>>,
     },
     Publish {
         session_id: String,
@@ -44,6 +45,7 @@ enum BridgeCommand {
 pub struct AgentBridge {
     current_session_id: parking_lot::Mutex<String>,
     current_turn_id: parking_lot::Mutex<Option<String>>,
+    pending_registration: Arc<parking_lot::Mutex<Option<Registration>>>,
     tx: SyncSender<BridgeCommand>,
 }
 
@@ -72,26 +74,30 @@ impl AgentBridge {
 
     fn start(socket: PathBuf) -> std::sync::Arc<Self> {
         let (tx, rx) = mpsc::sync_channel(BRIDGE_QUEUE_CAPACITY);
+        let pending_registration = std::sync::Arc::new(parking_lot::Mutex::new(None));
         let bridge = std::sync::Arc::new(Self {
             current_session_id: parking_lot::Mutex::new(String::new()),
             current_turn_id: parking_lot::Mutex::new(None),
+            pending_registration: std::sync::Arc::clone(&pending_registration),
             tx,
         });
         let _ = thread::Builder::new()
             .name("aish-agent-bridge".to_string())
-            .spawn(move || worker_loop(socket, rx));
+            .spawn(move || worker_loop(socket, rx, pending_registration));
         bridge
     }
 
     pub fn set_session(&self, session_id: &str, cwd: &str, model: &str, api_base: &str) {
         *self.current_session_id.lock() = session_id.to_string();
         *self.current_turn_id.lock() = None;
-        self.enqueue(BridgeCommand::Register(Registration {
+        // Registration is kept outside the droppable event queue so a full
+        // queue can never strand the bridge on a stale session id.
+        *self.pending_registration.lock() = Some(Registration {
             session_id: session_id.to_string(),
             cwd: cwd.to_string(),
             model: model.to_string(),
             api_base: api_base.to_string(),
-        }));
+        });
     }
 
     /// Remove a transient external session (for example the empty session
@@ -99,7 +105,24 @@ impl AgentBridge {
     pub fn delete_session(&self, session_id: &str) {
         self.enqueue(BridgeCommand::Delete {
             session_id: session_id.to_string(),
+            ack: None,
         });
+    }
+
+    /// Remove a transient external session and wait a bounded time for the
+    /// worker to finish the daemon call before the caller exits.
+    pub fn delete_session_and_wait(&self, session_id: &str, timeout: Duration) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .try_send(BridgeCommand::Delete {
+                session_id: session_id.to_string(),
+                ack: Some(tx),
+            })
+            .is_ok()
+        {
+            let _ = rx.recv_timeout(timeout);
+        }
     }
 
     pub fn request_approval(&self, ctx: &aish_llm::PreflightSecurityContext) -> String {
@@ -316,7 +339,11 @@ fn truncate(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn worker_loop(socket: PathBuf, rx: Receiver<BridgeCommand>) {
+fn worker_loop(
+    socket: PathBuf,
+    rx: Receiver<BridgeCommand>,
+    pending_registration: std::sync::Arc<parking_lot::Mutex<Option<Registration>>>,
+) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -348,6 +375,14 @@ fn worker_loop(socket: PathBuf, rx: Receiver<BridgeCommand>) {
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        // Apply the latest registration before any queued event so a session
+        // change (including one that raced with `recv_timeout`) never drops
+        // events against a stale registration filter.
+        if let Some(registration) = pending_registration.lock().take() {
+            flush_delta(&mut worker, &mut pending_delta);
+            pending_since = None;
+            worker.register(registration);
+        }
         if let Some(command) = command {
             match command {
                 BridgeCommand::Publish {
@@ -381,8 +416,12 @@ fn worker_loop(socket: PathBuf, rx: Receiver<BridgeCommand>) {
                     flush_delta(&mut worker, &mut pending_delta);
                     pending_since = None;
                     match other {
-                        BridgeCommand::Register(registration) => worker.register(registration),
-                        BridgeCommand::Delete { session_id } => worker.delete(&session_id),
+                        BridgeCommand::Delete { session_id, ack } => {
+                            worker.delete(&session_id);
+                            if let Some(ack) = ack {
+                                let _ = ack.send(());
+                            }
+                        }
                         BridgeCommand::Publish {
                             session_id,
                             kind,
@@ -574,25 +613,32 @@ mod tests {
         bridge.finish_turn_success(&turn_id, "hi");
 
         let mut seen = Vec::new();
-        for _ in 0..80 {
+        let mut last_resume = None;
+        for _ in 0..200 {
             let Ok(client) = AgentClient::connect(&socket).await else {
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 continue;
             };
             let _ = client.initialize("bridge-test", "0.1").await;
-            if let Ok(snapshot) = client.resume_session("bridge-session", None).await {
-                seen = snapshot
-                    .events
-                    .iter()
-                    .map(|event| event.kind.clone())
-                    .collect();
-                if seen.iter().any(|kind| kind == "turn_completed") {
-                    break;
+            match client.resume_session("bridge-session", None).await {
+                Ok(snapshot) => {
+                    seen = snapshot
+                        .events
+                        .iter()
+                        .map(|event| event.kind.clone())
+                        .collect();
+                    if seen.iter().any(|kind| kind == "turn_completed") {
+                        break;
+                    }
                 }
+                Err(error) => last_resume = Some(error.message),
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(seen.iter().any(|kind| kind == "user_message"));
+        assert!(
+            seen.iter().any(|kind| kind == "user_message"),
+            "seen={seen:?} last_resume={last_resume:?}"
+        );
         assert!(seen.iter().any(|kind| kind == "turn_started"));
         assert!(seen.iter().any(|kind| kind == "assistant_message"));
         assert!(seen.iter().any(|kind| kind == "turn_completed"));

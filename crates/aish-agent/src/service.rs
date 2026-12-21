@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::de::DeserializeOwned;
@@ -34,6 +35,7 @@ struct Inner {
     active_turns: HashMap<String, ActiveTurn>,
     pending_waits: HashMap<String, oneshot::Sender<ApprovalDecision>>,
     next_connection_id: u64,
+    shutting_down: bool,
 }
 
 struct TurnStart {
@@ -63,6 +65,7 @@ impl AgentService {
                 active_turns: HashMap::new(),
                 pending_waits: HashMap::new(),
                 next_connection_id: 1,
+                shutting_down: false,
             }),
             executor,
         }
@@ -77,11 +80,28 @@ impl AgentService {
     }
 
     pub async fn shutdown(&self) {
-        let mut inner = self.inner.lock().await;
-        for (_, turn) in inner.active_turns.drain() {
-            turn.cancel.cancel();
+        {
+            let mut inner = self.inner.lock().await;
+            inner.shutting_down = true;
+            // Keep active entries so finish_turn can still observe them after
+            // cancellation and persist their terminal events.
+            for turn in inner.active_turns.values() {
+                turn.cancel.cancel();
+            }
+            inner.pending_waits.clear();
         }
-        inner.pending_waits.clear();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let empty = {
+                let inner = self.inner.lock().await;
+                inner.active_turns.is_empty()
+            };
+            if empty || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut inner = self.inner.lock().await;
         inner.connections.clear();
         inner.subscriptions.clear();
     }
@@ -244,7 +264,15 @@ impl AgentService {
                                 .get_request(request_id)
                                 .map_err(RpcError::internal)?;
                             let request = match existing {
-                                Some(request) => request,
+                                Some(request) => {
+                                    if request.session_id != params.session_id {
+                                        return Err(RpcError::conflict(format!(
+                                            "request {} belongs to another session",
+                                            request.id
+                                        )));
+                                    }
+                                    request
+                                }
                                 None => {
                                     let turn_id = params
                                         .data
@@ -712,7 +740,9 @@ impl AgentService {
                 broadcast_event(&inner, session_id, event);
             }
 
-            if let Some(queued) = inner.store.next_queued_input(session_id).ok().flatten() {
+            if inner.shutting_down {
+                None
+            } else if let Some(queued) = inner.store.next_queued_input(session_id).ok().flatten() {
                 let next_turn_id = Uuid::new_v4().to_string();
                 let cancel = Arc::new(CancelFlag::new());
                 let session_cwd = inner

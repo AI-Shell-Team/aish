@@ -8038,7 +8038,10 @@ impl AishShell {
                 let _ = store.delete_session(&transient_session_uuid);
             }
             if let Some(bridge) = &shell.agent_bridge {
-                bridge.delete_session(&transient_session_uuid);
+                bridge.delete_session_and_wait(
+                    &transient_session_uuid,
+                    std::time::Duration::from_millis(500),
+                );
             }
             return Err(err);
         }

@@ -105,6 +105,14 @@ fn acquire_lock(socket_path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+struct SocketFileGuard(PathBuf);
+
+impl Drop for SocketFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 pub struct DaemonHandle {
     pub socket_path: PathBuf,
     shutdown: Option<oneshot::Sender<()>>,
@@ -130,7 +138,6 @@ impl Drop for DaemonHandle {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
@@ -152,8 +159,11 @@ pub async fn start_daemon(
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let socket_path = options.socket_path.clone();
     let task = tokio::spawn(async move {
-        // Hold the singleton lock until all connection tasks are stopped.
+        // Hold the singleton lock until all connection tasks are stopped and
+        // the socket path has been removed; declaration order makes the guard
+        // drop before the lock on every exit path, including abort.
         let _lock = lock;
+        let _socket_guard = SocketFileGuard(socket_path);
         let mut connections = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -179,7 +189,6 @@ pub async fn start_daemon(
         while connections.join_next().await.is_some() {}
         service.shutdown().await;
         drop(listener);
-        let _ = std::fs::remove_file(&socket_path);
     });
 
     Ok(DaemonHandle {

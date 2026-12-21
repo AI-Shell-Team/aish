@@ -293,6 +293,7 @@ fn print_session(session: &SessionInfo) {
 #[derive(Default)]
 struct EventPrinter {
     delta_open: bool,
+    delta_text: String,
 }
 
 impl EventPrinter {
@@ -302,13 +303,23 @@ impl EventPrinter {
                 let delta = event.data["delta"].as_str().unwrap_or_default();
                 print!("{delta}");
                 let _ = std::io::stdout().flush();
+                self.delta_text.push_str(delta);
                 self.delta_open = true;
             }
             "assistant_message" => {
                 let text = event.data["text"].as_str().unwrap_or_default();
                 if self.delta_open {
+                    if let Some(rest) = text.strip_prefix(&self.delta_text) {
+                        print!("{rest}");
+                    } else {
+                        // Dropped deltas left a gap: show the authoritative
+                        // final message instead of silently hiding it.
+                        println!();
+                        print!("{text}");
+                    }
                     println!();
                     self.delta_open = false;
+                    self.delta_text.clear();
                 } else {
                     println!("[assistant] {text}");
                 }
@@ -383,6 +394,7 @@ impl EventPrinter {
             println!();
             self.delta_open = false;
         }
+        self.delta_text.clear();
     }
 
     fn finish(&mut self) {
