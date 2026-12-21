@@ -8037,6 +8037,9 @@ impl AishShell {
             if let Some(ref store) = shell.session_store {
                 let _ = store.delete_session(&transient_session_uuid);
             }
+            if let Some(bridge) = &shell.agent_bridge {
+                bridge.delete_session(&transient_session_uuid);
+            }
             return Err(err);
         }
         if shell.session_uuid != transient_session_uuid {

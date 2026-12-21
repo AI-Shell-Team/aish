@@ -1225,6 +1225,16 @@ fn main() {
             uninstall::run_uninstall(purge);
         }
         Some(Commands::Agent { action }) => {
+            if model_override.is_some()
+                || api_key_override.is_some()
+                || api_base_override.is_some()
+                || api_override.is_some()
+            {
+                eprintln!(
+                    "aish agent does not accept --model/--api-key/--api-base/--api overrides; configure them in the shared config"
+                );
+                std::process::exit(2);
+            }
             if let Err(error) =
                 agent_cmd::run_action(action, cli.agent_socket.clone(), cli.config.clone())
             {

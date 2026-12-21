@@ -2,7 +2,7 @@ use std::path::Path;
 
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde_json::Value;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::protocol::{AgentEvent, PromptStatus, RequestInfo, SessionInfo, SessionPromptResult};
@@ -557,15 +557,429 @@ impl AgentStore {
         self.get_request(request_id)
     }
 
+    pub fn admit_prompt_atomic(
+        &mut self,
+        session_id: &str,
+        input_id: &str,
+        text: &str,
+        turn_id: &str,
+    ) -> Result<(AgentEvent, AgentEvent, InputRecord), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("start prompt admission transaction: {e}"))?;
+        let user_event = append_event_on(
+            &tx,
+            session_id,
+            "user_message",
+            json!({"input_id": input_id, "text": text, "turn_id": turn_id}),
+        )?;
+        let turn_event = append_event_on(
+            &tx,
+            session_id,
+            "turn_started",
+            json!({"turn_id": turn_id, "input_id": input_id}),
+        )?;
+        let input = insert_input_on(
+            &tx,
+            session_id,
+            input_id,
+            text,
+            "running",
+            PromptStatus::Started.as_str(),
+            user_event.seq,
+            Some(turn_id),
+        )?;
+        set_active_turn_on(&tx, session_id, Some(turn_id))?;
+        tx.commit()
+            .map_err(|e| format!("commit prompt admission: {e}"))?;
+        Ok((user_event, turn_event, input))
+    }
+
+    pub fn queue_input_atomic(
+        &mut self,
+        session_id: &str,
+        input_id: &str,
+        text: &str,
+    ) -> Result<(AgentEvent, InputRecord), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("start queue admission transaction: {e}"))?;
+        let event = append_event_on(
+            &tx,
+            session_id,
+            "input_queued",
+            json!({"input_id": input_id, "text": text}),
+        )?;
+        let input = insert_input_on(
+            &tx,
+            session_id,
+            input_id,
+            text,
+            "queued",
+            PromptStatus::Queued.as_str(),
+            event.seq,
+            None,
+        )?;
+        tx.commit()
+            .map_err(|e| format!("commit queue admission: {e}"))?;
+        Ok((event, input))
+    }
+
+    pub fn promote_input_atomic(
+        &mut self,
+        session_id: &str,
+        queued: &InputRecord,
+        turn_id: &str,
+    ) -> Result<(AgentEvent, AgentEvent), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("start prompt promotion transaction: {e}"))?;
+        mark_input_running_on(&tx, queued.row_id, turn_id)?;
+        let user_event = append_event_on(
+            &tx,
+            session_id,
+            "user_message",
+            json!({
+                "input_id": queued.client_input_id,
+                "text": queued.text,
+                "turn_id": turn_id,
+            }),
+        )?;
+        let turn_event = append_event_on(
+            &tx,
+            session_id,
+            "turn_started",
+            json!({"turn_id": turn_id, "input_id": queued.client_input_id}),
+        )?;
+        set_active_turn_on(&tx, session_id, Some(turn_id))?;
+        tx.commit()
+            .map_err(|e| format!("commit prompt promotion: {e}"))?;
+        Ok((user_event, turn_event))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_turn_atomic(
+        &mut self,
+        session_id: &str,
+        turn_id: &str,
+        input_row_id: i64,
+        input_state: &str,
+        assistant_text: Option<&str>,
+        terminal_kind: &str,
+        terminal_data: Value,
+    ) -> Result<Vec<AgentEvent>, String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("start turn completion transaction: {e}"))?;
+        finish_input_on(&tx, input_row_id, input_state)?;
+        let mut events = Vec::new();
+        if let Some(text) = assistant_text {
+            events.push(append_event_on(
+                &tx,
+                session_id,
+                "assistant_message",
+                json!({"turn_id": turn_id, "text": text}),
+            )?);
+        }
+        events.push(append_event_on(
+            &tx,
+            session_id,
+            terminal_kind,
+            terminal_data,
+        )?);
+        set_active_turn_on(&tx, session_id, None)?;
+        tx.commit()
+            .map_err(|e| format!("commit turn completion: {e}"))?;
+        Ok(events)
+    }
+
+    pub fn cancel_request_with_event(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<Option<AgentEvent>, String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("start request cancellation transaction: {e}"))?;
+        let now = now_string();
+        let changed = tx
+            .execute(
+                "UPDATE agent_requests
+                 SET state = 'cancelled', decision = 'cancelled', resolved_at = ?1
+                 WHERE id = ?2 AND session_id = ?3 AND state = 'pending'",
+                params![now, request_id, session_id],
+            )
+            .map_err(|e| format!("cancel request: {e}"))?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let event = append_event_on(
+            &tx,
+            session_id,
+            "approval_resolved",
+            json!({"request_id": request_id, "decision": "cancelled"}),
+        )?;
+        tx.commit()
+            .map_err(|e| format!("commit request cancellation: {e}"))?;
+        Ok(Some(event))
+    }
+
+    pub fn insert_request_with_event(
+        &mut self,
+        request: &RequestInfo,
+    ) -> Result<AgentEvent, String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("start request creation transaction: {e}"))?;
+        insert_request_on(&tx, request)?;
+        let event = append_event_on(
+            &tx,
+            &request.session_id,
+            "approval_requested",
+            json!({"request": request}),
+        )?;
+        tx.commit()
+            .map_err(|e| format!("commit request creation: {e}"))?;
+        Ok(event)
+    }
+
+    pub fn resolve_request_with_event(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+        decision: &str,
+        resolved_by: &str,
+    ) -> Result<(ResolveRequestOutcome, Option<AgentEvent>), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("start request resolution transaction: {e}"))?;
+        let outcome = resolve_request_on(&tx, session_id, request_id, decision, resolved_by)?;
+        let event = match &outcome {
+            ResolveRequestOutcome::Resolved(request) => Some(append_event_on(
+                &tx,
+                session_id,
+                "approval_resolved",
+                json!({
+                    "request_id": request.id,
+                    "decision": decision,
+                    "resolved_by": resolved_by,
+                }),
+            )?),
+            _ => None,
+        };
+        tx.commit()
+            .map_err(|e| format!("commit request resolution: {e}"))?;
+        Ok((outcome, event))
+    }
+
     pub fn prompt_result_from_input(input: &InputRecord) -> SessionPromptResult {
         let status = PromptStatus::parse(&input.admission_status).unwrap_or(PromptStatus::Queued);
         SessionPromptResult {
             input_id: input.client_input_id.clone(),
             admitted_seq: input.admitted_seq,
             message_seq: (status == PromptStatus::Started).then_some(input.admitted_seq),
-            turn_id: input.turn_id.clone(),
+            turn_id: (status == PromptStatus::Started)
+                .then(|| input.turn_id.clone())
+                .flatten(),
             status,
         }
+    }
+}
+
+fn append_event_on(
+    conn: &Connection,
+    session_id: &str,
+    kind: &str,
+    data: Value,
+) -> Result<AgentEvent, String> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE id = ?1)",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("check session exists: {e}"))?;
+    if !exists {
+        return Err(format!("session not found: {session_id}"));
+    }
+    let seq: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM agent_events WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(|e| format!("query last seq: {e}"))?
+        + 1;
+    let now = now_string();
+    let data_str = serde_json::to_string(&data).map_err(|e| format!("encode event data: {e}"))?;
+    conn.execute(
+        "INSERT INTO agent_events (session_id, seq, kind, data, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![session_id, seq, kind, data_str, now],
+    )
+    .map_err(|e| format!("append event: {e}"))?;
+    conn.execute(
+        "UPDATE agent_sessions SET updated_at = ?1 WHERE id = ?2",
+        params![now, session_id],
+    )
+    .map_err(|e| format!("update session timestamp: {e}"))?;
+    Ok(AgentEvent {
+        seq,
+        kind: kind.to_string(),
+        data,
+        created_at: now,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_input_on(
+    conn: &Connection,
+    session_id: &str,
+    client_input_id: &str,
+    text: &str,
+    state: &str,
+    admission_status: &str,
+    admitted_seq: i64,
+    turn_id: Option<&str>,
+) -> Result<InputRecord, String> {
+    let now = now_string();
+    conn.execute(
+        "INSERT INTO agent_inputs
+         (session_id, client_input_id, text, state, admission_status, admitted_seq,
+          turn_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            session_id,
+            client_input_id,
+            text,
+            state,
+            admission_status,
+            admitted_seq,
+            turn_id,
+            now
+        ],
+    )
+    .map_err(|e| format!("insert input: {e}"))?;
+    let row_id = conn.last_insert_rowid();
+    Ok(InputRecord {
+        row_id,
+        session_id: session_id.to_string(),
+        client_input_id: client_input_id.to_string(),
+        text: text.to_string(),
+        state: state.to_string(),
+        admission_status: admission_status.to_string(),
+        admitted_seq,
+        turn_id: turn_id.map(str::to_string),
+        created_at: now,
+    })
+}
+
+fn set_active_turn_on(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: Option<&str>,
+) -> Result<(), String> {
+    let now = now_string();
+    let updated = conn
+        .execute(
+            "UPDATE agent_sessions SET active_turn_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![turn_id, now, session_id],
+        )
+        .map_err(|e| format!("update active turn: {e}"))?;
+    if updated == 0 {
+        return Err(format!("session not found: {session_id}"));
+    }
+    Ok(())
+}
+
+fn mark_input_running_on(conn: &Connection, row_id: i64, turn_id: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE agent_inputs SET state = 'running', turn_id = ?1 WHERE id = ?2",
+        params![turn_id, row_id],
+    )
+    .map_err(|e| format!("mark input running: {e}"))?;
+    Ok(())
+}
+
+fn finish_input_on(conn: &Connection, row_id: i64, state: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE agent_inputs SET state = ?1 WHERE id = ?2",
+        params![state, row_id],
+    )
+    .map_err(|e| format!("finish input: {e}"))?;
+    Ok(())
+}
+
+fn insert_request_on(conn: &Connection, request: &RequestInfo) -> Result<(), String> {
+    let payload =
+        serde_json::to_string(&request.payload).map_err(|e| format!("encode request: {e}"))?;
+    conn.execute(
+        "INSERT INTO agent_requests
+         (id, session_id, turn_id, kind, payload, state, decision, resolved_by,
+          resolved_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            request.id,
+            request.session_id,
+            request.turn_id,
+            request.kind,
+            payload,
+            request.state,
+            request.decision,
+            request.resolved_by,
+            request.resolved_at,
+            request.created_at
+        ],
+    )
+    .map_err(|e| format!("insert request: {e}"))?;
+    Ok(())
+}
+
+fn get_request_on(conn: &Connection, request_id: &str) -> Result<Option<RequestInfo>, String> {
+    conn.query_row(
+        "SELECT id, session_id, turn_id, kind, payload, state, decision, resolved_by,
+                resolved_at, created_at
+         FROM agent_requests WHERE id = ?1",
+        params![request_id],
+        row_to_request,
+    )
+    .optional()
+    .map_err(|e| format!("query request: {e}"))
+}
+
+fn resolve_request_on(
+    conn: &Connection,
+    session_id: &str,
+    request_id: &str,
+    decision: &str,
+    resolved_by: &str,
+) -> Result<ResolveRequestOutcome, String> {
+    let now = now_string();
+    let changed = conn
+        .execute(
+            "UPDATE agent_requests
+             SET state = 'resolved', decision = ?1, resolved_by = ?2, resolved_at = ?3
+             WHERE id = ?4 AND session_id = ?5 AND state = 'pending'",
+            params![decision, resolved_by, now, request_id, session_id],
+        )
+        .map_err(|e| format!("resolve request: {e}"))?;
+    if changed == 1 {
+        let request = get_request_on(conn, request_id)?
+            .ok_or_else(|| format!("resolved request disappeared: {request_id}"))?;
+        return Ok(ResolveRequestOutcome::Resolved(request));
+    }
+    match get_request_on(conn, request_id)? {
+        Some(request) if request.session_id == session_id => {
+            Ok(ResolveRequestOutcome::AlreadyResolved(request))
+        }
+        _ => Ok(ResolveRequestOutcome::NotFound),
     }
 }
 

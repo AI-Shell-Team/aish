@@ -109,7 +109,6 @@ pub struct DaemonHandle {
     pub socket_path: PathBuf,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
-    _lock: File,
 }
 
 impl DaemonHandle {
@@ -153,6 +152,9 @@ pub async fn start_daemon(
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let socket_path = options.socket_path.clone();
     let task = tokio::spawn(async move {
+        // Hold the singleton lock until all connection tasks are stopped.
+        let _lock = lock;
+        let mut connections = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => break,
@@ -160,7 +162,7 @@ pub async fn start_daemon(
                     match accepted {
                         Ok((stream, _)) => {
                             let service = Arc::clone(&service);
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 run_connection(stream, service).await;
                             });
                         }
@@ -170,8 +172,12 @@ pub async fn start_daemon(
                         }
                     }
                 }
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
             }
         }
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
+        service.shutdown().await;
         drop(listener);
         let _ = std::fs::remove_file(&socket_path);
     });
@@ -180,7 +186,6 @@ pub async fn start_daemon(
         socket_path: options.socket_path,
         shutdown: Some(shutdown_tx),
         task: Some(task),
-        _lock: lock,
     })
 }
 

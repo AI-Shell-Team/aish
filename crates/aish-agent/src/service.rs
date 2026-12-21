@@ -76,6 +76,16 @@ impl AgentService {
         id
     }
 
+    pub async fn shutdown(&self) {
+        let mut inner = self.inner.lock().await;
+        for (_, turn) in inner.active_turns.drain() {
+            turn.cancel.cancel();
+        }
+        inner.pending_waits.clear();
+        inner.connections.clear();
+        inner.subscriptions.clear();
+    }
+
     pub async fn unregister_connection(&self, conn_id: u64) {
         let mut inner = self.inner.lock().await;
         inner.connections.remove(&conn_id);
@@ -150,10 +160,17 @@ impl AgentService {
                 if params.cwd.trim().is_empty() {
                     return Err(RpcError::invalid_params("cwd must not be empty"));
                 }
-                let model = params.model.unwrap_or_else(|| self.executor.model_name());
+                let executor_model = self.executor.model_name();
+                if let Some(model) = params.model.as_deref() {
+                    if model != executor_model {
+                        return Err(RpcError::invalid_params(format!(
+                            "explicit model '{model}' is not supported; daemon uses configured model '{executor_model}'"
+                        )));
+                    }
+                }
                 let session = inner
                     .store
-                    .create_session(&params.cwd, &model, None)
+                    .create_session(&params.cwd, &executor_model, None)
                     .map_err(RpcError::internal)?;
                 send_response(inner, conn_id, Some(id), Ok(session));
                 Ok(None)
@@ -216,52 +233,57 @@ impl AgentService {
                         session.id
                     )));
                 }
+                let mut normalized_request = None;
                 match params.kind.as_str() {
                     "approval_requested" => {
                         if let Some(request_id) =
                             params.data.get("request_id").and_then(Value::as_str)
                         {
-                            let already = inner
+                            let existing = inner
                                 .store
                                 .get_request(request_id)
-                                .map_err(RpcError::internal)?
-                                .is_some();
-                            if !already {
-                                let turn_id = params
-                                    .data
-                                    .get("turn_id")
-                                    .and_then(Value::as_str)
-                                    .or(session.active_turn_id.as_deref())
-                                    .unwrap_or_default()
-                                    .to_string();
-                                let kind = params
-                                    .data
-                                    .get("kind")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("tool")
-                                    .to_string();
-                                let payload = params
-                                    .data
-                                    .get("payload")
-                                    .cloned()
-                                    .unwrap_or_else(|| params.data.clone());
-                                let request = RequestInfo {
-                                    id: request_id.to_string(),
-                                    session_id: params.session_id.clone(),
-                                    turn_id,
-                                    kind,
-                                    payload,
-                                    state: "pending".into(),
-                                    decision: None,
-                                    resolved_by: None,
-                                    resolved_at: None,
-                                    created_at: Utc::now().to_rfc3339(),
-                                };
-                                inner
-                                    .store
-                                    .insert_request(&request)
-                                    .map_err(RpcError::internal)?;
-                            }
+                                .map_err(RpcError::internal)?;
+                            let request = match existing {
+                                Some(request) => request,
+                                None => {
+                                    let turn_id = params
+                                        .data
+                                        .get("turn_id")
+                                        .and_then(Value::as_str)
+                                        .or(session.active_turn_id.as_deref())
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    let kind = params
+                                        .data
+                                        .get("kind")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("tool")
+                                        .to_string();
+                                    let payload = params
+                                        .data
+                                        .get("payload")
+                                        .cloned()
+                                        .unwrap_or_else(|| params.data.clone());
+                                    let request = RequestInfo {
+                                        id: request_id.to_string(),
+                                        session_id: params.session_id.clone(),
+                                        turn_id,
+                                        kind,
+                                        payload,
+                                        state: "pending".into(),
+                                        decision: None,
+                                        resolved_by: None,
+                                        resolved_at: None,
+                                        created_at: Utc::now().to_rfc3339(),
+                                    };
+                                    inner
+                                        .store
+                                        .insert_request(&request)
+                                        .map_err(RpcError::internal)?;
+                                    request
+                                }
+                            };
+                            normalized_request = Some(request);
                         }
                     }
                     "approval_resolved" => {
@@ -283,9 +305,13 @@ impl AgentService {
                     }
                     _ => {}
                 }
+                let event_data = match normalized_request {
+                    Some(request) => json!({"request": request}),
+                    None => params.data,
+                };
                 let event = inner
                     .store
-                    .append_event(&params.session_id, &params.kind, params.data)
+                    .append_event(&params.session_id, &params.kind, event_data)
                     .map_err(RpcError::internal)?;
                 match params.kind.as_str() {
                     "turn_started" => {
@@ -421,17 +447,22 @@ impl AgentService {
                 }
                 let decision = params.decision.as_str();
                 let resolved_by = format!("connection-{conn_id}");
-                let outcome = inner
+                let (outcome, event) = inner
                     .store
-                    .resolve_request(
+                    .resolve_request_with_event(
                         &params.session_id,
                         &params.request_id,
                         decision,
                         &resolved_by,
                     )
                     .map_err(RpcError::internal)?;
-                let request = match outcome {
-                    ResolveRequestOutcome::Resolved(request) => request,
+                let (request, event) = match outcome {
+                    ResolveRequestOutcome::Resolved(request) => (
+                        request,
+                        event.ok_or_else(|| {
+                            RpcError::internal("resolved request is missing its event")
+                        })?,
+                    ),
                     ResolveRequestOutcome::AlreadyResolved(_) => {
                         return Err(RpcError::conflict(format!(
                             "request already resolved: {}",
@@ -445,18 +476,6 @@ impl AgentService {
                         ));
                     }
                 };
-                let event = inner
-                    .store
-                    .append_event(
-                        &params.session_id,
-                        "approval_resolved",
-                        json!({
-                            "request_id": request.id,
-                            "decision": decision,
-                            "resolved_by": resolved_by,
-                        }),
-                    )
-                    .map_err(RpcError::internal)?;
                 let response = ApprovalReplyResult {
                     request_id: request.id.clone(),
                     state: "resolved".into(),
@@ -546,41 +565,9 @@ impl AgentService {
         if active_turn_id.is_none() {
             let turn_id = Uuid::new_v4().to_string();
             let cancel = Arc::new(CancelFlag::new());
-            let user_event = inner
+            let (user_event, turn_event, input) = inner
                 .store
-                .append_event(
-                    &params.session_id,
-                    "user_message",
-                    json!({
-                        "input_id": params.input_id,
-                        "text": params.text,
-                        "turn_id": turn_id,
-                    }),
-                )
-                .map_err(RpcError::internal)?;
-            let turn_event = inner
-                .store
-                .append_event(
-                    &params.session_id,
-                    "turn_started",
-                    json!({"turn_id": turn_id, "input_id": params.input_id}),
-                )
-                .map_err(RpcError::internal)?;
-            let input = inner
-                .store
-                .insert_input(
-                    &params.session_id,
-                    &params.input_id,
-                    &params.text,
-                    "running",
-                    PromptStatus::Started.as_str(),
-                    user_event.seq,
-                    Some(&turn_id),
-                )
-                .map_err(RpcError::internal)?;
-            inner
-                .store
-                .set_active_turn(&params.session_id, Some(&turn_id))
+                .admit_prompt_atomic(&params.session_id, &params.input_id, &params.text, &turn_id)
                 .map_err(RpcError::internal)?;
             let history = build_history(
                 inner
@@ -617,25 +604,9 @@ impl AgentService {
             }));
         }
 
-        let queue_event = inner
+        let (queue_event, _input) = inner
             .store
-            .append_event(
-                &params.session_id,
-                "input_queued",
-                json!({"input_id": params.input_id, "text": params.text}),
-            )
-            .map_err(RpcError::internal)?;
-        inner
-            .store
-            .insert_input(
-                &params.session_id,
-                &params.input_id,
-                &params.text,
-                "queued",
-                PromptStatus::Queued.as_str(),
-                queue_event.seq,
-                None,
-            )
+            .queue_input_atomic(&params.session_id, &params.input_id, &params.text)
             .map_err(RpcError::internal)?;
         let response = SessionPromptResult {
             input_id: params.input_id,
@@ -696,52 +667,47 @@ impl AgentService {
             if !active_matches {
                 return;
             }
-            inner.active_turns.remove(session_id);
-            let _ = inner.store.set_active_turn(session_id, None);
-
-            let events = match result {
-                Ok(outcome) => {
-                    let _ = inner.store.finish_input(input_row_id, "done");
-                    let assistant = inner
-                        .store
-                        .append_event(
-                            session_id,
-                            "assistant_message",
-                            json!({"turn_id": turn_id, "text": outcome.text}),
-                        )
-                        .ok();
-                    let completed = inner
-                        .store
-                        .append_event(session_id, "turn_completed", json!({"turn_id": turn_id}))
-                        .ok();
-                    vec![assistant, completed]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                }
-                Err(failure) if failure.cancelled => {
-                    let _ = inner.store.finish_input(input_row_id, "cancelled");
-                    inner
-                        .store
-                        .append_event(session_id, "turn_cancelled", json!({"turn_id": turn_id}))
-                        .ok()
-                        .into_iter()
-                        .collect()
-                }
-                Err(failure) => {
-                    let _ = inner.store.finish_input(input_row_id, "failed");
-                    inner
-                        .store
-                        .append_event(
-                            session_id,
-                            "turn_failed",
-                            json!({"turn_id": turn_id, "error": failure.message}),
-                        )
-                        .ok()
-                        .into_iter()
-                        .collect()
+            let (input_state, assistant_text, terminal_kind, terminal_data) = match result {
+                Ok(outcome) => (
+                    "done",
+                    Some(outcome.text),
+                    "turn_completed",
+                    json!({"turn_id": turn_id}),
+                ),
+                Err(failure) if failure.cancelled => (
+                    "cancelled",
+                    None,
+                    "turn_cancelled",
+                    json!({"turn_id": turn_id}),
+                ),
+                Err(failure) => (
+                    "failed",
+                    None,
+                    "turn_failed",
+                    json!({"turn_id": turn_id, "error": failure.message}),
+                ),
+            };
+            let events = match inner.store.complete_turn_atomic(
+                session_id,
+                turn_id,
+                input_row_id,
+                input_state,
+                assistant_text.as_deref(),
+                terminal_kind,
+                terminal_data,
+            ) {
+                Ok(events) => events,
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        session_id,
+                        turn_id,
+                        "failed to persist turn completion; keeping active turn"
+                    );
+                    return;
                 }
             };
+            inner.active_turns.remove(session_id);
             for event in &events {
                 broadcast_event(&inner, session_id, event);
             }
@@ -824,13 +790,9 @@ impl AgentService {
                 resolved_at: None,
                 created_at: Utc::now().to_rfc3339(),
             };
-            inner
-                .store
-                .insert_request(&info)
-                .map_err(TurnFailure::failed)?;
             let event = inner
                 .store
-                .append_event(session_id, "approval_requested", json!({"request": info}))
+                .insert_request_with_event(&info)
                 .map_err(TurnFailure::failed)?;
             let (tx, rx) = oneshot::channel();
             inner.pending_waits.insert(request_id.clone(), tx);
@@ -845,14 +807,11 @@ impl AgentService {
             _ = cancel.cancelled() => {
                 let mut inner = self.inner.lock().await;
                 inner.pending_waits.remove(&request_id);
-                if let Ok(Some(_)) = inner.store.cancel_request(session_id, &request_id) {
-                    if let Ok(event) = inner.store.append_event(
-                        session_id,
-                        "approval_resolved",
-                        json!({"request_id": request_id, "decision": "cancelled"}),
-                    ) {
-                        broadcast_event(&inner, session_id, &event);
-                    }
+                if let Ok(Some(event)) = inner
+                    .store
+                    .cancel_request_with_event(session_id, &request_id)
+                {
+                    broadcast_event(&inner, session_id, &event);
                 }
                 Err(TurnFailure::cancelled("turn cancelled while waiting for approval"))
             }
@@ -902,33 +861,9 @@ fn start_promoted_turn(
     cwd: PathBuf,
     cancel: Arc<CancelFlag>,
 ) -> Option<TurnStart> {
-    inner
+    let (user_event, turn_event) = inner
         .store
-        .mark_input_running(queued.row_id, &turn_id)
-        .ok()?;
-    let user_event = inner
-        .store
-        .append_event(
-            session_id,
-            "user_message",
-            json!({
-                "input_id": queued.client_input_id,
-                "text": queued.text,
-                "turn_id": turn_id,
-            }),
-        )
-        .ok()?;
-    let turn_event = inner
-        .store
-        .append_event(
-            session_id,
-            "turn_started",
-            json!({"turn_id": turn_id, "input_id": queued.client_input_id}),
-        )
-        .ok()?;
-    inner
-        .store
-        .set_active_turn(session_id, Some(&turn_id))
+        .promote_input_atomic(session_id, &queued, &turn_id)
         .ok()?;
     let history = build_history(
         inner

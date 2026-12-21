@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use aish_config::ConfigModel;
 use aish_llm::{ChatMessage, LlmSession};
@@ -181,7 +182,13 @@ impl TurnExecutor for LlmExecutor {
         let token = session.cancellation_token_arc();
         let watcher = tokio::spawn(async move {
             cancel.cancelled().await;
-            token.cancel();
+            // `process_input` resets the token when it starts. Repeat the
+            // cancellation until the session observes it so a cancel issued
+            // during startup is never cleared by that reset.
+            loop {
+                token.cancel();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         });
 
         let user_msg = ChatMessage::user(ctx.user_text.clone());

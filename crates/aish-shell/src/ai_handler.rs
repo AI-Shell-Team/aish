@@ -188,6 +188,29 @@ fn extract_retainable_facts(input: &str) -> Vec<String> {
     facts
 }
 
+/// Finalizes a mirrored bridge turn if `handle_question` is dropped before it
+/// reaches one of the explicit success/failure paths.
+struct BridgeTurnGuard {
+    bridge: Arc<crate::agent_bridge::AgentBridge>,
+    turn_id: String,
+    armed: bool,
+}
+
+impl BridgeTurnGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BridgeTurnGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.bridge
+                .finish_turn_failed(&self.turn_id, "interrupted", true);
+        }
+    }
+}
+
 /// Handles AI question interaction, including sending prompts to the LLM,
 /// managing context, memory recall/retain, and skill injection.
 pub struct AiHandler {
@@ -818,10 +841,14 @@ impl AiHandler {
     pub async fn handle_question(&mut self, question: &str) -> aish_core::Result<String> {
         // Step 1: Process @skill references in the question
         let question_processed = self.inject_skill_prefix(question);
-        let bridge_turn_id = self
-            .agent_bridge
-            .as_ref()
-            .map(|bridge| bridge.begin_turn(&question_processed));
+        let mut bridge_turn = self.agent_bridge.as_ref().map(|bridge| {
+            let turn_id = bridge.begin_turn(&question_processed);
+            BridgeTurnGuard {
+                bridge: Arc::clone(bridge),
+                turn_id,
+                armed: true,
+            }
+        });
 
         // Step 2: Auto-recall relevant memories into context
         self.recall_memories(&question_processed);
@@ -965,11 +992,10 @@ impl AiHandler {
                 // incomplete response. Persist usage before propagating the
                 // error so an immediate exit does not lose the request.
                 self.persist_token_usage();
-                if let (Some(bridge), Some(turn_id)) =
-                    (self.agent_bridge.as_ref(), bridge_turn_id.as_deref())
-                {
-                    bridge.finish_turn_failed(
-                        turn_id,
+                if let Some(guard) = bridge_turn.as_mut() {
+                    guard.disarm();
+                    guard.bridge.finish_turn_failed(
+                        &guard.turn_id,
                         &err.to_string(),
                         matches!(err, aish_core::AishError::Cancelled),
                     );
@@ -1012,13 +1038,14 @@ impl AiHandler {
         // Step 9: Persist token usage delta to disk
         self.persist_token_usage();
 
-        if let (Some(bridge), Some(turn_id)) =
-            (self.agent_bridge.as_ref(), bridge_turn_id.as_deref())
-        {
+        if let Some(guard) = bridge_turn.as_mut() {
+            guard.disarm();
             if self.llm_session.cancellation_token().is_cancelled() {
-                bridge.finish_turn_failed(turn_id, "interrupted", true);
+                guard
+                    .bridge
+                    .finish_turn_failed(&guard.turn_id, "interrupted", true);
             } else {
-                bridge.finish_turn_success(turn_id, &response);
+                guard.bridge.finish_turn_success(&guard.turn_id, &response);
             }
         }
 

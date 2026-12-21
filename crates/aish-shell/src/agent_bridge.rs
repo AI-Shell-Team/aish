@@ -8,16 +8,18 @@
 //! the local shell never blocks on or reports a broken mirror.
 
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
-
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aish_core::{LlmEvent, LlmEventType};
+use aish_security::secret::{redact_secrets, SecretScanner};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use aish_agent::AgentClient;
+
+const BRIDGE_QUEUE_CAPACITY: usize = 1024;
 
 #[derive(Clone)]
 struct Registration {
@@ -42,10 +44,17 @@ enum BridgeCommand {
 pub struct AgentBridge {
     current_session_id: parking_lot::Mutex<String>,
     current_turn_id: parking_lot::Mutex<Option<String>>,
-    tx: Sender<BridgeCommand>,
+    tx: SyncSender<BridgeCommand>,
 }
 
 impl AgentBridge {
+    /// Non-blocking best-effort admission: when the daemon lags behind, drop
+    /// the command rather than stalling the shell thread. Streaming deltas
+    /// carry accumulated text, so later deltas still show the latest state.
+    fn enqueue(&self, command: BridgeCommand) {
+        let _ = self.tx.try_send(command);
+    }
+
     /// Create the bridge when the CLI opted this shell into agent mirroring.
     /// Without `AISH_AGENT_ENABLED=1` (tests, embedded uses, one-off tool
     /// invocations) construction is skipped and behavior is byte-for-byte the
@@ -62,7 +71,7 @@ impl AgentBridge {
     }
 
     fn start(socket: PathBuf) -> std::sync::Arc<Self> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(BRIDGE_QUEUE_CAPACITY);
         let bridge = std::sync::Arc::new(Self {
             current_session_id: parking_lot::Mutex::new(String::new()),
             current_turn_id: parking_lot::Mutex::new(None),
@@ -77,7 +86,7 @@ impl AgentBridge {
     pub fn set_session(&self, session_id: &str, cwd: &str, model: &str, api_base: &str) {
         *self.current_session_id.lock() = session_id.to_string();
         *self.current_turn_id.lock() = None;
-        let _ = self.tx.send(BridgeCommand::Register(Registration {
+        self.enqueue(BridgeCommand::Register(Registration {
             session_id: session_id.to_string(),
             cwd: cwd.to_string(),
             model: model.to_string(),
@@ -88,7 +97,7 @@ impl AgentBridge {
     /// Remove a transient external session (for example the empty session
     /// created just before a standalone `/resume` switches to its target).
     pub fn delete_session(&self, session_id: &str) {
-        let _ = self.tx.send(BridgeCommand::Delete {
+        self.enqueue(BridgeCommand::Delete {
             session_id: session_id.to_string(),
         });
     }
@@ -114,7 +123,7 @@ impl AgentBridge {
         if let Some(turn_id) = turn_id {
             data["turn_id"] = json!(turn_id);
         }
-        let _ = self.tx.send(BridgeCommand::Publish {
+        self.enqueue(BridgeCommand::Publish {
             session_id,
             kind: "approval_requested".into(),
             data,
@@ -131,7 +140,7 @@ impl AgentBridge {
         if let Some(turn_id) = self.current_turn_id.lock().clone() {
             data["turn_id"] = json!(turn_id);
         }
-        let _ = self.tx.send(BridgeCommand::Publish {
+        self.enqueue(BridgeCommand::Publish {
             session_id,
             kind: "approval_resolved".into(),
             data,
@@ -143,12 +152,12 @@ impl AgentBridge {
         *self.current_turn_id.lock() = Some(turn_id.clone());
         let session_id = self.current_session_id.lock().clone();
         if !session_id.is_empty() {
-            let _ = self.tx.send(BridgeCommand::Publish {
+            self.enqueue(BridgeCommand::Publish {
                 session_id: session_id.clone(),
                 kind: "user_message".into(),
                 data: json!({"text": text, "turn_id": turn_id}),
             });
-            let _ = self.tx.send(BridgeCommand::Publish {
+            self.enqueue(BridgeCommand::Publish {
                 session_id,
                 kind: "turn_started".into(),
                 data: json!({"turn_id": turn_id}),
@@ -176,7 +185,7 @@ impl AgentBridge {
             return;
         }
         let send = |kind: &str, data: Value| {
-            let _ = self.tx.send(BridgeCommand::Publish {
+            self.enqueue(BridgeCommand::Publish {
                 session_id: session_id.clone(),
                 kind: kind.to_string(),
                 data,
@@ -241,11 +250,13 @@ impl AgentBridge {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                let args_preview = event
+                let raw_args = event
                     .data
                     .get("tool_args")
-                    .map(|args| truncate(&args.to_string(), 512))
+                    .map(|args| args.to_string())
                     .unwrap_or_default();
+                let scanner = SecretScanner::new(&[]);
+                let args_preview = truncate(&redact_secrets(&raw_args, &scanner), 512);
                 Some((
                     "tool_started",
                     json!({
@@ -267,12 +278,13 @@ impl AgentBridge {
                     .get("ok")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let output_preview = event
+                let raw_output = event
                     .data
                     .get("output_preview")
                     .and_then(Value::as_str)
-                    .map(|s| truncate(s, 1024))
                     .unwrap_or_default();
+                let scanner = SecretScanner::new(&[]);
+                let output_preview = truncate(&redact_secrets(raw_output, &scanner), 1024);
                 Some((
                     "tool_completed",
                     json!({
@@ -286,7 +298,7 @@ impl AgentBridge {
             _ => None,
         };
         if let Some((kind, data)) = payload {
-            let _ = self.tx.send(BridgeCommand::Publish {
+            self.enqueue(BridgeCommand::Publish {
                 session_id,
                 kind: kind.to_string(),
                 data,
@@ -318,14 +330,20 @@ fn worker_loop(socket: PathBuf, rx: Receiver<BridgeCommand>) {
         registered_session: None,
         last_registration: None,
     };
-    // Streaming deltas can arrive per token. Keep only the newest accumulated
-    // text for the current (session, turn) and flush it at most every 50ms (or
+    // Streaming deltas can arrive per token. Coalesce unchanged stream text for
+    // the current (session, turn) and flush it at most every 50ms (or
     // immediately before another event), so mirroring never becomes a token-
     // paced RPC/disk load in the shell.
     let mut pending_delta: Option<(String, Value)> = None;
+    let mut pending_since: Option<Instant> = None;
 
     loop {
-        let command = match rx.recv_timeout(Duration::from_millis(50)) {
+        let wait = if pending_delta.is_some() {
+            Duration::from_millis(10)
+        } else {
+            Duration::from_millis(50)
+        };
+        let command = match rx.recv_timeout(wait) {
             Ok(command) => Some(command),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -345,14 +363,23 @@ fn worker_loop(socket: PathBuf, rx: Receiver<BridgeCommand>) {
                                     && pending_data["turn_id"] == data["turn_id"]
                             });
                     if same_turn {
-                        pending_delta.as_mut().unwrap().1 = data;
+                        let pending_payload = &mut pending_delta.as_mut().unwrap().1;
+                        let previous = pending_payload["delta"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        let delta = data["delta"].as_str().unwrap_or_default();
+                        pending_payload["delta"] = json!(format!("{previous}{delta}"));
+                        pending_payload["accumulated"] = data["accumulated"].clone();
                     } else {
                         flush_delta(&mut worker, &mut pending_delta);
+                        pending_since = Some(Instant::now());
                         pending_delta = Some((session_id, data));
                     }
                 }
                 other => {
                     flush_delta(&mut worker, &mut pending_delta);
+                    pending_since = None;
                     match other {
                         BridgeCommand::Register(registration) => worker.register(registration),
                         BridgeCommand::Delete { session_id } => worker.delete(&session_id),
@@ -366,8 +393,12 @@ fn worker_loop(socket: PathBuf, rx: Receiver<BridgeCommand>) {
                     }
                 }
             }
-        } else {
+        }
+        if pending_delta.is_some()
+            && pending_since.is_some_and(|since| since.elapsed() >= Duration::from_millis(50))
+        {
             flush_delta(&mut worker, &mut pending_delta);
+            pending_since = None;
         }
     }
     flush_delta(&mut worker, &mut pending_delta);

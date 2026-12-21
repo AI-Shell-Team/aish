@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -20,10 +20,13 @@ use crate::protocol::{
     ERR_INTERNAL,
 };
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub struct AgentClient {
     next_id: AtomicU64,
     writer: Mutex<OwnedWriteHalf>,
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<RpcMessage>>>>,
+    pending: Arc<StdMutex<HashMap<String, oneshot::Sender<RpcMessage>>>>,
+    closed: Arc<AtomicBool>,
     notifications: mpsc::UnboundedReceiver<RpcMessage>,
     reader_task: tokio::task::JoinHandle<()>,
 }
@@ -31,6 +34,21 @@ pub struct AgentClient {
 impl Drop for AgentClient {
     fn drop(&mut self) {
         self.reader_task.abort();
+    }
+}
+
+/// Removes a waiter on every exit path, including timeout and caller
+/// cancellation of the request future.
+struct PendingCleanup {
+    pending: Arc<StdMutex<HashMap<String, oneshot::Sender<RpcMessage>>>>,
+    id: String,
+}
+
+impl Drop for PendingCleanup {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&self.id);
+        }
     }
 }
 
@@ -43,10 +61,12 @@ impl AgentClient {
             )
         })?;
         let (reader, writer) = stream.into_split();
-        let pending: Arc<Mutex<HashMap<String, oneshot::Sender<RpcMessage>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: Arc<StdMutex<HashMap<String, oneshot::Sender<RpcMessage>>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
         let (notif_tx, notifications) = mpsc::unbounded_channel();
         let reader_pending = Arc::clone(&pending);
+        let reader_closed = Arc::clone(&closed);
         let reader_task = tokio::spawn(async move {
             let mut lines = BufReader::new(reader).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -58,7 +78,10 @@ impl AgentClient {
                     continue;
                 };
                 if let Some(id) = message.id.clone() {
-                    let waiter = reader_pending.lock().await.remove(&id);
+                    let waiter = reader_pending
+                        .lock()
+                        .ok()
+                        .and_then(|mut pending| pending.remove(&id));
                     if let Some(tx) = waiter {
                         let _ = tx.send(message);
                     }
@@ -66,11 +89,16 @@ impl AgentClient {
                     let _ = notif_tx.send(message);
                 }
             }
+            reader_closed.store(true, Ordering::SeqCst);
+            if let Ok(mut pending) = reader_pending.lock() {
+                pending.clear();
+            }
         });
         Ok(Self {
             next_id: AtomicU64::new(1),
             writer: Mutex::new(writer),
             pending,
+            closed,
             notifications,
             reader_task,
         })
@@ -99,25 +127,49 @@ impl AgentClient {
             .map_err(|e| RpcError::new(ERR_INTERNAL, format!("encode request: {e}")))?;
         line.push('\n');
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id.clone(), tx);
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(RpcError::new(ERR_INTERNAL, "connection closed"));
+        }
         {
+            let mut pending = self
+                .pending
+                .lock()
+                .map_err(|_| RpcError::new(ERR_INTERNAL, "pending map poisoned"))?;
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(RpcError::new(ERR_INTERNAL, "connection closed"));
+            }
+            pending.insert(id.clone(), tx);
+        }
+        let _cleanup = PendingCleanup {
+            pending: Arc::clone(&self.pending),
+            id: id.clone(),
+        };
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let write = async {
             let mut writer = self.writer.lock().await;
-            if let Err(error) = writer.write_all(line.as_bytes()).await {
-                self.pending.lock().await.remove(&id);
+            writer.write_all(line.as_bytes()).await?;
+            writer.flush().await?;
+            Ok::<(), std::io::Error>(())
+        };
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), write).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                self.closed.store(true, Ordering::SeqCst);
                 return Err(RpcError::new(
                     ERR_INTERNAL,
                     format!("write request: {error}"),
                 ));
             }
-            if let Err(error) = writer.flush().await {
-                self.pending.lock().await.remove(&id);
+            Err(_) => {
+                self.closed.store(true, Ordering::SeqCst);
                 return Err(RpcError::new(
                     ERR_INTERNAL,
-                    format!("flush request: {error}"),
+                    format!("{method} write timed out"),
                 ));
             }
         }
-        let response = tokio::time::timeout(Duration::from_secs(120), rx)
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let response = tokio::time::timeout(remaining, rx)
             .await
             .map_err(|_| RpcError::new(ERR_INTERNAL, format!("{method} timed out")))?;
         let response = response.map_err(|_| RpcError::new(ERR_INTERNAL, "connection closed"))?;

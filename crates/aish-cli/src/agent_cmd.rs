@@ -171,8 +171,13 @@ async fn run_action_async(
                 printer.print(event);
             }
             let mut client = client;
-            while let Ok(Some(event)) = client.next_event(Duration::from_secs(3600)).await {
-                printer.print(&event.event);
+            loop {
+                match client.next_event(Duration::from_secs(60)).await {
+                    Ok(Some(event)) => printer.print(&event.event),
+                    Ok(None) => break,
+                    Err(error) if error.message.contains("timed out") => continue,
+                    Err(_) => break,
+                }
             }
             printer.finish();
         }
@@ -214,20 +219,22 @@ async fn run_action_async(
 }
 
 async fn ensure_client(socket: &Path, config_path: Option<&str>) -> Result<AgentClient, String> {
-    if let Ok(client) = connect_initialized(socket).await {
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if let Ok(Ok(client)) = tokio::time::timeout(remaining, connect_initialized(socket)).await {
         return Ok(client);
     }
     spawn_daemon(socket, config_path)?;
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
     loop {
-        if let Ok(client) = connect_initialized(socket).await {
-            return Ok(client);
-        }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(format!(
                 "agent daemon did not become ready at {}",
                 socket.display()
             ));
+        }
+        if let Ok(Ok(client)) = tokio::time::timeout(remaining, connect_initialized(socket)).await {
+            return Ok(client);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -260,8 +267,14 @@ fn spawn_daemon(socket: &Path, config_path: Option<&str>) -> Result<(), String> 
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("spawn agent daemon: {e}"))?;
+    // Reap the daemon child so a short-lived or failed daemon does not remain
+    // a zombie under the long-lived shell process.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 
