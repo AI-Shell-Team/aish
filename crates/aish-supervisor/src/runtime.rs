@@ -982,6 +982,12 @@ fn run_direct_command(
         .map(std::path::Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| std::path::PathBuf::from("/"));
+    // Fail closed: a policy file that cannot be read or parsed must never
+    // silently fall back to the permissive default policy for an unattended
+    // command. The watch probe path already loads with try_load_policy.
+    let Ok(policy) = aish_security::try_load_policy(None) else {
+        return failure("command blocked: security policy unavailable".to_string());
+    };
     let request = aish_security::SecurityRequest::ai_command()
         .with_cwd(actual_cwd.clone())
         .with_repo_root(actual_cwd.clone());

@@ -77,7 +77,7 @@ pub const WORKER_BLOCK_BYTES: usize = 800;
 ///
 /// A fact is a line. Anything longer is a summary someone pasted in, and the
 /// planner does not need it: the result card is already bounded upstream.
-pub const MAX_ENTRY_CHARS: usize = 400;
+pub const MAX_ENTRY_CHARS: usize = 640;
 
 /// Most entries kept per kind.
 pub const MAX_ENTRIES_PER_KIND: usize = 60;
@@ -339,7 +339,7 @@ pub fn store_drafts(
         };
         if store
             .remember(draft.kind, &draft.text, source, session_uuid, thread)
-            .is_ok()
+            .unwrap_or(false)
         {
             written += 1;
         }
@@ -374,8 +374,16 @@ impl MemoryEntry {
     }
 
     /// One prompt line, without the bullet.
+    ///
+    /// The source is rendered so a reader (and the proactive grounding check)
+    /// can tell the person's own words from a model-written draft.
     pub fn line(&self) -> String {
-        format!("[{}] {}", self.kind.label(), self.text)
+        format!(
+            "[{}] ({}) {}",
+            self.kind.label(),
+            self.source.as_str(),
+            self.text
+        )
     }
 }
 
@@ -527,10 +535,10 @@ impl SupervisorMemory {
         source: MemorySource,
         session_uuid: Option<&str>,
         thread: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let text = self.prepare(text);
         if text.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let at = now_secs();
         let expires_at = ttl_seconds(kind).map(|ttl| at.saturating_add(ttl));
@@ -543,12 +551,15 @@ impl SupervisorMemory {
             at,
             expires_at,
         };
-        if self.writable {
+        let durable = if self.writable {
             self.remember_under_lock(entry.clone())?;
-        }
+            true
+        } else {
+            false
+        };
         self.install(entry);
         self.trim(at);
-        Ok(())
+        Ok(durable)
     }
 
     /// Every live entry of one kind, newest first.

@@ -722,6 +722,19 @@ pub trait ReviewSink {
     fn send_back(&self, ticket: &str, text: &str) -> Result<(), String>;
     /// Dispatch follow-up steps; returns the ids actually created.
     fn plan(&self, thread: &str, goal: &str, steps: &[PlanStep]) -> Result<Vec<String>, String>;
+    /// Retain the per-criterion verdicts on the accepted ticket's result card.
+    ///
+    /// Defaulted so a sink without access to the card (a test double, or a
+    /// transport that does not expose it) still compiles; the supervisor sink
+    /// writes them into the card's `acceptance` slot, which the detail overlay
+    /// already renders.
+    fn record_criteria(
+        &self,
+        _event: &ReviewEvent,
+        _criteria: &[CriterionVerdict],
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// What one review round did, in the order it did it.
@@ -733,6 +746,12 @@ pub struct ReviewOutcome {
     pub returned: bool,
     /// Follow-up tickets this round created.
     pub created: Vec<String>,
+    /// Per-criterion verdicts an accepted round retained.
+    ///
+    /// Stored on the ticket's result card as well, so the detail overlay shows
+    /// each criterion with its pass/fail mark and evidence; CHAT still carries
+    /// only the one-line summary.
+    pub criteria: Vec<CriterionVerdict>,
     /// Lines for CHAT, in the order they happened. The caller posts them as the
     /// supervisor; nothing here reaches the local ring on its own.
     pub lines: Vec<String>,
@@ -781,6 +800,14 @@ pub fn apply(
                     bounded_display(&event.title, MAX_TITLE_IN_LINE),
                     aish_supervisor::card::ResultCard::chat_headline(&event.card, 180)
                 ));
+                outcome.criteria = reply.criteria.clone();
+                if !outcome.criteria.is_empty() {
+                    if let Err(error) = sink.record_criteria(event, &outcome.criteria) {
+                        outcome
+                            .lines
+                            .push(format!("▲ {} 验收明细未保存：{error}", event.title));
+                    }
+                }
             }
             Err(error) => outcome
                 .lines
@@ -1000,6 +1027,55 @@ fn sessions_not_run(batch: &aish_supervisor::hub::SessionBatch) -> String {
     line
 }
 
+/// Format and retain per-criterion verdicts in the ticket's result card.
+///
+/// `ResultCard.acceptance` is the card's existing criteria slot and is what the
+/// detail overlay and the agent-hub inspector render under "验收"; replacing
+/// the plain criteria with marked verdict lines keeps each criterion alongside
+/// its met state and evidence without changing the supervisor wire shape.
+pub fn record_criteria_on_card(
+    supervisor: &aish_supervisor::Supervisor,
+    event: &ReviewEvent,
+    criteria: &[CriterionVerdict],
+) -> Result<(), String> {
+    if criteria.is_empty() {
+        return Ok(());
+    }
+    let Some(mut card) = supervisor
+        .sessions_overview()
+        .into_iter()
+        .find(|session| session.id == event.ticket)
+        .and_then(|session| session.card)
+    else {
+        return Ok(());
+    };
+    card.acceptance = criteria
+        .iter()
+        .enumerate()
+        .map(|(index, verdict)| {
+            let criterion = if verdict.criterion.trim().is_empty() {
+                event
+                    .acceptance
+                    .get(index)
+                    .map(String::as_str)
+                    .unwrap_or_default()
+            } else {
+                verdict.criterion.as_str()
+            };
+            let criterion = criterion.trim();
+            let mark = if verdict.met { "✓" } else { "✗" };
+            let evidence = verdict.evidence.trim();
+            if evidence.is_empty() {
+                format!("{mark} {criterion}")
+            } else {
+                format!("{mark} {criterion} — {evidence}")
+            }
+        })
+        .collect();
+    supervisor.record_card(&event.ticket, card);
+    Ok(())
+}
+
 /// The in-process sink: the supervisor's own commands.
 ///
 /// Exists so a test can drive [`apply`] against the real state machine — real
@@ -1022,6 +1098,14 @@ impl ReviewSink for aish_supervisor::Supervisor {
         Ok(aish_supervisor::Supervisor::accept_plan(
             self, &thread, goal, steps,
         ))
+    }
+
+    fn record_criteria(
+        &self,
+        event: &ReviewEvent,
+        criteria: &[CriterionVerdict],
+    ) -> Result<(), String> {
+        record_criteria_on_card(self, event, criteria)
     }
 }
 
@@ -3984,6 +4068,29 @@ mod tests {
                 .any(|line| line.contains("cargo test: 38 passed")),
             "per-criterion evidence stays out of CHAT: {:?}",
             outcome.lines
+        );
+        assert_eq!(outcome.criteria, reply.criteria);
+        let card = supervisor
+            .sessions_overview()
+            .into_iter()
+            .find(|session| session.id == ticket)
+            .and_then(|session| session.card)
+            .expect("accepted ticket keeps its result card");
+        assert!(
+            card.acceptance
+                .iter()
+                .any(|line| line.contains("✓ the parser test passes")
+                    && line.contains("cargo test: 38 passed / 0 failed")),
+            "card keeps criterion, met mark and evidence: {:?}",
+            card.acceptance
+        );
+        assert!(
+            card.acceptance
+                .iter()
+                .any(|line| line.contains("✓ the linter is clean")
+                    && line.contains("cargo clippy exit 0")),
+            "every criterion verdict is retained: {:?}",
+            card.acceptance
         );
     }
 

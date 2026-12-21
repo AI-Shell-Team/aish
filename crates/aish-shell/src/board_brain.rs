@@ -386,7 +386,7 @@ struct ModelReply {
     message: String,
     #[serde(default)]
     steps: Vec<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, alias = "watch")]
     watches: Vec<WatchProposal>,
     #[serde(default)]
     remember: Vec<MemoryDraft>,
@@ -1457,16 +1457,25 @@ fn tool_success_message(call: &ToolCall, reply: &Reply) -> ChatMessage {
 /// The `tool` result the shell records after applying a planner decision.
 ///
 /// `results` are the host's own outcome lines (created tickets, session
-/// operations, registration failures) and `created` is the ids `accept_plan`
-/// returned. The result is built after application, so `ok` describes what
-/// happened rather than what the model asked for.
-pub(crate) fn planner_tool_result(reply: &Reply, results: &[String], created: &[String]) -> String {
-    let ok = !results.iter().any(|line| {
-        line.contains("失败")
-            || line.contains("未注册")
-            || line.contains("无法")
-            || line.contains("没有")
-    });
+/// operations, registration failures), `created` is the ids `accept_plan`
+/// returned, `remembered` is how many memory drafts were actually saved, and
+/// `remember_errors` names the drafts that could not be. The result is built
+/// after application, so `ok` describes what happened rather than what the
+/// model asked for.
+pub(crate) fn planner_tool_result(
+    reply: &Reply,
+    results: &[String],
+    created: &[String],
+    remembered: usize,
+    remember_errors: &[String],
+) -> String {
+    let ok = remember_errors.is_empty()
+        && !results.iter().any(|line| {
+            line.contains("失败")
+                || line.contains("未注册")
+                || line.contains("无法")
+                || line.contains("没有")
+        });
     serde_json::json!({
         "ok": ok,
         "results": results,
@@ -1474,7 +1483,8 @@ pub(crate) fn planner_tool_result(reply: &Reply, results: &[String], created: &[
         "steps": reply.steps.len(),
         "sessions": reply.sessions.actions.len(),
         "watches": reply.watches.len(),
-        "remember": reply.remember.len(),
+        "remember": remembered,
+        "errors": remember_errors,
         "schedule": reply.schedule.is_some(),
         "unschedule": reply.unschedule.len(),
         "unwatch": reply.unwatch.len(),
@@ -1781,15 +1791,16 @@ pub(crate) fn response_json_body(raw: &str) -> Result<Option<&str>, String> {
 /// never to do. Only action keys count, so a sentence that quotes unrelated
 /// JSON — or a `yaml` fence — stays prose.
 pub(crate) fn embeds_action(text: &str) -> bool {
-    const ACTION_KEYS: [&str; 6] = [
+    const ACTION_KEYS: [&str; 7] = [
         "steps",
         "sessions",
         "watches",
+        "watch",
         "remember",
         "schedule",
         "unschedule",
     ];
-    // Cheap reject first: a sentence that never names one of the six keys
+    // Cheap reject first: a sentence that never names one of the action keys
     // cannot wrap an action, so the parser below never runs on ordinary prose
     // that happens to contain braces.
     if !ACTION_KEYS.iter().any(|key| text.contains(*key)) {
@@ -3406,16 +3417,61 @@ mod tests {
             refused: Vec::new(),
             ignored_deps: Vec::new(),
         };
-        let ok = planner_tool_result(&reply, &["新增 1 项议程".into()], &["tk-1".into()]);
+        let ok = planner_tool_result(&reply, &["新增 1 项议程".into()], &["tk-1".into()], 0, &[]);
         let value: serde_json::Value = serde_json::from_str(&ok).expect("result JSON");
         assert_eq!(value["ok"], true);
         assert_eq!(value["created"][0], "tk-1");
         assert_eq!(value["results"][0], "新增 1 项议程");
 
-        let failed = planner_tool_result(&reply, &["提交失败：x".into()], &[]);
+        let failed = planner_tool_result(&reply, &["提交失败：x".into()], &[], 0, &[]);
         let value: serde_json::Value = serde_json::from_str(&failed).expect("result JSON");
         assert_eq!(value["ok"], false);
         assert_eq!(value["results"][0], "提交失败：x");
+    }
+
+    #[test]
+    fn planner_tool_result_counts_saved_remember_entries_and_surfaces_errors() {
+        let reply = Reply {
+            message: "noted".into(),
+            steps: Vec::new(),
+            watches: Vec::new(),
+            remember: vec![
+                aish_supervisor::memory::MemoryDraft {
+                    kind: aish_supervisor::memory::MemoryKind::Focus,
+                    text: "watch api on prod".into(),
+                },
+                aish_supervisor::memory::MemoryDraft {
+                    kind: aish_supervisor::memory::MemoryKind::Preference,
+                    text: "prefer short diffs".into(),
+                },
+            ],
+            sessions: Default::default(),
+            schedule: None,
+            unschedule: Vec::new(),
+            unwatch: Vec::new(),
+            refused: Vec::new(),
+            ignored_deps: Vec::new(),
+        };
+        let saved = planner_tool_result(&reply, &[], &[], 1, &[]);
+        let value: serde_json::Value = serde_json::from_str(&saved).expect("result JSON");
+        assert_eq!(value["ok"], true);
+        assert_eq!(
+            value["remember"], 1,
+            "the count is saved entries, not input drafts"
+        );
+        assert_eq!(value["errors"].as_array().map(Vec::len), Some(0));
+
+        let failed = planner_tool_result(
+            &reply,
+            &["记忆保存失败：disk full".into()],
+            &[],
+            1,
+            &["disk full".into()],
+        );
+        let value: serde_json::Value = serde_json::from_str(&failed).expect("result JSON");
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["remember"], 1);
+        assert_eq!(value["errors"][0], "disk full");
     }
 
     #[test]
@@ -3557,6 +3613,14 @@ mod tests {
             reply.remember[0].kind,
             aish_supervisor::memory::MemoryKind::Focus
         );
+
+        // Older replies used the singular `watch` key. It must still parse
+        // into the same proposals instead of being silently dropped as an
+        // unknown field.
+        let legacy = raw.replace("\"watches\":", "\"watch\":");
+        let legacy_reply = parse_reply(&legacy).expect("legacy watch key still parses");
+        assert_eq!(legacy_reply.watches.len(), 2);
+        assert_eq!(legacy_reply.watches[0].spec.id, "http");
 
         // Too many watches or non-model-writable memory kinds fail the turn cleanly.
         let too_many = format!(

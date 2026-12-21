@@ -784,6 +784,32 @@ fn proactive_card_signals(
     signals
 }
 
+/// The shell's accumulated decision-id → signal-id map.
+///
+/// `ProactiveWire.timeline` is bounded to the ten newest signals, so a pending
+/// card that outlives ten newer signals would lose the `card: <id>` outcome the
+/// wire is the only place to carry. The panel therefore remembers every mapping
+/// it has observed while it is open; once seen, a card keeps its originating
+/// signal until the card leaves the board.
+#[derive(Default)]
+struct ProactiveCardSignals {
+    signals: HashMap<String, String>,
+}
+
+impl ProactiveCardSignals {
+    /// Fold one console frame's proactive timeline into the persistent map.
+    fn observe(&mut self, proactive: &aish_supervisor::daemon::ProactiveWire) {
+        for (card, signal) in proactive_card_signals(proactive) {
+            self.signals.entry(card).or_insert(signal);
+        }
+    }
+
+    /// The accumulated mapping, for [`proactive_card_signal`].
+    fn map(&self) -> &HashMap<String, String> {
+        &self.signals
+    }
+}
+
 /// The proactive signal a decision card can send feedback for, if any.
 ///
 /// An `OpenTicket` action names its signal directly; every other proactive
@@ -2425,6 +2451,12 @@ pub struct AishShell {
     /// Labels are minted on first sight and never move (see
     /// [`SessionLabels`]), so both fronts name a card identically.
     supervisor_labels: parking_lot::Mutex<SessionLabels>,
+    /// Card decision ids mapped to their originating proactive signal.
+    ///
+    /// Lives on the shell rather than the panel instance so closing and
+    /// reopening the board does not forget a pending card whose bounded
+    /// timeline entry already rolled off.
+    proactive_card_signals: parking_lot::Mutex<ProactiveCardSignals>,
     /// Live ticket state shared with the fullscreen front end.
     ///
     /// Commands on it come from the interactive path (a person's ask) and from
@@ -2913,6 +2945,7 @@ impl AishShell {
                 proactive_state: restored.proactive_state,
                 proactive_log: restored.proactive_log,
                 timer_runs: restored.timer_runs,
+                timer_run_totals: restored.timer_run_totals,
             };
             self.supervisor =
                 std::sync::Arc::new(aish_supervisor::Supervisor::from_persisted(merged));
@@ -3146,6 +3179,13 @@ impl AishShell {
             /// Shared with the prompt HUD (`AishShell::supervisor_labels`), so
             /// both fronts name the same card the same way.
             labels: &'a parking_lot::Mutex<SessionLabels>,
+            /// Card decision ids mapped to their originating proactive signal.
+            ///
+            /// Borrowed from the shell and accumulated across frames because
+            /// the supervisor's proactive timeline keeps only the newest ten
+            /// signals; a pending card must not lose its feedback key when
+            /// newer signals push its entry out.
+            proactive_card_signals: &'a parking_lot::Mutex<ProactiveCardSignals>,
             /// Set when a key did something the panel should show at once.
             acted: bool,
             /// Durable state; panel actions must reach disk too, not just the
@@ -3909,9 +3949,10 @@ impl AishShell {
                 text: &str,
                 source: aish_supervisor::memory::MemorySource,
                 thread: Option<&str>,
-            ) {
+            ) -> Result<(), String> {
                 let Some(memory) = &self.memory else {
-                    return;
+                    tracing::debug!("supervisor memory write skipped: store unavailable");
+                    return Err("supervisor memory store is unavailable".to_string());
                 };
                 // `thread` is the session uuid: the panel's thread is the
                 // shell's session, and the store records it as provenance.
@@ -4103,7 +4144,7 @@ impl AishShell {
                         }
                     };
                     let line = format!("{} — {verdict}", event.title);
-                    self.remember(
+                    let _ = self.remember(
                         aish_supervisor::memory::MemoryKind::Task,
                         &line,
                         aish_supervisor::memory::MemorySource::Event,
@@ -4426,7 +4467,7 @@ impl AishShell {
                 // the store redacts before it writes.
                 let facts = aish_supervisor::memory::requested_facts(text);
                 for (kind, fact) in facts {
-                    self.remember(
+                    let _ = self.remember(
                         kind,
                         &fact,
                         aish_supervisor::memory::MemorySource::Person,
@@ -4543,8 +4584,13 @@ impl AishShell {
                             // Durable summaries the planner extracted from the
                             // request (preference/environment/focus) are
                             // written before the round ends, so a later turn
-                            // or restart can recall what to watch and why.
+                            // or restart can recall what to watch and why. A
+                            // draft that repeats the person's own words from
+                            // this request keeps that provenance; only the
+                            // model's paraphrase is attributed to the planner.
                             let thread = self.thread;
+                            let mut remembered = 0usize;
+                            let mut remember_errors = Vec::new();
                             for draft in &reply.remember {
                                 self.remember(
                                     draft.kind,
@@ -4610,6 +4656,8 @@ impl AishShell {
                                 &result_reply,
                                 &results,
                                 &created_ids,
+                                remembered,
+                                &remember_errors,
                             );
                             if from_tool {
                                 if let Some(last) = transcript.last_mut() {
@@ -4705,7 +4753,7 @@ impl AishShell {
                                 decision.tool,
                                 decision.why
                             );
-                            self.remember(
+                            let _ = self.remember(
                                 aish_supervisor::memory::MemoryKind::Decision,
                                 &line,
                                 aish_supervisor::memory::MemorySource::Event,
@@ -5116,6 +5164,24 @@ impl AishShell {
                 let goal = aish_supervisor::with_working_directory_hint(goal, self.cwd);
                 self.with(|client| client.accept_plan(&thread, &goal, steps))
             }
+
+            fn record_criteria(
+                &self,
+                event: &crate::board_review::ReviewEvent,
+                criteria: &[crate::board_review::CriterionVerdict],
+            ) -> Result<(), String> {
+                // The resident daemon owns its tickets and the panel does not
+                // review in daemon mode; only the in-process supervisor has a
+                // card here to update.
+                if self.client.is_some() {
+                    return Ok(());
+                }
+                crate::board_review::record_criteria_on_card(
+                    self.supervisor.as_ref(),
+                    event,
+                    criteria,
+                )
+            }
         }
 
         /// The console's board mappings.
@@ -5155,7 +5221,9 @@ impl AishShell {
                 // compare equal, which is what keeps the timeline from swapping
                 // rows between frames.
                 let mut entries: Vec<(u64, u8, usize, aish_tui::TimelineItem)> = Vec::new();
-                let proactive_signals = proactive_card_signals(&console.proactive);
+                let mut card_signals = self.proactive_card_signals.lock();
+                card_signals.observe(&console.proactive);
+                let proactive_signals = card_signals.map();
                 let mut arrival = 0usize;
                 for notice in console.notices.iter() {
                     entries.push((
@@ -5191,7 +5259,7 @@ impl AishShell {
                         1,
                         arrival,
                         aish_tui::TimelineItem::Card(
-                            self.decision_card(decision, &proactive_signals),
+                            self.decision_card(decision, proactive_signals),
                         ),
                     ));
                     arrival += 1;
@@ -6047,6 +6115,7 @@ impl AishShell {
             cwd: self.state.cwd.clone(),
             memory: self.supervisor_memory.clone(),
             labels: &self.supervisor_labels,
+            proactive_card_signals: &self.proactive_card_signals,
             acted: false,
             store: self.supervisor_store.clone(),
             write_fault: self.supervisor_write_fault.as_ref(),
@@ -7854,6 +7923,7 @@ impl AishShell {
             session_uuid,
             supervisor,
             supervisor_labels: parking_lot::Mutex::new(SessionLabels::default()),
+            proactive_card_signals: parking_lot::Mutex::new(ProactiveCardSignals::default()),
             supervisor_client: None,
             supervisor_runtime: None,
             tokio_runtime_for_ui: None,
@@ -23510,7 +23580,10 @@ mod artifact_clause_tests {
 
 #[cfg(test)]
 mod proactive_board_tests {
-    use super::{proactive_card_signal, proactive_card_signals, proactive_stamp, proactive_view};
+    use super::{
+        proactive_card_signal, proactive_card_signals, proactive_stamp, proactive_view,
+        ProactiveCardSignals,
+    };
     use aish_supervisor::daemon::ProactiveWire;
     use aish_supervisor::proactive::{ProactiveTimelineEntry, ProactiveTimelineEvent};
 
@@ -23648,6 +23721,39 @@ mod proactive_board_tests {
             proactive_card_signal(&tool, &signals),
             None,
             "ordinary tool cards never carry proactive feedback"
+        );
+    }
+}
+
+#[cfg(test)]
+mod planner_memory_source_tests {
+    use super::planner_memory_source;
+    use aish_supervisor::memory::MemorySource;
+
+    #[test]
+    fn authorized_watch_draft_keeps_person_source() {
+        let request = "帮我盯住 nightly 构建，失败就停下来";
+        assert_eq!(
+            planner_memory_source("nightly 构建", request),
+            MemorySource::Person
+        );
+        assert_eq!(
+            planner_memory_source("  nightly 构建  ", request),
+            MemorySource::Person
+        );
+        assert_eq!(
+            planner_memory_source("watch the nightly build", request),
+            MemorySource::Planner,
+            "model paraphrase is not the person's own words"
+        );
+        assert_eq!(
+            planner_memory_source("nightly 构建\nsecond line", request),
+            MemorySource::Planner,
+            "multi-line drafts stay planner-authored"
+        );
+        assert_eq!(
+            planner_memory_source("nightly 构建", ""),
+            MemorySource::Planner
         );
     }
 }

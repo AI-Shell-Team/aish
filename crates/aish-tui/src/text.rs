@@ -561,7 +561,10 @@ pub fn proactive_decision_line(decision: &ProactiveDecision) -> String {
 /// Why one proactive decision was taken, when the host reported it.
 ///
 /// Long provider errors are bounded here: a URL that wraps over three rows
-/// crowds out the decision list without telling the person anything more.
+/// crowds out the decision list without telling the person anything more. The
+/// supervisor still emits a few fixed Chinese prefix/fallback strings in older
+/// data; strip the prefix and replace a bare fallback with a locale key so a
+/// non-Chinese board never displays a hard-coded Chinese sentence.
 pub fn proactive_why(decision: &ProactiveDecision) -> String {
     let raw = decision.why.trim();
     let raw = [
@@ -574,9 +577,39 @@ pub fn proactive_why(decision: &ProactiveDecision) -> String {
     ]
     .iter()
     .find_map(|prefix| raw.strip_prefix(prefix))
-    .unwrap_or(raw);
-    let why = bounded_chars(raw, 180);
+    .unwrap_or(raw)
+    .trim();
+    let fallback = match decision.verdict.as_str() {
+        "silent" => raw.is_empty() || raw == "未触发",
+        "wait" => raw.is_empty() || raw == "等待后续评估",
+        "act" => raw.is_empty() || raw == "已评估",
+        _ => raw.is_empty(),
+    };
+    let why = if fallback {
+        proactive_why_fallback(decision)
+    } else {
+        bounded_chars(raw, 180)
+    };
     line("shell.board.proactive_why", &[("why", &why)])
+}
+
+/// Locale wording for a decision whose host rationale is absent or only a
+/// fixed placeholder: the key is chosen from the verdict and, for an action,
+/// the depth so the row still says how far the decision went.
+fn proactive_why_fallback(decision: &ProactiveDecision) -> String {
+    let key = match decision.verdict.as_str() {
+        "silent" => "shell.board.proactive_why_silent",
+        "wait" => "shell.board.proactive_why_wait",
+        "act" => match decision.depth.as_str() {
+            "observe" => "shell.board.proactive_why_act_observe",
+            "notify" => "shell.board.proactive_why_act_notify",
+            "ask" => "shell.board.proactive_why_act_ask",
+            "act" => "shell.board.proactive_why_act_act",
+            _ => "shell.board.proactive_why_unknown",
+        },
+        _ => "shell.board.proactive_why_unknown",
+    };
+    aish_i18n::t(key)
 }
 
 /// Confirmation line after proactive feedback was recorded.
@@ -696,6 +729,21 @@ mod tests {
             "shell.board.proactive_no_decision_selected",
             "shell.board.proactive_decision_line",
             "shell.board.proactive_why",
+            "shell.board.proactive_why_silent",
+            "shell.board.proactive_why_wait",
+            "shell.board.proactive_why_act_observe",
+            "shell.board.proactive_why_act_notify",
+            "shell.board.proactive_why_act_ask",
+            "shell.board.proactive_why_act_act",
+            "shell.board.proactive_why_unknown",
+            "shell.board.card_keys_dangerous",
+            "shell.board.card_keys_watch",
+            "shell.board.card_keys_proactive",
+            "shell.board.card_proactive_label",
+            "shell.board.card_verdict_approved",
+            "shell.board.card_verdict_denied",
+            "shell.board.card_verdict_enabled",
+            "shell.board.card_verdict_ignored",
             "shell.board.proactive_none",
             "shell.board.proactive_hint",
             "shell.board.proactive_feedback_useful",

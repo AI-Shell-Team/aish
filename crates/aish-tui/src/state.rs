@@ -85,18 +85,19 @@ impl CardState {
     }
 
     /// The verb the third row prints once decided.
-    pub fn verdict(self, kind: CardKind) -> &'static str {
-        match (kind, self) {
-            (CardKind::DangerousTool, CardState::Approved) => "已批准",
-            (CardKind::DangerousTool, CardState::Denied) => "已拒绝",
-            (CardKind::ProposedWatch, CardState::Approved) => "已启用",
-            (CardKind::ProposedWatch, CardState::Denied) => "已忽略",
-            (CardKind::Proactive, CardState::Approved) => "已批准",
-            (CardKind::Proactive, CardState::Denied) => "已忽略",
+    pub fn verdict(self, kind: CardKind) -> String {
+        let key = match (kind, self) {
+            (CardKind::DangerousTool, CardState::Approved) => "shell.board.card_verdict_approved",
+            (CardKind::DangerousTool, CardState::Denied) => "shell.board.card_verdict_denied",
+            (CardKind::ProposedWatch, CardState::Approved) => "shell.board.card_verdict_enabled",
+            (CardKind::ProposedWatch, CardState::Denied) => "shell.board.card_verdict_ignored",
+            (CardKind::Proactive, CardState::Approved) => "shell.board.card_verdict_approved",
+            (CardKind::Proactive, CardState::Denied) => "shell.board.card_verdict_ignored",
             // `Submitted` is panel-owned: the shell has not reported a verdict
             // yet, so the row must not claim one.
-            (_, CardState::Pending | CardState::Submitted) => "",
-        }
+            (_, CardState::Pending | CardState::Submitted) => return String::new(),
+        };
+        aish_i18n::t(key)
     }
 }
 
@@ -147,18 +148,24 @@ impl DecisionCard {
                 format!("{} watch?  {}", self.kind.headline(), self.what)
             }
             CardKind::Proactive => {
-                format!("{} 主动  {}", self.kind.headline(), self.what)
+                format!(
+                    "{} {}  {}",
+                    self.kind.headline(),
+                    aish_i18n::t("shell.board.card_proactive_label"),
+                    self.what
+                )
             }
         }
     }
 
     /// The third row: the keys while pending, the verdict once decided.
-    pub fn keys(&self) -> &'static str {
-        match self.kind {
-            CardKind::DangerousTool => "y 批准   n 拒绝   ⏎ 详情",
-            CardKind::ProposedWatch => "y 启用监视   n 忽略",
-            CardKind::Proactive => "y 批准   n 忽略   u 有用   N 无用   s 稍后   m 静音   ⏎ 详情",
-        }
+    pub fn keys(&self) -> String {
+        let key = match self.kind {
+            CardKind::DangerousTool => "shell.board.card_keys_dangerous",
+            CardKind::ProposedWatch => "shell.board.card_keys_watch",
+            CardKind::Proactive => "shell.board.card_keys_proactive",
+        };
+        aish_i18n::t(key)
     }
 }
 

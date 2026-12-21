@@ -51,9 +51,13 @@ const CHAT_SHARE: u16 = 55;
 /// Narrowest SIDE column the split gives up room for (80-column floor).
 const SIDE_MIN_WIDTH: u16 = 38;
 /// Below this width the SIDE column uses its compact row geometry.
-const COMPACT_SIDE_MAX_WIDTH: u16 = 42;
+const COMPACT_SIDE_MAX_WIDTH: u16 = 45;
 /// Task column width in a compact SIDE column.
-const COMPACT_TASK_WIDTH: u16 = 8;
+const COMPACT_TASK_WIDTH: u16 = 4;
+/// Reserve for the context meter in a compact SIDE column. The meter itself is
+/// always ten cells; the roomy layout keeps two extra trailing cells, but the
+/// narrow one gives them to the session state.
+const COMPACT_METER_WIDTH: u16 = 10;
 /// Below this width the key-hint row switches to the compact translations.
 const FULL_HINT_WIDTH: u16 = 100;
 
@@ -1149,7 +1153,7 @@ fn chat_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> ChatGeom 
                     push(line, Tone::Dim);
                 }
                 let (verdict, tone) = if live {
-                    (card.keys().to_string(), Tone::AccentBright)
+                    (card.keys(), Tone::AccentBright)
                 } else if card.state == CardState::Submitted {
                     // The person answered; the shell has not reported the verdict
                     // yet. Claiming `✓ 已批准` here would be a lie until the next
@@ -1263,18 +1267,19 @@ fn chat_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> ChatGeom 
 
 /// The three right-hand blocks and the watch block, in rows.
 ///
-/// WATCH is fixed at its item count plus the rule; the rest splits 3:4:4 for
-/// AUTO / AGENDA / SESSIONS. Every block keeps [`MIN_SECTION`] rows, and if the
-/// pane is too short for all four minimums the surplus comes out of the fixed
-/// WATCH block — never out of a section, because a section with no row cannot
-/// be read at all.
+/// WATCH is fixed at its item count plus the rule; an empty list still keeps
+/// one content row for its hint, because a rule on the bottom border has no
+/// row to draw into. The rest splits 3:4:4 for AUTO / AGENDA / SESSIONS. Every
+/// block keeps [`MIN_SECTION`] rows, and if the pane is too short for all four
+/// minimums the surplus comes out of the fixed WATCH block — never out of a
+/// section, because a section with no row cannot be read at all.
 fn side_blocks(inner: u16, watch_len: usize) -> (u16, u16, u16, u16) {
     if inner == 0 {
         return (0, 0, 0, 0);
     }
     // AGENDA and SESSIONS each own a rule row on top of their minimum.
     let floor = MIN_SECTION * 3 + 2;
-    let watch = (watch_len as u16)
+    let watch = (watch_len.max(1) as u16)
         .saturating_add(1)
         .min(inner.saturating_sub(floor))
         .max(1);
@@ -1404,6 +1409,16 @@ fn side_task_width(x0: u16, x1: u16) -> u16 {
     }
 }
 
+/// Right-edge reserve for the SESSIONS context meter.
+fn side_meter_width(x0: u16, x1: u16) -> u16 {
+    let pane = x1.saturating_sub(x0).saturating_add(1);
+    if pane < COMPACT_SIDE_MAX_WIDTH {
+        COMPACT_METER_WIDTH
+    } else {
+        METER_WIDTH
+    }
+}
+
 /// Flatten the right-hand stack into rows (§2.1).
 fn side_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> SideGeom {
     let snapshot = &panel.snapshot;
@@ -1509,7 +1524,7 @@ fn side_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> SideGeom 
             calls_row: row + u16::from(!single),
             single,
             state_x,
-            meter_x: x1.saturating_sub(METER_WIDTH),
+            meter_x: x1.saturating_sub(side_meter_width(x0, x1)),
             calls_x: x0 + 4,
             calls_end: x1.saturating_sub(1),
             tool_glyph_x: tool_glyph_columns(x0 + 4, &session.tools),
@@ -2328,7 +2343,7 @@ impl Paint<'_> {
         }
         if snapshot.watch.is_empty() {
             if let Some(rule) = side.watch.rule {
-                if rule.saturating_add(1) < side.y1.saturating_sub(1) {
+                if rule.saturating_add(1) < side.y1 {
                     self.clipped(
                         side.x0 + 3,
                         rule + 1,
@@ -5477,6 +5492,67 @@ mod tests {
         assert!(labels.iter().all(|count| *count >= 1), "{text}");
     }
 
+    /// At the 80-column floor the compact SIDE column must still show the
+    /// whole state label. The task and meter used to squeeze the state column
+    /// to four cells, leaving Waiting, Answer and Review all as `◆ …`, which
+    /// made the three "a person is needed" states impossible to tell apart.
+    #[test]
+    fn session_state_labels_stay_readable_at_80x24() {
+        let mut panel = board();
+        panel.snapshot.watch.clear();
+        panel.snapshot.sessions = vec![
+            SessionRow {
+                id: "s1".to_string(),
+                backend: "aish".to_string(),
+                task: "rotate token".to_string(),
+                state: SessionState::Waiting,
+                ctx_percent: 0.1,
+                tools: Vec::new(),
+                tool: "kubectl delete secret".to_string(),
+                idle: String::new(),
+            },
+            SessionRow {
+                id: "s2".to_string(),
+                backend: "aish".to_string(),
+                task: "write the test".to_string(),
+                state: SessionState::Review,
+                ctx_percent: 0.2,
+                tools: Vec::new(),
+                tool: String::new(),
+                idle: String::new(),
+            },
+            SessionRow {
+                id: "s3".to_string(),
+                backend: "aish".to_string(),
+                task: "pick a branch".to_string(),
+                state: SessionState::Answer,
+                ctx_percent: 0.0,
+                tools: Vec::new(),
+                tool: "which branch?".to_string(),
+                idle: String::new(),
+            },
+        ];
+        let rows = render(&panel, 80, 24);
+        let text = rows.join("\n");
+        for label in ["◆ 等审批", "◆ 待验收", "◆ 等回答"] {
+            assert!(
+                text.contains(label),
+                "the full state label {label:?} must be visible at 80x24: {text}"
+            );
+        }
+        assert!(
+            !text.contains("◆ …"),
+            "no state row may collapse to the glyph and an ellipsis: {text}"
+        );
+        let state_rows: Vec<&String> = rows
+            .iter()
+            .filter(|row| {
+                row.contains("◆ 等审批") || row.contains("◆ 待验收") || row.contains("◆ 等回答")
+            })
+            .collect();
+        assert_eq!(state_rows.len(), 3, "one distinct row per state: {text}");
+    }
+
     /// A settled session is exactly one row: no tools and no running tool. If
     /// it took the two-row path its empty calls line would read as a session
     /// that is merely quiet.
@@ -6580,10 +6656,29 @@ mod tests {
             "shell.board.empty_auto",
             "shell.board.empty_agenda",
             "shell.board.empty_sessions",
+            "shell.board.empty_watch",
         ] {
             assert!(text.contains(&aish_i18n::t(key)), "missing {key}: {text}");
         }
         assert!(text.contains("Ctrl+P"), "the guide names Ctrl+P: {text}");
+    }
+
+    /// The WATCH empty hint must be drawn on the 80×24 floor too: its rule
+    /// occupied the bottom row and left no content row, so the hint could
+    /// never satisfy the old `rule + 1 < y1 - 1` check.
+    #[test]
+    fn an_empty_watch_hint_is_drawn_at_80x24() {
+        let panel = Panel::default();
+        let rows = render(&panel, 80, 24);
+        let text = rows.join("\n");
+        assert!(
+            text.contains(&aish_i18n::t("shell.board.empty_watch")),
+            "the empty WATCH hint must be painted: {text}"
+        );
+        assert!(
+            !text.contains("empty_watch"),
+            "the raw dotted key leaked onto the board: {text}"
+        );
     }
 
     #[test]
