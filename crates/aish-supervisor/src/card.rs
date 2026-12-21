@@ -874,7 +874,15 @@ fn is_tool_noise_line(line: &str) -> bool {
             return true;
         }
     }
-    const OPENERS: [&str; 5] = ["[worker]", "→ ", "✓ ", "✗ ", ".aish-omp.log"];
+    // A leading status mark alone is not noise: keep the line when the text
+    // after it is substantive, and drop it only when the rest is a thin status
+    // acknowledgement.
+    for opener in ["✓ ", "✗ "] {
+        if let Some(rest) = trimmed.strip_prefix(opener) {
+            return is_thin_chat_line(rest);
+        }
+    }
+    const OPENERS: [&str; 3] = ["[worker]", "→ ", ".aish-omp.log"];
     OPENERS.iter().any(|opener| trimmed.starts_with(opener))
 }
 
@@ -1163,6 +1171,13 @@ mod tests {
         let trimmed = ResultCard::chat_headline(&"验收".repeat(200), 20);
         assert!(trimmed.chars().count() <= 20, "{trimmed}");
         assert!(trimmed.ends_with('…'), "{trimmed}");
+
+        let marked = "✓ Tests: 38 passed, 0 failed\n✗ done\nSee report.md for details";
+        let headline = ResultCard::chat_headline(marked, 120);
+        assert!(
+            headline.contains("Tests: 38 passed"),
+            "a substantive line keeps its status mark: {headline}"
+        );
     }
 
     #[test]
