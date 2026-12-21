@@ -788,23 +788,36 @@ pub fn apply(
     let check = enforce_acceptance(event, reply);
     let last_round = event.is_last_round();
     let accepts = check.accept && event.kind == ReviewKind::Completed;
+    let mut checklist_summary: Option<(usize, usize)> = None;
     if accepts {
         let card_acceptance = if reply.criteria.is_empty() {
             Vec::new()
         } else {
             review_criteria_lines(event, &reply.criteria)
         };
+        if !card_acceptance.is_empty() {
+            let met = card_acceptance
+                .iter()
+                .filter(|line| line.starts_with("✓ "))
+                .count();
+            checklist_summary = Some((met, card_acceptance.len()));
+        }
         match sink.accept_review(event, card_acceptance) {
             Ok(()) => {
                 outcome.accepted = true;
                 // A title is the person's own sentence and can be 200 characters;
                 // pasted into every verdict line it is what turns one CHAT row
                 // into four. The summary keeps its room, the title is cut.
-                outcome.lines.push(format!(
+                let mut line = format!(
                     "✓ {} 完成：{}",
                     bounded_display(&event.title, MAX_TITLE_IN_LINE),
                     aish_supervisor::card::ResultCard::chat_headline(&event.card, 180)
-                ));
+                );
+                let message = reply.reply.message.trim();
+                if !message.is_empty() {
+                    line.push_str(&format!(" — {}", bounded_display(message, 160)));
+                }
+                outcome.lines.push(line);
                 outcome.criteria = reply.criteria.clone();
             }
             Err(error) => outcome
@@ -957,18 +970,12 @@ pub fn apply(
             .lines
             .push(reply.verdict_line(event, outcome.accepted));
     }
-    if outcome.accepted && reply.criteria.len() > 1 {
-        // A passing verdict should stay one glance, not one notice per
-        // criterion: the card and detail overlay keep the full verdicts, while
-        // CHAT only needs the pass count.
-        let met = reply
-            .criteria
-            .iter()
-            .filter(|criterion| criterion.met)
-            .count();
-        outcome
-            .lines
-            .push(format!("· 验收 {met}/{} 项通过", reply.criteria.len()));
+    if outcome.accepted {
+        if let Some((met, total)) = checklist_summary.filter(|(_, total)| *total > 1) {
+            // Count against the same merged checklist written to the card, so
+            // an unreturned criterion shows up as unchecked in the denominator.
+            outcome.lines.push(format!("· 验收 {met}/{total} 项通过"));
+        }
     }
     // A round that reached no verdict at all — an exception the model did not
     // accept (it cannot) and did not answer, with no steps to follow up and no
@@ -1075,6 +1082,23 @@ pub fn review_criteria_lines(event: &ReviewEvent, criteria: &[CriterionVerdict])
     lines
 }
 
+/// The supervisor-backed atomic review acceptance shared by all sinks.
+pub fn accept_review_on(
+    supervisor: &aish_supervisor::Supervisor,
+    event: &ReviewEvent,
+    card_acceptance: Vec<String>,
+) -> Result<(), String> {
+    supervisor
+        .accept_review_with_criteria(
+            &event.ticket,
+            &event.card,
+            event.card_truncated,
+            &event.acceptance,
+            card_acceptance,
+        )
+        .map_err(|refusal| refusal.to_string())
+}
+
 /// The in-process sink: the supervisor's own commands.
 ///
 /// Exists so a test can drive [`apply`] against the real state machine — real
@@ -1104,14 +1128,7 @@ impl ReviewSink for aish_supervisor::Supervisor {
         event: &ReviewEvent,
         card_acceptance: Vec<String>,
     ) -> Result<(), String> {
-        self.accept_review_with_criteria(
-            &event.ticket,
-            &event.card,
-            event.card_truncated,
-            &event.acceptance,
-            card_acceptance,
-        )
-        .map_err(|refusal| refusal.to_string())
+        accept_review_on(self, event, card_acceptance)
     }
 }
 
@@ -2313,7 +2330,7 @@ mod tests {
         let reply_accept = ReviewReply {
             accept: true,
             reply: Reply {
-                message: "done".to_string(),
+                message: "done — Deployment remains unverified".to_string(),
                 steps: Vec::new(),
                 watches: Vec::new(),
                 remember: Vec::new(),
@@ -2416,6 +2433,59 @@ mod tests {
                 .any(|line| line.contains("☐ the test passes in CI")),
             "a criterion the reviewer did not return stays listed unchecked: {:?}",
             card.acceptance
+        );
+        assert!(
+            outcome.lines.iter().any(|line| line.contains("验收 1/2")),
+            "the pass count uses the merged checklist: {:?}",
+            outcome.lines
+        );
+        assert!(
+            outcome
+                .lines
+                .iter()
+                .any(|line| line.contains("Deployment remains unverified")),
+            "an accepted review keeps its qualification message: {:?}",
+            outcome.lines
+        );
+    }
+
+    #[test]
+    fn long_multibyte_criteria_are_not_reported_stale() {
+        let supervisor = Supervisor::new();
+        let thread = aish_supervisor::domain::ThreadKey("th".to_string());
+        let long = "测".repeat(200);
+        let mut step = step("write", "write the parser test", &[]);
+        step.acceptance = vec![long.clone()];
+        let created = supervisor.accept_plan(&thread, "write the test", &[step]);
+        let live = created[0].clone();
+        finish(&supervisor, &live, "wrote it");
+        let event = ReviewEvent::for_row(
+            supervisor
+                .view()
+                .rows()
+                .iter()
+                .find(|row| row.id == live)
+                .expect("row"),
+            1,
+            0,
+        )
+        .expect("event");
+        assert!(
+            event.acceptance[0].len() <= 500,
+            "the prompt copy is byte-bounded"
+        );
+        let mut reply = accept_reply("done", Vec::new());
+        reply.criteria = vec![CriterionVerdict {
+            criterion: long,
+            met: true,
+            evidence: "tests/parser.rs".to_string(),
+        }];
+        let mut ledger = ReviewLedger::new();
+        let outcome = apply(&event, &reply, &supervisor, &mut ledger);
+        assert!(
+            outcome.accepted,
+            "an unchanged long criterion must not look stale: {:?}",
+            outcome.lines
         );
     }
 

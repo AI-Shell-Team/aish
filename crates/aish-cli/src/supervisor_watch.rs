@@ -330,13 +330,11 @@ pub fn sample_if_due(pass: &Pass<'_>) -> Option<Vec<WatchItem>> {
 }
 
 /// One in-flight or finished custom command probe.
-#[derive(Default)]
-struct ProbeSlot {
-    in_flight: bool,
-    ready: Option<f64>,
-    /// Identifies the probe that owns this slot; a completion from an older
+enum ProbeSlot {
+    /// The probe running under this generation; a completion from an older
     /// generation (before a withdraw/reinstall) is ignored.
-    generation: u64,
+    InFlight(u64),
+    Ready(f64),
 }
 
 static PROBE_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -421,26 +419,21 @@ fn sample_specs_with_policy(
             {
                 let mut slots = PROBE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
                 let map = slots.get_or_insert_with(HashMap::new);
-                if let Some(slot) = map.get_mut(&key) {
-                    if let Some(value) = slot.ready.take() {
-                        slot.in_flight = false;
+                match map.get(&key) {
+                    Some(ProbeSlot::Ready(value)) => {
+                        let value = *value;
+                        map.remove(&key);
                         drop(slots);
                         samples.push(WatchItem::sample(spec, value, at));
                         continue;
                     }
-                    if slot.in_flight {
+                    Some(ProbeSlot::InFlight(_)) => {
                         // Wait for the background probe; keep the existing row.
                         continue;
                     }
+                    None => {}
                 }
-                map.insert(
-                    key.clone(),
-                    ProbeSlot {
-                        in_flight: true,
-                        ready: None,
-                        generation,
-                    },
-                );
+                map.insert(key.clone(), ProbeSlot::InFlight(generation));
             }
             let command = spec.command.clone();
             let policy = policy.clone();
@@ -452,8 +445,10 @@ fn sample_specs_with_policy(
                         .unwrap_or(f64::NAN);
                     let mut slots = PROBE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(slot) = slots.as_mut().and_then(|map| map.get_mut(&thread_key)) {
-                        if slot.generation == generation && slot.in_flight {
-                            slot.ready = Some(value);
+                        if let ProbeSlot::InFlight(current) = slot {
+                            if *current == generation {
+                                *slot = ProbeSlot::Ready(value);
+                            }
                         }
                     }
                 });

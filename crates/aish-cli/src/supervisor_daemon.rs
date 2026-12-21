@@ -1220,15 +1220,7 @@ impl ReviewSink for DaemonSink {
         event: &aish_shell::board_review::ReviewEvent,
         card_acceptance: Vec<String>,
     ) -> Result<(), String> {
-        self.supervisor
-            .accept_review_with_criteria(
-                &event.ticket,
-                &event.card,
-                event.card_truncated,
-                &event.acceptance,
-                card_acceptance,
-            )
-            .map_err(|refusal| refusal.to_string())
+        aish_shell::board_review::accept_review_on(&self.supervisor, event, card_acceptance)
     }
 }
 

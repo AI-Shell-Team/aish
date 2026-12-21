@@ -409,8 +409,20 @@ impl Runtime {
     /// takes the prompt itself — a ticket that somehow reaches a worker with
     /// nothing to say must still be handed back rather than left in "working"
     /// forever.
-    fn take_prompt(&self, ticket_id: &str) -> Option<String> {
-        let mut prompt = self.supervisor.take_inputs(ticket_id).join("\n");
+    fn take_prompt(&self, ticket_id: &str) -> Option<(String, Option<String>)> {
+        let Some((inputs, direct_command)) = self.supervisor.take_turn_inputs(ticket_id) else {
+            let _ = self.supervisor.report(
+                ticket_id,
+                Report {
+                    state: ReportState::Waiting,
+                    summary: "no input to run".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            );
+            return None;
+        };
+        let mut prompt = inputs.join("\n");
         if prompt.trim().is_empty() {
             let _ = self.supervisor.report(
                 ticket_id,
@@ -440,7 +452,7 @@ impl Runtime {
                 prompt.push_str(&format!("{}. {}\n", index + 1, criterion.trim()));
             }
         }
-        Some(prompt)
+        Some((prompt, direct_command))
     }
 
     /// Run one worker to completion, synchronously.
@@ -450,8 +462,7 @@ impl Runtime {
     /// single-threaded loop. A caller that wants concurrency drives several
     /// runtimes, which is how the shell keeps its own loop responsive.
     fn spawn_worker(&self, ticket_id: &str, executor: &dyn Executor) {
-        let direct_command = self.supervisor.direct_command(ticket_id);
-        let Some(prompt) = self.take_prompt(ticket_id) else {
+        let Some((prompt, direct_command)) = self.take_prompt(ticket_id) else {
             return;
         };
 
@@ -639,8 +650,7 @@ impl Runtime {
                 outcome.deferred += 1;
                 continue;
             }
-            let direct_command = self.supervisor.direct_command(&ticket_id);
-            let Some(prompt) = self.take_prompt(&ticket_id) else {
+            let Some((prompt, direct_command)) = self.take_prompt(&ticket_id) else {
                 continue;
             };
 

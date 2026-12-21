@@ -362,6 +362,10 @@ pub(crate) struct State {
     /// the prompt is taken so a report is attributed only to timers that turn
     /// actually ran.
     turn_timer_inputs: std::collections::HashMap<String, Vec<String>>,
+    /// Timer ids attributed to each ticket's most recent finished turn, so an
+    /// explicit retry inherits only the failed turn's timer (never an earlier
+    /// one behind an intervening person turn).
+    last_turn_timers: std::collections::HashMap<String, Vec<String>>,
 }
 
 /// Serialises [`Supervisor::save`] across every writer in the process.
@@ -696,6 +700,7 @@ impl Supervisor {
                 proactive_log: Vec::new(),
                 cancels: std::collections::HashMap::new(),
                 turn_timer_inputs: std::collections::HashMap::new(),
+                last_turn_timers: std::collections::HashMap::new(),
             }),
             decide_cv: parking_lot::Condvar::new(),
             output_marks: Default::default(),
@@ -2451,6 +2456,7 @@ impl Supervisor {
                         if ran_direct_command
                             && report_state == ReportState::Ready
                             && ticket.acceptance.is_empty()
+                            && !ticket.inputs.iter().any(|input| !input.read)
                         {
                             // A literal command has an objective exit status and
                             // output: reviewing it with another LLM would spend
@@ -2678,26 +2684,8 @@ impl Supervisor {
     /// never turns into an event.
     pub fn accept(&self, ticket_id: &str) -> Result<(), Refusal> {
         let mut state = self.state.lock();
-        let stage = {
-            let ticket = state
-                .tickets
-                .iter()
-                .find(|t| t.id == ticket_id)
-                .ok_or_else(|| Refusal::UnknownTicket(ticket_id.to_string()))?;
-            if ticket.ended {
-                return Err(Refusal::AlreadyEnded(ticket_id.to_string()));
-            }
-            crate::stage::ticket_stage_in(ticket, &state.tickets)
-        };
-        if !matches!(stage, Stage::Person(PersonAction::Review)) {
-            return Err(Refusal::NotApplicable("only finished work can be accepted"));
-        }
-        if let Some(ticket) = state.tickets.iter_mut().find(|t| t.id == ticket_id) {
-            ticket.ended = true;
-            ticket.attention = None;
-        }
-        state.running.retain(|running| running != ticket_id);
-        Self::launch_ready_dependents(&mut state);
+        Self::require_review_stage_locked(&state, ticket_id)?;
+        Self::finish_accept_locked(&mut state, ticket_id);
         drop(state);
         // The session row belongs to a turn, and the ticket has no turns left.
         // Dropping it here is what keeps the SESSIONS column from showing a
@@ -3055,14 +3043,23 @@ impl Supervisor {
     /// worker that cannot see its own last report can only answer "prove it" by
     /// doing the work again (see [`crate::card::rework_input`]).
     pub fn take_inputs(&self, ticket_id: &str) -> Vec<String> {
+        self.take_turn_inputs(ticket_id)
+            .map(|(texts, _)| texts)
+            .unwrap_or_default()
+    }
+
+    /// Atomically choose this turn's execution mode and consume its inputs.
+    ///
+    /// Selecting the mode and marking inputs read in one lock prevents a
+    /// person's `say` landing between the two calls from being consumed by a
+    /// cached direct command that ignores it.
+    pub fn take_turn_inputs(&self, ticket_id: &str) -> Option<(Vec<String>, Option<String>)> {
         let mut state = self.state.lock();
-        let Some(index) = state
+        let index = state
             .tickets
             .iter()
-            .position(|ticket| ticket.id == ticket_id)
-        else {
-            return Vec::new();
-        };
+            .position(|ticket| ticket.id == ticket_id)?;
+        let direct_command = direct_command_in(&state.tickets[index]);
         // "First dispatch" cannot be `assignments.is_empty()`: the runtime
         // calls `assignment_started` before it takes the prompt, so the row for
         // this very turn already exists. What makes it the first turn is that no
@@ -3149,23 +3146,20 @@ impl Supervisor {
             .filter_map(|input| timer_id_from_trigger(&input.trigger_id))
             .map(str::to_string)
             .collect();
-        // A retry turn consumes a `retry-` input but still belongs to the
-        // timer that fired the ticket, so carry its historical timer id.
+        // A retry turn consumes a `retry-` input; inherit only the
+        // attribution of the failed turn being retried, not an older timer
+        // hidden behind an intervening person turn.
         if consumed_timers.is_empty()
             && state.tickets[index]
                 .inputs
                 .iter()
                 .any(|input| !input.read && input.trigger_id.starts_with("retry-"))
         {
-            if let Some(timer_id) = state.tickets[index]
-                .inputs
-                .iter()
-                .rev()
-                .filter_map(|input| timer_id_from_trigger(&input.trigger_id))
-                .next()
-            {
-                consumed_timers.push(timer_id.to_string());
-            }
+            consumed_timers = state
+                .last_turn_timers
+                .get(ticket_id)
+                .cloned()
+                .unwrap_or_default();
         }
         state
             .turn_timer_inputs
@@ -3173,7 +3167,7 @@ impl Supervisor {
         for input in &mut state.tickets[index].inputs {
             input.read = true;
         }
-        texts
+        Some((texts, direct_command))
     }
 
     /// The mandate and acceptance criteria a ticket's turn runs under.
@@ -3557,6 +3551,15 @@ impl Supervisor {
         // count as that timer's outcome. The fallback covers direct state
         // calls in tests that never ran `take_inputs`.
         let consumed = state.turn_timer_inputs.remove(ticket_id);
+        if let Some(ids) = &consumed {
+            if ids.is_empty() {
+                state.last_turn_timers.remove(ticket_id);
+            } else {
+                state
+                    .last_turn_timers
+                    .insert(ticket_id.to_string(), ids.clone());
+            }
+        }
         let (timer_id, task, timer_exists, failed, ready) = {
             let Some(ticket) = state.tickets.iter().find(|t| t.id == ticket_id) else {
                 return;
@@ -3629,54 +3632,16 @@ impl Supervisor {
 
     /// The literal command a command-timer ticket should execute directly, if
     /// any. The runtime runs it without an LLM or aish-exec.
-    ///
-    /// Only the inputs this turn actually consumes decide: a person's `Say`
-    /// follow-up after a failed command goes to the executor instead of
-    /// replaying the historical command, while an initial dispatch and an
-    /// explicit/auto retry still execute the literal command.
     pub fn direct_command(&self, ticket_id: &str) -> Option<String> {
         let state = self.state.lock();
-        let ticket = state.tickets.iter().find(|ticket| ticket.id == ticket_id)?;
-        if !ticket
-            .inputs
-            .first()
-            .is_some_and(|input| crate::store::is_direct_command_trigger(&input.trigger_id))
-        {
-            return None;
-        }
-        let unread: Vec<&crate::domain::TicketInput> =
-            ticket.inputs.iter().filter(|input| !input.read).collect();
-        // A person's message is work for the executor, never a replay.
-        if unread
+        state
+            .tickets
             .iter()
-            .any(|input| input.trigger_id.starts_with(SAY_PREFIX))
-        {
-            return None;
-        }
-        if let Some(direct) = unread
-            .iter()
-            .rev()
-            .find(|input| crate::store::is_direct_command_trigger(&input.trigger_id))
-        {
-            return (!direct.text.trim().is_empty()).then(|| direct.text.trim().to_string());
-        }
-        // Only an explicit/automatic retry re-runs the literal command.
-        if unread
-            .iter()
-            .any(|input| input.trigger_id.starts_with("retry-"))
-        {
-            return ticket
-                .inputs
-                .iter()
-                .rev()
-                .find(|input| crate::store::is_direct_command_trigger(&input.trigger_id))
-                .map(|input| input.text.trim().to_string())
-                .filter(|command| !command.is_empty());
-        }
-        None
+            .find(|ticket| ticket.id == ticket_id)
+            .and_then(direct_command_in)
     }
 
-    /// Whether a person explicitly approved this direct command's card.
+    /// Whether a person explicitly approved this direct command's card.    /// Whether a person explicitly approved this direct command's card.
     pub fn direct_command_approved(&self, ticket_id: &str) -> bool {
         let state = self.state.lock();
         state
@@ -5220,6 +5185,47 @@ fn post_notice_locked(state: &mut State, notice: crate::notice::Notice) {
     }
     state.notices.push(notice);
     crate::notice::trim(&mut state.notices);
+}
+
+/// The literal command this turn should run directly, chosen from the ticket's
+/// unread inputs. A person's message goes to the executor; only an initial
+/// direct-command input or an explicit/automatic retry executes literally.
+fn direct_command_in(ticket: &Ticket) -> Option<String> {
+    if !ticket
+        .inputs
+        .first()
+        .is_some_and(|input| crate::store::is_direct_command_trigger(&input.trigger_id))
+    {
+        return None;
+    }
+    let unread: Vec<&crate::domain::TicketInput> =
+        ticket.inputs.iter().filter(|input| !input.read).collect();
+    if unread
+        .iter()
+        .any(|input| input.trigger_id.starts_with(SAY_PREFIX))
+    {
+        return None;
+    }
+    if let Some(direct) = unread
+        .iter()
+        .rev()
+        .find(|input| crate::store::is_direct_command_trigger(&input.trigger_id))
+    {
+        return (!direct.text.trim().is_empty()).then(|| direct.text.trim().to_string());
+    }
+    if unread
+        .iter()
+        .any(|input| input.trigger_id.starts_with("retry-"))
+    {
+        return ticket
+            .inputs
+            .iter()
+            .rev()
+            .find(|input| crate::store::is_direct_command_trigger(&input.trigger_id))
+            .map(|input| input.text.trim().to_string())
+            .filter(|command| !command.is_empty());
+    }
+    None
 }
 
 /// The timer id a timer fire trigger names (`timer-{id}-{slot}` or
@@ -7981,6 +7987,49 @@ mod tests {
     }
 
     #[test]
+    fn a_direct_command_does_not_complete_over_an_unread_followup() {
+        let supervisor = Supervisor::new();
+        supervisor.schedule(TimerSpec {
+            id: "tm-cmd".to_string(),
+            task: "echo ok".to_string(),
+            every_seconds: 60,
+            thread: "th-cmd".to_string(),
+            next_due: 0,
+            kind: crate::TimerKind::Command,
+            once: true,
+            acceptance: Vec::new(),
+        });
+        assert_eq!(supervisor.fire_due_timers(1), 1);
+        let id = supervisor.view().rows()[0].id.clone();
+        let (_, direct) = supervisor.take_turn_inputs(&id).expect("turn inputs");
+        assert!(
+            direct.is_some(),
+            "the initial turn runs the literal command"
+        );
+        supervisor.say(&id, "also check the logs").expect("say");
+        supervisor
+            .report_delivery_from(
+                &id,
+                Report {
+                    state: ReportState::Ready,
+                    summary: "ok".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+                "shell",
+                None,
+                true,
+            )
+            .expect("report");
+        let state = supervisor.state.lock();
+        let ticket = state.tickets.iter().find(|t| t.id == id).expect("ticket");
+        assert!(
+            !ticket.ended,
+            "an unread follow-up keeps the ticket open so its delivery is not dropped"
+        );
+    }
+
+    #[test]
     fn a_retry_turn_keeps_the_timers_health_attribution() {
         let supervisor = Supervisor::new();
         supervisor.schedule(TimerSpec {
@@ -8034,6 +8083,76 @@ mod tests {
             supervisor.state.lock().timer_health["tm-retry"].failures,
             0,
             "a successful retry clears the timer's failure streak"
+        );
+    }
+
+    #[test]
+    fn a_retry_does_not_inherit_a_timer_through_an_intervening_person_turn() {
+        let supervisor = Supervisor::new();
+        supervisor.schedule(TimerSpec {
+            id: "tm-middle".to_string(),
+            task: "check the timer work".to_string(),
+            every_seconds: 60,
+            thread: "th-middle".to_string(),
+            next_due: 0,
+            kind: crate::TimerKind::Goal,
+            once: false,
+            acceptance: Vec::new(),
+        });
+        assert_eq!(supervisor.fire_due_timers(1), 1);
+        let id = supervisor.view().rows()[0].id.clone();
+        let _ = supervisor.take_turn_inputs(&id);
+        supervisor
+            .report(
+                &id,
+                Report {
+                    state: ReportState::Failed,
+                    summary: "timer failed".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            )
+            .expect("report");
+        supervisor.record_timer_outcome(&id);
+        assert_eq!(
+            supervisor.state.lock().timer_health["tm-middle"].failures,
+            1
+        );
+
+        // A person's unrelated instruction fails on the same ticket.
+        supervisor.say(&id, "do something unrelated").expect("say");
+        let _ = supervisor.take_turn_inputs(&id);
+        supervisor
+            .report(
+                &id,
+                Report {
+                    state: ReportState::Failed,
+                    summary: "person turn failed".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            )
+            .expect("report");
+        supervisor.record_timer_outcome(&id);
+
+        // Retrying that person turn must not clear the timer's streak.
+        supervisor.retry(&id).expect("retry queued");
+        let _ = supervisor.take_turn_inputs(&id);
+        supervisor
+            .report(
+                &id,
+                Report {
+                    state: ReportState::Ready,
+                    summary: "retry worked".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            )
+            .expect("report");
+        supervisor.record_timer_outcome(&id);
+        assert_eq!(
+            supervisor.state.lock().timer_health["tm-middle"].failures,
+            1
         );
     }
 

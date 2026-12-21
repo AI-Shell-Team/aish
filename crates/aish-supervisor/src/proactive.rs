@@ -489,24 +489,13 @@ impl ProactiveDecision {
             ProactiveVerdict::Silent => {
                 let detail = match self.suppressed_by {
                     Some(reason) => reason.why_label().to_string(),
-                    None => {
-                        let reason = one_line(&self.reason, 80);
-                        if reason.is_empty() {
-                            "未触发".to_string()
-                        } else {
-                            reason
-                        }
-                    }
+                    None => one_line(&self.reason, 80),
                 };
                 format!("沉默：{detail}")
             }
             ProactiveVerdict::Wait => {
                 let detail = one_line(&self.reason, 80);
-                if detail.is_empty() {
-                    "等待后续评估".to_string()
-                } else {
-                    format!("等待：{detail}")
-                }
+                format!("等待：{detail}")
             }
             ProactiveVerdict::Act => {
                 let prefix = match self.depth {
@@ -516,11 +505,7 @@ impl ProactiveDecision {
                     ProactiveDepth::Act => "自动处理",
                 };
                 let detail = one_line(&self.reason, 80);
-                if detail.is_empty() {
-                    format!("{prefix}：已评估")
-                } else {
-                    format!("{prefix}：{detail}")
-                }
+                format!("{prefix}：{detail}")
             }
         }
     }
@@ -1906,6 +1891,22 @@ mod tests {
             "稍后复查",
         );
         assert_eq!(wait.why_line(), "等待：稍后复查");
+
+        // An empty rationale renders only the structural prefix; the UI
+        // replaces the empty tail with a locale-specific wording without
+        // matching fixed strings.
+        assert_eq!(
+            decision(ProactiveVerdict::Silent, ProactiveDepth::Observe, None, "").why_line(),
+            "沉默："
+        );
+        assert_eq!(
+            decision(ProactiveVerdict::Wait, ProactiveDepth::Observe, None, "").why_line(),
+            "等待："
+        );
+        assert_eq!(
+            decision(ProactiveVerdict::Act, ProactiveDepth::Notify, None, "").why_line(),
+            "提醒："
+        );
     }
 
     #[test]

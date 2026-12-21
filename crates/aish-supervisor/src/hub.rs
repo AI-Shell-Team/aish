@@ -980,6 +980,41 @@ impl crate::Supervisor {
         }
     }
 
+    /// The stage check shared by `accept` and atomic review acceptance.
+    pub(crate) fn require_review_stage_locked(
+        state: &crate::State,
+        ticket_id: &str,
+    ) -> Result<(), crate::Refusal> {
+        let ticket = state
+            .tickets
+            .iter()
+            .find(|t| t.id == ticket_id)
+            .ok_or_else(|| crate::Refusal::UnknownTicket(ticket_id.to_string()))?;
+        if ticket.ended {
+            return Err(crate::Refusal::AlreadyEnded(ticket_id.to_string()));
+        }
+        let stage = crate::stage::ticket_stage_in(ticket, &state.tickets);
+        if !matches!(
+            stage,
+            crate::stage::Stage::Person(crate::stage::PersonAction::Review)
+        ) {
+            return Err(crate::Refusal::NotApplicable(
+                "only finished work can be accepted",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Mark a reviewed ticket accepted and release its dependents.
+    pub(crate) fn finish_accept_locked(state: &mut crate::State, ticket_id: &str) {
+        if let Some(ticket) = state.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            ticket.ended = true;
+            ticket.attention = None;
+        }
+        state.running.retain(|running| running != ticket_id);
+        Self::launch_ready_dependents(state);
+    }
+
     /// Atomically verify the review card still matches the reviewed event,
     /// attach the per-criterion verdicts, and accept the ticket.
     ///
@@ -994,32 +1029,33 @@ impl crate::Supervisor {
         card_acceptance: Vec<String>,
     ) -> Result<(), crate::Refusal> {
         let mut state = self.state.lock();
-        let stage = {
-            let ticket = state
-                .tickets
-                .iter()
-                .find(|t| t.id == ticket_id)
-                .ok_or_else(|| crate::Refusal::UnknownTicket(ticket_id.to_string()))?;
-            if ticket.ended {
-                return Err(crate::Refusal::AlreadyEnded(ticket_id.to_string()));
-            }
-            crate::stage::ticket_stage_in(ticket, &state.tickets)
-        };
-        if !matches!(
-            stage,
-            crate::stage::Stage::Person(crate::stage::PersonAction::Review)
-        ) {
-            return Err(crate::Refusal::NotApplicable(
-                "only finished work can be accepted",
-            ));
-        }
+        Self::require_review_stage_locked(&state, ticket_id)?;
         {
             let ticket = state
                 .tickets
                 .iter_mut()
                 .find(|t| t.id == ticket_id)
                 .ok_or_else(|| crate::Refusal::UnknownTicket(ticket_id.to_string()))?;
-            if ticket.acceptance.as_slice() != expected_acceptance {
+            // Review events carry criteria bounded to 500 UTF-8 bytes for the
+            // prompt; compare under the same bound so an unchanged long
+            // criterion is not reported as stale.
+            let criteria_match =
+                ticket.acceptance.len() == expected_acceptance.len()
+                    && ticket.acceptance.iter().zip(expected_acceptance).all(
+                        |(current, expected)| {
+                            let bounded = if current.len() <= 500 {
+                                current.as_str()
+                            } else {
+                                let mut end = 500;
+                                while !current.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                &current[..end]
+                            };
+                            bounded == expected
+                        },
+                    );
+            if !criteria_match {
                 return Err(crate::Refusal::NotApplicable(
                     "the review event is stale (criteria changed)",
                 ));
@@ -1046,11 +1082,8 @@ impl crate::Supervisor {
                 };
                 card.acceptance = card_acceptance;
             }
-            ticket.ended = true;
-            ticket.attention = None;
         }
-        state.running.retain(|running| running != ticket_id);
-        Self::launch_ready_dependents(&mut state);
+        Self::finish_accept_locked(&mut state, ticket_id);
         drop(state);
         crate::session::retire(&self.sessions(), &self.session_generations, ticket_id);
         Ok(())
