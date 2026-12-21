@@ -705,10 +705,8 @@ impl AgentService {
                 json!({"turn_id": turn_id, "error": failure.message}),
             ),
         };
-        const MAX_PERSIST_ATTEMPTS: u32 = 3;
         let mut attempt = 0u32;
-        let mut next = None;
-        loop {
+        let next = loop {
             attempt += 1;
             let outcome = {
                 let mut inner = self.inner.lock().await;
@@ -764,34 +762,42 @@ impl AgentService {
                 }
             };
             match outcome {
-                Ok(start) => {
-                    next = start;
-                    break;
-                }
-                Err(error) if attempt < MAX_PERSIST_ATTEMPTS => {
+                Ok(start) => break start,
+                Err(error) => {
+                    let shutting_down = {
+                        let inner = self.inner.lock().await;
+                        if inner
+                            .active_turns
+                            .get(session_id)
+                            .is_none_or(|turn| turn.turn_id != turn_id)
+                        {
+                            return;
+                        }
+                        inner.shutting_down
+                    };
+                    if shutting_down {
+                        tracing::error!(
+                            %error,
+                            session_id,
+                            turn_id,
+                            "failed to persist turn completion during shutdown; leaving state for startup recovery"
+                        );
+                        return;
+                    }
+                    let shift = (attempt - 1).min(4);
+                    let delay_ms = 100u64.saturating_mul(1u64 << shift).min(2_000);
                     tracing::warn!(
                         %error,
                         session_id,
                         turn_id,
                         attempt,
+                        delay_ms,
                         "retrying turn completion persistence"
                     );
-                    tokio::time::sleep(Duration::from_millis(100 * u64::from(attempt))).await;
-                }
-                Err(error) => {
-                    tracing::error!(
-                        %error,
-                        session_id,
-                        turn_id,
-                        "failed to persist turn completion after retries"
-                    );
-                    let mut inner = self.inner.lock().await;
-                    inner.active_turns.remove(session_id);
-                    let _ = inner.store.set_active_turn(session_id, None);
-                    break;
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
             }
-        }
+        };
         if let Some(start) = next {
             self.spawn_turn(start);
         }

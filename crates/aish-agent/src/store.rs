@@ -128,7 +128,7 @@ impl AgentStore {
             let mut stmt = tx
                 .prepare(
                     "SELECT id, active_turn_id FROM agent_sessions
-                     WHERE active_turn_id IS NOT NULL",
+                     WHERE owner = 'daemon' AND active_turn_id IS NOT NULL",
                 )
                 .map_err(|e| format!("prepare stale session query: {e}"))?;
             let rows = stmt
@@ -142,7 +142,7 @@ impl AgentStore {
                 params![now, session_id],
             )
             .map_err(|e| format!("clear stale active turn: {e}"))?;
-            let _ = append_event_on(
+            append_event_on(
                 &tx,
                 session_id,
                 "turn_failed",
@@ -150,16 +150,22 @@ impl AgentStore {
                     "turn_id": turn_id,
                     "error": "daemon restarted before turn completed",
                 }),
-            );
+            )?;
         }
         tx.execute(
-            "UPDATE agent_inputs SET state = 'failed' WHERE state = 'running'",
+            "UPDATE agent_inputs SET state = 'failed'
+             WHERE state = 'running'
+               AND session_id IN (SELECT id FROM agent_sessions WHERE owner = 'daemon')",
             [],
         )
         .map_err(|e| format!("fail stale running inputs: {e}"))?;
         let pending_requests: Vec<(String, String)> = {
             let mut stmt = tx
-                .prepare("SELECT id, session_id FROM agent_requests WHERE state = 'pending'")
+                .prepare(
+                    "SELECT id, session_id FROM agent_requests
+                     WHERE state = 'pending'
+                       AND session_id IN (SELECT id FROM agent_sessions WHERE owner = 'daemon')",
+                )
                 .map_err(|e| format!("prepare stale request query: {e}"))?;
             let rows = stmt
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -174,12 +180,12 @@ impl AgentStore {
                 params![now, request_id],
             )
             .map_err(|e| format!("cancel stale request: {e}"))?;
-            let _ = append_event_on(
+            append_event_on(
                 &tx,
                 session_id,
                 "approval_resolved",
                 json!({"request_id": request_id, "decision": "cancelled"}),
-            );
+            )?;
         }
         tx.commit()
             .map_err(|e| format!("commit stale turn recovery: {e}"))?;
