@@ -705,7 +705,9 @@ impl SupervisorMemory {
         for entry in ordered {
             let line = format!("- {}\n", entry.line());
             if out.len() + line.len() > budget {
-                break;
+                // Skip an entry that cannot fit the remaining budget; a later
+                // shorter entry may still fit and must not be cut off.
+                continue;
             }
             out.push_str(&line);
         }
@@ -1936,6 +1938,35 @@ mod tests {
         assert!(terms.contains(&"部署".to_string()), "{terms:?}");
         assert!(terms.contains(&"环境".to_string()), "{terms:?}");
         assert!(query_terms("  ,，。 ").is_empty());
+    }
+
+    #[test]
+    fn an_entry_too_large_for_the_budget_does_not_hide_shorter_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut memory = store(dir.path());
+        memory
+            .remember(
+                MemoryKind::Preference,
+                &"长".repeat(600),
+                MemorySource::Person,
+                None,
+                None,
+            )
+            .expect("remember");
+        memory
+            .remember(
+                MemoryKind::Focus,
+                "watch:httpd trigger -> /tmp/stop.sh",
+                MemorySource::Person,
+                None,
+                None,
+            )
+            .expect("remember");
+        let block = memory.context_block_with_hint(CONTEXT_BLOCK_BYTES, Some("httpd"));
+        assert!(
+            block.contains("watch:httpd trigger -> /tmp/stop.sh"),
+            "a shorter focus entry must still render: {block}"
+        );
     }
 
     #[test]

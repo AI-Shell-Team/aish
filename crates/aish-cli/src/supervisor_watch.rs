@@ -30,7 +30,7 @@
 //! happens to be doing.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -334,7 +334,12 @@ pub fn sample_if_due(pass: &Pass<'_>) -> Option<Vec<WatchItem>> {
 struct ProbeSlot {
     in_flight: bool,
     ready: Option<f64>,
+    /// Identifies the probe that owns this slot; a completion from an older
+    /// generation (before a withdraw/reinstall) is ignored.
+    generation: u64,
 }
+
+static PROBE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Probe results keyed by watch id and command text, so a spec edit drops the
 /// old command's result instead of attributing it to the new one.
@@ -389,7 +394,9 @@ fn sample_specs_with_policy(
     {
         let mut slots = PROBE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(map) = slots.as_mut() {
-            map.retain(|key, slot| active.contains(key) || slot.in_flight);
+            // A withdrawn watch must not keep a slot alive or let a reinstalled
+            // watch consume its old result.
+            map.retain(|key, _| active.contains(key));
         }
     }
     let mut samples = Vec::with_capacity(pass.specs.len());
@@ -410,6 +417,7 @@ fn sample_specs_with_policy(
                 continue;
             };
             let key = probe_key(spec);
+            let generation = PROBE_GENERATION.fetch_add(1, Ordering::Relaxed);
             {
                 let mut slots = PROBE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
                 let map = slots.get_or_insert_with(HashMap::new);
@@ -430,22 +438,34 @@ fn sample_specs_with_policy(
                     ProbeSlot {
                         in_flight: true,
                         ready: None,
+                        generation,
                     },
                 );
             }
             let command = spec.command.clone();
             let policy = policy.clone();
-            std::thread::Builder::new()
+            let thread_key = key.clone();
+            let spawned = std::thread::Builder::new()
                 .name("aish-watch-probe".to_string())
                 .spawn(move || {
                     let value = run_command_probe_with_policy(&command, timeout, &policy)
                         .unwrap_or(f64::NAN);
                     let mut slots = PROBE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(slot) = slots.as_mut().and_then(|map| map.get_mut(&key)) {
-                        slot.ready = Some(value);
+                    if let Some(slot) = slots.as_mut().and_then(|map| map.get_mut(&thread_key)) {
+                        if slot.generation == generation && slot.in_flight {
+                            slot.ready = Some(value);
+                        }
                     }
-                })
-                .ok();
+                });
+            if let Err(error) = spawned {
+                tracing::warn!(%error, watch = %spec.id, "supervisor watch: probe thread failed to start");
+                let mut slots = PROBE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(map) = slots.as_mut() {
+                    map.remove(&key);
+                }
+                // Report a failed reading so the next due pass retries.
+                samples.push(WatchItem::sample(spec, f64::NAN, at));
+            }
             continue;
         }
         let value = match spec.kind {

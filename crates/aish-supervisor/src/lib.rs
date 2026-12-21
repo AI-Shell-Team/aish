@@ -358,6 +358,10 @@ pub(crate) struct State {
     /// clears it when the turn returns, so a stop can signal the exact turn
     /// that is running.
     cancels: std::collections::HashMap<String, crate::runtime::CancelToken>,
+    /// Timer ids consumed by the current turn of each ticket, recorded when
+    /// the prompt is taken so a report is attributed only to timers that turn
+    /// actually ran.
+    turn_timer_inputs: std::collections::HashMap<String, Vec<String>>,
 }
 
 /// Serialises [`Supervisor::save`] across every writer in the process.
@@ -691,6 +695,7 @@ impl Supervisor {
                 proactive: crate::proactive::ProactiveState::default(),
                 proactive_log: Vec::new(),
                 cancels: std::collections::HashMap::new(),
+                turn_timer_inputs: std::collections::HashMap::new(),
             }),
             decide_cv: parking_lot::Condvar::new(),
             output_marks: Default::default(),
@@ -3128,6 +3133,16 @@ impl Supervisor {
                 texts.insert(0, format!("Completed prerequisite results (use as context; do not repeat their work):\n{}", cards.join("\n\n")));
             }
         }
+        let consumed_timers: Vec<String> = state.tickets[index]
+            .inputs
+            .iter()
+            .filter(|input| !input.read)
+            .filter_map(|input| timer_id_from_trigger(&input.trigger_id))
+            .map(str::to_string)
+            .collect();
+        state
+            .turn_timer_inputs
+            .insert(ticket_id.to_string(), consumed_timers);
         for input in &mut state.tickets[index].inputs {
             input.read = true;
         }
@@ -3509,19 +3524,35 @@ impl Supervisor {
         state: &mut State,
         ticket_id: &str,
     ) {
+        // When the runtime took this turn's prompt it recorded the timer
+        // inputs consumed; an empty list means a person's turn that never
+        // consumed the unread timer input appended mid-turn, so it must not
+        // count as that timer's outcome. The fallback covers direct state
+        // calls in tests that never ran `take_inputs`.
+        let consumed = state.turn_timer_inputs.remove(ticket_id);
         let (timer_id, task, timer_exists, failed, ready) = {
             let Some(ticket) = state.tickets.iter().find(|t| t.id == ticket_id) else {
                 return;
             };
-            // A timer can be a follow-up on a ticket a person opened, so scan
-            // the latest timer input rather than only the creating one.
-            let Some((timer_id, input_text)) = ticket.inputs.iter().rev().find_map(|input| {
-                timer_id_from_trigger(&input.trigger_id)
-                    .map(|id| (id.to_string(), input.text.clone()))
-            }) else {
+            let Some(report) = ticket.latest_report() else {
                 return;
             };
-            let Some(report) = ticket.latest_report() else {
+            let consumed_input = match &consumed {
+                Some(ids) => match ids.last() {
+                    Some(id) => ticket
+                        .inputs
+                        .iter()
+                        .rev()
+                        .find(|input| timer_id_from_trigger(&input.trigger_id) == Some(id.as_str()))
+                        .map(|input| (id.clone(), input.text.clone())),
+                    None => return,
+                },
+                None => ticket.inputs.iter().rev().find_map(|input| {
+                    timer_id_from_trigger(&input.trigger_id)
+                        .map(|id| (id.to_string(), input.text.clone()))
+                }),
+            };
+            let Some((timer_id, input_text)) = consumed_input else {
                 return;
             };
             let (timer_exists, task) = match state.timers.iter().find(|timer| timer.id == timer_id)
@@ -3571,6 +3602,11 @@ impl Supervisor {
 
     /// The literal command a command-timer ticket should execute directly, if
     /// any. The runtime runs it without an LLM or aish-exec.
+    ///
+    /// Only the inputs this turn actually consumes decide: a person's `Say`
+    /// follow-up after a failed command goes to the executor instead of
+    /// replaying the historical command, while an initial dispatch and an
+    /// explicit/auto retry still execute the literal command.
     pub fn direct_command(&self, ticket_id: &str) -> Option<String> {
         let state = self.state.lock();
         let ticket = state.tickets.iter().find(|ticket| ticket.id == ticket_id)?;
@@ -3581,13 +3617,36 @@ impl Supervisor {
         {
             return None;
         }
-        ticket
-            .inputs
+        let unread: Vec<&crate::domain::TicketInput> =
+            ticket.inputs.iter().filter(|input| !input.read).collect();
+        // A person's message is work for the executor, never a replay.
+        if unread
+            .iter()
+            .any(|input| input.trigger_id.starts_with(SAY_PREFIX))
+        {
+            return None;
+        }
+        if let Some(direct) = unread
             .iter()
             .rev()
             .find(|input| crate::store::is_direct_command_trigger(&input.trigger_id))
-            .map(|input| input.text.trim().to_string())
-            .filter(|command| !command.is_empty())
+        {
+            return (!direct.text.trim().is_empty()).then(|| direct.text.trim().to_string());
+        }
+        // Only an explicit/automatic retry re-runs the literal command.
+        if unread
+            .iter()
+            .any(|input| input.trigger_id.starts_with("retry-"))
+        {
+            return ticket
+                .inputs
+                .iter()
+                .rev()
+                .find(|input| crate::store::is_direct_command_trigger(&input.trigger_id))
+                .map(|input| input.text.trim().to_string())
+                .filter(|command| !command.is_empty());
+        }
+        None
     }
 
     /// Whether a person explicitly approved this direct command's card.
@@ -5185,6 +5244,25 @@ fn timer_run_detail(ticket: &Ticket) -> String {
         detail.pop();
         detail.push('…');
     }
+    // Keep reviewer criterion verdicts with the archived run: the ticket is
+    // pruned after acceptance, and the timer history is the durable record.
+    let criteria: Vec<String> = ticket
+        .card
+        .as_ref()
+        .map(|card| {
+            card.acceptance
+                .iter()
+                .map(|criterion| criterion.trim().to_string())
+                .filter(|criterion| !criterion.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !criteria.is_empty() {
+        let joined = criteria.join(" · ");
+        let clipped: String = joined.chars().take(240).collect();
+        detail.push_str(" — ");
+        detail.push_str(&clipped);
+    }
     detail
 }
 
@@ -5294,6 +5372,7 @@ fn prune_history_locked(state: &mut State, now: u64) -> usize {
                 break;
             }
             state.timer_runs.remove(&id);
+            state.timer_run_totals.remove(&id);
             total -= 1;
         }
     }
@@ -7872,6 +7951,65 @@ mod tests {
             .expect("report");
         supervisor.record_timer_outcome(&id);
         assert_eq!(supervisor.state.lock().timer_health["tm-1"].failures, 0);
+    }
+
+    #[test]
+    fn a_user_turn_ignores_an_unread_timer_input_until_its_own_turn_consumes_it() {
+        let supervisor = Supervisor::new();
+        supervisor.schedule(TimerSpec {
+            id: "tm-attr".to_string(),
+            task: "check the deploy".to_string(),
+            every_seconds: 60,
+            thread: "th-attr".to_string(),
+            next_due: 0,
+            kind: crate::TimerKind::Goal,
+            once: false,
+            acceptance: Vec::new(),
+        });
+        supervisor.receive(&ask("do the user work", "th-attr"));
+        let id = supervisor.view().rows()[0].id.clone();
+        let _ = supervisor.take_inputs(&id);
+        // The timer fires while the person's turn is still running; its input
+        // sits unread behind that turn.
+        assert_eq!(supervisor.fire_due_timers(1), 1);
+        assert_eq!(supervisor.view().rows().len(), 1);
+        supervisor
+            .report(
+                &id,
+                Report {
+                    state: ReportState::Ready,
+                    summary: "user work done".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            )
+            .expect("report");
+        supervisor.record_timer_outcome(&id);
+        assert!(
+            !supervisor.state.lock().timer_health.contains_key("tm-attr"),
+            "the user's turn must not count the unread timer input"
+        );
+
+        assert!(
+            supervisor
+                .take_inputs(&id)
+                .iter()
+                .any(|text| text.contains("check the deploy")),
+            "the timer input is consumed by the next turn"
+        );
+        supervisor
+            .report(
+                &id,
+                Report {
+                    state: ReportState::Failed,
+                    summary: "timer work failed".to_string(),
+                    question: None,
+                    reviewed: true,
+                },
+            )
+            .expect("report");
+        supervisor.record_timer_outcome(&id);
+        assert_eq!(supervisor.state.lock().timer_health["tm-attr"].failures, 1);
     }
 
     /// A timer fire skipped behind a waiting ticket is a scheduled-task

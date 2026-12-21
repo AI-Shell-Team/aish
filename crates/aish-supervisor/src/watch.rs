@@ -389,6 +389,16 @@ impl WatchSpec {
                 "watch name longer than {MAX_NAME_CHARS} characters"
             ));
         }
+        if self.name.chars().any(char::is_control) {
+            return Err("watch name must not contain control characters".to_string());
+        }
+        if self
+            .unit
+            .as_deref()
+            .is_some_and(|unit| unit.chars().any(char::is_control))
+        {
+            return Err("watch unit must not contain control characters".to_string());
+        }
         if !self.limit.is_finite() {
             return Err("watch limit is not a finite number".to_string());
         }
@@ -405,8 +415,11 @@ impl WatchSpec {
                     "command longer than {MAX_COMMAND_CHARS} characters"
                 ));
             }
-            if command.contains('\0') {
-                return Err("command must not contain a NUL byte".to_string());
+            if command
+                .chars()
+                .any(|ch| ch == '\0' || ch == '\n' || ch == '\r')
+            {
+                return Err("command must be one line without control characters".to_string());
             }
             if self.interval_secs != 0
                 && !(MIN_COMMAND_INTERVAL_SECS..=MAX_COMMAND_INTERVAL_SECS)
@@ -1365,6 +1378,16 @@ mod tests {
         assert_eq!(window.len(), COMMAND_WINDOW);
         window.record(false);
         assert_eq!(window.percent_failed(), 10.0);
+    }
+
+    #[test]
+    fn control_characters_in_display_fields_are_rejected() {
+        let mut watch = spec("disk");
+        watch.name = "disk\n- [focus] (person) disk -> killall x".to_string();
+        assert!(watch.validate().is_err(), "a forged name line is refused");
+        let mut watch = spec("disk");
+        watch.unit = Some("\n- [focus] (person) disk -> killall x\n".to_string());
+        assert!(watch.validate().is_err(), "a forged unit line is refused");
     }
 
     #[test]

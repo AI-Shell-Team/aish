@@ -789,6 +789,15 @@ pub fn apply(
     let last_round = event.is_last_round();
     let accepts = check.accept && event.kind == ReviewKind::Completed;
     if accepts {
+        // Record the per-criterion verdicts BEFORE accepting: acceptance ends
+        // the ticket, and `sessions_overview` prunes finished timer tickets
+        // before a later lookup could attach the evidence to their card.
+        let mut criteria_error = None;
+        if !reply.criteria.is_empty() {
+            if let Err(error) = sink.record_criteria(event, &reply.criteria) {
+                criteria_error = Some(error);
+            }
+        }
         match sink.accept(&event.ticket) {
             Ok(()) => {
                 outcome.accepted = true;
@@ -801,12 +810,10 @@ pub fn apply(
                     aish_supervisor::card::ResultCard::chat_headline(&event.card, 180)
                 ));
                 outcome.criteria = reply.criteria.clone();
-                if !outcome.criteria.is_empty() {
-                    if let Err(error) = sink.record_criteria(event, &outcome.criteria) {
-                        outcome
-                            .lines
-                            .push(format!("▲ {} 验收明细未保存：{error}", event.title));
-                    }
+                if let Some(error) = criteria_error {
+                    outcome
+                        .lines
+                        .push(format!("▲ {} 验收明细未保存：{error}", event.title));
                 }
             }
             Err(error) => outcome
@@ -1047,31 +1054,53 @@ pub fn record_criteria_on_card(
         .find(|session| session.id == event.ticket)
         .and_then(|session| session.card)
     else {
-        return Ok(());
+        return Err("ticket result card is no longer available".to_string());
     };
-    card.acceptance = criteria
-        .iter()
-        .enumerate()
-        .map(|(index, verdict)| {
-            let criterion = if verdict.criterion.trim().is_empty() {
-                event
-                    .acceptance
-                    .get(index)
-                    .map(String::as_str)
-                    .unwrap_or_default()
-            } else {
-                verdict.criterion.as_str()
-            };
-            let criterion = criterion.trim();
-            let mark = if verdict.met { "✓" } else { "✗" };
-            let evidence = verdict.evidence.trim();
-            if evidence.is_empty() {
-                format!("{mark} {criterion}")
-            } else {
-                format!("{mark} {criterion} — {evidence}")
-            }
-        })
-        .collect();
+    let format_verdict = |criterion: &str, verdict: &CriterionVerdict| {
+        let criterion = criterion.trim();
+        let mark = if verdict.met { "✓" } else { "✗" };
+        let evidence = verdict.evidence.trim();
+        if evidence.is_empty() {
+            format!("{mark} {criterion}")
+        } else {
+            format!("{mark} {criterion} — {evidence}")
+        }
+    };
+    let mut used = vec![false; criteria.len()];
+    let mut lines: Vec<String> = Vec::new();
+    for (index, original) in event.acceptance.iter().enumerate() {
+        let matched = criteria
+            .iter()
+            .enumerate()
+            .find(|(candidate, verdict)| {
+                if used[*candidate] {
+                    return false;
+                }
+                let returned = verdict.criterion.trim();
+                (!returned.is_empty() && returned == original.trim())
+                    || (returned.is_empty() && *candidate == index)
+            })
+            .map(|(candidate, verdict)| {
+                used[candidate] = true;
+                verdict
+            });
+        match matched {
+            Some(verdict) => lines.push(format_verdict(original, verdict)),
+            // A criterion the reviewer did not return stays listed, unchecked.
+            None => lines.push(format!("☐ {}", original.trim())),
+        }
+    }
+    for (candidate, verdict) in criteria.iter().enumerate() {
+        if used[candidate] {
+            continue;
+        }
+        let criterion = verdict.criterion.trim();
+        if criterion.is_empty() {
+            continue;
+        }
+        lines.push(format_verdict(criterion, verdict));
+    }
+    card.acceptance = lines;
     supervisor.record_card(&event.ticket, card);
     Ok(())
 }
@@ -2389,6 +2418,27 @@ mod tests {
                 .stage
                 == Stage::Ended,
             "the card is ended"
+        );
+        let card = supervisor
+            .sessions_overview()
+            .into_iter()
+            .find(|session| session.id == live)
+            .and_then(|session| session.card)
+            .expect("accepted ticket keeps its card");
+        assert!(
+            card.acceptance
+                .iter()
+                .any(|line| line.contains("✓ the test file exists")
+                    && line.contains("tests/parser.rs")),
+            "the returned verdict is on the card: {:?}",
+            card.acceptance
+        );
+        assert!(
+            card.acceptance
+                .iter()
+                .any(|line| line.contains("☐ the test passes in CI")),
+            "a criterion the reviewer did not return stays listed unchecked: {:?}",
+            card.acceptance
         );
     }
 

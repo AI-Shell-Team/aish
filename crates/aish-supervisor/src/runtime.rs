@@ -1246,6 +1246,44 @@ mod tests {
     }
 
     #[test]
+    fn a_human_followup_on_a_failed_direct_command_reaches_the_executor() {
+        use crate::store::{TimerKind, TimerSpec};
+        let supervisor = Arc::new(Supervisor::new());
+        supervisor.schedule(TimerSpec {
+            id: "timer-fail".to_string(),
+            task: "exit 3".to_string(),
+            every_seconds: 60,
+            thread: "th1".to_string(),
+            next_due: 5,
+            kind: TimerKind::Command,
+            once: true,
+            acceptance: Vec::new(),
+        });
+        assert_eq!(supervisor.fire_due_timers(10), 1);
+        let id = supervisor.view().rows()[0].id.clone();
+        let executor = RecordingExecutor::new(ready());
+        let runtime = Runtime::new(Arc::clone(&supervisor));
+        let outcome = runtime.pass(&executor);
+        assert_eq!(outcome.dispatched, 1);
+        assert!(
+            executor.prompts.lock().is_empty(),
+            "the first dispatch runs the literal command directly"
+        );
+
+        supervisor
+            .say(&id, "explain the failure without running it again")
+            .expect("say");
+        let outcome = runtime.pass(&executor);
+        assert_eq!(outcome.dispatched, 1);
+        let prompts = executor.prompts.lock();
+        assert_eq!(prompts.len(), 1, "the follow-up goes to the executor");
+        assert!(
+            prompts[0].1.contains("explain the failure"),
+            "the human message reaches the worker, not the old command: {prompts:?}"
+        );
+    }
+
+    #[test]
     fn a_command_followup_does_not_reclassify_a_normal_ticket() {
         let supervisor = Arc::new(Supervisor::new());
         supervisor.receive(&ask("fix the parser", "th1"));

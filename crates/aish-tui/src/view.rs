@@ -58,6 +58,9 @@ const COMPACT_TASK_WIDTH: u16 = 4;
 /// always ten cells; the roomy layout keeps two extra trailing cells, but the
 /// narrow one gives them to the session state.
 const COMPACT_METER_WIDTH: u16 = 10;
+/// Backend column cap in a compact SIDE column, so a long worker name cannot
+/// squeeze the session state label below its readable width.
+const COMPACT_BACKEND_WIDTH: u16 = 4;
 /// Below this width the key-hint row switches to the compact translations.
 const FULL_HINT_WIDTH: u16 = 100;
 
@@ -1409,6 +1412,17 @@ fn side_task_width(x0: u16, x1: u16) -> u16 {
     }
 }
 
+/// Width available to a session's backend name.
+fn side_backend_width(x0: u16, x1: u16, backend: &str) -> u16 {
+    let pane = x1.saturating_sub(x0).saturating_add(1);
+    let width = visible_width(backend);
+    if pane < COMPACT_SIDE_MAX_WIDTH {
+        width.min(COMPACT_BACKEND_WIDTH)
+    } else {
+        width
+    }
+}
+
 /// Right-edge reserve for the SESSIONS context meter.
 fn side_meter_width(x0: u16, x1: u16) -> u16 {
     let pane = x1.saturating_sub(x0).saturating_add(1);
@@ -1514,7 +1528,7 @@ fn side_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> SideGeom 
             + 2
             + visible_width(&session.id)
             + 1
-            + visible_width(&session.backend)
+            + side_backend_width(x0, x1, &session.backend)
             + 2
             + task_width
             + 1;
@@ -2544,7 +2558,9 @@ impl Paint<'_> {
             &session.id,
             self.on(Tone::Violet, bg).bolded(),
         );
-        x = self.tone_at(x + 1, slot.row, &session.backend, self.on(Tone::Violet, bg));
+        let backend_width = side_backend_width(side.x0, side.x1, &session.backend);
+        let backend = fit(&session.backend, backend_width);
+        x = self.tone_at(x + 1, slot.row, &backend, self.on(Tone::Violet, bg));
         self.tone_at(
             x + 2,
             slot.row,
@@ -5503,7 +5519,7 @@ mod tests {
         panel.snapshot.sessions = vec![
             SessionRow {
                 id: "s1".to_string(),
-                backend: "aish".to_string(),
+                backend: "aish-exec".to_string(),
                 task: "rotate token".to_string(),
                 state: SessionState::Waiting,
                 ctx_percent: 0.1,
@@ -5523,7 +5539,7 @@ mod tests {
             },
             SessionRow {
                 id: "s3".to_string(),
-                backend: "aish".to_string(),
+                backend: "aish-exec".to_string(),
                 task: "pick a branch".to_string(),
                 state: SessionState::Answer,
                 ctx_percent: 0.0,

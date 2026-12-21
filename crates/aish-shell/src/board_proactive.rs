@@ -1051,8 +1051,8 @@ fn monitor_section(watches: &[WatchItem]) -> String {
             "{} {} = {} (limit {}) {}\n",
             flat_bounded(&item.id, 64),
             flat_bounded(&item.name, 80),
-            bounded(&item.display_value(), 40),
-            bounded(&item.display_limit(), 40),
+            flat_bounded(&item.display_value(), 40),
+            flat_bounded(&item.display_limit(), 40),
             flat_bounded(&item.note, 120),
         );
         if out.len() + line.len() > MAX_STATE {

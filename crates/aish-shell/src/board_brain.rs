@@ -376,6 +376,23 @@ pub enum Cadence {
     },
 }
 
+/// Accept the legacy single-watch object as well as the array form.
+fn deserialize_watches_or_single<'de, D>(deserializer: D) -> Result<Vec<WatchProposal>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        Many(Vec<WatchProposal>),
+        One(WatchProposal),
+    }
+    match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::Many(watches) => Ok(watches),
+        OneOrMany::One(watch) => Ok(vec![watch]),
+    }
+}
+
 #[derive(Deserialize)]
 struct ModelReply {
     /// The line for CHAT. Defaulted so a reply that only carries structure
@@ -386,7 +403,11 @@ struct ModelReply {
     message: String,
     #[serde(default)]
     steps: Vec<serde_json::Value>,
-    #[serde(default, alias = "watch")]
+    #[serde(
+        default,
+        alias = "watch",
+        deserialize_with = "deserialize_watches_or_single"
+    )]
     watches: Vec<WatchProposal>,
     #[serde(default)]
     remember: Vec<MemoryDraft>,
@@ -3632,6 +3653,13 @@ mod tests {
         let legacy_reply = parse_reply(&legacy).expect("legacy watch key still parses");
         assert_eq!(legacy_reply.watches.len(), 2);
         assert_eq!(legacy_reply.watches[0].spec.id, "http");
+        let legacy_object = r#"{
+            "message":"watch one",
+            "watch":{"spec":{"id":"disk","name":"disk /","kind":"disk","limit":90},"why":"disk fills"}
+        }"#;
+        let parsed = parse_reply(legacy_object).expect("legacy single watch object parses");
+        assert_eq!(parsed.watches.len(), 1);
+        assert_eq!(parsed.watches[0].spec.id, "disk");
 
         // Too many watches or non-model-writable memory kinds fail the turn cleanly.
         let too_many = format!(

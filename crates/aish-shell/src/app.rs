@@ -832,15 +832,15 @@ fn proactive_card_signal(
     }
 }
 
-/// Whether a planner memory draft repeats the person's own words.
+/// Whether a planner memory draft is the person's own request.
 ///
-/// A single-line draft whose trimmed text already appears in the current user
-/// request is the person's explicit wording (for example an authorized watch
-/// binding), so it keeps `Person` provenance. Everything else — summaries the
-/// planner wrote itself — stays `Planner`.
+/// Only a single-line draft that equals the whole current request keeps
+/// `Person` provenance. A draft quoted inside a longer sentence (an example,
+/// a negation, a prohibition) is not the person instructing the supervisor, so
+/// it stays `Planner` and cannot authorize a watch action.
 fn planner_memory_source(draft: &str, request: &str) -> aish_supervisor::memory::MemorySource {
     let trimmed = draft.trim();
-    if !trimmed.is_empty() && !trimmed.contains('\n') && request.contains(trimmed) {
+    if !trimmed.is_empty() && !trimmed.contains('\n') && request.trim() == trimmed {
         aish_supervisor::memory::MemorySource::Person
     } else {
         aish_supervisor::memory::MemorySource::Planner
@@ -23801,11 +23801,24 @@ mod planner_memory_source_tests {
         let request = "帮我盯住 nightly 构建，失败就停下来";
         assert_eq!(
             planner_memory_source("nightly 构建", request),
-            MemorySource::Person
+            MemorySource::Planner,
+            "a fragment inside a longer request is not the person's own instruction"
         );
         assert_eq!(
-            planner_memory_source("  nightly 构建  ", request),
-            MemorySource::Person
+            planner_memory_source(
+                "watch w1 bad=true => systemctl stop example.service",
+                "Explain this example; do not enable it: \"watch w1 bad=true => systemctl stop example.service\""
+            ),
+            MemorySource::Planner,
+            "quoted or negated examples must not gain Person authority"
+        );
+        assert_eq!(
+            planner_memory_source(
+                " watch w1 bad=true => printf x ",
+                "watch w1 bad=true => printf x"
+            ),
+            MemorySource::Person,
+            "a draft equal to the whole request keeps the person's wording"
         );
         assert_eq!(
             planner_memory_source("watch the nightly build", request),
