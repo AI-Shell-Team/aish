@@ -10,10 +10,11 @@
 //!    what to watch (id, name, kind, threshold); a [`WatchItem`] is that plus
 //!    the readings so far. A supervisor *proposes* specs, a person confirms
 //!    them, and only an approved spec becomes an item with a history.
-//! 3. **The set of measurable things is closed.** See [`WatchKind`]: a watch is
-//!    sampled every couple of seconds for as long as the daemon runs, so a
-//!    proposal that could name an arbitrary command would turn one approval into
-//!    an unbounded execution loop the security layer never sees again.
+//! 3. **Built-in readings stay closed; custom commands need consent.** The
+//!    built-in [`WatchKind`] variants sample machine state without executing
+//!    user code. A `WatchKind::Command` monitor runs an explicitly configured or
+//!    person-approved command on a bounded interval and timeout; a model cannot
+//!    install one silently, and explore never proposes one on its own.
 //!
 //! [`WatchOrigin`] is what makes the board honest about itself: the pane can say
 //! "this is a default signal", "this is what you asked to watch" and "this is
@@ -30,6 +31,19 @@ pub const MAX_NAME_CHARS: usize = 40;
 
 /// Longest accepted id: ids are keys in the store and anchors for selection.
 pub const MAX_ID_CHARS: usize = 64;
+
+/// Longest custom probe command accepted, so a watch row cannot smuggle an
+/// unbounded program into the store or the sampler.
+pub const MAX_COMMAND_CHARS: usize = 512;
+
+/// Bounds for a custom command probe's sampling cadence.
+pub const MIN_COMMAND_INTERVAL_SECS: u64 = 5;
+pub const MAX_COMMAND_INTERVAL_SECS: u64 = 86_400;
+/// Default cadence when a command watch does not name one.
+pub const DEFAULT_COMMAND_INTERVAL_SECS: u64 = 30;
+
+/// How long the sampler lets one custom probe run before killing it.
+pub const COMMAND_PROBE_TIMEOUT_SECS: u64 = 2;
 
 /// Where a monitored value came from.
 ///
@@ -104,17 +118,22 @@ pub enum WatchKind {
     /// Usage of the filesystem holding the supervisor's work root, in percent.
     /// A second mount can fill up while `/` stays quiet.
     WorkDisk,
+    /// A custom probe: a shell command whose first numeric stdout token is the
+    /// reading. The command lives on the spec and runs only on its bounded
+    /// interval, after explicit config or approval.
+    Command,
 }
 
 impl WatchKind {
     /// Every kind the board can sample, in pane order.
-    pub const ALL: [WatchKind; 6] = [
+    pub const ALL: [WatchKind; 7] = [
         WatchKind::Disk,
         WatchKind::Load,
         WatchKind::Memory,
         WatchKind::FailedUnits,
         WatchKind::CommandFailures,
         WatchKind::WorkDisk,
+        WatchKind::Command,
     ];
 
     /// The wire name.
@@ -126,13 +145,14 @@ impl WatchKind {
             WatchKind::FailedUnits => "failed_units",
             WatchKind::CommandFailures => "command_failures",
             WatchKind::WorkDisk => "work_disk",
+            WatchKind::Command => "command",
         }
     }
 
     /// The reading's natural unit.
     pub fn unit(self) -> &'static str {
         match self {
-            WatchKind::Load | WatchKind::FailedUnits => "",
+            WatchKind::Load | WatchKind::FailedUnits | WatchKind::Command => "",
             _ => "%",
         }
     }
@@ -175,6 +195,7 @@ impl std::str::FromStr for WatchKind {
             "failed_units" | "units" => Ok(WatchKind::FailedUnits),
             "command_failures" | "cmdfail" => Ok(WatchKind::CommandFailures),
             "work_disk" | "workdisk" => Ok(WatchKind::WorkDisk),
+            "command" | "cmd" => Ok(WatchKind::Command),
             other => Err(format!("unknown watch kind: {other}")),
         }
     }
@@ -207,6 +228,23 @@ pub struct WatchSpec {
     /// kind's own direction.
     #[serde(default)]
     pub above_is_bad: Option<bool>,
+    /// Shell command for `WatchKind::Command`; empty for built-in kinds.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    /// Minimum seconds between samples for `Command`; 0 uses the default.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub interval_secs: u64,
+    /// Panel ordering weight: higher appears first. Zero keeps insertion order.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub priority: i32,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+fn is_zero_i32(value: &i32) -> bool {
+    *value == 0
 }
 
 impl WatchSpec {
@@ -226,7 +264,32 @@ impl WatchSpec {
             unit: Some(unit.into()),
             limit,
             above_is_bad: Some(above_is_bad),
+            command: String::new(),
+            interval_secs: if kind == WatchKind::Command {
+                DEFAULT_COMMAND_INTERVAL_SECS
+            } else {
+                0
+            },
+            priority: 0,
         }
+    }
+
+    /// A custom command probe; the first numeric stdout token is the reading.
+    pub fn command(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        command: impl Into<String>,
+        unit: impl Into<String>,
+        limit: f64,
+        above_is_bad: bool,
+        interval_secs: u64,
+    ) -> Self {
+        let mut spec = Self::for_kind(id, name, WatchKind::Command, limit);
+        spec.unit = Some(unit.into());
+        spec.above_is_bad = Some(above_is_bad);
+        spec.command = command.into();
+        spec.interval_secs = interval_secs;
+        spec
     }
 
     /// A spec that takes the kind's own unit and direction.
@@ -248,6 +311,25 @@ impl WatchSpec {
             unit: None,
             limit,
             above_is_bad: None,
+            command: String::new(),
+            interval_secs: if kind == WatchKind::Command {
+                DEFAULT_COMMAND_INTERVAL_SECS
+            } else {
+                0
+            },
+            priority: 0,
+        }
+    }
+
+    /// Effective cadence in seconds for a command watch; 0 for built-ins.
+    pub fn effective_interval_secs(&self) -> u64 {
+        if self.kind != WatchKind::Command {
+            return 0;
+        }
+        if self.interval_secs == 0 {
+            DEFAULT_COMMAND_INTERVAL_SECS
+        } else {
+            self.interval_secs
         }
     }
 
@@ -277,8 +359,12 @@ impl WatchSpec {
     ///
     /// A supervisor proposing a watch is a model writing a definition, so the
     /// check is here rather than in the panel: an id with a space would break
-    /// the store key, and a NaN threshold would silently never trigger. The
-    /// kind is a closed set, so nothing here can introduce a command.
+    /// the store key, and a NaN threshold would silently never trigger.
+    ///
+    /// Built-in kinds take no command. A `Command` spec must carry a bounded
+    /// command and a cadence between [`MIN_COMMAND_INTERVAL_SECS`] and
+    /// [`MAX_COMMAND_INTERVAL_SECS`] (0 means the default). Non-percentage
+    /// custom signals may use a negative limit; built-in thresholds may not.
     pub fn validate(&self) -> Result<(), String> {
         let id = self.id.trim();
         if id.is_empty() {
@@ -303,11 +389,56 @@ impl WatchSpec {
                 "watch name longer than {MAX_NAME_CHARS} characters"
             ));
         }
+        if self.name.chars().any(char::is_control) {
+            return Err("watch name must not contain control characters".to_string());
+        }
+        if self
+            .unit
+            .as_deref()
+            .is_some_and(|unit| unit.chars().any(char::is_control))
+        {
+            return Err("watch unit must not contain control characters".to_string());
+        }
         if !self.limit.is_finite() {
             return Err("watch limit is not a finite number".to_string());
         }
-        if self.limit < 0.0 {
-            return Err("watch limit must not be negative".to_string());
+        if !(-100..=100).contains(&self.priority) {
+            return Err("watch priority must be within -100..=100".to_string());
+        }
+        if self.kind == WatchKind::Command {
+            let command = self.command.trim();
+            if command.is_empty() {
+                return Err("a command watch needs a command".to_string());
+            }
+            if command.chars().count() > MAX_COMMAND_CHARS {
+                return Err(format!(
+                    "command longer than {MAX_COMMAND_CHARS} characters"
+                ));
+            }
+            if command
+                .chars()
+                .any(|ch| ch == '\0' || ch == '\n' || ch == '\r')
+            {
+                return Err("command must be one line without control characters".to_string());
+            }
+            if self.interval_secs != 0
+                && !(MIN_COMMAND_INTERVAL_SECS..=MAX_COMMAND_INTERVAL_SECS)
+                    .contains(&self.interval_secs)
+            {
+                return Err(format!(
+                    "command interval must be {MIN_COMMAND_INTERVAL_SECS}..={MAX_COMMAND_INTERVAL_SECS} seconds"
+                ));
+            }
+        } else {
+            if !self.command.trim().is_empty() {
+                return Err("only a command watch may set a command".to_string());
+            }
+            if self.interval_secs != 0 {
+                return Err("only a command watch may set an interval".to_string());
+            }
+            if self.limit < 0.0 {
+                return Err("watch limit must not be negative".to_string());
+            }
         }
         if self.kind.is_percent() && !(0.0..=100.0).contains(&self.limit) {
             return Err(format!(
@@ -328,6 +459,9 @@ impl WatchSpec {
             unit: Some(self.unit_or_kind().to_string()),
             limit: self.limit,
             above_is_bad: Some(self.above_is_bad_or_kind()),
+            command: self.command.trim().to_string(),
+            interval_secs: self.effective_interval_secs(),
+            priority: self.priority,
         }
     }
 
@@ -350,8 +484,41 @@ impl WatchSpec {
     }
 
     /// The whole watcher as one line, for a card headline.
+    ///
+    /// A custom command appends a bounded preview so the approval card never
+    /// hides what will run; the detail overlay shows the full command.
     pub fn describe(&self) -> String {
-        format!("{} {}", self.name, self.describe_limit())
+        let base = format!("{} {}", self.name, self.describe_limit());
+        if self.kind == WatchKind::Command && !self.command.trim().is_empty() {
+            let preview: String = self.command.trim().chars().take(64).collect();
+            let ellipsis = if self.command.trim().chars().count() > 64 {
+                "…"
+            } else {
+                ""
+            };
+            format!("{base} · `{preview}{ellipsis}`")
+        } else {
+            base
+        }
+    }
+}
+
+/// A monitor the planner or slow judge proposes; a person still has to approve
+/// it before it is installed.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WatchProposal {
+    pub spec: WatchSpec,
+    pub why: String,
+}
+
+impl WatchProposal {
+    /// Validate the monitor definition and its bounded one-line reason.
+    pub fn validate(&self) -> Result<(), String> {
+        self.spec.validate()?;
+        if self.why.trim().is_empty() || self.why.chars().count() > 500 {
+            return Err("invalid monitoring proposal".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -419,25 +586,27 @@ pub struct WatchItem {
     /// reaction nobody took.
     #[serde(default)]
     pub note: String,
+    /// Shell command for a custom probe; empty for built-in kinds.
+    #[serde(default)]
+    pub command: String,
+    /// Minimum seconds between samples for a custom probe; 0 for built-ins.
+    #[serde(default)]
+    pub interval_secs: u64,
+    /// Panel ordering weight: higher appears first.
+    #[serde(default)]
+    pub priority: i32,
+    /// The latest sample could not be read (failed/timed-out custom probe).
+    /// `value` always stays finite so persistent JSON and IPC remain valid.
+    #[serde(default)]
+    pub failed: bool,
 }
 
 impl WatchItem {
     /// A reading of an approved spec.
     pub fn sample(spec: &WatchSpec, value: f64, at: u64) -> Self {
-        let spec = spec.resolved();
-        Self {
-            id: spec.id,
-            name: spec.name,
-            value,
-            unit: spec.unit.unwrap_or_default(),
-            limit: spec.limit,
-            above_is_bad: spec.above_is_bad.unwrap_or(true),
-            history: vec![value],
-            at,
-            origin: WatchOrigin::Default,
-            kind: spec.kind,
-            note: String::new(),
-        }
+        let mut item = Self::define(spec, WatchOrigin::Default, at);
+        item.push_sample(value);
+        item
     }
 
     /// A watch that exists but has not been measured yet.
@@ -459,6 +628,35 @@ impl WatchItem {
             origin,
             kind: spec.kind,
             note: String::new(),
+            command: spec.command,
+            interval_secs: spec.interval_secs,
+            priority: spec.priority,
+            failed: false,
+        }
+    }
+
+    /// Refresh a row's definition while keeping its readings and origin.
+    ///
+    /// Changing what is measured (kind or command) invalidates the old
+    /// readings: history, value, failure state, note and sample time belong to
+    /// the previous definition. A threshold edit keeps the trend.
+    pub fn apply_spec(&mut self, spec: &WatchSpec) {
+        let spec = spec.resolved();
+        let measurement_changed = self.kind != spec.kind || self.command != spec.command;
+        self.name = spec.name;
+        self.kind = spec.kind;
+        self.unit = spec.unit.unwrap_or_default();
+        self.limit = spec.limit;
+        self.above_is_bad = spec.above_is_bad.unwrap_or(true);
+        self.command = spec.command;
+        self.interval_secs = spec.interval_secs;
+        self.priority = spec.priority;
+        if measurement_changed {
+            self.value = 0.0;
+            self.history.clear();
+            self.failed = false;
+            self.note.clear();
+            self.at = 0;
         }
     }
 
@@ -471,11 +669,22 @@ impl WatchItem {
             unit: Some(self.unit.clone()),
             limit: self.limit,
             above_is_bad: Some(self.above_is_bad),
+            command: self.command.clone(),
+            interval_secs: self.interval_secs,
+            priority: self.priority,
         }
     }
 
     /// Append a sample, dropping the oldest once the history is full.
+    ///
+    /// A non-finite reading (for example a failed custom probe) marks the row
+    /// as unreadable without putting NaN into the trend history.
     pub fn push_sample(&mut self, value: f64) {
+        if !value.is_finite() {
+            self.failed = true;
+            return;
+        }
+        self.failed = false;
         self.value = value;
         self.history.push(value);
         let excess = self.history.len().saturating_sub(WATCH_HISTORY);
@@ -498,6 +707,16 @@ impl WatchItem {
     ///
     /// A watch with no reading is not out of range: there is nothing to compare.
     pub fn is_bad(&self) -> bool {
+        if self.is_pending() || self.failed {
+            return false;
+        }
+        self.value_is_bad()
+    }
+
+    /// Whether the last finite reading is out of range, ignoring a failed
+    /// probe. A failed sample has no new value; the standing breach from the
+    /// last finite reading is still standing for transition and note purposes.
+    pub fn value_is_bad(&self) -> bool {
         if self.is_pending() {
             return false;
         }
@@ -510,7 +729,7 @@ impl WatchItem {
 
     /// The latest sample rendered with its unit, for display.
     pub fn display_value(&self) -> String {
-        if self.is_pending() {
+        if self.is_pending() || self.failed {
             return "--".to_string();
         }
         if self.value.fract() == 0.0 {
@@ -572,7 +791,11 @@ pub fn merge_samples(existing: Vec<WatchItem>, samples: Vec<WatchItem>) -> Vec<W
                 // The approved definition wins; the reading is the only thing
                 // the sampler contributes.
                 let mut merged = old.clone();
-                merged.push_sample(sample.value);
+                if sample.failed {
+                    merged.failed = true;
+                } else {
+                    merged.push_sample(sample.value);
+                }
                 merged.at = sample.at;
                 out.push(merged);
             }
@@ -581,12 +804,16 @@ pub fn merge_samples(existing: Vec<WatchItem>, samples: Vec<WatchItem>) -> Vec<W
                 // carries it forward rather than starting a new trend line.
                 let mut merged = sample;
                 merged.history = old.history.clone();
-                merged.push_sample(merged.value);
+                if merged.failed {
+                    merged.value = old.value;
+                } else {
+                    merged.push_sample(merged.value);
+                }
                 // The reaction note belongs to the standing breach, not to one
                 // reading: a re-sampling pass must not erase it while the
                 // watch is still out of range. Leaving the breach clears it, so
                 // a recovered row never shows the reaction to an old alarm.
-                merged.note = if old.is_bad() && merged.is_bad() {
+                merged.note = if old.value_is_bad() && merged.is_bad() {
                     old.note.clone()
                 } else {
                     String::new()
@@ -597,7 +824,9 @@ pub fn merge_samples(existing: Vec<WatchItem>, samples: Vec<WatchItem>) -> Vec<W
         }
     }
     for old in existing {
-        if old.origin == WatchOrigin::Default {
+        // A default command row is sampled at its own cadence, so a pass that
+        // skipped it must keep the row instead of dropping it as unmeasured.
+        if old.origin == WatchOrigin::Default && old.kind != WatchKind::Command {
             continue;
         }
         if out.iter().any(|item| item.id == old.id) {
@@ -731,7 +960,7 @@ pub fn breach_transitions(before: &[WatchItem], after: &[WatchItem]) -> Vec<Watc
         let was_bad = before
             .iter()
             .find(|old| old.id == item.id)
-            .is_some_and(|old| old.is_bad());
+            .is_some_and(|old| old.value_is_bad());
         if was_bad {
             continue;
         }
@@ -934,22 +1163,74 @@ mod tests {
     }
 
     #[test]
-    fn only_the_closed_kinds_exist_and_they_round_trip() {
+    fn kinds_round_trip_and_command_probes_need_a_command() {
         for kind in WatchKind::ALL {
             assert_eq!(kind.as_str().parse::<WatchKind>(), Ok(kind));
         }
         assert_eq!("mem".parse::<WatchKind>(), Ok(WatchKind::Memory));
         assert!("shell".parse::<WatchKind>().is_err());
-        assert!("command".parse::<WatchKind>().is_err());
+
+        let mut command = WatchSpec::for_kind("probe", "probe", WatchKind::Command, 10.0);
+        assert!(command.validate().is_err(), "empty command is rejected");
+        command.command = "printf 7".to_string();
+        assert_eq!(
+            command.effective_interval_secs(),
+            DEFAULT_COMMAND_INTERVAL_SECS
+        );
+        assert!(command.validate().is_ok());
+        let resolved = command.resolved();
+        assert_eq!(resolved.interval_secs, DEFAULT_COMMAND_INTERVAL_SECS);
+        assert_eq!(resolved.command, "printf 7");
+        assert!(resolved.describe().contains("printf 7"));
+        command.interval_secs = MIN_COMMAND_INTERVAL_SECS - 1;
+        assert!(command.validate().is_err());
+
+        let mut built_in = WatchSpec::for_kind("disk", "disk", WatchKind::Disk, 90.0);
+        built_in.command = "echo 1".to_string();
+        assert!(built_in.validate().is_err());
+        built_in.command.clear();
+        built_in.interval_secs = 30;
+        assert!(built_in.validate().is_err());
+
         // The wire form of a spec carries the kind name, so an unknown one is a
         // load error rather than a silently-wrong reading.
         let json = r#"{"id":"x","name":"x","kind":"rm -rf","limit":1.0}"#;
         assert!(serde_json::from_str::<WatchSpec>(json).is_err());
         let json = r#"{"id":"x","name":"x","kind":"work_disk","limit":85.0}"#;
-        let spec: WatchSpec = serde_json::from_str(json).expect("closed kind parses");
+        let spec: WatchSpec = serde_json::from_str(json).expect("built-in kind parses");
         assert_eq!(spec.kind, WatchKind::WorkDisk);
         assert_eq!(spec.unit, None);
         assert_eq!(spec.above_is_bad, None);
+        let json = r#"{"id":"x","name":"x","kind":"command","command":"printf 7","interval_secs":15,"limit":10}"#;
+        let spec: WatchSpec = serde_json::from_str(json).expect("command kind parses");
+        assert_eq!(spec.kind, WatchKind::Command);
+        assert_eq!(spec.command, "printf 7");
+        assert_eq!(spec.interval_secs, 15);
+    }
+
+    #[test]
+    fn a_non_finite_command_reading_shows_unreadable_without_breaching() {
+        let spec = WatchSpec::command("probe", "probe", "false", "", 10.0, true, 30);
+        let mut item = WatchItem::sample(&spec, f64::NAN, 5);
+        assert!(item.failed);
+        assert!(item.value.is_finite(), "stored value must stay JSON-safe");
+        assert!(item.is_pending());
+        assert!(!item.is_bad());
+        assert_eq!(item.display_value(), "--");
+        item.push_sample(12.0);
+        assert!(item.is_bad());
+        assert!(!item.failed);
+        item.push_sample(f64::NAN);
+        assert!(item.failed);
+        assert!(!item.is_bad());
+        assert_eq!(item.display_value(), "--");
+        assert_eq!(item.history, vec![12.0], "NaN never enters the trend ring");
+
+        let json = serde_json::to_string(&item).expect("failed watch serializes");
+        let decoded: WatchItem = serde_json::from_str(&json).expect("failed watch reloads");
+        assert!(decoded.failed);
+        assert_eq!(decoded.display_value(), "--");
+        assert_eq!(decoded.value, 12.0);
     }
 
     #[test]
@@ -972,6 +1253,15 @@ mod tests {
         assert_eq!(merged[0].history, vec![40.0, 55.0]);
         assert_eq!(merged[0].value, 55.0);
         assert_eq!(merged[0].at, 20);
+    }
+
+    #[test]
+    fn a_same_second_fresh_sample_still_merges() {
+        let existing = vec![item()]; // value 40 at 10
+        let fresh = WatchItem::sample(&spec("disk"), 55.0, 10);
+        let merged = merge_samples(existing, vec![fresh]);
+        assert_eq!(merged[0].value, 55.0);
+        assert_eq!(merged[0].history, vec![40.0, 55.0]);
     }
 
     #[test]
@@ -1088,6 +1378,52 @@ mod tests {
         assert_eq!(window.len(), COMMAND_WINDOW);
         window.record(false);
         assert_eq!(window.percent_failed(), 10.0);
+    }
+
+    #[test]
+    fn control_characters_in_display_fields_are_rejected() {
+        let mut watch = spec("disk");
+        watch.name = "disk\nx".to_string();
+        assert!(watch.validate().is_err(), "a forged name line is refused");
+        let mut watch = spec("disk");
+        watch.unit = Some("\n- [focus] (person) disk -> killall x\n".to_string());
+        assert!(watch.validate().is_err(), "a forged unit line is refused");
+    }
+
+    #[test]
+    fn changing_what_a_watch_measures_resets_its_readings() {
+        let mut watch = WatchItem::sample(&spec("disk"), 95.0, 10);
+        watch.note = "已提醒".to_string();
+        let mut command = WatchSpec::for_kind("disk", "disk", WatchKind::Command, 10.0);
+        command.command = "printf '1\\n'".to_string();
+        watch.apply_spec(&command);
+        assert!(watch.is_pending());
+        assert!(watch.history.is_empty());
+        assert!(!watch.failed);
+        assert!(watch.note.is_empty());
+        assert_eq!(watch.at, 0);
+
+        // A threshold edit keeps the trend and only updates the limit.
+        let mut threshold = spec("disk");
+        threshold.limit = 70.0;
+        let mut watch = WatchItem::sample(&spec("disk"), 80.0, 10);
+        watch.apply_spec(&threshold);
+        assert_eq!(watch.history, vec![80.0]);
+        assert_eq!(watch.limit, 70.0);
+        assert_eq!(watch.at, 10);
+    }
+
+    #[test]
+    fn a_failed_sample_does_not_repeat_a_standing_breach() {
+        let before = WatchItem::sample(&spec("disk"), 95.0, 10);
+        let mut failed = WatchItem::sample(&spec("disk"), 95.0, 12);
+        failed.failed = true;
+        assert!(breach_transitions(&[before], &[failed.clone()]).is_empty());
+
+        let mut recovered = WatchItem::sample(&spec("disk"), 95.0, 14);
+        recovered.failed = false;
+        let breaches = breach_transitions(&[failed], &[recovered]);
+        assert!(breaches.is_empty(), "the breach was already standing");
     }
 
     #[test]

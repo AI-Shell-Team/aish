@@ -38,16 +38,31 @@ use crate::state::{
 };
 
 /// Below this width the layout only prints the fallback message.
-pub const MIN_WIDTH: u16 = 100;
+pub const MIN_WIDTH: u16 = 80;
 /// Below this height the layout only prints the fallback message.
 pub const MIN_HEIGHT: u16 = 24;
 
 /// The fallback line, shown when the terminal is below [`MIN_WIDTH`] ×
 /// [`MIN_HEIGHT`].
-pub const TOO_SMALL: &str = "aish supervisor needs 100×24";
+pub const TOO_SMALL: &str = "aish supervisor needs 80×24";
 
 /// CHAT's share of the body width, in percent.
 const CHAT_SHARE: u16 = 55;
+/// Narrowest SIDE column the split gives up room for (80-column floor).
+const SIDE_MIN_WIDTH: u16 = 38;
+/// Below this width the SIDE column uses its compact row geometry.
+const COMPACT_SIDE_MAX_WIDTH: u16 = 45;
+/// Task column width in a compact SIDE column.
+const COMPACT_TASK_WIDTH: u16 = 4;
+/// Reserve for the context meter in a compact SIDE column. The meter itself is
+/// always ten cells; the roomy layout keeps two extra trailing cells, but the
+/// narrow one gives them to the session state.
+const COMPACT_METER_WIDTH: u16 = 10;
+/// Backend column cap in a compact SIDE column, so a long worker name cannot
+/// squeeze the session state label below its readable width.
+const COMPACT_BACKEND_WIDTH: u16 = 4;
+/// Below this width the key-hint row switches to the compact translations.
+const FULL_HINT_WIDTH: u16 = 100;
 
 /// Below this width the WATCH rows drop their trend line (§2, 100–119 columns).
 const TREND_MIN_WIDTH: u16 = 120;
@@ -758,11 +773,21 @@ pub(crate) fn header_plan(snapshot: &Snapshot, width: u16) -> HeaderPlan {
 
     // Segments in priority order; the last ones are the first to go.
     let ctx = f32::from(header.ctx_percent) / 100.0;
+    let proactive_label = if snapshot.proactive.mode.is_empty() {
+        None
+    } else {
+        Some(crate::text::proactive_header_label(
+            &snapshot.proactive.mode,
+        ))
+    };
     let mut optional: Vec<(String, Tone, bool)> = Vec::new();
     if pending > 0 {
         optional.push((format!("▲{pending} needs you"), Tone::Warn, true));
     }
     optional.push((format!("auto {}", header.auto_total), Tone::Dim, false));
+    if let Some(label) = &proactive_label {
+        optional.push((label.clone(), Tone::Cyan, false));
+    }
     optional.push((
         format!("ctx {}{}%", ctx_bar(ctx, 6), header.ctx_percent),
         ctx_tone(ctx),
@@ -773,6 +798,9 @@ pub(crate) fn header_plan(snapshot: &Snapshot, width: u16) -> HeaderPlan {
         optional_short.push((format!("▲{pending}"), Tone::Warn, true));
     }
     optional_short.push((format!("auto {}", header.auto_total), Tone::Dim, false));
+    if let Some(label) = &proactive_label {
+        optional_short.push((label.clone(), Tone::Cyan, false));
+    }
     optional_short.push((format!("ctx {}%", header.ctx_percent), ctx_tone(ctx), false));
 
     let head = "◆ aish supervisor".to_string();
@@ -971,6 +999,15 @@ fn section_rows(
     (slots, markers)
 }
 
+/// The column where CHAT ends and SIDE begins.
+///
+/// At the 80-column floor the 55% share would leave SIDE too narrow for its
+/// own rows, so the split reserves [`SIDE_MIN_WIDTH`] columns for SIDE and
+/// gives the rest to CHAT.
+fn split_x(width: u16) -> u16 {
+    (width * CHAT_SHARE / 100).min(width.saturating_sub(SIDE_MIN_WIDTH))
+}
+
 /// Compute every visible row of the frame. Shared by [`draw`] and the motion
 /// layer, so both agree on where each row sits.
 pub(crate) fn layout(panel: &Panel, width: u16, height: u16) -> Layout {
@@ -1020,7 +1057,7 @@ pub(crate) fn layout(panel: &Panel, width: u16, height: u16) -> Layout {
 
     let body_top = 1;
     let body_bottom = height.saturating_sub(3);
-    let split = width * CHAT_SHARE / 100;
+    let split = split_x(width);
     let chat = chat_geometry(panel, 0, body_top, split.saturating_sub(1), body_bottom);
     let side = side_geometry(panel, split, body_top, width.saturating_sub(1), body_bottom);
     let header = header_plan(&panel.snapshot, width).marks;
@@ -1046,7 +1083,7 @@ pub fn side_items(panel: &Panel, width: u16, height: u16) -> Vec<SideItem> {
     }
     // The right column starts where CHAT ends; the row assignment only needs
     // the column bounds, so no chat rows are flattened here.
-    let split = width * CHAT_SHARE / 100;
+    let split = split_x(width);
     side_geometry(
         panel,
         split,
@@ -1119,7 +1156,7 @@ fn chat_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> ChatGeom 
                     push(line, Tone::Dim);
                 }
                 let (verdict, tone) = if live {
-                    (card.keys().to_string(), Tone::AccentBright)
+                    (card.keys(), Tone::AccentBright)
                 } else if card.state == CardState::Submitted {
                     // The person answered; the shell has not reported the verdict
                     // yet. Claiming `✓ 已批准` here would be a lie until the next
@@ -1233,18 +1270,19 @@ fn chat_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> ChatGeom 
 
 /// The three right-hand blocks and the watch block, in rows.
 ///
-/// WATCH is fixed at its item count plus the rule; the rest splits 3:4:4 for
-/// AUTO / AGENDA / SESSIONS. Every block keeps [`MIN_SECTION`] rows, and if the
-/// pane is too short for all four minimums the surplus comes out of the fixed
-/// WATCH block — never out of a section, because a section with no row cannot
-/// be read at all.
+/// WATCH is fixed at its item count plus the rule; an empty list still keeps
+/// one content row for its hint, because a rule on the bottom border has no
+/// row to draw into. The rest splits 3:4:4 for AUTO / AGENDA / SESSIONS. Every
+/// block keeps [`MIN_SECTION`] rows, and if the pane is too short for all four
+/// minimums the surplus comes out of the fixed WATCH block — never out of a
+/// section, because a section with no row cannot be read at all.
 fn side_blocks(inner: u16, watch_len: usize) -> (u16, u16, u16, u16) {
     if inner == 0 {
         return (0, 0, 0, 0);
     }
     // AGENDA and SESSIONS each own a rule row on top of their minimum.
     let floor = MIN_SECTION * 3 + 2;
-    let watch = (watch_len as u16)
+    let watch = (watch_len.max(1) as u16)
         .saturating_add(1)
         .min(inner.saturating_sub(floor))
         .max(1);
@@ -1360,6 +1398,41 @@ fn selected_in(snapshot: &Snapshot, section: Section, selected_id: Option<&str>)
     Some(index)
 }
 
+/// Task column width for a SIDE pane of the given rectangle.
+///
+/// An 80-column terminal leaves the right column narrow enough that the full
+/// task column would squeeze the session state and meter off the row, so the
+/// task column shrinks to keep the state readable.
+fn side_task_width(x0: u16, x1: u16) -> u16 {
+    let pane = x1.saturating_sub(x0).saturating_add(1);
+    if pane < COMPACT_SIDE_MAX_WIDTH {
+        COMPACT_TASK_WIDTH
+    } else {
+        TASK_WIDTH
+    }
+}
+
+/// Width available to a session's backend name.
+fn side_backend_width(x0: u16, x1: u16, backend: &str) -> u16 {
+    let pane = x1.saturating_sub(x0).saturating_add(1);
+    let width = visible_width(backend);
+    if pane < COMPACT_SIDE_MAX_WIDTH {
+        width.min(COMPACT_BACKEND_WIDTH)
+    } else {
+        width
+    }
+}
+
+/// Right-edge reserve for the SESSIONS context meter.
+fn side_meter_width(x0: u16, x1: u16) -> u16 {
+    let pane = x1.saturating_sub(x0).saturating_add(1);
+    if pane < COMPACT_SIDE_MAX_WIDTH {
+        COMPACT_METER_WIDTH
+    } else {
+        METER_WIDTH
+    }
+}
+
 /// Flatten the right-hand stack into rows (§2.1).
 fn side_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> SideGeom {
     let snapshot = &panel.snapshot;
@@ -1450,13 +1523,14 @@ fn side_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> SideGeom 
         .take(pick.shown)
     {
         let single = *need == 1;
+        let task_width = side_task_width(x0, x1);
         let state_x = x0
             + 2
             + visible_width(&session.id)
             + 1
-            + visible_width(&session.backend)
+            + side_backend_width(x0, x1, &session.backend)
             + 2
-            + TASK_WIDTH
+            + task_width
             + 1;
         session_slots.push(SessionSlot {
             index,
@@ -1464,7 +1538,7 @@ fn side_geometry(panel: &Panel, x0: u16, y0: u16, x1: u16, y1: u16) -> SideGeom 
             calls_row: row + u16::from(!single),
             single,
             state_x,
-            meter_x: x1.saturating_sub(METER_WIDTH),
+            meter_x: x1.saturating_sub(side_meter_width(x0, x1)),
             calls_x: x0 + 4,
             calls_end: x1.saturating_sub(1),
             tool_glyph_x: tool_glyph_columns(x0 + 4, &session.tools),
@@ -1910,7 +1984,9 @@ pub(crate) fn draw_with(panel: &Panel, palette: &Palette, screen: &mut Screen, c
     paint.input_row(panel);
     paint.hints(panel);
 
-    if let Some(detail) = &panel.detail {
+    if panel.proactive_panel.is_some() {
+        paint.proactive(panel);
+    } else if let Some(detail) = &panel.detail {
         paint.detail(detail, panel.detail_scroll);
     } else if panel.help {
         paint.help();
@@ -1944,14 +2020,19 @@ pub(crate) fn progress_bar(progress: Option<f32>, cells: u16) -> String {
 fn help_rows() -> Vec<(String, String)> {
     [
         ("shell.board.help_key_tab", "shell.board.help_tab"),
+        // Global chords lead the table: at 80x24 the lower rows scroll, and a
+        // person looking for the proactive panel must not have to find it by
+        // scrolling past three pane descriptions first.
+        (
+            "shell.board.proactive_help_key",
+            "shell.board.proactive_help",
+        ),
+        ("shell.board.help_key_hub", "shell.board.help_hub"),
         ("shell.board.help_key_input", "shell.board.help_input"),
         ("shell.board.help_key_chat", "shell.board.help_chat"),
         ("shell.board.help_key_side", "shell.board.help_side"),
-        // `a` and the hub chord were reachable but undocumented: `a` answers a
-        // `◆ 等回答` row or accepts a `◆ 待验收` one, and `^S`/`Alt+A` opens the
-        // Agent Hub from any pane. A key nobody can find is a key nobody uses.
+        // `a` answers a `◆ 等回答` row or accepts a `◆ 待验收` one.
         ("shell.board.help_key_answer", "shell.board.help_answer"),
-        ("shell.board.help_key_hub", "shell.board.help_hub"),
         ("shell.board.help_key_overlay", "shell.board.help_overlay"),
         ("shell.board.help_key_any", "shell.board.help_any"),
     ]
@@ -2036,15 +2117,43 @@ impl Paint<'_> {
         let message_x = chat.x0 + MESSAGE_X;
         let speaker_x = chat.x0 + SPEAKER_X;
 
-        // An empty board says so: a blank pane reads as "still loading".
+        // An empty board says so with a short start guide: a blank pane reads
+        // as "still loading" and hides the keys that make the board useful.
         if panel.snapshot.timeline.is_empty() {
-            self.clipped(
-                message_x,
-                chat.y0 + 1,
-                "还没有任务。按 n 新建，或在下面直接说要做什么。",
-                self.style(Tone::Dim),
-                chat.x1,
-            );
+            let x = chat.x0 + 3;
+            let width = chat.x1.saturating_sub(x + 1).max(4);
+            let bottom = chat.y1.saturating_sub(1);
+            let mut y = chat.y0 + 2;
+            if y < bottom {
+                self.clipped(
+                    x,
+                    y,
+                    &crate::text::empty_chat_title(),
+                    self.style(Tone::Bright).bolded(),
+                    chat.x1.saturating_sub(1),
+                );
+                y = y.saturating_add(2);
+            }
+            for line in [
+                crate::text::empty_chat_hint(),
+                crate::text::empty_chat_proactive(),
+                crate::text::empty_chat_keys(),
+            ] {
+                for part in wrap(&line, width) {
+                    if y >= bottom {
+                        break;
+                    }
+                    self.clipped(
+                        x,
+                        y,
+                        &part,
+                        self.style(Tone::Chrome),
+                        chat.x1.saturating_sub(1),
+                    );
+                    y = y.saturating_add(1);
+                }
+                y = y.saturating_add(1);
+            }
         }
 
         for (y, row) in chat.visible() {
@@ -2133,7 +2242,7 @@ impl Paint<'_> {
             self.clipped(
                 side.x0 + 2,
                 side.y0 + 1,
-                "还没有定时任务。",
+                &crate::text::empty_auto(),
                 self.style(Tone::Dim),
                 side.x1,
             );
@@ -2169,6 +2278,20 @@ impl Paint<'_> {
                 self.agenda_row(panel, side, item, slot.row);
             }
         }
+        if snapshot.agenda.is_empty() {
+            if let Some(rule) = side.agenda.rule {
+                let bottom = side.sessions.rule.unwrap_or(side.y1);
+                if rule.saturating_add(1) < bottom {
+                    self.clipped(
+                        side.x0 + 3,
+                        rule + 1,
+                        &crate::text::empty_agenda(),
+                        self.style(Tone::Dim),
+                        side.x1.saturating_sub(1),
+                    );
+                }
+            }
+        }
 
         // The title bar's `sessions N/M` and this rule counted different things:
         // the header uses `header.sessions_live` (the shell counts every session
@@ -2202,6 +2325,20 @@ impl Paint<'_> {
                 self.session_row(panel, side, session, slot);
             }
         }
+        if snapshot.sessions.is_empty() {
+            if let Some(rule) = side.sessions.rule {
+                let bottom = side.watch.rule.unwrap_or(side.y1);
+                if rule.saturating_add(1) < bottom {
+                    self.clipped(
+                        side.x0 + 3,
+                        rule + 1,
+                        &crate::text::empty_sessions(),
+                        self.style(Tone::Dim),
+                        side.x1.saturating_sub(1),
+                    );
+                }
+            }
+        }
 
         if let Some(rule) = side.watch.rule {
             self.rule(
@@ -2216,6 +2353,19 @@ impl Paint<'_> {
         for slot in &side.watch.slots {
             if let Some(item) = snapshot.watch.get(slot.index) {
                 self.watch_row(panel, side, item, slot.row);
+            }
+        }
+        if snapshot.watch.is_empty() {
+            if let Some(rule) = side.watch.rule {
+                if rule.saturating_add(1) < side.y1 {
+                    self.clipped(
+                        side.x0 + 3,
+                        rule + 1,
+                        &crate::text::empty_watch(),
+                        self.style(Tone::Dim),
+                        side.x1.saturating_sub(1),
+                    );
+                }
             }
         }
     }
@@ -2408,11 +2558,13 @@ impl Paint<'_> {
             &session.id,
             self.on(Tone::Violet, bg).bolded(),
         );
-        x = self.tone_at(x + 1, slot.row, &session.backend, self.on(Tone::Violet, bg));
+        let backend_width = side_backend_width(side.x0, side.x1, &session.backend);
+        let backend = fit(&session.backend, backend_width);
+        x = self.tone_at(x + 1, slot.row, &backend, self.on(Tone::Violet, bg));
         self.tone_at(
             x + 2,
             slot.row,
-            &fit(&session.task, TASK_WIDTH),
+            &fit(&session.task, side_task_width(side.x0, side.x1)),
             self.on(Tone::Bright, bg),
         );
         let state_end = slot.meter_x.saturating_sub(1);
@@ -2704,11 +2856,18 @@ impl Paint<'_> {
         let exit_width = visible_width(&exit);
         let hub = crate::text::hub_chord();
         let hub_width = visible_width(&hub);
+        let proactive = crate::text::proactive_chord();
+        let proactive_width = visible_width(&proactive);
         let tag = format!("[{}]", panel.focus.tag());
         let tag_width = visible_width(&tag);
-        // Right block: `^S Hub  [FOCUS]  Ctrl+C exit`, one column off the edge.
-        let hub_x = width.saturating_sub(exit_width + tag_width + hub_width + 6);
-        let tag_x = width.saturating_sub(exit_width + tag_width + 3);
+        // Right block: `Ctrl+P 主动助手  ^S Hub  [FOCUS]  Ctrl+C exit`.
+        // The proactive chord needs a descriptive label, not a bare `^P`; below
+        // the full-hint width it moves to the help overlay and empty state so
+        // the compact pane keys keep their 80-column budget.
+        let exit_x = width.saturating_sub(exit_width + 1);
+        let tag_x = exit_x.saturating_sub(tag_width + 2);
+        let hub_x = tag_x.saturating_sub(hub_width + 2);
+        let proactive_x = hub_x.saturating_sub(proactive_width + 2);
         // The armed confirmation outranks the pane's key list: it names the
         // one session a second press would act on, and a delete outranks a stop
         // because it is the one that cannot be undone. An armed unschedule
@@ -2725,12 +2884,29 @@ impl Paint<'_> {
                     .as_deref()
                     .map(crate::text::confirm_unschedule)
             });
-        // The hint must stop before the hub chord: a hint that runs under it
+        // The hint must stop before the right block: a hint that runs under it
         // reads as one garbled key list, and the tag is how the user knows
-        // which pane `y`/`x`/`u` would act on.
-        let hint = match &armed {
-            Some(line) => line.clone(),
-            None => crate::text::hint(panel.focus),
+        // which pane `y`/`x`/`u` would act on. The proactive chord is shown
+        // whenever the pane hint still fits beside it; a roomy screen keeps the
+        // full hint, a cramped one falls back to the compact hint instead of
+        // clipping a real key mid-word.
+        let full = crate::text::hint(panel.focus);
+        let narrow = crate::text::hint_narrow(panel.focus);
+        let fits = |text: &str, right_x: u16| visible_width(text) <= right_x.saturating_sub(2);
+        let (hint, limit, show_proactive) = if let Some(line) = &armed {
+            if fits(line, proactive_x) {
+                (line.clone(), proactive_x.saturating_sub(1), true)
+            } else {
+                (line.clone(), hub_x.saturating_sub(1), false)
+            }
+        } else if width >= FULL_HINT_WIDTH && fits(&full, proactive_x) {
+            (full, proactive_x.saturating_sub(1), true)
+        } else if fits(&narrow, proactive_x) {
+            (narrow, proactive_x.saturating_sub(1), true)
+        } else if width >= FULL_HINT_WIDTH && fits(&full, hub_x) {
+            (full, hub_x.saturating_sub(1), false)
+        } else {
+            (narrow, hub_x.saturating_sub(1), false)
         };
         let mut style = self.style(if armed.is_some() {
             Tone::Warn
@@ -2740,16 +2916,14 @@ impl Paint<'_> {
         if armed.is_some() {
             style = style.bolded();
         }
-        self.clipped(1, y, &hint, style, hub_x.saturating_sub(1));
+        self.clipped(1, y, &hint, style, limit);
 
+        if show_proactive {
+            self.text(proactive_x, y, &proactive, self.style(Tone::Cyan));
+        }
         self.text(hub_x, y, &hub, self.style(Tone::Chrome));
         self.text(tag_x, y, &tag, self.style(Tone::Accent).bolded());
-        self.text(
-            width.saturating_sub(exit_width + 1),
-            y,
-            &exit,
-            self.style(Tone::Dim),
-        );
+        self.text(exit_x, y, &exit, self.style(Tone::Dim));
     }
 
     /// The Agent Hub: a roster on the left, the selected agent's inspector on
@@ -3236,6 +3410,32 @@ impl Paint<'_> {
         }
     }
 
+    /// Fill and frame a centered overlay panel.
+    fn overlay_box(&mut self, x0: u16, y0: u16, x1: u16, y1: u16, title: &str) {
+        let bw = x1.saturating_sub(x0).saturating_add(1);
+        let surface = if self.mono {
+            CellStyle::default().bolded()
+        } else {
+            CellStyle {
+                bg: Some(SURFACE),
+                ..CellStyle::default()
+            }
+        };
+        for row in y0..=y1 {
+            self.screen.fill_row(x0, row, bw, ' ', &surface);
+        }
+        let border = self.style(Tone::Accent);
+        let fill = "─".repeat(usize::from(bw.saturating_sub(2)));
+        self.text(x0, y0, &format!("╭{fill}╮"), border.clone());
+        self.text(x0, y1, &format!("╰{fill}╯"), border.clone());
+        for row in (y0 + 1)..y1 {
+            self.text(x0, row, "│", border.clone());
+            self.text(x1, row, "│", border.clone());
+        }
+        let title = format!(" {title} ");
+        self.text(x0 + 2, y0, &title, self.style(Tone::Bright).bolded());
+    }
+
     /// The detail overlay, 70% × 60% of the screen (§3).
     fn detail(&mut self, detail: &Detail, scroll: u16) {
         let width = self.screen.width();
@@ -3249,27 +3449,7 @@ impl Paint<'_> {
         let y0 = (height - bh) / 2;
         let x1 = x0 + bw - 1;
         let y1 = y0 + bh - 1;
-        let surface = if self.mono {
-            CellStyle::default().bolded()
-        } else {
-            CellStyle {
-                bg: Some(SURFACE),
-                ..CellStyle::default()
-            }
-        };
-        for row in y0..=y1 {
-            self.screen.fill_row(x0, row, bw, ' ', &surface);
-        }
-        let border = self.style(Tone::Accent);
-        let fill = "─".repeat(usize::from(bw - 2));
-        self.text(x0, y0, &format!("╭{fill}╮"), border.clone());
-        self.text(x0, y1, &format!("╰{fill}╯"), border.clone());
-        for row in (y0 + 1)..y1 {
-            self.text(x0, row, "│", border.clone());
-            self.text(x1, row, "│", border.clone());
-        }
-        let title = format!(" {} ", detail.title);
-        self.text(x0 + 2, y0, &title, self.style(Tone::Bright).bolded());
+        self.overlay_box(x0, y0, x1, y1, &detail.title);
 
         // Lay the rows out first, then window them: a detail exists to show a
         // whole command or a whole rationale, so a value wraps instead of being
@@ -3322,6 +3502,311 @@ impl Paint<'_> {
         );
         self.detail(&detail, 0);
     }
+
+    /// The proactive panel: summary, attention budgets and a bounded recent
+    /// decision log, with feedback key hints and the transient note.
+    fn proactive(&mut self, panel: &Panel) {
+        let width = self.screen.width();
+        let height = self.screen.height();
+        let (bw, bh) = if width < FULL_HINT_WIDTH {
+            (width.saturating_sub(4), height.saturating_sub(2))
+        } else {
+            (width * 85 / 100, height * 80 / 100)
+        };
+        if bw < 24 || bh < 10 {
+            return;
+        }
+        let x0 = (width - bw) / 2;
+        let y0 = (height - bh) / 2;
+        let x1 = x0 + bw - 1;
+        let y1 = y0 + bh - 1;
+        self.overlay_box(x0, y0, x1, y1, &crate::text::proactive_title());
+
+        let text_x = x0 + 3;
+        let text_end = x1.saturating_sub(2);
+        let text_width = text_end.saturating_sub(text_x).max(4);
+        let proactive = &panel.snapshot.proactive;
+        let selected = panel.selected_proactive_index();
+
+        let mode = if proactive.mode.is_empty() {
+            crate::text::proactive_none()
+        } else {
+            crate::text::proactive_mode_label(&proactive.mode)
+        };
+        let enabled_categories: Vec<String> = proactive
+            .categories_enabled
+            .iter()
+            .map(|category| crate::text::proactive_category_label(category))
+            .collect();
+        let muted_categories: Vec<String> = proactive
+            .muted_categories
+            .iter()
+            .map(|category| crate::text::proactive_category_label(category))
+            .collect();
+        let mut summary_src: Vec<(String, Tone, bool)> = vec![
+            (
+                format!("{}: {mode}", crate::text::proactive_mode()),
+                Tone::Bright,
+                false,
+            ),
+            (
+                format!(
+                    "{}: {}",
+                    crate::text::proactive_enabled_categories(),
+                    proactive_list(&enabled_categories)
+                ),
+                Tone::Bright,
+                false,
+            ),
+        ];
+        if !muted_categories.is_empty() {
+            summary_src.push((
+                format!(
+                    "{}: {}",
+                    crate::text::proactive_muted_categories(),
+                    proactive_list(&muted_categories)
+                ),
+                Tone::Dim,
+                false,
+            ));
+        }
+        if proactive.pending_slow + proactive.pending_digest + proactive.followups > 0 {
+            summary_src.push((
+                format!(
+                    "{}: {}",
+                    crate::text::proactive_pending(),
+                    crate::text::proactive_pending_value(proactive)
+                ),
+                Tone::Dim,
+                false,
+            ));
+        }
+        let mut summary_lines: Vec<ProactiveLine> = Vec::new();
+        for (text, tone, bold) in summary_src {
+            push_proactive_lines(&text, text_width, tone, bold, &mut summary_lines);
+        }
+
+        let recent = proactive.recent();
+        let body_top = y0 + 2;
+        let hint_text = crate::text::proactive_hint();
+        let mut hint_lines: Vec<ProactiveLine> = Vec::new();
+        if visible_width(&hint_text) <= text_width {
+            hint_lines.push(ProactiveLine {
+                text: hint_text,
+                tone: Tone::Chrome,
+                bold: false,
+            });
+        } else {
+            push_proactive_lines(&hint_text, text_width, Tone::Chrome, false, &mut hint_lines);
+        }
+        let hint_rows = u16::try_from(hint_lines.len()).unwrap_or(u16::MAX).max(1);
+        let status_row = y1.saturating_sub(1);
+        let keys_top = status_row.saturating_sub(hint_rows);
+        let body_rows = usize::from(keys_top.saturating_sub(body_top));
+        // A one-line orientation belongs on a roomy screen, not at 80x24 where
+        // the attention rows and the selected decision already fill the body.
+        let mut intro_lines: Vec<ProactiveLine> = Vec::new();
+        if body_rows >= 18 {
+            push_proactive_lines(
+                &crate::text::proactive_intro(),
+                text_width,
+                Tone::Chrome,
+                false,
+                &mut intro_lines,
+            );
+        }
+        let intro_shown = intro_lines.len().min(body_rows.saturating_sub(4));
+        for (index, line) in intro_lines.iter().take(intro_shown).enumerate() {
+            self.clipped(
+                text_x,
+                body_top + index as u16,
+                &line.text,
+                self.style(line.tone),
+                text_end,
+            );
+        }
+        let summary_top = body_top + intro_shown as u16;
+        let content_rows = body_rows.saturating_sub(intro_shown);
+        // Reserve four rows for the recent header and the selected decision
+        // (up to three lines); a four-category policy needs nine summary lines,
+        // so halving the body would push the enabled category off 80x24.
+        let summary_budget = content_rows.saturating_sub(4);
+        let summary_shown = summary_lines.len().min(summary_budget);
+        for (index, line) in summary_lines.iter().take(summary_shown).enumerate() {
+            let y = summary_top + index as u16;
+            let style = if line.bold {
+                self.style(line.tone).bolded()
+            } else {
+                self.style(line.tone)
+            };
+            self.clipped(text_x, y, &line.text, style, text_end);
+        }
+
+        let remaining = content_rows.saturating_sub(summary_shown);
+        if remaining > 0 {
+            let recent_top = summary_top + summary_shown as u16;
+            let header = if recent.is_empty() {
+                crate::text::proactive_recent()
+            } else {
+                format!("{} ({})", crate::text::proactive_recent(), recent.len())
+            };
+            self.clipped(
+                text_x,
+                recent_top,
+                &header,
+                self.style(Tone::Accent).bolded(),
+                text_end,
+            );
+            let decision_budget = remaining.saturating_sub(1);
+            if decision_budget > 0 {
+                if recent.is_empty() {
+                    let mut empty_lines: Vec<ProactiveLine> = Vec::new();
+                    push_proactive_lines(
+                        &crate::text::proactive_no_decisions(),
+                        text_width,
+                        Tone::Bright,
+                        true,
+                        &mut empty_lines,
+                    );
+                    push_proactive_lines(
+                        &crate::text::proactive_empty_hint(),
+                        text_width,
+                        Tone::Dim,
+                        false,
+                        &mut empty_lines,
+                    );
+                    for (index, line) in empty_lines.iter().take(decision_budget).enumerate() {
+                        let style = if line.bold {
+                            self.style(line.tone).bolded()
+                        } else {
+                            self.style(line.tone)
+                        };
+                        self.clipped(
+                            text_x,
+                            recent_top + 1 + index as u16,
+                            &line.text,
+                            style,
+                            text_end,
+                        );
+                    }
+                } else {
+                    let mut decisions: Vec<Vec<ProactiveLine>> = Vec::with_capacity(recent.len());
+                    for (index, decision) in recent.iter().enumerate() {
+                        let is_selected = selected == Some(index);
+                        let prefix = if is_selected { "❯ " } else { "  " };
+                        let text =
+                            format!("{prefix}{}", crate::text::proactive_decision_line(decision));
+                        let tone = if is_selected {
+                            Tone::Bright
+                        } else if !decision.suppressed_by.is_empty() || decision.silent {
+                            Tone::Dim
+                        } else {
+                            Tone::Bright
+                        };
+                        let mut lines = Vec::new();
+                        push_proactive_lines(&text, text_width, tone, is_selected, &mut lines);
+                        if decision.suppressed_by.is_empty() && !decision.why.is_empty() {
+                            let why = format!("  {}", crate::text::proactive_why(decision));
+                            push_proactive_lines(&why, text_width, Tone::Dim, false, &mut lines);
+                        }
+                        decisions.push(lines);
+                    }
+                    let heights: Vec<usize> = decisions.iter().map(Vec::len).collect();
+                    let (start, end) = proactive_window(&heights, decision_budget, selected);
+                    let mut row = recent_top + 1;
+                    'outer: for decision in
+                        decisions.iter().skip(start).take(end.saturating_sub(start))
+                    {
+                        for line in decision {
+                            if row >= keys_top {
+                                break 'outer;
+                            }
+                            let style = if line.bold {
+                                self.style(line.tone).bolded()
+                            } else {
+                                self.style(line.tone)
+                            };
+                            self.clipped(text_x, row, &line.text, style, text_end);
+                            row += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (index, line) in hint_lines.iter().enumerate() {
+            self.clipped(
+                text_x,
+                keys_top + index as u16,
+                &line.text,
+                self.style(Tone::Chrome),
+                text_end,
+            );
+        }
+        if let Some(hint) = panel.hint.as_deref().filter(|text| !text.is_empty()) {
+            self.clipped(
+                text_x,
+                status_row,
+                &format!("ⓘ {hint}"),
+                self.style(Tone::Dim),
+                text_end,
+            );
+        }
+    }
+}
+
+/// One wrapped proactive-panel line.
+struct ProactiveLine {
+    text: String,
+    tone: Tone,
+    bold: bool,
+}
+
+/// Wrap one string into the proactive panel's line buffer.
+fn push_proactive_lines(
+    text: &str,
+    width: u16,
+    tone: Tone,
+    bold: bool,
+    out: &mut Vec<ProactiveLine>,
+) {
+    for part in wrap(text, width) {
+        out.push(ProactiveLine {
+            text: part,
+            tone,
+            bold,
+        });
+    }
+}
+
+/// A comma list, or the panel's placeholder when empty.
+fn proactive_list(items: &[String]) -> String {
+    if items.is_empty() {
+        crate::text::proactive_none()
+    } else {
+        items.join(", ")
+    }
+}
+
+/// Pick the decision window that keeps the selected row visible.
+fn proactive_window(heights: &[usize], budget: usize, selected: Option<usize>) -> (usize, usize) {
+    let total = heights.len();
+    if total == 0 || budget == 0 {
+        return (0, 0);
+    }
+    let selected = selected.unwrap_or(total - 1).min(total - 1);
+    let mut start = selected;
+    let mut end = selected + 1;
+    let mut used = heights.get(selected).copied().unwrap_or(0);
+    while end < total && used + heights[end] <= budget {
+        used += heights[end];
+        end += 1;
+    }
+    while start > 0 && used + heights[start - 1] <= budget {
+        used += heights[start - 1];
+        start -= 1;
+    }
+    (start, end)
 }
 
 #[cfg(test)]
@@ -3428,6 +3913,7 @@ mod tests {
             why: why.to_string(),
             state,
             at: "14:05".to_string(),
+            proactive_signal: None,
         })
     }
 
@@ -3622,6 +4108,7 @@ mod tests {
                     at: "14:04".to_string(),
                 },
             ],
+            proactive: Default::default(),
         });
         panel
     }
@@ -3731,7 +4218,7 @@ mod tests {
     const BOARD_140X40: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%                              claude›aish›exec  14:05",
     "┌ CHAT 2 ─────────────────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO · 0 定时 · 12 已自动批准 ──────────────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动                        14:04││ 还没有定时任务。                                            │",
+    "│ you   把 staging 的 token 轮换了，prod 先别动                        14:04││ 还没有定时任务 · /schedule 添加                             │",
     "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康                 14:04││                                                             │",
     "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38             14:04││                                                             │",
     "│ sup❯ ▌◆ s2 HIGH kubectl delete secret api-key -n stg                      ││                                                             │",
@@ -3768,12 +4255,12 @@ mod tests {
     "│                                                                           ││ ● cmd fail         8%  ▂▂▄▂▂▁█▅  ok                   14:04 │",
     "└───────────────────────────────────────────────────────────────────────────┘└─────────────────────────────────────────────────────────────┘",
     " ❯",
-    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                                      ^S Hub   [INPUT]  Ctrl+C 退出",
+    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                      Ctrl+P 主动助手  ^S Hub  [INPUT]  Ctrl+C 退出",
 ];
     const BOARD_120X30: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%          claude›aish›exec  14:05",
     "┌ CHAT 2 ──────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO · 0 定时 · 12 已自动批准 ─────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务。                                   │",
+    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务 · /schedule 添加                    │",
     "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康      14:04││                                                    │",
     "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38  14:04││                                                    │",
     "│ sup❯ ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
@@ -3800,12 +4287,12 @@ mod tests {
     "│                                                                ││ ● cmd fail         8%  ▂▂▄▂▂▁█▅  ok          14:04 │",
     "└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘",
     " ❯",
-    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                  ^S Hub   [INPUT]  Ctrl+C 退出",
+    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                  Ctrl+P 主动助手  ^S Hub  [INPUT]  Ctrl+C 退出",
 ];
     const BOARD_100X24: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12       claude›aish›exec  14:05",
     "┌ CHAT 2 ───────────────────────────────▲ 有待你审批 ─┐┌ AUTO · 0 定时 · 12 已自动批准 ────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动  14:04││ 还没有定时任务。                          │",
+    "│ you   把 staging 的 token 轮换了，prod 先别动  14:04││ 还没有定时任务 · /schedule 添加           │",
     "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③    14:04││                                           │",
     "│       验证健康                                      ││                                           │",
     "│ sup   ✓ s1 refactor parser 完成：改 4          14:04│├ AGENDA ───────────────────────────────────┤",
@@ -3826,10 +4313,10 @@ mod tests {
     "│                                                     ││ ● cmd fail         8%   ok          14:04 │",
     "└─────────────────────────────────────────────────────┘└───────────────────────────────────────────┘",
     " ❯",
-    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                              ^S Hub   [INPUT]  Ctrl+C 退出",
+    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助              Ctrl+P 主动助手  ^S Hub  [INPUT]  Ctrl+C 退出",
 ];
-    const BOARD_99X30: &[&str] = &[
-        "aish supervisor needs 100×24",
+    const BOARD_79X30: &[&str] = &[
+        "aish supervisor needs 80×24",
         "",
         "",
         "",
@@ -3863,7 +4350,7 @@ mod tests {
     const DECIDED_120X30: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲1 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%          claude›aish›exec  14:05",
     "┌ CHAT 1 ──────────────────────────────────────◇ 要不要启用监控 ─┐┌ AUTO · 0 定时 · 12 已自动批准 ─────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务。                                   │",
+    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务 · /schedule 添加                    │",
     "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康      14:04││                                                    │",
     "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38  14:04││                                                    │",
     "│ sup  ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
@@ -3890,12 +4377,12 @@ mod tests {
     "│                                                                ││ ● cmd fail         8%  ▂▂▄▂▂▁█▅  ok          14:04 │",
     "└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘",
     " ❯",
-    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                  ^S Hub   [INPUT]  Ctrl+C 退出",
+    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                  Ctrl+P 主动助手  ^S Hub  [INPUT]  Ctrl+C 退出",
 ];
     const CHAT_120X30: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%          claude›aish›exec  14:05",
     "┌ CHAT 2 ─────────────────────────────────────⣾ 正在规划下一步… ─┐┌ AUTO · 0 定时 · 12 已自动批准 ─────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务。                                   │",
+    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务 · /schedule 添加                    │",
     "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康      14:04││                                                    │",
     "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38  14:04││                                                    │",
     "│ sup❯ ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
@@ -3922,12 +4409,12 @@ mod tests {
     "│                                                                ││ ● cmd fail         8%  ▂▂▄▂▂▁█▅  ok          14:04 │",
     "└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘",
     " ❯",
-    " ↑↓ 滚动 [ ] 审批卡 y 批准 n 拒绝 ⏎ 详情 End/G 回底 Tab → 右栏 Esc                         ^S Hub   [CHAT]  Ctrl+C 退出",
+    " ↑↓ 滚动 [ ] 审批卡 y 批准 n 拒绝 ⏎ 详情 End/G 回底 Tab → 右栏 Esc         Ctrl+P 主动助手  ^S Hub  [CHAT]  Ctrl+C 退出",
 ];
     const SIDE_120X30: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%          claude›aish›exec  14:05",
     "┌ CHAT 2 ──────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO · 0 定时 · 12 已自动批准 ─────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务。                                   │",
+    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务 · /schedule 添加                    │",
     "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康      14:04││                                                    │",
     "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38  14:04││                                                    │",
     "│ sup❯ ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
@@ -3954,12 +4441,12 @@ mod tests {
     "│                                                                ││ ● cmd fail         8%  ▂▂▄▂▂▁█▅  ok          14:04 │",
     "└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘",
     " ❯",
-    " ↑↓ 条目  PgUp/Dn 换段  x 停/取消定时  d 删会话  ⏎ 详情  Tab → 输入                        ^S Hub   [SIDE]  Ctrl+C 退出",
-    ];
+    " ↑↓ 条目  PgUp/Dn 换段  x 停/取消定时  d 删会话  ⏎ 详情  Tab → 输入        Ctrl+P 主动助手  ^S Hub  [SIDE]  Ctrl+C 退出",
+];
     const COMPOSER_120X30: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%          claude›aish›exec  14:05",
     "┌ CHAT 2 ──────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO · 0 定时 · 12 已自动批准 ─────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务。                                   │",
+    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务 · /schedule 添加                    │",
     "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康      14:04││                                                    │",
     "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38  14:04││                                                    │",
     "│ sup❯ ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
@@ -3986,12 +4473,12 @@ mod tests {
     "│                                                                ││ ● cmd fail         8%  ▂▂▄▂▂▁█▅  ok          14:04 │",
     "└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘",
     " ❯ 让 s3 去看下 nginx",
-    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                  ^S Hub   [INPUT]  Ctrl+C 退出",
+    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                  Ctrl+P 主动助手  ^S Hub  [INPUT]  Ctrl+C 退出",
 ];
     const DETAIL_120X30: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%          claude›aish›exec  14:05",
     "┌ CHAT 2 ──────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO · 0 定时 · 12 已自动批准 ─────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务。                                   │",
+    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务 · /schedule 添加                    │",
     "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康      14:04││                                                    │",
     "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38  14:04││                                                    │",
     "│ sup❯ ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
@@ -4018,12 +4505,12 @@ mod tests {
     "│                                                                ││ ● cmd fail         8%  ▂▂▄▂▂▁█▅  ok          14:04 │",
     "└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘",
     " ❯",
-    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                  ^S Hub   [INPUT]  Ctrl+C 退出",
+    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                  Ctrl+P 主动助手  ^S Hub  [INPUT]  Ctrl+C 退出",
 ];
     const WATCH_120X30: &[&str] = &[
     " ◆ aish supervisor  ⣾ planning    sessions 3/4  ▲2 needs you  auto 12  ctx ▕█▁▁▁▁▁▏18%          claude›aish›exec  14:05",
     "┌ CHAT 2 ──────────────────────────────────────────▲ 有待你审批 ─┐┌ AUTO · 0 定时 · 12 已自动批准 ─────────────────────┐",
-    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务。                                   │",
+    "│ you   把 staging 的 token 轮换了，prod 先别动             14:04││ 还没有定时任务 · /schedule 添加                    │",
     "│ sup   拆成 3 步派给 s2：① 备份 → ② 轮换 → ③ 验证健康      14:04││                                                    │",
     "│ sup   ✓ s1 refactor parser 完成：改 4 个文件，测试 38/38  14:04││                                                    │",
     "│ sup❯ ▌◆ s2 HIGH kubectl delete secret api-key -n stg           ││                                                    │",
@@ -4050,7 +4537,7 @@ mod tests {
     "│                                                                ││ ▲ units failed      1  nginx.service →… bad  14:05 │",
     "└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘",
     " ❯",
-    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                                  ^S Hub   [INPUT]  Ctrl+C 退出",
+    " ⏎ 发给 supervisor   Tab → CHAT   ? 帮助                                  Ctrl+P 主动助手  ^S Hub  [INPUT]  Ctrl+C 退出",
 ];
 
     /// Compare one frame against its golden rows, reporting the first row that
@@ -4113,10 +4600,58 @@ mod tests {
 
     #[test]
     fn board_below_minimum_falls_back() {
-        assert_frame("board 99x30", &board(), 99, 30, BOARD_99X30);
+        assert_frame("board 79x30", &board(), 79, 30, BOARD_79X30);
         // The fallback is one line; everything below it is blank.
-        assert_eq!(BOARD_99X30[0], TOO_SMALL);
-        assert!(BOARD_99X30[1..].iter().all(|row| row.is_empty()));
+        assert_eq!(BOARD_79X30[0], TOO_SMALL);
+        assert!(BOARD_79X30[1..].iter().all(|row| row.is_empty()));
+        let short = render(&board(), 80, 23);
+        assert_eq!(short[0], TOO_SMALL);
+        assert!(short[1..].iter().all(|row| row.is_empty()));
+    }
+
+    #[test]
+    fn board_80x24_renders_without_fallback() {
+        let rows = render(&board(), 80, 24);
+        let text = rows.join("\n");
+        assert!(!text.contains(TOO_SMALL), "{text}");
+        assert!(
+            rows[0].contains("aish supervisor"),
+            "the header fits: {text}"
+        );
+        for expected in ["CHAT", "AUTO", "AGENDA", "SESSIONS", "WATCH"] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        assert!(
+            text.contains(&aish_i18n::t("shell.board.hint_input_narrow")),
+            "the compact input hint is drawn without truncation: {text}"
+        );
+        assert!(
+            text.contains(&aish_i18n::t("shell.board.hub_chord")),
+            "the hub chord stays visible: {text}"
+        );
+    }
+
+    #[test]
+    fn every_pane_hint_fits_at_80x24_in_every_locale() {
+        for locale in ["en-US", "zh-CN", "ja-JP", "de-DE", "es-ES", "fr-FR"] {
+            aish_i18n::set_locale(locale);
+            for (focus, key) in [
+                (Focus::Input, "shell.board.hint_input_narrow"),
+                (Focus::Chat, "shell.board.hint_chat_narrow"),
+                (Focus::Side, "shell.board.hint_side_narrow"),
+            ] {
+                let mut panel = board();
+                panel.focus = focus;
+                let rows = render(&panel, 80, 24);
+                let hint = aish_i18n::t(key);
+                let drawn = rows.last().expect("a hint row");
+                assert!(
+                    drawn.contains(&hint),
+                    "{locale} {key} was clipped: {hint:?} not in {drawn:?}"
+                );
+            }
+        }
+        aish_i18n::set_locale("zh-CN");
     }
 
     #[test]
@@ -4971,6 +5506,67 @@ mod tests {
             rows.iter().filter(|row| row.contains("等回答")).count(),
         ];
         assert!(labels.iter().all(|count| *count >= 1), "{text}");
+    }
+
+    /// At the 80-column floor the compact SIDE column must still show the
+    /// whole state label. The task and meter used to squeeze the state column
+    /// to four cells, leaving Waiting, Answer and Review all as `◆ …`, which
+    /// made the three "a person is needed" states impossible to tell apart.
+    #[test]
+    fn session_state_labels_stay_readable_at_80x24() {
+        let mut panel = board();
+        panel.snapshot.watch.clear();
+        panel.snapshot.sessions = vec![
+            SessionRow {
+                id: "s1".to_string(),
+                backend: "aish-exec".to_string(),
+                task: "rotate token".to_string(),
+                state: SessionState::Waiting,
+                ctx_percent: 0.1,
+                tools: Vec::new(),
+                tool: "kubectl delete secret".to_string(),
+                idle: String::new(),
+            },
+            SessionRow {
+                id: "s2".to_string(),
+                backend: "aish".to_string(),
+                task: "write the test".to_string(),
+                state: SessionState::Review,
+                ctx_percent: 0.2,
+                tools: Vec::new(),
+                tool: String::new(),
+                idle: String::new(),
+            },
+            SessionRow {
+                id: "s3".to_string(),
+                backend: "aish-exec".to_string(),
+                task: "pick a branch".to_string(),
+                state: SessionState::Answer,
+                ctx_percent: 0.0,
+                tools: Vec::new(),
+                tool: "which branch?".to_string(),
+                idle: String::new(),
+            },
+        ];
+        let rows = render(&panel, 80, 24);
+        let text = rows.join("\n");
+        for label in ["◆ 等审批", "◆ 待验收", "◆ 等回答"] {
+            assert!(
+                text.contains(label),
+                "the full state label {label:?} must be visible at 80x24: {text}"
+            );
+        }
+        assert!(
+            !text.contains("◆ …"),
+            "no state row may collapse to the glyph and an ellipsis: {text}"
+        );
+        let state_rows: Vec<&String> = rows
+            .iter()
+            .filter(|row| {
+                row.contains("◆ 等审批") || row.contains("◆ 待验收") || row.contains("◆ 等回答")
+            })
+            .collect();
+        assert_eq!(state_rows.len(), 3, "one distinct row per state: {text}");
     }
 
     /// A settled session is exactly one row: no tools and no running tool. If
@@ -5852,6 +6448,7 @@ mod tests {
             why: String::new(),
             at: "14:05".to_string(),
             state: CardState::Pending,
+            proactive_signal: None,
         }
     }
 
@@ -5888,6 +6485,268 @@ mod tests {
         assert!(
             text.contains("有待你审批"),
             "a risky tool still needs approval: {text}"
+        );
+    }
+
+    fn proactive_row(id: &str) -> crate::state::ProactiveDecision {
+        crate::state::ProactiveDecision {
+            signal_id: id.to_string(),
+            category: "watch".to_string(),
+            verdict: "act".to_string(),
+            silent: false,
+            depth: "notify".to_string(),
+            outcome: "notice: n-1".to_string(),
+            suppressed_by: String::new(),
+            why: format!("decision {}", id.trim_start_matches("sig-")),
+            created_at: "04-05 10:00".to_string(),
+        }
+    }
+
+    fn proactive_panel(ids: &[&str]) -> Panel {
+        let mut panel = board();
+        panel.snapshot.proactive = crate::state::ProactiveView {
+            mode: "active".to_string(),
+            categories_enabled: vec!["watch".to_string(), "timer".to_string()],
+            muted_categories: vec!["timer".to_string()],
+            pending_slow: 2,
+            pending_digest: 1,
+            followups: 3,
+            recent_log: ids.iter().map(|id| proactive_row(id)).collect(),
+        };
+        panel.open_proactive();
+        panel
+    }
+
+    #[test]
+    fn the_proactive_panel_shows_user_facing_status_and_decisions() {
+        let panel = proactive_panel(&["sig-1"]);
+        let rows = render(&panel, 140, 40);
+        let text = rows.join("\n");
+        assert!(
+            rows[0].contains("主动助手 开启"),
+            "the title bar surfaces the proactive mode: {text}"
+        );
+        for expected in [
+            "状态: 自动判断已开启",
+            "关注中: 监控项, 定时任务",
+            "已暂停提醒: 定时任务",
+            "后台处理: 判断 2 · 合并 1 · 复查 3",
+            "监控项",
+            "已提醒",
+            "04-05 10:00",
+            "decision 1",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}: {text}");
+        }
+        for forbidden in ["sig-1", "act/notify", "已记录", "cooldown", "每小时 1/4"] {
+            assert!(
+                !text.contains(forbidden),
+                "technical text {forbidden:?} must stay out of the primary view: {text}"
+            );
+        }
+        assert!(
+            text.contains('❯'),
+            "the selected decision is marked: {text}"
+        );
+        assert!(
+            text.contains(&aish_i18n::t("shell.board.proactive_hint")),
+            "the feedback key hint is visible: {text}"
+        );
+    }
+
+    #[test]
+    fn the_proactive_panel_bounds_recent_decisions_and_shows_the_note() {
+        let ids: Vec<String> = (0..15).map(|n| format!("sig-{n}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut panel = proactive_panel(&refs);
+        panel.say("已记录：有用");
+        let rows = render(&panel, 140, 40);
+        let text = rows.join("\n");
+        assert!(
+            text.contains("decision 14"),
+            "the newest decision is shown: {text}"
+        );
+        assert!(
+            !text.contains("decision 4"),
+            "decisions older than the bound are not drawn: {text}"
+        );
+        assert!(
+            text.contains("已记录：有用"),
+            "the feedback note is shown in the panel: {text}"
+        );
+    }
+
+    #[test]
+    fn the_hint_row_names_the_proactive_chord_with_its_label() {
+        let _ = render(&board(), 140, 40);
+        let chord = aish_i18n::t("shell.board.proactive_chord");
+        for focus in [Focus::Input, Focus::Chat, Focus::Side] {
+            let mut panel = board();
+            panel.focus = focus;
+            let rows = render(&panel, 140, 40);
+            let hints = rows.last().expect("a hint row");
+            assert!(hints.contains(&chord), "{focus:?} hint: {hints:?}");
+            assert!(!hints.contains("^P"), "bare caret shorthand: {hints:?}");
+        }
+        // The default input hint is short enough to keep the chord even at
+        // the 80-column floor.
+        let rows = render(&board(), 80, 24);
+        assert!(
+            rows.last().expect("a hint row").contains(&chord),
+            "80-column input hint: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn the_hint_row_fits_around_the_chords_in_every_locale() {
+        // Pin the thread-local locale before switching it per iteration.
+        let _ = render(&board(), 140, 40);
+        for locale in ["en-US", "zh-CN", "ja-JP", "de-DE", "es-ES", "fr-FR"] {
+            aish_i18n::set_locale(locale);
+            let chord = aish_i18n::t("shell.board.proactive_chord");
+            let hub = aish_i18n::t("shell.board.hub_chord");
+            let exit = aish_i18n::t("shell.board.exit_hint");
+            for width in [100u16, 120u16] {
+                for focus in [Focus::Input, Focus::Chat, Focus::Side] {
+                    let mut panel = board();
+                    panel.focus = focus;
+                    let full = crate::text::hint(focus);
+                    let narrow = crate::text::hint_narrow(focus);
+                    let rows = render(&panel, width, 30);
+                    let hints = rows.last().expect("a hint row");
+                    assert!(
+                        hints.contains(&chord),
+                        "{locale} {width} {focus:?}: {hints:?}"
+                    );
+                    assert!(
+                        hints.contains(&hub),
+                        "{locale} {width} {focus:?}: {hints:?}"
+                    );
+                    assert!(
+                        hints.contains(&exit),
+                        "{locale} {width} {focus:?}: {hints:?}"
+                    );
+                    assert!(
+                        hints.contains(&full) || hints.contains(&narrow),
+                        "{locale} {width} {focus:?} hint clipped: {hints:?}"
+                    );
+                }
+            }
+        }
+        aish_i18n::set_locale("zh-CN");
+    }
+
+    #[test]
+    fn the_help_overlay_explains_the_proactive_chord() {
+        let mut panel = board();
+        panel.help = true;
+        for (width, height) in [(140u16, 40u16), (80, 24)] {
+            let rows = render(&panel, width, height);
+            let text = rows.join("\n");
+            assert!(text.contains("Ctrl+P"), "{width}x{height}: {text}");
+            assert!(text.contains("主动助手"), "{width}x{height}: {text}");
+            assert!(!text.contains("^P 打开"), "bare caret shorthand: {text}");
+            assert!(
+                rows.iter()
+                    .take(rows.len().saturating_sub(1))
+                    .any(|row| row.contains("Ctrl+P") && row.contains("主动助手")),
+                "the help overlay itself must show Ctrl+P without scrolling at {width}x{height}: {text}"
+            );
+        }
+        let rows = render(&panel, 140, 40);
+        assert!(rows
+            .join("\n")
+            .contains(&aish_i18n::t("shell.board.proactive_help")));
+    }
+
+    #[test]
+    fn an_empty_board_offers_a_start_guide() {
+        let panel = Panel::default();
+        let rows = render(&panel, 140, 40);
+        let text = rows.join("\n");
+        for key in [
+            "shell.board.empty_chat_title",
+            "shell.board.empty_chat_hint",
+            "shell.board.empty_chat_proactive",
+            "shell.board.empty_chat_keys",
+            "shell.board.empty_auto",
+            "shell.board.empty_agenda",
+            "shell.board.empty_sessions",
+            "shell.board.empty_watch",
+        ] {
+            assert!(text.contains(&aish_i18n::t(key)), "missing {key}: {text}");
+        }
+        assert!(text.contains("Ctrl+P"), "the guide names Ctrl+P: {text}");
+    }
+
+    /// The WATCH empty hint must be drawn on the 80×24 floor too: its rule
+    /// occupied the bottom row and left no content row, so the hint could
+    /// never satisfy the old `rule + 1 < y1 - 1` check.
+    #[test]
+    fn an_empty_watch_hint_is_drawn_at_80x24() {
+        let panel = Panel::default();
+        let rows = render(&panel, 80, 24);
+        let text = rows.join("\n");
+        assert!(
+            text.contains(&aish_i18n::t("shell.board.empty_watch")),
+            "the empty WATCH hint must be painted: {text}"
+        );
+        assert!(
+            !text.contains("empty_watch"),
+            "the raw dotted key leaked onto the board: {text}"
+        );
+    }
+
+    #[test]
+    fn the_proactive_panel_explains_its_empty_state() {
+        let mut panel = Panel::default();
+        panel.snapshot.proactive.mode = "active".to_string();
+        panel.open_proactive();
+        let rows = render(&panel, 140, 40);
+        let text = rows.join("\n");
+        assert!(
+            text.contains(&aish_i18n::t("shell.board.proactive_intro")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&aish_i18n::t("shell.board.proactive_no_decisions")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&aish_i18n::t("shell.board.proactive_empty_hint")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_proactive_panel_works_at_80x24() {
+        let panel = proactive_panel(&["sig-1"]);
+        let rows = render(&panel, 80, 24);
+        let text = rows.join("\n");
+        assert!(
+            !text.contains(TOO_SMALL),
+            "80x24 is supported, not a fallback: {text}"
+        );
+        assert!(
+            text.contains(&aish_i18n::t("shell.board.proactive_title")),
+            "the panel title is visible: {text}"
+        );
+        assert!(text.contains("监控项"), "the category is visible: {text}");
+        assert!(
+            text.contains("decision 1"),
+            "the why line is visible: {text}"
+        );
+        assert!(
+            !text.contains("sig-1"),
+            "raw signal ids stay out of the primary view: {text}"
+        );
+        assert!(
+            text.contains('❯'),
+            "the selection marker is visible: {text}"
+        );
+        assert!(
+            text.contains("有用") && text.contains("Esc"),
+            "the friendly feedback key hint stays visible: {text}"
         );
     }
 }

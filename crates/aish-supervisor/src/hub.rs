@@ -573,6 +573,7 @@ pub fn resume_input(card: Option<&ResultCard>) -> String {
 impl crate::Supervisor {
     /// Every session the supervisor knows, newest last.
     pub fn sessions_overview(&self) -> Vec<crate::hub::HubSession> {
+        self.prune_history(crate::now_secs());
         // Locks are taken one at a time, in the same order everywhere: the
         // live table first, then the state. Nesting them here would be the
         // only place that holds two, and one reversed call site is all a
@@ -684,6 +685,7 @@ impl crate::Supervisor {
             card: None,
             conversing: false,
             origin: None,
+            direct_command_approved: false,
         });
         crate::launch_once(&mut state, &id);
         // An id is content-addressed, so the same goal in the same thread is the
@@ -977,6 +979,115 @@ impl crate::Supervisor {
             }
         }
     }
+
+    /// The stage check shared by `accept` and atomic review acceptance.
+    pub(crate) fn require_review_stage_locked(
+        state: &crate::State,
+        ticket_id: &str,
+    ) -> Result<(), crate::Refusal> {
+        let ticket = state
+            .tickets
+            .iter()
+            .find(|t| t.id == ticket_id)
+            .ok_or_else(|| crate::Refusal::UnknownTicket(ticket_id.to_string()))?;
+        if ticket.ended {
+            return Err(crate::Refusal::AlreadyEnded(ticket_id.to_string()));
+        }
+        let stage = crate::stage::ticket_stage_in(ticket, &state.tickets);
+        if !matches!(
+            stage,
+            crate::stage::Stage::Person(crate::stage::PersonAction::Review)
+        ) {
+            return Err(crate::Refusal::NotApplicable(
+                "only finished work can be accepted",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Mark a reviewed ticket accepted and release its dependents.
+    pub(crate) fn finish_accept_locked(state: &mut crate::State, ticket_id: &str) {
+        if let Some(ticket) = state.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            ticket.ended = true;
+            ticket.attention = None;
+        }
+        state.running.retain(|running| running != ticket_id);
+        Self::launch_ready_dependents(state);
+    }
+
+    /// Atomically verify the review card still matches the reviewed event,
+    /// attach the per-criterion verdicts, and accept the ticket.
+    ///
+    /// A delayed review must not write verdicts onto a newer report's card or
+    /// accept work the person has since replaced with a follow-up turn.
+    pub fn accept_review_with_criteria(
+        &self,
+        ticket_id: &str,
+        expected_card: &str,
+        expected_card_truncated: bool,
+        expected_acceptance: &[String],
+        card_acceptance: Vec<String>,
+    ) -> Result<(), crate::Refusal> {
+        let mut state = self.state.lock();
+        Self::require_review_stage_locked(&state, ticket_id)?;
+        {
+            let ticket = state
+                .tickets
+                .iter_mut()
+                .find(|t| t.id == ticket_id)
+                .ok_or_else(|| crate::Refusal::UnknownTicket(ticket_id.to_string()))?;
+            // Review events carry criteria bounded to 500 UTF-8 bytes for the
+            // prompt; compare under the same bound so an unchanged long
+            // criterion is not reported as stale.
+            let criteria_match =
+                ticket.acceptance.len() == expected_acceptance.len()
+                    && ticket.acceptance.iter().zip(expected_acceptance).all(
+                        |(current, expected)| {
+                            let bounded = if current.len() <= 500 {
+                                current.as_str()
+                            } else {
+                                let mut end = 500;
+                                while !current.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                &current[..end]
+                            };
+                            bounded == expected
+                        },
+                    );
+            if !criteria_match {
+                return Err(crate::Refusal::NotApplicable(
+                    "the review event is stale (criteria changed)",
+                ));
+            }
+            let source = ticket
+                .card
+                .as_ref()
+                .map(|card| card.body.as_str())
+                .filter(|body| !body.is_empty())
+                .or_else(|| ticket.latest_report().map(|report| report.summary.as_str()))
+                .unwrap_or("");
+            let current = source == expected_card
+                || (expected_card_truncated && source.starts_with(expected_card));
+            if !current {
+                return Err(crate::Refusal::NotApplicable(
+                    "the review event is stale (report changed)",
+                ));
+            }
+            if !card_acceptance.is_empty() {
+                let Some(card) = ticket.card.as_mut() else {
+                    return Err(crate::Refusal::NotApplicable(
+                        "the review card is no longer available",
+                    ));
+                };
+                card.acceptance = card_acceptance;
+            }
+        }
+        Self::finish_accept_locked(&mut state, ticket_id);
+        drop(state);
+        crate::session::retire(&self.sessions(), &self.session_generations, ticket_id);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1015,6 +1126,7 @@ mod tests {
             card: None,
             conversing: false,
             origin: None,
+            direct_command_approved: false,
         }
     }
 

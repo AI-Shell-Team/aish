@@ -893,6 +893,45 @@ fn scheduled_task_fires_and_creates_a_ticket() {
 }
 
 #[test]
+fn a_scheduled_command_runs_directly_and_reports_its_output() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let daemon = Daemon::start("timercommand");
+    let mut client = daemon.client();
+
+    let timer = serde_json::json!({
+        "id": "cmd-direct-1",
+        "task": "echo command-e2e-42",
+        "every_seconds": 3600,
+        "thread": "sess-cmd",
+        "next_due": 0,
+        "kind": "command",
+        "once": true,
+    });
+    let response = client.call("Schedule", serde_json::json!({ "timer": timer }));
+    assert_eq!(response["ok"], "Yes", "command timer accepted: {response}");
+
+    let reported = wait_for(
+        || {
+            let mut c = daemon.client();
+            let payload = c.call("View", serde_json::Value::Null)["payload"].clone();
+            payload["notices"].as_array().is_some_and(|notices| {
+                notices.iter().any(|notice| {
+                    notice["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("command-e2e-42"))
+                })
+            })
+        },
+        Duration::from_secs(8),
+    );
+    assert!(
+        reported,
+        "the direct command output must reach CHAT without a worker; log={}",
+        std::fs::read_to_string(daemon.root.join("daemon.log")).unwrap_or_default()
+    );
+}
+
+#[test]
 fn a_proposed_watch_needs_approval_and_only_then_appears_in_view() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let daemon = Daemon::start("watchapprove");

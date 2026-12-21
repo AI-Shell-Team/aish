@@ -651,17 +651,53 @@ fn clock_now() -> String {
     )
 }
 
+fn clock_with_format(at: u64, format: &str) -> String {
+    match i64::try_from(at).ok().and_then(|secs| {
+        chrono::DateTime::from_timestamp(secs, 0).map(|utc| utc.with_timezone(&chrono::Local))
+    }) {
+        Some(local) => local.format(format).to_string(),
+        None => String::new(),
+    }
+}
+
 /// Unix seconds as the panel's `HH:MM`, in local time.
 ///
 /// The supervisor stores times as unix seconds (a pure state crate has no
 /// clock), so every row the console draws converts here instead of each mapper
 /// doing its own arithmetic.
 fn clock_at(at: u64) -> String {
-    match i64::try_from(at).ok().and_then(|secs| {
-        chrono::DateTime::from_timestamp(secs, 0).map(|utc| utc.with_timezone(&chrono::Local))
-    }) {
-        Some(local) => local.format("%H:%M").to_string(),
-        None => String::new(),
+    clock_with_format(at, "%H:%M")
+}
+
+/// Unix seconds as the proactive log's `MM-DD HH:MM`, in local time.
+fn proactive_stamp(at: u64) -> String {
+    clock_with_format(at, "%m-%d %H:%M")
+}
+
+/// Project the proactive wire into the TUI view.
+fn proactive_view(wire: &aish_supervisor::daemon::ProactiveWire) -> aish_tui::ProactiveView {
+    aish_tui::ProactiveView {
+        mode: wire.mode.clone(),
+        categories_enabled: wire.categories_enabled.clone(),
+        muted_categories: wire.muted_categories.clone(),
+        pending_slow: wire.pending_slow,
+        pending_digest: wire.pending_digest,
+        followups: wire.followups,
+        recent_log: wire
+            .timeline
+            .iter()
+            .map(|entry| aish_tui::ProactiveDecision {
+                signal_id: entry.signal_id.clone(),
+                category: entry.category.clone(),
+                verdict: entry.verdict.clone(),
+                silent: entry.silent,
+                depth: entry.depth.clone(),
+                outcome: entry.outcome.clone(),
+                suppressed_by: entry.suppressed_by.clone(),
+                created_at: proactive_stamp(entry.created_at),
+                why: entry.why.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -717,6 +753,97 @@ fn risk_label(risk: aish_supervisor::decision::RiskTier) -> &'static str {
         RiskTier::Low => "LOW",
         RiskTier::Medium => "MED",
         RiskTier::High => "HIGH",
+    }
+}
+
+/// Map proactive card decision ids to the signal that produced them.
+///
+/// The proactive timeline records the outcome of a signal as `card: <decision
+/// id>`, which is the only place a watch proposal or notify card carries its
+/// originating signal id. OpenTicket cards also carry it in the action itself.
+fn proactive_card_signals(
+    proactive: &aish_supervisor::daemon::ProactiveWire,
+) -> HashMap<String, String> {
+    fn record(map: &mut HashMap<String, String>, signal: &str, outcome: &str) {
+        let Some(card) = outcome.strip_prefix("card: ") else {
+            return;
+        };
+        let card = card.trim();
+        if !card.is_empty() {
+            map.entry(card.to_string())
+                .or_insert_with(|| signal.to_string());
+        }
+    }
+    let mut signals = HashMap::new();
+    for entry in &proactive.timeline {
+        record(&mut signals, &entry.signal_id, &entry.outcome);
+        for event in &entry.events {
+            record(&mut signals, &entry.signal_id, &event.outcome);
+        }
+    }
+    signals
+}
+
+/// The shell's accumulated decision-id → signal-id map.
+///
+/// `ProactiveWire.timeline` is bounded to the ten newest signals, so a pending
+/// card that outlives ten newer signals would lose the `card: <id>` outcome the
+/// wire is the only place to carry. The panel therefore remembers every mapping
+/// it has observed while it is open; once seen, a card keeps its originating
+/// signal until the card leaves the board.
+#[derive(Default)]
+struct ProactiveCardSignals {
+    signals: HashMap<String, String>,
+}
+
+impl ProactiveCardSignals {
+    /// Fold one console frame's proactive timeline into the persistent map.
+    fn observe(&mut self, proactive: &aish_supervisor::daemon::ProactiveWire) {
+        for (card, signal) in proactive_card_signals(proactive) {
+            self.signals.entry(card).or_insert(signal);
+        }
+    }
+
+    /// The accumulated mapping, for [`proactive_card_signal`].
+    fn map(&self) -> &HashMap<String, String> {
+        &self.signals
+    }
+}
+
+/// The proactive signal a decision card can send feedback for, if any.
+///
+/// An `OpenTicket` action names its signal directly; every other proactive
+/// card falls back to the timeline map because its action does not carry one.
+fn proactive_card_signal(
+    decision: &aish_supervisor::decision::Decision,
+    card_signals: &HashMap<String, String>,
+) -> Option<String> {
+    use aish_supervisor::decision::DecisionKind;
+    if let Some(aish_supervisor::proactive::ProactiveAction::OpenTicket { signal_id, .. }) =
+        &decision.action
+    {
+        return Some(signal_id.clone());
+    }
+    match decision.kind {
+        DecisionKind::ProposedWatch | DecisionKind::ProactiveAction => {
+            card_signals.get(&decision.id).cloned()
+        }
+        DecisionKind::DangerousTool => None,
+    }
+}
+
+/// Whether a planner memory draft is the person's own request.
+///
+/// Only a single-line draft that equals the whole current request keeps
+/// `Person` provenance. A draft quoted inside a longer sentence (an example,
+/// a negation, a prohibition) is not the person instructing the supervisor, so
+/// it stays `Planner` and cannot authorize a watch action.
+fn planner_memory_source(draft: &str, request: &str) -> aish_supervisor::memory::MemorySource {
+    let trimmed = draft.trim();
+    if !trimmed.is_empty() && !trimmed.contains('\n') && request.trim() == trimmed {
+        aish_supervisor::memory::MemorySource::Person
+    } else {
+        aish_supervisor::memory::MemorySource::Planner
     }
 }
 
@@ -878,6 +1005,7 @@ fn delegate_content_hash(task: &str) -> String {
 fn delegate_trigger(
     parts: &[&str],
     session_uuid: &str,
+    cwd: &str,
 ) -> Option<aish_supervisor::domain::Trigger> {
     let task = parts
         .get(1..)
@@ -886,6 +1014,7 @@ fn delegate_trigger(
     if task.trim().is_empty() {
         return None;
     }
+    let task = aish_supervisor::with_working_directory_hint(&task, cwd);
     Some(aish_supervisor::domain::Trigger {
         // Content-addressed: the supervisor uses this to tell a duplicate
         // request from a follow-up on the same thread.
@@ -940,7 +1069,8 @@ const DELIVERED_SUMMARY_MAX_BYTES: usize = 200;
 /// it, and this is what it produced. A second copy of the format would drift
 /// the moment one side gained a field.
 pub fn delivered_line(title: &str, card: &str, artifacts: &[String]) -> String {
-    let summary = first_substantive_line(card, DELIVERED_SUMMARY_MAX_BYTES);
+    let summary =
+        aish_supervisor::card::ResultCard::chat_headline(card, DELIVERED_SUMMARY_MAX_BYTES);
     let summary = if summary.is_empty() {
         // A card with no text still delivered *something*; saying so beats a
         // line that ends on a colon and reads as truncated.
@@ -1154,7 +1284,7 @@ fn artifact_clause(artifacts: &[String]) -> String {
     let mut seen: Vec<&str> = Vec::new();
     for path in artifacts {
         let path = path.trim();
-        if path.is_empty() || seen.contains(&path) {
+        if path.is_empty() || seen.contains(&path) || is_report_evidence_path(path) {
             continue;
         }
         seen.push(path);
@@ -1170,48 +1300,16 @@ fn artifact_clause(artifacts: &[String]) -> String {
     clause
 }
 
-/// One line of a card for a CHAT summary, preferring the result over narration.
-///
-/// The card's first line is usually the outcome, but an external agent's final
-/// reply can open with a remark about its own tooling — observed live: a
-/// completed SUMMARY.md task was summarised as "`bg_1` 只是先前那条 grep 的收尾
-/// 结果", which tells a person nothing about the delivered file. A line that only
-/// talks about a tool result, a process id or an internal handle is skipped when a
-/// later line says something substantive; when every line is like that, the first
-/// one is still returned rather than an empty summary.
-fn first_substantive_line(card: &str, max: usize) -> String {
-    let lines: Vec<&str> = card
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let pick = lines
-        .iter()
-        .find(|line| !is_tool_noise(line))
-        .or_else(|| lines.first())
-        .copied()
-        .unwrap_or("");
-    clip_bytes(pick, max)
-}
-
-/// Whether a card line is chatter about execution rather than about the work.
-///
-/// Kept deliberately narrow: an internal handle (`bg_1`), a log file name, or a
-/// line that opens by explaining a tool's exit status. A line that names a path
-/// or a value is never noise, however it starts.
-fn is_tool_noise(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    // An internal job handle as the opening token: `bg_1`, `bg_42`, and the
-    // backtick-wrapped form an agent's prose usually carries.
-    let head = trimmed.trim_start_matches(['`', '*', '"', '\'']);
-    if let Some(rest) = head.strip_prefix("bg_") {
-        let handle: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-        if !handle.is_empty() {
-            return true;
-        }
-    }
-    const OPENERS: [&str; 5] = ["[worker]", "→ ", "✓ ", "✗ ", ".aish-omp.log"];
-    OPENERS.iter().any(|opener| trimmed.starts_with(opener))
+/// Report files are evidence for the reviewer/detail overlay, not a useful
+/// CHAT deliverable; keep them out of the one-line artifact clause.
+fn is_report_evidence_path(path: &str) -> bool {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(name.as_str(), "report.md" | "report.txt")
 }
 
 /// Cut `text` to `max` bytes without splitting a character.
@@ -2368,6 +2466,12 @@ pub struct AishShell {
     /// Labels are minted on first sight and never move (see
     /// [`SessionLabels`]), so both fronts name a card identically.
     supervisor_labels: parking_lot::Mutex<SessionLabels>,
+    /// Card decision ids mapped to their originating proactive signal.
+    ///
+    /// Lives on the shell rather than the panel instance so closing and
+    /// reopening the board does not forget a pending card whose bounded
+    /// timeline entry already rolled off.
+    proactive_card_signals: parking_lot::Mutex<ProactiveCardSignals>,
     /// Live ticket state shared with the fullscreen front end.
     ///
     /// Commands on it come from the interactive path (a person's ask) and from
@@ -2607,7 +2711,8 @@ impl AishShell {
     /// the handoff, so a request that created no ticket says so instead of the
     /// old unconditional "delegated".
     fn handle_delegate_command(&mut self, parts: &[&str]) {
-        let Some(trigger) = delegate_trigger(parts, self.session_uuid.as_str()) else {
+        let Some(trigger) = delegate_trigger(parts, self.session_uuid.as_str(), &self.state.cwd)
+        else {
             println!("{}", t("shell.delegate.usage"));
             return;
         };
@@ -2641,6 +2746,14 @@ impl AishShell {
             }
         };
         println!("{}", delegate_handoff_line(&handoff));
+    }
+
+    /// `/proactive` — open the fullscreen supervisor with the proactive panel.
+    ///
+    /// The overlay is opened before the first frame; closing it leaves the
+    /// console and returns to the shell exactly like the Shift+Tab mode.
+    fn handle_proactive_command(&mut self) {
+        self.run_fullscreen_mode_with_proactive(true);
     }
 
     /// `/schedule <every Ns|Nm|Nh> <task>` — register a periodic task.
@@ -2846,6 +2959,8 @@ impl AishShell {
                 grants: restored.grants,
                 proactive_state: restored.proactive_state,
                 proactive_log: restored.proactive_log,
+                timer_runs: restored.timer_runs,
+                timer_run_totals: restored.timer_run_totals,
             };
             self.supervisor =
                 std::sync::Arc::new(aish_supervisor::Supervisor::from_persisted(merged));
@@ -2947,6 +3062,15 @@ impl AishShell {
     /// user's scrollback comes back untouched. This is a pure view: it reads
     /// the supervisor's projection and never mutates shell state.
     fn run_fullscreen_mode(&mut self) {
+        self.run_fullscreen_mode_with_proactive(false);
+    }
+
+    /// Run the fullscreen supervisor UI, optionally opening the proactive
+    /// panel before the first frame.
+    ///
+    /// `/proactive` enters the same supervisor view with the proactive overlay
+    /// already open; closing it returns to the shell.
+    fn run_fullscreen_mode_with_proactive(&mut self, open_proactive: bool) {
         use crate::supervisor_client::SupervisorClient as _;
         use aish_supervisor::decision::{Decision as DecisionRecord, DecisionKind, DecisionState};
 
@@ -3057,6 +3181,9 @@ impl AishShell {
             /// The session thread a delegation belongs to, so the panel starts
             /// work in the same conversation `/delegate` uses.
             thread: &'a str,
+            /// The shell's current project directory, injected into planner
+            /// goals, fallback tickets and delegations that name no directory.
+            cwd: String,
             /// The supervisor's durable memory, when the config directory is
             /// writable. Read on the main thread to build a prompt section
             /// before anything is spawned; written from the panel's action
@@ -3067,6 +3194,13 @@ impl AishShell {
             /// Shared with the prompt HUD (`AishShell::supervisor_labels`), so
             /// both fronts name the same card the same way.
             labels: &'a parking_lot::Mutex<SessionLabels>,
+            /// Card decision ids mapped to their originating proactive signal.
+            ///
+            /// Borrowed from the shell and accumulated across frames because
+            /// the supervisor's proactive timeline keeps only the newest ten
+            /// signals; a pending card must not lose its feedback key when
+            /// newer signals push its entry out.
+            proactive_card_signals: &'a parking_lot::Mutex<ProactiveCardSignals>,
             /// Set when a key did something the panel should show at once.
             acted: bool,
             /// Durable state; panel actions must reach disk too, not just the
@@ -3373,8 +3507,12 @@ impl AishShell {
                     let outcome = match action {
                         SessionAction::Create { goal } => {
                             let thread = aish_supervisor::domain::ThreadKey(self.thread.to_owned());
-                            self.client_command_ok(|client| client.create_session(&thread, goal, 0))
-                                .map(|id| format!("会话 {} 已开始", short_id(&id)))
+                            let goal =
+                                aish_supervisor::with_working_directory_hint(goal, &self.cwd);
+                            self.client_command_ok(|client| {
+                                client.create_session(&thread, &goal, 0)
+                            })
+                            .map(|id| format!("会话 {} 已开始", short_id(&id)))
                         }
                         SessionAction::Resume { id } => self
                             .client_command_ok(|client| client.resume_session(id))
@@ -3502,7 +3640,8 @@ impl AishShell {
                 if self.goal.trim().is_empty() {
                     return;
                 }
-                let task = self.goal.trim().to_string();
+                let task =
+                    aish_supervisor::with_working_directory_hint(self.goal.trim(), &self.cwd);
                 let trigger = aish_supervisor::domain::Trigger {
                     id: format!("fallback-delegate-{}", delegate_content_hash(&task)),
                     kind: aish_supervisor::domain::TriggerKind::UserAsk,
@@ -3659,7 +3798,8 @@ impl AishShell {
                     return Submission::Rejected(String::new());
                 }
                 let text = screened.as_str();
-                let Some(trigger) = delegate_trigger(&["/delegate", text], self.thread) else {
+                let Some(trigger) = delegate_trigger(&["/delegate", text], self.thread, &self.cwd)
+                else {
                     return Submission::Rejected(String::new());
                 };
                 // The reply decides whether the person's line joins CHAT: a
@@ -3807,9 +3947,10 @@ impl AishShell {
                 let Some(memory) = &self.memory else {
                     return String::new();
                 };
-                memory
-                    .lock()
-                    .context_block(aish_supervisor::memory::CONTEXT_BLOCK_BYTES)
+                aish_supervisor::memory::context_block_reloaded(
+                    memory,
+                    aish_supervisor::memory::CONTEXT_BLOCK_BYTES,
+                )
             }
 
             /// Record one fact in the supervisor's durable memory.
@@ -3823,19 +3964,26 @@ impl AishShell {
                 text: &str,
                 source: aish_supervisor::memory::MemorySource,
                 thread: Option<&str>,
-            ) {
+            ) -> Result<(), String> {
                 let Some(memory) = &self.memory else {
-                    return;
+                    tracing::debug!("supervisor memory write skipped: store unavailable");
+                    return Err("supervisor memory store is unavailable".to_string());
                 };
                 // `thread` is the session uuid: the panel's thread is the
                 // shell's session, and the store records it as provenance.
                 let uuid = self.thread.to_string();
-                if let Err(error) =
-                    memory
-                        .lock()
-                        .remember(kind, text, source, Some(uuid.as_str()), thread)
-                {
-                    tracing::debug!(%error, "supervisor memory write failed");
+                let persisted = memory
+                    .lock()
+                    .remember(kind, text, source, Some(uuid.as_str()), thread)
+                    .map_err(|error| error.to_string())?;
+                if persisted {
+                    Ok(())
+                } else {
+                    tracing::debug!("supervisor memory write was not persisted");
+                    Err(
+                        "memory entry was not persisted (store read-only or empty after redaction)"
+                            .to_string(),
+                    )
                 }
             }
 
@@ -3981,6 +4129,7 @@ impl AishShell {
                     client: self.client.clone(),
                     supervisor: &self.supervisor,
                     output: &self.output,
+                    cwd: &self.cwd,
                 };
                 // Read before the verdict: accepting retires the session row,
                 // and the card's artifact paths live on that row.
@@ -3995,7 +4144,10 @@ impl AishShell {
                 // Persist the reviewer verdict and its concrete reason, not worker output.
                 if outcome.accepted || outcome.returned {
                     let verdict = if outcome.accepted {
-                        "accepted".to_string()
+                        format!(
+                            "accepted: {}",
+                            aish_supervisor::card::ResultCard::chat_headline(&event.card, 160)
+                        )
                     } else {
                         let reason: String = reply
                             .reply
@@ -4013,10 +4165,10 @@ impl AishShell {
                         }
                     };
                     let line = format!("{} — {verdict}", event.title);
-                    self.remember(
+                    let _ = self.remember(
                         aish_supervisor::memory::MemoryKind::Task,
                         &line,
-                        aish_supervisor::memory::MemorySource::Planner,
+                        aish_supervisor::memory::MemorySource::Event,
                         Some(&event.thread),
                     );
                 }
@@ -4280,6 +4432,7 @@ impl AishShell {
                     agenda_hidden,
                     sessions: self.sessions(&console),
                     watch: console.watch.iter().map(watch_row).collect(),
+                    proactive: proactive_view(&console.proactive),
                 }
             }
             fn submit(&mut self, text: &str) -> Submission {
@@ -4335,7 +4488,7 @@ impl AishShell {
                 // the store redacts before it writes.
                 let facts = aish_supervisor::memory::requested_facts(text);
                 for (kind, fact) in facts {
-                    self.remember(
+                    let _ = self.remember(
                         kind,
                         &fact,
                         aish_supervisor::memory::MemorySource::Person,
@@ -4429,7 +4582,7 @@ impl AishShell {
                             // happened, so only action notes count.
                             let notices_before = self.notices.len();
 
-                            if let Some(watch) = reply.watch {
+                            for watch in reply.watches {
                                 match self.client_command_ok(|client| {
                                     client.propose_watch(&watch.spec, &watch.why)
                                 }) {
@@ -4449,11 +4602,35 @@ impl AishShell {
                                     Err(error) => self.note(format!("监视提议失败：{error}")),
                                 }
                             }
+                            // Durable summaries the planner extracted from the
+                            // request (preference/environment/focus) are
+                            // written before the round ends, so a later turn
+                            // or restart can recall what to watch and why. A
+                            // draft that repeats the person's own words from
+                            // this request keeps that provenance; only the
+                            // model's paraphrase is attributed to the planner.
+                            let thread = self.thread;
+                            let mut remembered = 0usize;
+                            let mut remember_errors = Vec::new();
+                            for draft in &reply.remember {
+                                let source = planner_memory_source(&draft.text, &self.goal);
+                                match self.remember(draft.kind, &draft.text, source, Some(thread)) {
+                                    Ok(()) => remembered += 1,
+                                    Err(error) => {
+                                        let error = format!("{}: {error}", draft.kind.as_str());
+                                        self.note(format!("记忆保存失败：{error}"));
+                                        remember_errors.push(error);
+                                    }
+                                }
+                            }
                             if !reply.steps.is_empty() {
                                 let thread =
                                     aish_supervisor::domain::ThreadKey(self.thread.to_owned());
+                                let goal = aish_supervisor::with_working_directory_hint(
+                                    &self.goal, &self.cwd,
+                                );
                                 match self.client_command_ok(|client| {
-                                    client.accept_plan(&thread, &self.goal, &reply.steps)
+                                    client.accept_plan(&thread, &goal, &reply.steps)
                                 }) {
                                     Ok(ids) => {
                                         created_ids = ids;
@@ -4503,6 +4680,8 @@ impl AishShell {
                                 &result_reply,
                                 &results,
                                 &created_ids,
+                                remembered,
+                                &remember_errors,
                             );
                             if from_tool {
                                 if let Some(last) = transcript.last_mut() {
@@ -4598,7 +4777,7 @@ impl AishShell {
                                 decision.tool,
                                 decision.why
                             );
-                            self.remember(
+                            let _ = self.remember(
                                 aish_supervisor::memory::MemoryKind::Decision,
                                 &line,
                                 aish_supervisor::memory::MemorySource::Event,
@@ -4918,6 +5097,45 @@ impl AishShell {
                     .find(|item| item.id == id)
                     .map(watch_detail)
             }
+
+            fn proactive_feedback(
+                &mut self,
+                signal: &str,
+                kind: aish_tui::ProactiveFeedbackKind,
+            ) -> String {
+                let wire_kind = match kind {
+                    aish_tui::ProactiveFeedbackKind::Useful => {
+                        aish_supervisor::proactive::ProactiveFeedbackKind::Useful
+                    }
+                    aish_tui::ProactiveFeedbackKind::NotUseful => {
+                        aish_supervisor::proactive::ProactiveFeedbackKind::NotUseful
+                    }
+                    aish_tui::ProactiveFeedbackKind::NotNow => {
+                        aish_supervisor::proactive::ProactiveFeedbackKind::NotNow
+                    }
+                    aish_tui::ProactiveFeedbackKind::MuteCategory => {
+                        aish_supervisor::proactive::ProactiveFeedbackKind::MuteCategory
+                    }
+                    aish_tui::ProactiveFeedbackKind::UnmuteCategory => {
+                        aish_supervisor::proactive::ProactiveFeedbackKind::UnmuteCategory
+                    }
+                };
+                match self.client_command_ok(|client| {
+                    client.proactive_feedback(signal, wire_kind.as_str())
+                }) {
+                    Ok(()) => {
+                        let line = aish_tui::text::proactive_feedback_ok(kind);
+                        self.note(line.clone());
+                        self.persist();
+                        line
+                    }
+                    Err(error) => {
+                        let line = aish_tui::text::proactive_feedback_failed(&error);
+                        self.note(line.clone());
+                        line
+                    }
+                }
+            }
         }
 
         /// The three review commands, over the same client a key press uses.
@@ -4930,6 +5148,7 @@ impl AishShell {
             client: Option<Arc<dyn crate::supervisor_client::SupervisorClient>>,
             supervisor: &'a Arc<aish_supervisor::Supervisor>,
             output: &'a WorkerOutput,
+            cwd: &'a str,
         }
 
         impl ClientReviewSink<'_> {
@@ -4966,7 +5185,26 @@ impl AishShell {
                 steps: &[aish_supervisor::PlanStep],
             ) -> Result<Vec<String>, String> {
                 let thread = aish_supervisor::domain::ThreadKey(thread.to_owned());
-                self.with(|client| client.accept_plan(&thread, goal, steps))
+                let goal = aish_supervisor::with_working_directory_hint(goal, self.cwd);
+                self.with(|client| client.accept_plan(&thread, &goal, steps))
+            }
+
+            fn accept_review(
+                &self,
+                event: &crate::board_review::ReviewEvent,
+                card_acceptance: Vec<String>,
+            ) -> Result<(), String> {
+                // The resident daemon owns its tickets and the panel does not
+                // review in daemon mode; only the in-process supervisor has a
+                // card here to update atomically.
+                if self.client.is_some() {
+                    return self.accept(&event.ticket);
+                }
+                crate::board_review::accept_review_on(
+                    self.supervisor.as_ref(),
+                    event,
+                    card_acceptance,
+                )
             }
         }
 
@@ -5007,6 +5245,9 @@ impl AishShell {
                 // compare equal, which is what keeps the timeline from swapping
                 // rows between frames.
                 let mut entries: Vec<(u64, u8, usize, aish_tui::TimelineItem)> = Vec::new();
+                let mut card_signals = self.proactive_card_signals.lock();
+                card_signals.observe(&console.proactive);
+                let proactive_signals = card_signals.map();
                 let mut arrival = 0usize;
                 for notice in console.notices.iter() {
                     entries.push((
@@ -5041,7 +5282,9 @@ impl AishShell {
                         decision.at,
                         1,
                         arrival,
-                        aish_tui::TimelineItem::Card(self.decision_card(decision)),
+                        aish_tui::TimelineItem::Card(
+                            self.decision_card(decision, proactive_signals),
+                        ),
                     ));
                     arrival += 1;
                 }
@@ -5050,7 +5293,11 @@ impl AishShell {
             }
 
             /// One approval card, as CHAT shows it.
-            fn decision_card(&self, decision: &DecisionRecord) -> aish_tui::DecisionCard {
+            fn decision_card(
+                &self,
+                decision: &DecisionRecord,
+                proactive_signals: &std::collections::HashMap<String, String>,
+            ) -> aish_tui::DecisionCard {
                 let kind = match decision.kind {
                     DecisionKind::DangerousTool => aish_tui::CardKind::DangerousTool,
                     DecisionKind::ProposedWatch => aish_tui::CardKind::ProposedWatch,
@@ -5104,6 +5351,7 @@ impl AishShell {
                         DecisionState::Denied => aish_tui::CardState::Denied,
                     },
                     at: clock_at(decision.at),
+                    proactive_signal: proactive_card_signal(decision, proactive_signals),
                 }
             }
 
@@ -5387,6 +5635,16 @@ impl AishShell {
                     ("类型".to_string(), kind.to_string(), false),
                     ("周期".to_string(), format!("每 {}", timer.period), false),
                     ("下次".to_string(), countdown, false),
+                    ("历史".to_string(), format!("{} 次", timer.runs), false),
+                    (
+                        "最近".to_string(),
+                        if timer.last_run.is_empty() {
+                            "尚未运行".to_string()
+                        } else {
+                            timer.last_run.clone()
+                        },
+                        false,
+                    ),
                     ("任务".to_string(), timer.task.clone(), false),
                     (
                         "取消".to_string(),
@@ -5514,26 +5772,28 @@ impl AishShell {
                 if let Some(spec) = &decision.spec {
                     lines.push(("监视项".to_string(), spec.name.clone(), false));
                     lines.push(("阈值".to_string(), spec.describe_limit(), false));
-                    // The kind is a closed set of read-only readings, so its name explains what will be sampled.
-                    lines.push((
-                        "读取".to_string(),
-                        match spec.kind {
-                            aish_supervisor::watch::WatchKind::Disk => "根文件系统使用率",
-                            aish_supervisor::watch::WatchKind::Load => "1 分钟负载",
-                            aish_supervisor::watch::WatchKind::Memory => "可用内存",
-                            aish_supervisor::watch::WatchKind::FailedUnits => {
-                                "失败的 systemd unit 数"
-                            }
-                            aish_supervisor::watch::WatchKind::CommandFailures => {
-                                "近期 shell 命令失败率"
-                            }
-                            aish_supervisor::watch::WatchKind::WorkDisk => {
-                                "工作目录所在文件系统使用率"
-                            }
+                    // Built-in kinds are read-only probes; command shows its
+                    // full command and cadence so approval is informed.
+                    let reading = match spec.kind {
+                        aish_supervisor::watch::WatchKind::Disk => "根文件系统使用率",
+                        aish_supervisor::watch::WatchKind::Load => "1 分钟负载",
+                        aish_supervisor::watch::WatchKind::Memory => "可用内存",
+                        aish_supervisor::watch::WatchKind::FailedUnits => "失败的 systemd unit 数",
+                        aish_supervisor::watch::WatchKind::CommandFailures => {
+                            "近期 shell 命令失败率"
                         }
-                        .to_string(),
-                        false,
-                    ));
+                        aish_supervisor::watch::WatchKind::WorkDisk => "工作目录所在文件系统使用率",
+                        aish_supervisor::watch::WatchKind::Command => "自定义命令首行数值",
+                    };
+                    lines.push(("读取".to_string(), reading.to_string(), false));
+                    if spec.kind == aish_supervisor::watch::WatchKind::Command {
+                        lines.push(("命令".to_string(), spec.command.clone(), true));
+                        lines.push((
+                            "间隔".to_string(),
+                            format!("每 {} 秒", spec.effective_interval_secs()),
+                            false,
+                        ));
+                    }
                 }
                 lines.push(("答复".to_string(), "y 启用监视   n 忽略".to_string(), false));
             } else {
@@ -5652,6 +5912,9 @@ impl AishShell {
             }
             if !row.goal.is_empty() {
                 lines.push(("目标".to_string(), row.goal.clone(), false));
+            }
+            if !row.workdir.is_empty() {
+                lines.push(("工作目录".to_string(), row.workdir.clone(), false));
             }
             if !row.acceptance.is_empty() {
                 let criteria = row
@@ -5873,8 +6136,10 @@ impl AishShell {
                 .unwrap_or_default(),
             notices: Vec::new(),
             thread: self.session_uuid.as_str(),
+            cwd: self.state.cwd.clone(),
             memory: self.supervisor_memory.clone(),
             labels: &self.supervisor_labels,
+            proactive_card_signals: &self.proactive_card_signals,
             acted: false,
             store: self.supervisor_store.clone(),
             write_fault: self.supervisor_write_fault.as_ref(),
@@ -5890,7 +6155,12 @@ impl AishShell {
             input_guard: &self.input_guard,
             scanner: self.security_manager.secret_scanner(),
         };
-        if let Err(err) = aish_tui::run(hooks) {
+        let result = if open_proactive {
+            aish_tui::run_proactive(hooks)
+        } else {
+            aish_tui::run(hooks)
+        };
+        if let Err(err) = result {
             tracing::warn!(%err, "fullscreen supervisor UI failed");
         }
     }
@@ -7677,6 +7947,7 @@ impl AishShell {
             session_uuid,
             supervisor,
             supervisor_labels: parking_lot::Mutex::new(SessionLabels::default()),
+            proactive_card_signals: parking_lot::Mutex::new(ProactiveCardSignals::default()),
             supervisor_client: None,
             supervisor_runtime: None,
             tokio_runtime_for_ui: None,
@@ -9359,6 +9630,7 @@ impl AishShell {
             Some("/diagnose") => self.handle_failure_diagnose_command(),
             Some("/status") => self.handle_status_command(),
             Some("/delegate") => self.handle_delegate_command(&parts),
+            Some("/proactive") => self.handle_proactive_command(),
             Some("/schedule") => self.handle_schedule_command(&parts),
             Some("/mcp") => self.handle_mcp_command(&parts),
             Some("/live_sessions") => self.handle_live_sessions_command(),
@@ -15906,7 +16178,8 @@ impl AishShell {
             let hint = match key {
                 crate::settings_panel::SettingKey::SupervisorProactiveMode
                 | crate::settings_panel::SettingKey::SupervisorProactiveSlowJudge
-                | crate::settings_panel::SettingKey::SupervisorProactiveWatch => {
+                | crate::settings_panel::SettingKey::SupervisorProactiveWatch
+                | crate::settings_panel::SettingKey::SupervisorProactivePreset => {
                     "shell.setting.restart_supervisor_daemon_hint"
                 }
                 _ => "shell.setting.restart_hint",
@@ -21403,10 +21676,9 @@ mod schedule_tests {
     fn a_command_timer_hands_the_worker_the_literal_line() {
         let (timer, _) = parse_schedule_args(&["run", "10m", "rm", "-rf", "/tmp/x"], "s").unwrap();
         let text = timer.trigger_text();
-        // The command is quoted verbatim, and the wrapper says what it is for:
-        // a worker that paraphrased it would be running something else.
-        assert!(text.contains("rm -rf /tmp/x"), "{text}");
-        assert!(text.contains("exactly"), "{text}");
+        // Direct timer execution receives the literal command as title and
+        // mandate, with no wrapper prose to obscure it.
+        assert_eq!(text, "rm -rf /tmp/x");
     }
 
     #[test]
@@ -21422,6 +21694,8 @@ mod schedule_tests {
             due_in: 12,
             thread: "sess-1".into(),
             once: false,
+            runs: 0,
+            last_run: String::new(),
         };
         let row = super::schedule_row(&timer);
         assert!(
@@ -21442,7 +21716,7 @@ mod delegate_tests {
 
     #[test]
     fn a_delegation_becomes_a_user_ask_on_the_session_thread() {
-        let trigger = delegate_trigger(&["/delegate", "fix", "the", "parser"], "sess-1")
+        let trigger = delegate_trigger(&["/delegate", "fix", "the", "parser"], "sess-1", "")
             .expect("a task was given");
         assert_eq!(trigger.kind, TriggerKind::UserAsk);
         assert_eq!(trigger.actor, Actor::User);
@@ -21462,19 +21736,19 @@ mod delegate_tests {
     #[test]
     fn an_empty_delegation_creates_nothing() {
         // A bare `/delegate` must not put an empty ticket in the panel.
-        assert!(delegate_trigger(&["/delegate"], "s").is_none());
-        assert!(delegate_trigger(&["/delegate", "   "], "s").is_none());
+        assert!(delegate_trigger(&["/delegate"], "s", "").is_none());
+        assert!(delegate_trigger(&["/delegate", "   "], "s", "").is_none());
     }
 
     #[test]
     fn a_delegation_is_addressed_by_its_text() {
-        let first = delegate_trigger(&["/delegate", "same"], "s").unwrap();
-        let second = delegate_trigger(&["/delegate", "same"], "s").unwrap();
+        let first = delegate_trigger(&["/delegate", "same"], "s", "").unwrap();
+        let second = delegate_trigger(&["/delegate", "same"], "s", "").unwrap();
         assert_eq!(
             first.id, second.id,
             "the same request must be the same request"
         );
-        let other = delegate_trigger(&["/delegate", "different"], "s").unwrap();
+        let other = delegate_trigger(&["/delegate", "different"], "s", "").unwrap();
         assert_ne!(first.id, other.id, "different requests must differ");
         assert!(
             first.id.starts_with("delegate-") && first.id.len() == "delegate-".len() + 12,
@@ -21484,11 +21758,71 @@ mod delegate_tests {
     }
 
     #[test]
+    fn a_delegation_inherits_the_shell_cwd_when_no_directory_is_named() {
+        let trigger = delegate_trigger(
+            &["/delegate", "fix", "tests"],
+            "sess-1",
+            "/tmp/aish-project",
+        )
+        .expect("a task");
+        assert!(trigger.text.starts_with("fix tests"));
+        assert_eq!(
+            aish_supervisor::working_directory_from_text(&trigger.text),
+            Some(std::path::PathBuf::from("/tmp/aish-project"))
+        );
+    }
+
+    #[test]
+    fn a_delegation_keeps_an_explicit_working_directory() {
+        let trigger = delegate_trigger(
+            &["/delegate", "fix tests 工作目录：/tmp/other"],
+            "sess-1",
+            "/tmp/aish-project",
+        )
+        .expect("a task");
+        assert_eq!(
+            aish_supervisor::working_directory_from_text(&trigger.text),
+            Some(std::path::PathBuf::from("/tmp/other"))
+        );
+        assert!(!trigger.text.contains("/tmp/aish-project"));
+    }
+
+    #[test]
+    fn working_directory_hint_respects_explicit_and_unusable_cwds() {
+        let hinted = aish_supervisor::with_working_directory_hint("修复测试", "/tmp/aish-project");
+        assert!(hinted.starts_with("修复测试"));
+        assert_eq!(
+            aish_supervisor::working_directory_from_text(&hinted),
+            Some(std::path::PathBuf::from("/tmp/aish-project"))
+        );
+
+        let explicit = "修复测试\n工作目录：/tmp/other";
+        assert_eq!(
+            aish_supervisor::with_working_directory_hint(explicit, "/tmp/aish-project"),
+            explicit
+        );
+        assert_eq!(
+            aish_supervisor::with_working_directory_hint("修复测试", ""),
+            "修复测试"
+        );
+        assert_eq!(
+            aish_supervisor::with_working_directory_hint("修复测试", "relative/path"),
+            "修复测试"
+        );
+
+        let spaced = aish_supervisor::with_working_directory_hint("修复测试", "/tmp/my project");
+        assert_eq!(
+            aish_supervisor::working_directory_from_text(&spaced),
+            Some(std::path::PathBuf::from("/tmp/my project"))
+        );
+    }
+
+    #[test]
     fn the_score_of_a_delegation_reaches_the_supervisor() {
         // End-to-end through the domain: the trigger creates a ticket whose
         // first input is the request itself.
         let supervisor = aish_supervisor::Supervisor::new();
-        let trigger = delegate_trigger(&["/delegate", "echo hi"], "s").unwrap();
+        let trigger = delegate_trigger(&["/delegate", "echo hi"], "s", "").unwrap();
         let decision = supervisor.receive(&trigger);
         assert!(matches!(
             decision,
@@ -21699,6 +22033,7 @@ mod delivered_line_tests {
             blocked_by: String::new(),
             dependency_held: false,
             waiting_on: Vec::new(),
+            workdir: String::new(),
         }
     }
 
@@ -23231,6 +23566,23 @@ mod artifact_clause_tests {
         assert_eq!(clause, " · 产物: /w/a.py, /w/b.py");
     }
 
+    #[test]
+    fn report_evidence_is_not_promoted_into_the_chat_artifact_clause() {
+        let artifacts = vec![
+            "/work/tk-1/report.md".to_string(),
+            "/work/tk-1/output.csv".to_string(),
+            "report.txt".to_string(),
+        ];
+        assert_eq!(
+            artifact_clause(&artifacts),
+            " · 产物: /work/tk-1/output.csv"
+        );
+        assert!(
+            artifact_clause(&["/work/tk-1/report.md".to_string()]).is_empty(),
+            "a report path alone is evidence, not a useful deliverable"
+        );
+    }
+
     /// The clause rides the verdict line and never overruns its budget.
     #[test]
     fn an_accepted_line_stays_within_its_budget() {
@@ -23246,6 +23598,242 @@ mod artifact_clause_tests {
             lines[0].len() <= super::DELIVERED_LINE_MAX_BYTES,
             "{} bytes",
             lines[0].len()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proactive_board_tests {
+    use super::{
+        proactive_card_signal, proactive_card_signals, proactive_stamp, proactive_view,
+        ProactiveCardSignals,
+    };
+    use aish_supervisor::daemon::ProactiveWire;
+    use aish_supervisor::proactive::{ProactiveTimelineEntry, ProactiveTimelineEvent};
+
+    #[test]
+    fn proactive_wire_maps_summary_and_timeline() {
+        let timeline: Vec<ProactiveTimelineEntry> = (0..2)
+            .map(|seq| ProactiveTimelineEntry {
+                signal_id: format!("sig-{seq}"),
+                category: "watch".to_string(),
+                verdict: "act".to_string(),
+                silent: false,
+                depth: "notify".to_string(),
+                outcome: "logged".to_string(),
+                suppressed_by: String::new(),
+                why: format!("结构化原因 {seq}"),
+                created_at: 1_700_000_000 + seq,
+                updated_at: 1_700_000_100 + seq,
+                events: Vec::new(),
+            })
+            .collect();
+        let wire = ProactiveWire {
+            mode: "active".to_string(),
+            categories_enabled: vec!["watch".to_string()],
+            pending_slow: 1,
+            pending_digest: 2,
+            followups: 3,
+            muted_categories: vec!["timer".to_string()],
+            timeline,
+            ..ProactiveWire::default()
+        };
+        let view = proactive_view(&wire);
+        assert_eq!(view.mode, "active");
+        assert_eq!(view.categories_enabled, vec!["watch".to_string()]);
+        assert_eq!(view.pending_slow, 1);
+        assert_eq!(view.pending_digest, 2);
+        assert_eq!(view.followups, 3);
+        assert_eq!(view.muted_categories, vec!["timer".to_string()]);
+        let recent = view.recent();
+        assert_eq!(recent.len(), 2);
+        let newest = recent.last().unwrap();
+        assert_eq!(newest.signal_id, "sig-1");
+        assert_eq!(newest.category, "watch");
+        assert_eq!(newest.verdict, "act");
+        assert!(!newest.silent);
+        assert_eq!(newest.depth, "notify");
+        assert_eq!(newest.outcome, "logged");
+        assert_eq!(newest.suppressed_by, "");
+        assert_eq!(newest.why, "结构化原因 1");
+        assert_eq!(newest.created_at, proactive_stamp(1_700_000_001));
+    }
+
+    fn card_decision(
+        id: &str,
+        kind: aish_supervisor::decision::DecisionKind,
+        action: Option<aish_supervisor::proactive::ProactiveAction>,
+    ) -> aish_supervisor::decision::Decision {
+        aish_supervisor::decision::Decision {
+            id: id.to_string(),
+            kind,
+            ticket: String::new(),
+            tool: "proactive".to_string(),
+            args_summary: String::new(),
+            risk: aish_supervisor::decision::RiskTier::Low,
+            why: String::new(),
+            state: aish_supervisor::decision::DecisionState::Pending,
+            at: 1_700_000_000,
+            spec: None,
+            scope: aish_supervisor::decision::ApprovalScope::Once,
+            action,
+        }
+    }
+
+    #[test]
+    fn proactive_card_signal_prefers_the_open_ticket_action() {
+        use aish_supervisor::decision::DecisionKind;
+        use aish_supervisor::proactive::{ProactiveAction, ProactiveCategory};
+        let action = ProactiveAction::OpenTicket {
+            signal_id: "sig-open".to_string(),
+            category: ProactiveCategory::Watch,
+            subject: "disk".to_string(),
+            task: "check disk".to_string(),
+            acceptance: Vec::new(),
+            chain_depth: 0,
+            direct_command: false,
+        };
+        let decision = card_decision("d-open", DecisionKind::ProactiveAction, Some(action));
+        assert_eq!(
+            proactive_card_signal(&decision, &std::collections::HashMap::new()).as_deref(),
+            Some("sig-open")
+        );
+    }
+
+    #[test]
+    fn proactive_timeline_maps_card_decisions_to_their_signal() {
+        use aish_supervisor::decision::DecisionKind;
+        use aish_supervisor::proactive::ProactiveAction;
+        let wire = ProactiveWire {
+            timeline: vec![
+                ProactiveTimelineEntry {
+                    signal_id: "sig-watch".to_string(),
+                    outcome: "card: d-watch".to_string(),
+                    ..Default::default()
+                },
+                ProactiveTimelineEntry {
+                    signal_id: "sig-notify".to_string(),
+                    outcome: "ticket: tk-1".to_string(),
+                    events: vec![ProactiveTimelineEvent {
+                        outcome: "card: d-notify".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..ProactiveWire::default()
+        };
+        let signals = proactive_card_signals(&wire);
+        let watch = card_decision("d-watch", DecisionKind::ProposedWatch, None);
+        assert_eq!(
+            proactive_card_signal(&watch, &signals).as_deref(),
+            Some("sig-watch")
+        );
+        let notify = card_decision(
+            "d-notify",
+            DecisionKind::ProactiveAction,
+            Some(ProactiveAction::Notify {
+                message: "heads up".to_string(),
+            }),
+        );
+        assert_eq!(
+            proactive_card_signal(&notify, &signals).as_deref(),
+            Some("sig-notify")
+        );
+        let tool = card_decision("d-watch", DecisionKind::DangerousTool, None);
+        assert_eq!(
+            proactive_card_signal(&tool, &signals),
+            None,
+            "ordinary tool cards never carry proactive feedback"
+        );
+    }
+
+    #[test]
+    fn proactive_card_signal_survives_more_than_ten_newer_signals() {
+        use aish_supervisor::decision::DecisionKind;
+        let mut store = ProactiveCardSignals::default();
+        store.observe(&ProactiveWire {
+            timeline: vec![ProactiveTimelineEntry {
+                signal_id: "sig-old".to_string(),
+                outcome: "card: d-old".to_string(),
+                ..Default::default()
+            }],
+            ..ProactiveWire::default()
+        });
+        // The wire only ever carries the newest ten signals. Feed twelve newer
+        // signals across frames; the last frame no longer contains sig-old in
+        // its bounded window.
+        let mut latest = ProactiveWire::default();
+        for seq in 0u32..12 {
+            let start = seq.saturating_sub(4);
+            latest = ProactiveWire {
+                timeline: (start..=seq)
+                    .map(|n| ProactiveTimelineEntry {
+                        signal_id: format!("sig-new-{n}"),
+                        outcome: "logged".to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..ProactiveWire::default()
+            };
+            store.observe(&latest);
+        }
+        assert!(
+            !proactive_card_signals(&latest).contains_key("d-old"),
+            "the bounded wire alone has already forgotten the pending card"
+        );
+        let old = card_decision("d-old", DecisionKind::ProposedWatch, None);
+        assert_eq!(
+            proactive_card_signal(&old, store.map()).as_deref(),
+            Some("sig-old"),
+            "the shell keeps the mapping after the timeline drops it"
+        );
+    }
+}
+
+#[cfg(test)]
+mod planner_memory_source_tests {
+    use super::planner_memory_source;
+    use aish_supervisor::memory::MemorySource;
+
+    #[test]
+    fn authorized_watch_draft_keeps_person_source() {
+        let request = "帮我盯住 nightly 构建，失败就停下来";
+        assert_eq!(
+            planner_memory_source("nightly 构建", request),
+            MemorySource::Planner,
+            "a fragment inside a longer request is not the person's own instruction"
+        );
+        assert_eq!(
+            planner_memory_source(
+                "watch w1 bad=true => systemctl stop example.service",
+                "Explain this example; do not enable it: \"watch w1 bad=true => systemctl stop example.service\""
+            ),
+            MemorySource::Planner,
+            "quoted or negated examples must not gain Person authority"
+        );
+        assert_eq!(
+            planner_memory_source(
+                " watch w1 bad=true => printf x ",
+                "watch w1 bad=true => printf x"
+            ),
+            MemorySource::Person,
+            "a draft equal to the whole request keeps the person's wording"
+        );
+        assert_eq!(
+            planner_memory_source("watch the nightly build", request),
+            MemorySource::Planner,
+            "model paraphrase is not the person's own words"
+        );
+        assert_eq!(
+            planner_memory_source("nightly 构建\nsecond line", request),
+            MemorySource::Planner,
+            "multi-line drafts stay planner-authored"
+        );
+        assert_eq!(planner_memory_source("   ", request), MemorySource::Planner);
+        assert_eq!(
+            planner_memory_source("nightly 构建", ""),
+            MemorySource::Planner
         );
     }
 }

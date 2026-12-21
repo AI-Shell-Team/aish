@@ -33,11 +33,17 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use std::borrow::Cow;
+
 use aish_llm::{
     ChatMessage, ContentBlock, FunctionSpec, LlmResponse, LlmSession, MessageContent, StreamParser,
     ToolCall, ToolSpec,
 };
-use aish_supervisor::{watch::WatchItem, PlanStep, View};
+use aish_supervisor::{
+    memory::MemoryDraft,
+    watch::{WatchItem, WatchProposal},
+    PlanStep, View,
+};
 use serde::Deserialize;
 
 use crate::supervisor_client::ScheduledRow;
@@ -79,11 +85,16 @@ const SYSTEM: &str = concat!(
     "A criterion that cannot be judged from the result card plus the files and commands it names is badly written — rewrite it before returning the plan. ",
     "At most 16 steps per reply; a longer plan is refused whole, so split it into phases. ",
     "To propose monitoring, include an optional ",
-    r#"watch: {"spec":{...},"why":"..."}"#,
-    " with the spec shaped like ",
+    r#"watches: [{"spec":{...},"why":"..."}]"#,
+    " (at most 6, in panel order) with the spec shaped like ",
     r#"{"spec":{"id":"disk-warning","name":"disk usage","kind":"disk","limit":90},"why":"root filesystem is filling up"}"#,
-    ". Supported kinds: disk, load, memory, failed_units, command_failures, work_disk. ",
+    ". Supported kinds: disk, load, memory, failed_units, command_failures, work_disk, command. ",
+    "Use kind command for a custom numeric signal: put a read-only shell command in command (its stdout must start with one finite number) and optionally unit, above_is_bad and interval_secs (5-86400, default 30). ",
+    "A command watch runs only after the person approves a card that shows the command; never claim it is already running. ",
     "Do not invent an unsupported probe. All watches need human approval. ",
+    "When the person asks you to watch, follow or check a project, host, service, skill or recurring concern, summarize the durable focus in remember and propose a coherent ordered set of monitors in watches (set priority, higher first, to arrange focused monitors at the top). ",
+    "Optional remember is an array of {\"kind\":\"preference|environment|focus\",\"text\":\"...\"} (at most 4, one line each): record standing preferences, environment facts, or a concise focus summary of what to watch; never credentials or transient chatter. ",
+    "When the person ties a watch trigger to an action (for example \"when it fires, stop X\"), record the watch id, trigger condition, and exact concrete command or action in a focus remember entry using the person's words or the current state; never turn that trigger into a polling schedule. ",
     "To remove existing monitors, add ",
     r#"unwatch: ["<watch id>"]"#,
     " using only ids listed under Active monitors. Monitors are platform-side: never resume, stop, create or message a session to remove one. ",
@@ -253,13 +264,6 @@ pub const MAX_COMPRESSION_ROUNDS: u8 = 4;
 /// what a follow-up like "and then?" needs.
 const KEEP_RECENT_TURNS: usize = 2;
 
-/// A watch the supervisor proposes; a person still has to approve it.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct WatchProposal {
-    pub spec: aish_supervisor::watch::WatchSpec,
-    pub why: String,
-}
-
 /// A validated reply from the supervisor planner.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reply {
@@ -272,7 +276,12 @@ pub struct Reply {
     /// first.
     pub message: String,
     pub steps: Vec<PlanStep>,
-    pub watch: Option<WatchProposal>,
+    /// Ordered monitor proposals; approval cards are still required before any
+    /// row is installed.
+    pub watches: Vec<WatchProposal>,
+    /// Durable summaries (standing rules, environment facts, project/host/skill
+    /// focus) the planner extracted from the person's request.
+    pub remember: Vec<MemoryDraft>,
     /// Session lifecycle operations this turn asked for (`create` / `resume`
     /// / `stop` / `delete` / `query`).
     ///
@@ -367,6 +376,26 @@ pub enum Cadence {
     },
 }
 
+/// Accept the legacy single-watch object as well as the array form.
+fn deserialize_watches_or_single<'de, D>(deserializer: D) -> Result<Vec<WatchProposal>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        Many(Vec<WatchProposal>),
+        One(WatchProposal),
+    }
+    // Legacy replies used `Option<WatchProposal>`, so `"watch": null` means no
+    // proposal rather than an invalid document.
+    match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Ok(Vec::new()),
+        Some(OneOrMany::Many(watches)) => Ok(watches),
+        Some(OneOrMany::One(watch)) => Ok(vec![watch]),
+    }
+}
+
 #[derive(Deserialize)]
 struct ModelReply {
     /// The line for CHAT. Defaulted so a reply that only carries structure
@@ -377,7 +406,14 @@ struct ModelReply {
     message: String,
     #[serde(default)]
     steps: Vec<serde_json::Value>,
-    watch: Option<WatchProposal>,
+    #[serde(
+        default,
+        alias = "watch",
+        deserialize_with = "deserialize_watches_or_single"
+    )]
+    watches: Vec<WatchProposal>,
+    #[serde(default)]
+    remember: Vec<MemoryDraft>,
     /// Session operations. Defaulted so a reply written by an older prompt
     /// still parses.
     #[serde(default)]
@@ -1269,6 +1305,56 @@ fn fit_sections(sections: &[(&str, String, u8)], max: usize) -> Vec<bool> {
     keep
 }
 
+/// Return the JSON object string a control-plane tool call supplied.
+///
+/// Providers normally send `function.arguments` as one object string, but some
+/// wrap the object in a second JSON string. Accept that one unambiguous layer
+/// and report why any other payload was refused, so the repair prompt and the
+/// eventual notice name what the model actually sent instead of a bare "not a
+/// JSON object".
+pub(crate) fn tool_arguments_object(raw: &str) -> Result<Cow<'_, str>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("arguments were empty".into());
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
+        format!(
+            "arguments were not valid JSON ({} at line {}, column {})",
+            err,
+            err.line(),
+            err.column()
+        )
+    })?;
+    if let serde_json::Value::String(inner) = &value {
+        let inner = inner.trim();
+        if inner.starts_with('{') {
+            let parsed: serde_json::Value = serde_json::from_str(inner).map_err(|err| {
+                format!(
+                    "arguments were a JSON string wrapping invalid JSON ({} at line {}, column {})",
+                    err,
+                    err.line(),
+                    err.column()
+                )
+            })?;
+            if parsed.is_object() {
+                return Ok(Cow::Owned(inner.to_string()));
+            }
+        }
+        return Err("arguments were a JSON string, not an object".into());
+    }
+    if value.is_object() {
+        return Ok(Cow::Borrowed(trimmed));
+    }
+    let kind = match value {
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Null => "null",
+        serde_json::Value::String(_) | serde_json::Value::Object(_) => unreachable!(),
+    };
+    Err(format!("arguments were a JSON {kind}, not an object"))
+}
+
 /// Whether an error means the provider rejected the tool declaration, so the
 /// same conversation can be retried with the JSON fallback.
 /// Run one control-plane tool loop: offer the decision tool, fall back to the
@@ -1322,23 +1408,23 @@ where
             return parse(&turn.text.unwrap_or_default());
         };
 
-        let arguments_are_object = serde_json::from_str::<serde_json::Value>(&call.arguments)
-            .ok()
-            .is_some_and(|value| value.is_object());
-        if !arguments_are_object {
-            let error = format!(
-                "{role} tool arguments must be one JSON object with the {fields_hint} fields"
-            );
-            if repairs < MAX_TOOL_REPAIRS {
-                repairs += 1;
-                messages.push(assistant_tool_message(&call));
-                messages.push(tool_error_message(&call, &error));
-                continue;
+        let arguments = match tool_arguments_object(&call.arguments) {
+            Ok(arguments) => arguments,
+            Err(reason) => {
+                let error = format!(
+                    "{role} tool arguments must be one JSON object with the {fields_hint} fields ({reason})"
+                );
+                if repairs < MAX_TOOL_REPAIRS {
+                    repairs += 1;
+                    messages.push(assistant_tool_message(&call));
+                    messages.push(tool_error_message(&call, &error));
+                    continue;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
 
-        match parse(&call.arguments) {
+        match parse(&arguments) {
             Ok(reply) => return Ok(reply),
             Err(error) if repairs < MAX_TOOL_REPAIRS => {
                 tracing::warn!(%error, role, "control-plane reply rejected; asking for a repair");
@@ -1389,29 +1475,47 @@ pub(crate) fn tool_error_message(call: &ToolCall, error: &str) -> ChatMessage {
 /// result beside the assistant's call, so the next turn replays a standard
 /// ReAct trace instead of a prose paraphrase of it.
 fn tool_success_message(call: &ToolCall, reply: &Reply) -> ChatMessage {
-    ChatMessage::tool_result(call.id.clone(), planner_tool_result(reply, &[], &[]))
+    // The host has not applied the decision yet; the application outcome
+    // replaces this placeholder with the actual saved count before it is
+    // replayed. Reporting zero here keeps an unapplied draft from reading as a
+    // stored memory.
+    ChatMessage::tool_result(
+        call.id.clone(),
+        planner_tool_result(reply, &[], &[], 0, &[]),
+    )
 }
 
 /// The `tool` result the shell records after applying a planner decision.
 ///
 /// `results` are the host's own outcome lines (created tickets, session
-/// operations, registration failures) and `created` is the ids `accept_plan`
-/// returned. The result is built after application, so `ok` describes what
-/// happened rather than what the model asked for.
-pub(crate) fn planner_tool_result(reply: &Reply, results: &[String], created: &[String]) -> String {
-    let ok = !results.iter().any(|line| {
-        line.contains("失败")
-            || line.contains("未注册")
-            || line.contains("无法")
-            || line.contains("没有")
-    });
+/// operations, registration failures), `created` is the ids `accept_plan`
+/// returned, `remembered` is how many memory drafts were actually saved, and
+/// `remember_errors` names the drafts that could not be. The result is built
+/// after application, so `ok` describes what happened rather than what the
+/// model asked for.
+pub(crate) fn planner_tool_result(
+    reply: &Reply,
+    results: &[String],
+    created: &[String],
+    remembered: usize,
+    remember_errors: &[String],
+) -> String {
+    let ok = remember_errors.is_empty()
+        && !results.iter().any(|line| {
+            line.contains("失败")
+                || line.contains("未注册")
+                || line.contains("无法")
+                || line.contains("没有")
+        });
     serde_json::json!({
         "ok": ok,
         "results": results,
         "created": created,
         "steps": reply.steps.len(),
         "sessions": reply.sessions.actions.len(),
-        "watch": reply.watch.is_some(),
+        "watches": reply.watches.len(),
+        "remember": remembered,
+        "errors": remember_errors,
         "schedule": reply.schedule.is_some(),
         "unschedule": reply.unschedule.len(),
         "unwatch": reply.unwatch.len(),
@@ -1419,6 +1523,40 @@ pub(crate) fn planner_tool_result(reply: &Reply, results: &[String], created: &[
         "ignored_deps": reply.ignored_deps,
     })
     .to_string()
+}
+
+/// Maximum number of monitor proposals in one planner reply.
+const MAX_WATCH_PROPOSALS: usize = 6;
+
+/// The JSON schema of one monitor spec, shared by planner and slow judge.
+pub(crate) fn watch_spec_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "id": {"type": "string"},
+            "name": {"type": "string"},
+            "kind": {"type": "string", "enum": ["disk", "load", "memory", "failed_units", "command_failures", "work_disk", "command"]},
+            "unit": {"type": "string"},
+            "limit": {"type": "number"},
+            "above_is_bad": {"type": "boolean"},
+            "command": {"type": "string", "description": "Required for kind=command: a read-only shell probe whose stdout starts with one finite number."},
+            "interval_secs": {"type": "integer", "minimum": aish_supervisor::watch::MIN_COMMAND_INTERVAL_SECS, "maximum": aish_supervisor::watch::MAX_COMMAND_INTERVAL_SECS, "description": "Seconds between samples for kind=command; default 30."},
+            "priority": {"type": "integer", "minimum": -100, "maximum": 100, "description": "Panel ordering weight; higher appears first."}
+        },
+        "required": ["id", "name", "kind", "limit"]
+    })
+}
+
+/// The JSON schema of one planner/slow-judge memory summary.
+pub(crate) fn memory_draft_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["preference", "environment", "focus"], "description": "Use focus for what the person asked the supervisor to watch or check (project, host, service, skill)."},
+            "text": {"type": "string", "minLength": 4, "maxLength": aish_supervisor::memory::MAX_ENTRY_CHARS}
+        },
+        "required": ["kind", "text"]
+    })
 }
 
 /// The control-plane tool: one decision object, the same fields the JSON
@@ -1455,24 +1593,24 @@ pub(crate) fn supervisor_tool() -> ToolSpec {
                     "required": ["action"]
                 }
             },
-            "watch": {
-                "type": "object",
-                "properties": {
-                    "spec": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "string"},
-                            "name": {"type": "string"},
-                            "kind": {"type": "string", "enum": ["disk", "load", "memory", "failed_units", "command_failures", "work_disk"]},
-                            "unit": {"type": "string"},
-                            "limit": {"type": "number"},
-                            "above_is_bad": {"type": "boolean"}
-                        },
-                        "required": ["id", "name", "kind", "limit"]
+            "watches": {
+                "type": "array",
+                "maxItems": MAX_WATCH_PROPOSALS,
+                "description": "Ordered monitor proposals; each still requires approval before installation.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "spec": watch_spec_schema(),
+                        "why": {"type": "string", "maxLength": 500}
                     },
-                    "why": {"type": "string"}
-                },
-                "required": ["spec", "why"]
+                    "required": ["spec", "why"]
+                }
+            },
+            "remember": {
+                "type": "array",
+                "maxItems": aish_supervisor::memory::MAX_MEMORY_DRAFTS,
+                "description": "Durable one-line summaries: standing preference, environment fact, or focus summary of what to watch/check.",
+                "items": memory_draft_schema()
             },
             "schedule": {
                 "type": "object",
@@ -1583,27 +1721,31 @@ async fn ask_planner(
             });
         };
 
-        let arguments_are_object = serde_json::from_str::<serde_json::Value>(&call.arguments)
-            .ok()
-            .is_some_and(|value| value.is_object());
-        if !arguments_are_object {
-            if repairs < MAX_TOOL_REPAIRS {
-                repairs += 1;
-                let assistant = assistant_tool_message(&call);
-                let error = tool_error_message(
-                    &call,
-                    "arguments must be one JSON object with the decision fields",
-                );
-                messages.push(assistant.clone());
-                messages.push(error.clone());
-                transcript.push(assistant);
-                transcript.push(error);
-                continue;
+        let arguments = match tool_arguments_object(&call.arguments) {
+            Ok(arguments) => arguments,
+            Err(reason) => {
+                if repairs < MAX_TOOL_REPAIRS {
+                    repairs += 1;
+                    let assistant = assistant_tool_message(&call);
+                    let error = tool_error_message(
+                        &call,
+                        &format!(
+                            "arguments must be one JSON object with the decision fields ({reason})"
+                        ),
+                    );
+                    messages.push(assistant.clone());
+                    messages.push(error.clone());
+                    transcript.push(assistant);
+                    transcript.push(error);
+                    continue;
+                }
+                return Err(format!(
+                    "supervisor tool arguments are not a JSON object ({reason})"
+                ));
             }
-            return Err("supervisor tool arguments are not a JSON object".into());
-        }
+        };
 
-        match parse_reply_with_board(&call.arguments, view, timers) {
+        match parse_reply_with_board(&arguments, view, timers) {
             Ok(reply) => {
                 transcript.push(assistant_tool_message(&call));
                 transcript.push(tool_success_message(&call, &reply));
@@ -1680,8 +1822,16 @@ pub(crate) fn response_json_body(raw: &str) -> Result<Option<&str>, String> {
 /// never to do. Only action keys count, so a sentence that quotes unrelated
 /// JSON — or a `yaml` fence — stays prose.
 pub(crate) fn embeds_action(text: &str) -> bool {
-    const ACTION_KEYS: [&str; 5] = ["steps", "sessions", "watch", "schedule", "unschedule"];
-    // Cheap reject first: a sentence that never names one of the five keys
+    const ACTION_KEYS: [&str; 7] = [
+        "steps",
+        "sessions",
+        "watches",
+        "watch",
+        "remember",
+        "schedule",
+        "unschedule",
+    ];
+    // Cheap reject first: a sentence that never names one of the action keys
     // cannot wrap an action, so the parser below never runs on ordinary prose
     // that happens to contain braces.
     if !ACTION_KEYS.iter().any(|key| text.contains(*key)) {
@@ -1866,7 +2016,8 @@ fn parse_reply_core(
         return Ok(Reply {
             message: reply_message(raw.trim(), extra_structure)?,
             steps: Vec::new(),
-            watch: None,
+            watches: Vec::new(),
+            remember: Vec::new(),
             sessions: aish_supervisor::hub::SessionBatch::default(),
             schedule: None,
             unschedule: Vec::new(),
@@ -1921,16 +2072,19 @@ fn parse_reply_core(
     }) {
         return Err("supervisor plan exceeds its safety limits".into());
     }
-    if let Some(watch) = &parsed.watch {
-        // The kind is a closed set enforced by `WatchKind`'s own serde
-        // implementation; `validate` covers the spec (id shape, finite limit,
-        // percent range, name length), and the justification is checked here
-        // because a card with no reason asks a person to approve a mystery.
-        watch.spec.validate()?;
-        if watch.why.trim().is_empty() || watch.why.chars().count() > 500 {
-            return Err("invalid monitoring proposal".into());
-        }
+    if parsed.watches.len() > MAX_WATCH_PROPOSALS {
+        return Err(format!(
+            "too many monitor proposals (max {MAX_WATCH_PROPOSALS})"
+        ));
     }
+    for watch in &parsed.watches {
+        // The kind enum is enforced by `WatchKind`'s serde implementation;
+        // `validate` covers the spec, and the justification is checked here
+        // because a card with no reason asks a person to approve a mystery.
+        watch.validate()?;
+    }
+    let remember = aish_supervisor::memory::validated_drafts(parsed.remember)
+        .map_err(|error| format!("invalid memory draft: {error}"))?;
     // Session operations are validated by shape and budget here; whether the
     // named session exists or may be resumed belongs to the supervisor command
     // the operation becomes, which is the only place with the live state. An
@@ -1957,7 +2111,8 @@ fn parse_reply_core(
     let structured = extra_structure
         || !steps.is_empty()
         || !sessions.is_empty()
-        || parsed.watch.is_some()
+        || !parsed.watches.is_empty()
+        || (agenda.is_some() && !remember.is_empty())
         || parsed.schedule.is_some()
         || !unschedule.is_empty()
         || !unwatch.is_empty();
@@ -1986,7 +2141,8 @@ fn parse_reply_core(
     Ok(Reply {
         message,
         steps,
-        watch: parsed.watch,
+        watches: parsed.watches,
+        remember,
         sessions,
         schedule,
         unschedule,
@@ -2600,6 +2756,29 @@ mod tests {
     use aish_supervisor::watch::{WatchItem, WatchKind, WatchOrigin};
     use aish_supervisor::{TicketRow, View};
 
+    #[test]
+    fn control_plane_tool_arguments_normalize_one_string_layer() {
+        let object = r#"{"message":"ok"}"#;
+        assert_eq!(
+            tool_arguments_object(&format!("  {object}\n")).unwrap(),
+            object
+        );
+
+        // Some providers wrap the object in a second JSON string. Accept that
+        // one unambiguous layer instead of rejecting a valid decision.
+        let wrapped = serde_json::to_string(object).unwrap();
+        assert_eq!(tool_arguments_object(&wrapped).unwrap(), object);
+
+        assert!(tool_arguments_object("").unwrap_err().contains("empty"));
+        assert!(tool_arguments_object("[]").unwrap_err().contains("array"));
+        assert!(tool_arguments_object("\"plain\"")
+            .unwrap_err()
+            .contains("JSON string"));
+        assert!(tool_arguments_object("{broken")
+            .unwrap_err()
+            .contains("not valid JSON"));
+    }
+
     /// An archive that records what it was handed, or refuses to.
     #[derive(Default)]
     struct RecordingArchive {
@@ -2637,6 +2816,7 @@ mod tests {
             blocked_by: String::new(),
             dependency_held: false,
             waiting_on: Vec::new(),
+            workdir: String::new(),
         }
     }
 
@@ -2653,6 +2833,10 @@ mod tests {
             origin: WatchOrigin::Default,
             kind: WatchKind::Disk,
             note: String::new(),
+            command: String::new(),
+            interval_secs: 0,
+            priority: 0,
+            failed: false,
         }
     }
 
@@ -2952,7 +3136,10 @@ mod tests {
             context.contains(aish_supervisor::memory::SECTION_HEADER),
             "{context}"
         );
-        assert!(context.contains("[pref] prefers short diffs"), "{context}");
+        assert!(
+            context.contains("[pref] (person) prefers short diffs"),
+            "{context}"
+        );
         // Exactly one section, and it sits between the dialogue and the agenda.
         assert_eq!(context.matches("<supervisor-memory>").count(), 1);
         let dialogue = context.find("Recent supervisor conversation").unwrap();
@@ -3139,7 +3326,8 @@ mod tests {
         let reply = Reply {
             message: "one".into(),
             steps: Vec::new(),
-            watch: None,
+            watches: Vec::new(),
+            remember: Vec::new(),
             sessions: Default::default(),
             schedule: None,
             unschedule: Vec::new(),
@@ -3213,7 +3401,8 @@ mod tests {
         let reply = Reply {
             message: "on it".into(),
             steps: Vec::new(),
-            watch: None,
+            watches: Vec::new(),
+            remember: Vec::new(),
             sessions: Default::default(),
             schedule: None,
             unschedule: Vec::new(),
@@ -3225,7 +3414,8 @@ mod tests {
             assistant_tool_message(&call),
             tool_success_message(&call, &reply),
         ];
-        let actual = planner_tool_result(&reply, &["新增 1 项议程".into()], &["tk-1".into()]);
+        let actual =
+            planner_tool_result(&reply, &["新增 1 项议程".into()], &["tk-1".into()], 0, &[]);
         transcript.last_mut().expect("tool result").content = Some(MessageContent::Text(actual));
         conversation.record_tool_messages(transcript);
         conversation.record_display("sup", &reply.message);
@@ -3253,7 +3443,8 @@ mod tests {
         let reply = Reply {
             message: "one".into(),
             steps: Vec::new(),
-            watch: None,
+            watches: Vec::new(),
+            remember: Vec::new(),
             sessions: Default::default(),
             schedule: None,
             unschedule: Vec::new(),
@@ -3261,16 +3452,61 @@ mod tests {
             refused: Vec::new(),
             ignored_deps: Vec::new(),
         };
-        let ok = planner_tool_result(&reply, &["新增 1 项议程".into()], &["tk-1".into()]);
+        let ok = planner_tool_result(&reply, &["新增 1 项议程".into()], &["tk-1".into()], 0, &[]);
         let value: serde_json::Value = serde_json::from_str(&ok).expect("result JSON");
         assert_eq!(value["ok"], true);
         assert_eq!(value["created"][0], "tk-1");
         assert_eq!(value["results"][0], "新增 1 项议程");
 
-        let failed = planner_tool_result(&reply, &["提交失败：x".into()], &[]);
+        let failed = planner_tool_result(&reply, &["提交失败：x".into()], &[], 0, &[]);
         let value: serde_json::Value = serde_json::from_str(&failed).expect("result JSON");
         assert_eq!(value["ok"], false);
         assert_eq!(value["results"][0], "提交失败：x");
+    }
+
+    #[test]
+    fn planner_tool_result_counts_saved_remember_entries_and_surfaces_errors() {
+        let reply = Reply {
+            message: "noted".into(),
+            steps: Vec::new(),
+            watches: Vec::new(),
+            remember: vec![
+                aish_supervisor::memory::MemoryDraft {
+                    kind: aish_supervisor::memory::MemoryKind::Focus,
+                    text: "watch api on prod".into(),
+                },
+                aish_supervisor::memory::MemoryDraft {
+                    kind: aish_supervisor::memory::MemoryKind::Preference,
+                    text: "prefer short diffs".into(),
+                },
+            ],
+            sessions: Default::default(),
+            schedule: None,
+            unschedule: Vec::new(),
+            unwatch: Vec::new(),
+            refused: Vec::new(),
+            ignored_deps: Vec::new(),
+        };
+        let saved = planner_tool_result(&reply, &[], &[], 1, &[]);
+        let value: serde_json::Value = serde_json::from_str(&saved).expect("result JSON");
+        assert_eq!(value["ok"], true);
+        assert_eq!(
+            value["remember"], 1,
+            "the count is saved entries, not input drafts"
+        );
+        assert_eq!(value["errors"].as_array().map(Vec::len), Some(0));
+
+        let failed = planner_tool_result(
+            &reply,
+            &["记忆保存失败：disk full".into()],
+            &[],
+            1,
+            &["disk full".into()],
+        );
+        let value: serde_json::Value = serde_json::from_str(&failed).expect("result JSON");
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["remember"], 1);
+        assert_eq!(value["errors"][0], "disk full");
     }
 
     #[test]
@@ -3298,7 +3534,8 @@ mod tests {
         let properties = &tool.function.parameters["properties"];
         assert_eq!(properties["steps"]["maxItems"], MAX_STEPS);
         assert_eq!(properties["sessions"]["maxItems"], 8);
-        let kinds = properties["watch"]["properties"]["spec"]["properties"]["kind"]["enum"]
+        let kinds = properties["watches"]["items"]["properties"]["spec"]["properties"]["kind"]
+            ["enum"]
             .as_array()
             .expect("watch kind enum");
         for kind in [
@@ -3308,9 +3545,19 @@ mod tests {
             "failed_units",
             "command_failures",
             "work_disk",
+            "command",
         ] {
             assert!(kinds.iter().any(|value| value == kind), "missing {kind}");
         }
+        assert_eq!(
+            properties["watches"]["items"]["properties"]["spec"]["properties"]["interval_secs"]
+                ["minimum"],
+            5
+        );
+        assert_eq!(
+            properties["remember"]["items"]["properties"]["kind"]["enum"][2],
+            "focus"
+        );
         let step = &properties["steps"]["items"];
         assert!(step["required"]
             .as_array()
@@ -3376,6 +3623,64 @@ mod tests {
         let rendered = monitor_list(&watches);
         assert!(rendered.len() <= MAX_WATCH);
         assert!(!rendered.is_empty());
+    }
+
+    #[test]
+    fn a_planner_reply_accepts_ordered_watches_and_focus_memory() {
+        let raw = r#"{
+            "message":"I will watch the service and host",
+            "watches":[
+                {"spec":{"id":"http","name":"api http","kind":"command","command":"printf 200","limit":500,"priority":5},"why":"watch api status"},
+                {"spec":{"id":"disk","name":"disk /","kind":"disk","limit":90,"priority":1},"why":"disk fills"}
+            ],
+            "remember":[
+                {"kind":"focus","text":"watch project api on prod host"},
+                {"kind":"environment","text":"prod api listens on port 8443"}
+            ]
+        }"#;
+        let reply = parse_reply(raw).expect("parsed");
+        assert_eq!(reply.watches.len(), 2);
+        assert_eq!(reply.watches[0].spec.kind, WatchKind::Command);
+        assert_eq!(reply.watches[0].spec.priority, 5);
+        assert_eq!(reply.watches[1].spec.id, "disk");
+        assert_eq!(reply.remember.len(), 2);
+        assert_eq!(
+            reply.remember[0].kind,
+            aish_supervisor::memory::MemoryKind::Focus
+        );
+
+        // Older replies used the singular `watch` key. It must still parse
+        // into the same proposals instead of being silently dropped as an
+        // unknown field.
+        let legacy = raw.replace("\"watches\":", "\"watch\":");
+        let legacy_reply = parse_reply(&legacy).expect("legacy watch key still parses");
+        assert_eq!(legacy_reply.watches.len(), 2);
+        assert_eq!(legacy_reply.watches[0].spec.id, "http");
+        let legacy_object = r#"{
+            "message":"watch one",
+            "watch":{"spec":{"id":"disk","name":"disk /","kind":"disk","limit":90},"why":"disk fills"}
+        }"#;
+        let parsed = parse_reply(legacy_object).expect("legacy single watch object parses");
+        assert_eq!(parsed.watches.len(), 1);
+        assert_eq!(parsed.watches[0].spec.id, "disk");
+        let no_watch = parse_reply(r#"{"message":"ok","watch":null}"#)
+            .expect("legacy null watch parses as no proposal");
+        assert!(no_watch.watches.is_empty());
+
+        // Too many watches or non-model-writable memory kinds fail the turn cleanly.
+        let too_many = format!(
+            r#"{{"message":"x","watches":[{}]}}"#,
+            (0..=MAX_WATCH_PROPOSALS)
+                .map(|n| format!(
+                    r#"{{"spec":{{"id":"w{n}","name":"w","kind":"disk","limit":90}},"why":"x"}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(parse_reply(&too_many).is_err());
+        let invalid_memory =
+            r#"{"message":"x","remember":[{"kind":"task","text":"claiming a finished task"}]}"#;
+        assert!(parse_reply(invalid_memory).is_err());
     }
 
     #[test]
@@ -3519,7 +3824,7 @@ mod tests {
         // session operation, no watch, no timer.
         assert!(reply.steps.is_empty());
         assert!(reply.sessions.is_empty());
-        assert!(reply.watch.is_none());
+        assert!(reply.watches.is_empty());
         assert!(reply.schedule.is_none());
         assert!(reply.refused.is_empty());
 
@@ -3579,6 +3884,14 @@ mod tests {
         let reply = parse_reply(fragment).expect("a fragment is not a plan");
         assert_eq!(reply.message, fragment);
         assert!(reply.steps.is_empty());
+
+        // The legacy singular watch key is an action key too: wrapping it in a
+        // sentence must not smuggle a monitor proposal through as prose.
+        let watch_wrapped = r#"I would add {"watch":[{"spec":{"id":"http","name":"api","kind":"disk","limit":90},"why":"x"}]} now"#;
+        let error = parse_reply(watch_wrapped).unwrap_err();
+        assert!(error.contains("embeds a JSON action"), "{error}");
+        assert!(embeds_action(r#"{"watch":[]}"#));
+        assert!(embeds_action(r#"{"watches":[]}"#));
     }
 
     #[test]
@@ -4279,6 +4592,8 @@ mod tests {
             due_in: 42,
             thread: "s3".to_string(),
             once: false,
+            runs: 0,
+            last_run: String::new(),
         }
     }
 

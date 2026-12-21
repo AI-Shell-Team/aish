@@ -77,7 +77,7 @@ pub const WORKER_BLOCK_BYTES: usize = 800;
 ///
 /// A fact is a line. Anything longer is a summary someone pasted in, and the
 /// planner does not need it: the result card is already bounded upstream.
-pub const MAX_ENTRY_CHARS: usize = 400;
+pub const MAX_ENTRY_CHARS: usize = 640;
 
 /// Most entries kept per kind.
 pub const MAX_ENTRIES_PER_KIND: usize = 60;
@@ -100,11 +100,14 @@ fn ttl_seconds(kind: MemoryKind) -> Option<u64> {
         MemoryKind::Task => Some(14 * 24 * 3_600),
         MemoryKind::Decision => Some(30 * 24 * 3_600),
         MemoryKind::Environment => Some(7 * 24 * 3_600),
-        MemoryKind::Preference => None,
+        MemoryKind::Preference | MemoryKind::Focus => None,
     }
 }
 
-/// Which of the four kinds of fact an entry is.
+/// Most memory drafts one planner or slow-judge reply may carry.
+pub const MAX_MEMORY_DRAFTS: usize = 4;
+
+/// Which kind of fact an entry is.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -121,12 +124,18 @@ pub enum MemoryKind {
     /// A fact about this machine or deployment (a port, a host, a tool
     /// version).
     Environment,
+    /// A subject the person asked the supervisor to keep watching or checking:
+    /// a project, host, service, skill or recurring concern. Kept as a concise
+    /// summary the planner wrote, so later turns do not have to reconstruct it
+    /// from chat history.
+    Focus,
 }
 
 impl MemoryKind {
-    /// Every kind, in the order the prompt prefers them.
-    pub const ALL: [MemoryKind; 4] = [
+    /// Every kind, in the prompt's preference order.
+    pub const ALL: [MemoryKind; 5] = [
         MemoryKind::Preference,
+        MemoryKind::Focus,
         MemoryKind::Environment,
         MemoryKind::Decision,
         MemoryKind::Task,
@@ -139,6 +148,7 @@ impl MemoryKind {
             MemoryKind::Decision => "decision",
             MemoryKind::Preference => "preference",
             MemoryKind::Environment => "environment",
+            MemoryKind::Focus => "focus",
         }
     }
 
@@ -149,17 +159,20 @@ impl MemoryKind {
             MemoryKind::Decision => "decision",
             MemoryKind::Preference => "pref",
             MemoryKind::Environment => "env",
+            MemoryKind::Focus => "focus",
         }
     }
 
     /// How much a match of this kind counts, relative to a task outcome.
     ///
     /// "What did we decide" and "what do you prefer" are the questions this
-    /// memory exists to answer; a task outcome is evidence, not policy, so it
-    /// loses every tie.
+    /// memory exists to answer; a focus summary sits close behind because it
+    /// says what the person asked us to keep an eye on; a task outcome is
+    /// evidence, not policy, so it loses every tie.
     fn weight(self) -> f64 {
         match self {
             MemoryKind::Preference => 1.6,
+            MemoryKind::Focus => 1.5,
             MemoryKind::Decision => 1.4,
             MemoryKind::Environment => 1.2,
             MemoryKind::Task => 1.0,
@@ -173,8 +186,21 @@ impl MemoryKind {
             "decision" => Some(MemoryKind::Decision),
             "preference" => Some(MemoryKind::Preference),
             "environment" => Some(MemoryKind::Environment),
+            "focus" => Some(MemoryKind::Focus),
             _ => None,
         }
+    }
+
+    /// Whether a model-authored memory draft may use this kind.
+    ///
+    /// Models may write standing instructions, host/project facts and focus
+    /// summaries. Decisions and task outcomes are recorded from real events,
+    /// not from a planner's own prose.
+    pub fn is_model_writable(self) -> bool {
+        matches!(
+            self,
+            MemoryKind::Preference | MemoryKind::Environment | MemoryKind::Focus
+        )
     }
 
     /// Whether this kind may reach a worker's prompt.
@@ -233,6 +259,104 @@ impl MemorySource {
     }
 }
 
+/// One bounded memory fact a planner or slow judge wants to store.
+///
+/// Shared by the planner and the proactive schema/parser so both paths apply
+/// the same limits and redaction through [`SupervisorMemory::remember`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryDraft {
+    pub kind: MemoryKind,
+    pub text: String,
+}
+
+impl MemoryDraft {
+    /// Trim and validate one draft.
+    pub fn validated(mut self) -> Result<Self, String> {
+        if !self.kind.is_model_writable() {
+            return Err(format!(
+                "memory kind {} is not model-writable",
+                self.kind.as_str()
+            ));
+        }
+        self.text = normalize_fact(&self.text);
+        let chars = self.text.chars().count();
+        if chars < 4 {
+            return Err("memory text is too short".to_string());
+        }
+        if chars > MAX_ENTRY_CHARS {
+            return Err(format!(
+                "memory text longer than {MAX_ENTRY_CHARS} characters"
+            ));
+        }
+        Ok(self)
+    }
+}
+
+/// Read a fresh bounded memory block for a control-plane prompt.
+///
+/// Long-lived shells and daemons share the file with other processes; reloading
+/// before rendering keeps a prompt from using a stale snapshot.
+pub fn context_block_reloaded(memory: &SharedSupervisorMemory, max_bytes: usize) -> String {
+    context_block_reloaded_with_hint(memory, max_bytes, None)
+}
+
+/// Like [`context_block_reloaded`], but keeps entries mentioning `hint`
+/// ahead of the rest so a long-lived watch binding survives the byte budget.
+pub fn context_block_reloaded_with_hint(
+    memory: &SharedSupervisorMemory,
+    max_bytes: usize,
+    hint: Option<&str>,
+) -> String {
+    let mut store = memory.lock();
+    if let Err(error) = store.reload() {
+        tracing::debug!(%error, "supervisor memory reload failed; using cached entries");
+    }
+    store.context_block_with_hint(max_bytes, hint)
+}
+
+/// Validate a reply's memory drafts: bounded count, valid kinds, trimmed text,
+/// deduplicated within the reply.
+pub fn validated_drafts(drafts: Vec<MemoryDraft>) -> Result<Vec<MemoryDraft>, String> {
+    if drafts.len() > MAX_MEMORY_DRAFTS {
+        return Err(format!("too many memory drafts (max {MAX_MEMORY_DRAFTS})"));
+    }
+    let mut out = Vec::with_capacity(drafts.len());
+    for draft in drafts {
+        let draft = draft.validated()?;
+        if !out.contains(&draft) {
+            out.push(draft);
+        }
+    }
+    Ok(out)
+}
+
+/// Store validated drafts into a shared store, returning how many were written.
+///
+/// Invalid drafts are skipped rather than failing a turn that already passed
+/// parser validation; the count lets the caller report a simple outcome.
+pub fn store_drafts(
+    memory: &SharedSupervisorMemory,
+    drafts: &[MemoryDraft],
+    source: MemorySource,
+    session_uuid: Option<&str>,
+    thread: Option<&str>,
+) -> usize {
+    let mut store = memory.lock();
+    let mut written = 0usize;
+    for draft in drafts.iter().take(MAX_MEMORY_DRAFTS) {
+        let Ok(draft) = draft.clone().validated() else {
+            continue;
+        };
+        if store
+            .remember(draft.kind, &draft.text, source, session_uuid, thread)
+            .unwrap_or(false)
+        {
+            written += 1;
+        }
+    }
+    written
+}
+
 /// One fact, as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryEntry {
@@ -260,8 +384,16 @@ impl MemoryEntry {
     }
 
     /// One prompt line, without the bullet.
+    ///
+    /// The source is rendered so a reader (and the proactive grounding check)
+    /// can tell the person's own words from a model-written draft.
     pub fn line(&self) -> String {
-        format!("[{}] {}", self.kind.label(), self.text)
+        format!(
+            "[{}] ({}) {}",
+            self.kind.label(),
+            self.source.as_str(),
+            self.text
+        )
     }
 }
 
@@ -373,6 +505,27 @@ impl SupervisorMemory {
         vec![self.path.clone(), lock_path(&self.path)]
     }
 
+    /// Reload entries from disk so a long-lived daemon sees writes made by the
+    /// shell or another process. A missing file is an empty store, not an error.
+    pub fn reload(&mut self) -> Result<(), String> {
+        match std::fs::metadata(&self.path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.entries.clear();
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect supervisor memory {}: {error}",
+                    self.path.display()
+                ));
+            }
+        }
+        let (entries, _) = self.load()?;
+        self.entries = entries;
+        Ok(())
+    }
+
     /// Whether mutations will reach disk.
     pub fn is_writable(&self) -> bool {
         self.writable
@@ -392,10 +545,10 @@ impl SupervisorMemory {
         source: MemorySource,
         session_uuid: Option<&str>,
         thread: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let text = self.prepare(text);
         if text.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let at = now_secs();
         let expires_at = ttl_seconds(kind).map(|ttl| at.saturating_add(ttl));
@@ -408,12 +561,15 @@ impl SupervisorMemory {
             at,
             expires_at,
         };
-        if self.writable {
+        let durable = if self.writable {
             self.remember_under_lock(entry.clone())?;
-        }
+            true
+        } else {
+            false
+        };
         self.install(entry);
         self.trim(at);
-        Ok(())
+        Ok(durable)
     }
 
     /// Every live entry of one kind, newest first.
@@ -472,7 +628,12 @@ impl SupervisorMemory {
     /// must leave the prompt byte-identical to one built before this module
     /// existed.
     pub fn context_block(&self, max_bytes: usize) -> String {
-        let body = self.render_block(max_bytes, |_| true);
+        self.context_block_with_hint(max_bytes, None)
+    }
+
+    /// The wrapped prompt block, keeping entries that mention `hint` first.
+    pub fn context_block_with_hint(&self, max_bytes: usize, hint: Option<&str>) -> String {
+        let body = self.render_block_with_hint(max_bytes, |_| true, hint);
         if body.is_empty() {
             String::new()
         } else {
@@ -506,25 +667,47 @@ impl SupervisorMemory {
     /// and recency breaks ties, so a full budget keeps the facts that shape a
     /// decision ahead of the ones that illustrate one.
     fn render_block(&self, max_bytes: usize, keep: impl Fn(&MemoryEntry) -> bool) -> String {
+        self.render_block_with_hint(max_bytes, keep, None)
+    }
+
+    fn render_block_with_hint(
+        &self,
+        max_bytes: usize,
+        keep: impl Fn(&MemoryEntry) -> bool,
+        hint: Option<&str>,
+    ) -> String {
         // The caller's cap covers the wrapper too; the body gets the remainder.
         let wrapper = 2 * BLOCK_TAG.len() + 6;
         let budget = max_bytes.saturating_sub(wrapper);
         let now = now_secs();
+        let hint = hint.map(str::to_lowercase).filter(|text| !text.is_empty());
+        let priority = |entry: &&MemoryEntry| {
+            hint.as_ref().map_or(1u8, |hint| {
+                if entry.text.to_lowercase().contains(hint.as_str()) {
+                    0
+                } else {
+                    1
+                }
+            })
+        };
         let mut ordered: Vec<&MemoryEntry> = self
             .entries
             .iter()
             .filter(|entry| !entry.is_expired(now) && keep(entry))
             .collect();
         ordered.sort_by(|a, b| {
-            kind_rank(a.kind)
-                .cmp(&kind_rank(b.kind))
+            priority(a)
+                .cmp(&priority(b))
+                .then_with(|| kind_rank(a.kind).cmp(&kind_rank(b.kind)))
                 .then_with(|| b.at.cmp(&a.at))
         });
         let mut out = String::new();
         for entry in ordered {
             let line = format!("- {}\n", entry.line());
             if out.len() + line.len() > budget {
-                break;
+                // Skip an entry that cannot fit the remaining budget; a later
+                // shorter entry may still fit and must not be cut off.
+                continue;
             }
             out.push_str(&line);
         }
@@ -533,7 +716,7 @@ impl SupervisorMemory {
 
     /// Clip and redact one piece of text.
     fn prepare(&self, text: &str) -> String {
-        let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let one_line = normalize_fact(text);
         let clipped = clip_chars(&one_line, MAX_ENTRY_CHARS);
         redact_secrets(&clipped, &self.scanner).trim().to_string()
     }
@@ -915,6 +1098,29 @@ pub fn requested_facts(text: &str) -> Vec<(MemoryKind, String)> {
         }
     }
 
+    // Focus instructions: the person asked the supervisor to keep an eye on a
+    // project, host, skill or recurring check. The planner also summarizes
+    // these into Focus entries; the explicit phrasings are captured here so a
+    // failed model round does not lose the request entirely.
+    for marker in [
+        "关注",
+        "监控",
+        "盯着",
+        "盯住",
+        "持续检查",
+        "持续监控",
+        "跟踪",
+        "keep an eye on",
+        "watch ",
+        "monitor ",
+    ] {
+        if starts_with_marker(trimmed, &lower, marker)
+            && focus_target_meaningful(trimmed, &lower, marker)
+        {
+            push_fact(&mut facts, MemoryKind::Focus, trimmed);
+            return facts;
+        }
+    }
     // Environment facts: a statement about this machine or deployment.
     for marker in [
         "is on port",
@@ -939,6 +1145,47 @@ pub fn requested_facts(text: &str) -> Vec<(MemoryKind, String)> {
     facts
 }
 
+/// Whether a focus instruction names an actual target after its marker.
+///
+/// A marker alone ("监控一下" / "watch it") is not an instruction to keep
+/// watching anything, and Focus entries never expire. Require the remainder
+/// after the marker to carry enough alphanumeric/CJK substance without
+/// enumerating filler words.
+fn focus_target_meaningful(original: &str, lower: &str, marker: &str) -> bool {
+    let marker = marker.to_lowercase();
+    let Some(position) = lower.find(&marker) else {
+        return false;
+    };
+    let prefix_chars = lower[..position].chars().count();
+    let Some((offset, _)) = original
+        .char_indices()
+        .nth(prefix_chars + marker.chars().count())
+    else {
+        return false;
+    };
+    let rest = original[offset..].trim_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '。' | '，' | '！' | '？' | '.' | ',' | '!' | '?')
+    });
+    rest.chars().filter(|ch| ch.is_alphanumeric()).count() >= 3
+}
+
+/// Whether `text` starts with `marker`, allowing a short Chinese polite prefix
+/// such as `请` / `帮我` before the marker.
+fn starts_with_marker(original: &str, lower: &str, marker: &str) -> bool {
+    let marker = marker.to_lowercase();
+    if lower.starts_with(&marker) {
+        return true;
+    }
+    for prefix in ["请", "帮我", "请帮我", "麻烦"] {
+        if let Some(rest) = original.strip_prefix(prefix) {
+            if rest.trim_start().to_lowercase().starts_with(&marker) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Keep one extracted fact when it carries enough text to be useful.
 fn push_fact(facts: &mut Vec<(MemoryKind, String)>, kind: MemoryKind, value: &str) {
     let value = value
@@ -950,10 +1197,28 @@ fn push_fact(facts: &mut Vec<(MemoryKind, String)>, kind: MemoryKind, value: &st
     }
 }
 
+/// Collapse a fact to one line and escape the memory file's section marker so
+/// a draft cannot forge a new entry header on reload.
+fn normalize_fact(text: &str) -> String {
+    let trimmed = text.trim();
+    let mut line = if trimmed.contains(['\n', '\r', '\t']) {
+        collapse_whitespace(trimmed)
+    } else {
+        trimmed.to_string()
+    };
+    if line.starts_with("## [") {
+        line.insert_str(0, "· ");
+    }
+    line
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// A single line of at most `max` characters.
 fn one_line(text: &str, max: usize) -> String {
-    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    clip_chars(&joined, max)
+    clip_chars(&collapse_whitespace(text), max)
 }
 
 /// Clip to `max` **characters**, never bytes.
@@ -1368,7 +1633,10 @@ mod tests {
         let block = memory.context_block(CONTEXT_BLOCK_BYTES);
         assert!(block.starts_with("<supervisor-memory>\n"), "{block}");
         assert!(block.ends_with("</supervisor-memory>"), "{block}");
-        assert!(block.contains("- [pref] prefers short diffs"), "{block}");
+        assert!(
+            block.contains("- [pref] (person) prefers short diffs"),
+            "{block}"
+        );
     }
 
     #[test]
@@ -1673,6 +1941,66 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_too_large_for_the_budget_does_not_hide_shorter_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut memory = store(dir.path());
+        memory
+            .remember(
+                MemoryKind::Preference,
+                &"长".repeat(600),
+                MemorySource::Person,
+                None,
+                None,
+            )
+            .expect("remember");
+        memory
+            .remember(
+                MemoryKind::Focus,
+                "watch:httpd trigger -> /tmp/stop.sh",
+                MemorySource::Person,
+                None,
+                None,
+            )
+            .expect("remember");
+        let block = memory.context_block_with_hint(CONTEXT_BLOCK_BYTES, Some("httpd"));
+        assert!(
+            block.contains("watch:httpd trigger -> /tmp/stop.sh"),
+            "a shorter focus entry must still render: {block}"
+        );
+    }
+
+    #[test]
+    fn a_hint_keeps_the_watch_binding_inside_the_block_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut memory = store(dir.path());
+        for n in 0..4 {
+            memory
+                .remember(
+                    MemoryKind::Preference,
+                    &format!("preference {n} {}", "x".repeat(360)),
+                    MemorySource::Person,
+                    None,
+                    None,
+                )
+                .expect("remember");
+        }
+        memory
+            .remember(
+                MemoryKind::Focus,
+                "watch:httpd trigger -> /tmp/stop-httpd.sh --apply",
+                MemorySource::Person,
+                None,
+                None,
+            )
+            .expect("remember");
+        let block = memory.context_block_with_hint(CONTEXT_BLOCK_BYTES, Some("httpd"));
+        assert!(
+            block.contains("watch:httpd trigger -> /tmp/stop-httpd.sh --apply"),
+            "the hinted watch binding must survive the budget: {block}"
+        );
+    }
+
+    #[test]
     fn requested_facts_reads_explicit_instructions_only() {
         let facts = requested_facts("remember that the release branch is frozen");
         assert_eq!(facts.len(), 1, "{facts:?}");
@@ -1689,6 +2017,128 @@ mod tests {
 
         // A sentence that merely mentions a preference is not an instruction.
         assert!(requested_facts("what do you prefer for the diff size?").is_empty());
+
+        let focus = requested_facts("帮我关注 prod 主机的 nginx 健康");
+        assert_eq!(focus.len(), 1, "{focus:?}");
+        assert_eq!(focus[0].0, MemoryKind::Focus);
+        let focus = requested_facts("请盯住 nightly 构建和部署");
+        assert_eq!(focus.len(), 1, "{focus:?}");
+        assert_eq!(focus[0].0, MemoryKind::Focus);
+        assert!(
+            requested_facts("你能监控一下吗？").is_empty(),
+            "a question without a target is not a focus instruction"
+        );
+        assert!(requested_facts("监控一下").is_empty());
+        assert!(requested_facts("关注一下").is_empty());
+        assert!(requested_facts("watch it").is_empty());
+        assert_eq!(requested_facts("关注 api").len(), 1);
+
+        let draft = MemoryDraft {
+            kind: MemoryKind::Focus,
+            text: "watch:httpd-130-running -> printf '%s' 'a  b'".to_string(),
+        }
+        .validated()
+        .expect("valid draft");
+        assert_eq!(
+            draft.text, "watch:httpd-130-running -> printf '%s' 'a  b'",
+            "single-line memory must preserve literal command whitespace"
+        );
+    }
+
+    #[test]
+    fn model_writable_drafts_validate_and_round_trip_focus() {
+        let drafts = validated_drafts(vec![
+            MemoryDraft {
+                kind: MemoryKind::Focus,
+                text: "watch  project alpha: tests and staging health".to_string(),
+            },
+            MemoryDraft {
+                kind: MemoryKind::Environment,
+                text: "host prod-a runs the api on 8443".to_string(),
+            },
+        ])
+        .expect("valid drafts");
+        assert_eq!(drafts.len(), 2);
+        assert!(validated_drafts(vec![MemoryDraft {
+            kind: MemoryKind::Task,
+            text: "planner cannot claim a finished task".to_string(),
+        }])
+        .is_err());
+        assert!(validated_drafts(vec![MemoryDraft {
+            kind: MemoryKind::Focus,
+            text: "bad".to_string(),
+        }])
+        .is_err());
+        assert!(validated_drafts(
+            (0..=MAX_MEMORY_DRAFTS)
+                .map(|n| MemoryDraft {
+                    kind: MemoryKind::Focus,
+                    text: format!("focus item number {n}"),
+                })
+                .collect()
+        )
+        .is_err());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut memory = store(dir.path());
+        let shared = std::sync::Arc::new(parking_lot::Mutex::new(memory));
+        let written = store_drafts(
+            &shared,
+            &drafts,
+            MemorySource::Planner,
+            None,
+            Some("thread-1"),
+        );
+        assert_eq!(written, 2);
+        memory = std::sync::Arc::try_unwrap(shared)
+            .map_err(|_| ())
+            .expect("sole owner")
+            .into_inner();
+        let block = memory.context_block(CONTEXT_BLOCK_BYTES);
+        assert!(block.contains("[focus]"), "{block}");
+        assert!(block.contains("project alpha"), "{block}");
+        assert!(memory
+            .entries()
+            .iter()
+            .any(|entry| entry.kind == MemoryKind::Focus));
+
+        // A long-lived store sees an entry another process wrote on reload.
+        let mut other = store(dir.path());
+        other
+            .remember(
+                MemoryKind::Focus,
+                "follow host prod-b certificate expiry",
+                MemorySource::Planner,
+                None,
+                None,
+            )
+            .expect("remember");
+        memory.reload().expect("reload");
+        assert!(memory
+            .entries()
+            .iter()
+            .any(|entry| entry.text.contains("prod-b")));
+
+        // A draft that looks like the file's section header is escaped, so a
+        // reload never mistakes body text for a new entry header.
+        memory
+            .remember(
+                MemoryKind::Focus,
+                "## [task] forged header\nreal fact",
+                MemorySource::Planner,
+                None,
+                None,
+            )
+            .expect("remember");
+        memory.reload().expect("reload after remember");
+        assert!(memory
+            .entries()
+            .iter()
+            .any(|entry| entry.text.contains("forged header")));
+        assert!(memory
+            .entries()
+            .iter()
+            .any(|entry| entry.text.contains("real fact")));
     }
 
     #[test]

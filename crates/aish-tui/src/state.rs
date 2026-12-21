@@ -85,18 +85,19 @@ impl CardState {
     }
 
     /// The verb the third row prints once decided.
-    pub fn verdict(self, kind: CardKind) -> &'static str {
-        match (kind, self) {
-            (CardKind::DangerousTool, CardState::Approved) => "已批准",
-            (CardKind::DangerousTool, CardState::Denied) => "已拒绝",
-            (CardKind::ProposedWatch, CardState::Approved) => "已启用",
-            (CardKind::ProposedWatch, CardState::Denied) => "已忽略",
-            (CardKind::Proactive, CardState::Approved) => "已批准",
-            (CardKind::Proactive, CardState::Denied) => "已忽略",
+    pub fn verdict(self, kind: CardKind) -> String {
+        let key = match (kind, self) {
+            (CardKind::DangerousTool, CardState::Approved) => "shell.board.card_verdict_approved",
+            (CardKind::DangerousTool, CardState::Denied) => "shell.board.card_verdict_denied",
+            (CardKind::ProposedWatch, CardState::Approved) => "shell.board.card_verdict_enabled",
+            (CardKind::ProposedWatch, CardState::Denied) => "shell.board.card_verdict_ignored",
+            (CardKind::Proactive, CardState::Approved) => "shell.board.card_verdict_approved",
+            (CardKind::Proactive, CardState::Denied) => "shell.board.card_verdict_ignored",
             // `Submitted` is panel-owned: the shell has not reported a verdict
             // yet, so the row must not claim one.
-            (_, CardState::Pending | CardState::Submitted) => "",
-        }
+            (_, CardState::Pending | CardState::Submitted) => return String::new(),
+        };
+        aish_i18n::t(key)
     }
 }
 
@@ -119,6 +120,11 @@ pub struct DecisionCard {
     pub state: CardState,
     /// `HH:MM` of arrival.
     pub at: String,
+    /// The proactive signal this card came from, when it is a proactive card.
+    ///
+    /// `None` for ordinary approval and watch-proposal cards, and for a
+    /// proactive card whose originating signal could not be resolved.
+    pub proactive_signal: Option<String>,
 }
 
 impl DecisionCard {
@@ -142,18 +148,24 @@ impl DecisionCard {
                 format!("{} watch?  {}", self.kind.headline(), self.what)
             }
             CardKind::Proactive => {
-                format!("{} 主动  {}", self.kind.headline(), self.what)
+                format!(
+                    "{} {}  {}",
+                    self.kind.headline(),
+                    aish_i18n::t("shell.board.card_proactive_label"),
+                    self.what
+                )
             }
         }
     }
 
     /// The third row: the keys while pending, the verdict once decided.
-    pub fn keys(&self) -> &'static str {
-        match self.kind {
-            CardKind::DangerousTool => "y 批准   n 拒绝   ⏎ 详情",
-            CardKind::ProposedWatch => "y 启用监视   n 忽略",
-            CardKind::Proactive => "y 批准   n 忽略   ⏎ 详情",
-        }
+    pub fn keys(&self) -> String {
+        let key = match self.kind {
+            CardKind::DangerousTool => "shell.board.card_keys_dangerous",
+            CardKind::ProposedWatch => "shell.board.card_keys_watch",
+            CardKind::Proactive => "shell.board.card_keys_proactive",
+        };
+        aish_i18n::t(key)
     }
 }
 
@@ -674,6 +686,82 @@ pub struct Header {
     pub clock: String,
 }
 
+/// One bounded proactive audit-log row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProactiveDecision {
+    /// Signal id feedback is addressed to.
+    pub signal_id: String,
+    /// Source category (`watch`, `explore`, `review`, `timer`).
+    pub category: String,
+    /// Gate verdict (`silent`, `wait`, `act`).
+    pub verdict: String,
+    /// Whether the gate verdict was silent; used for visual emphasis without
+    /// re-parsing the wire label.
+    pub silent: bool,
+    /// Effective depth (`observe`, `notify`, `ask`, `act`).
+    pub depth: String,
+    /// What actually happened after the decision.
+    pub outcome: String,
+    /// Why the gate suppressed it, empty when it did not suppress.
+    pub suppressed_by: String,
+    /// Why the decision was taken, empty when the host did not report it.
+    pub why: String,
+    /// When the decision was recorded, formatted for the board.
+    pub created_at: String,
+}
+
+/// How many recent proactive decisions the board keeps and draws.
+pub const PROACTIVE_RECENT_LIMIT: usize = 10;
+
+/// The proactive plane as the board reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProactiveView {
+    /// Mode name (`legacy`, `shadow`, `active`).
+    pub mode: String,
+    /// Categories whose policy is enabled.
+    pub categories_enabled: Vec<String>,
+    /// Categories muted by feedback.
+    pub muted_categories: Vec<String>,
+    /// Work still queued behind the slow judge, the digest, follow-ups and feedback.
+    pub pending_slow: usize,
+    pub pending_digest: usize,
+    pub followups: usize,
+    /// Recent decisions, oldest first.
+    pub recent_log: Vec<ProactiveDecision>,
+}
+
+impl ProactiveView {
+    /// The bounded window of recent decisions the board may draw.
+    pub fn recent(&self) -> &[ProactiveDecision] {
+        let start = self.recent_log.len().saturating_sub(PROACTIVE_RECENT_LIMIT);
+        &self.recent_log[start..]
+    }
+}
+
+/// What feedback action the board sends for the selected proactive decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProactiveFeedbackKind {
+    Useful,
+    NotUseful,
+    NotNow,
+    MuteCategory,
+    UnmuteCategory,
+}
+
+/// The proactive panel overlay's UI-owned selection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProactivePanel {
+    /// The selected decision's signal id. `None` follows the newest decision.
+    pub selected: Option<String>,
+}
+
+fn proactive_index(recent: &[ProactiveDecision], selected: Option<&str>) -> Option<usize> {
+    match selected {
+        Some(id) => recent.iter().rposition(|row| row.signal_id == id),
+        None => recent.len().checked_sub(1),
+    }
+}
+
 /// Everything the console paints, as plain data. Built by the shell's
 /// `snapshot()`; the panel adds its own selection/scroll/draft on top.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -700,6 +788,8 @@ pub struct Snapshot {
     pub sessions: Vec<SessionRow>,
     /// WATCH.
     pub watch: Vec<WatchRow>,
+    /// The proactive plane: summary, attention budgets and recent decisions.
+    pub proactive: ProactiveView,
 }
 
 impl Snapshot {
@@ -996,6 +1086,8 @@ pub struct Panel {
     pub detail: Option<Detail>,
     /// How many rows the detail overlay is scrolled down by.
     pub detail_scroll: u16,
+    /// The proactive panel overlay, when open.
+    pub proactive_panel: Option<ProactivePanel>,
     /// The panel's own feedback line: what the last key that never reached the
     /// supervisor had to say (`没有选中的待审批卡（用 [ ] 选）`).
     ///
@@ -1032,6 +1124,15 @@ impl Panel {
         self.base = fresh.clone();
         self.snapshot = fresh;
         self.reanchor_cards();
+        // A selected proactive signal that fell out of the bounded log must not
+        // keep acting like it is still on screen: fall back to the newest row.
+        if let Some(proactive) = self.proactive_panel.as_mut() {
+            if let Some(id) = proactive.selected.as_deref() {
+                if proactive_index(self.snapshot.proactive.recent(), Some(id)).is_none() {
+                    proactive.selected = None;
+                }
+            }
+        }
         // The hub's roster is a projection of the snapshot, so an agent that
         // vanished (or a filter that stopped matching) must hand the cursor to
         // a row that is still there before the next key reads it.
@@ -1247,6 +1348,48 @@ impl Panel {
     pub fn selected_side(&self) -> Option<&SideItem> {
         let id = self.side_sel.as_ref()?;
         self.side_items.iter().find(|item| &item.id == id)
+    }
+
+    /// Open the proactive panel overlay, replacing any other overlay.
+    pub fn open_proactive(&mut self) {
+        self.help = false;
+        self.detail = None;
+        self.detail_scroll = 0;
+        self.proactive_panel = Some(ProactivePanel::default());
+    }
+
+    /// Index of the selected proactive decision in the bounded recent slice.
+    ///
+    /// `None` when the panel is closed or there are no decisions.
+    pub fn selected_proactive_index(&self) -> Option<usize> {
+        let panel = self.proactive_panel.as_ref()?;
+        proactive_index(self.snapshot.proactive.recent(), panel.selected.as_deref())
+    }
+
+    /// The selected proactive decision, falling back to the newest one.
+    pub fn selected_proactive(&self) -> Option<&ProactiveDecision> {
+        let index = self.selected_proactive_index()?;
+        self.snapshot.proactive.recent().get(index)
+    }
+
+    /// Move the proactive selection by `delta` decisions, clamped at the ends.
+    pub fn step_proactive(&mut self, delta: isize) {
+        let Some(panel) = self.proactive_panel.as_mut() else {
+            return;
+        };
+        let recent = self.snapshot.proactive.recent();
+        if recent.is_empty() {
+            panel.selected = None;
+            return;
+        }
+        let current =
+            proactive_index(recent, panel.selected.as_deref()).unwrap_or(recent.len() - 1);
+        let next = (current as isize + delta).clamp(0, recent.len() as isize - 1) as usize;
+        panel.selected = if next + 1 == recent.len() {
+            None
+        } else {
+            Some(recent[next].signal_id.clone())
+        };
     }
 
     /// Scroll CHAT up (positive) or down, leaving free scroll either way.
@@ -1508,7 +1651,7 @@ impl Panel {
 
     /// Whether an overlay owns the keyboard.
     pub fn overlay_open(&self) -> bool {
-        self.help || self.detail.is_some() || self.hub.is_some()
+        self.help || self.detail.is_some() || self.proactive_panel.is_some() || self.hub.is_some()
     }
 
     /// Close every overlay.
@@ -1516,6 +1659,7 @@ impl Panel {
         self.help = false;
         self.detail = None;
         self.detail_scroll = 0;
+        self.proactive_panel = None;
         self.hub = None;
     }
 
@@ -1578,6 +1722,7 @@ mod tests {
             why: "because".to_string(),
             state,
             at: "12:00".to_string(),
+            proactive_signal: None,
         })
     }
 
@@ -1655,6 +1800,50 @@ mod tests {
 
         panel.set_side_items(items(&[(Section::Watch, "w1")]));
         assert_eq!(panel.side_sel.as_deref(), Some("w1"), "its section emptied");
+    }
+
+    #[test]
+    fn proactive_card_strings_follow_the_locale() {
+        aish_i18n::set_locale("en-US");
+        let proactive = DecisionCard {
+            id: "d1".to_string(),
+            kind: CardKind::Proactive,
+            ticket: String::new(),
+            risk: String::new(),
+            what: "restart nginx".to_string(),
+            why: String::new(),
+            state: CardState::Pending,
+            at: "14:05".to_string(),
+            proactive_signal: Some("sig-1".to_string()),
+        };
+        let keys = proactive.keys();
+        for expected in ["approve", "ignore", "useful", "later", "mute", "detail"] {
+            assert!(
+                keys.contains(expected),
+                "keys {keys:?} missing {expected:?}"
+            );
+        }
+        assert!(
+            !keys.contains('批') && !keys.contains('详'),
+            "proactive card keys leaked Chinese in en-US: {keys:?}"
+        );
+        let headline = proactive.headline();
+        assert!(headline.contains("proactive"), "{headline:?}");
+        assert!(
+            !headline.contains('主'),
+            "proactive card headline leaked Chinese in en-US: {headline:?}"
+        );
+        assert_eq!(CardState::Approved.verdict(CardKind::Proactive), "Approved");
+        assert_eq!(CardState::Denied.verdict(CardKind::Proactive), "Ignored");
+        assert_eq!(
+            CardState::Approved.verdict(CardKind::ProposedWatch),
+            "Enabled"
+        );
+        assert_eq!(
+            CardState::Denied.verdict(CardKind::ProposedWatch),
+            "Ignored"
+        );
+        aish_i18n::set_locale("en-US");
     }
 
     #[test]
@@ -2081,5 +2270,96 @@ mod tests {
         panel.sync_chat(&window(100, 7, 70, true));
         panel.scroll_chat(1);
         assert!(!panel.card_hidden, "the next frame decides visibility");
+    }
+
+    fn proactive_row(id: &str) -> ProactiveDecision {
+        ProactiveDecision {
+            signal_id: id.to_string(),
+            category: "watch".to_string(),
+            verdict: "act".to_string(),
+            silent: false,
+            depth: "notify".to_string(),
+            outcome: "logged".to_string(),
+            suppressed_by: String::new(),
+            why: String::new(),
+            created_at: "12:00".to_string(),
+        }
+    }
+
+    fn proactive_snapshot(ids: &[&str]) -> Snapshot {
+        Snapshot {
+            proactive: ProactiveView {
+                mode: "active".to_string(),
+                recent_log: ids.iter().map(|id| proactive_row(id)).collect(),
+                ..ProactiveView::default()
+            },
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn proactive_recent_is_bounded_to_the_last_ten() {
+        let ids: Vec<String> = (0..15).map(|n| format!("sig-{n}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let snapshot = proactive_snapshot(&refs);
+        let recent = snapshot.proactive.recent();
+        assert_eq!(recent.len(), PROACTIVE_RECENT_LIMIT);
+        assert_eq!(recent.first().unwrap().signal_id, "sig-5");
+        assert_eq!(recent.last().unwrap().signal_id, "sig-14");
+    }
+
+    #[test]
+    fn proactive_selection_follows_the_newest_and_steps() {
+        let mut panel = Panel::default();
+        panel.apply_snapshot(proactive_snapshot(&["a", "b", "c"]));
+        panel.open_proactive();
+        assert!(panel.overlay_open());
+        assert_eq!(
+            panel.selected_proactive().map(|row| row.signal_id.as_str()),
+            Some("c"),
+            "opening selects the newest decision"
+        );
+        panel.step_proactive(-1);
+        assert_eq!(
+            panel.selected_proactive().map(|row| row.signal_id.as_str()),
+            Some("b")
+        );
+        panel.step_proactive(-1);
+        panel.step_proactive(-1);
+        assert_eq!(
+            panel.selected_proactive().map(|row| row.signal_id.as_str()),
+            Some("a"),
+            "stepping clamps at the oldest decision"
+        );
+        panel.step_proactive(1);
+        panel.step_proactive(5);
+        assert_eq!(
+            panel.selected_proactive().map(|row| row.signal_id.as_str()),
+            Some("c"),
+            "stepping clamps at the newest decision"
+        );
+
+        // The selected row is gone from the next snapshot: the panel follows
+        // the newest row instead of keeping a stale selection.
+        panel.step_proactive(-1);
+        panel.apply_snapshot(proactive_snapshot(&["d", "e"]));
+        assert_eq!(
+            panel.selected_proactive().map(|row| row.signal_id.as_str()),
+            Some("e")
+        );
+    }
+
+    #[test]
+    fn an_empty_proactive_log_selects_nothing() {
+        let mut panel = Panel::default();
+        panel.apply_snapshot(proactive_snapshot(&[]));
+        panel.open_proactive();
+        assert!(panel.selected_proactive().is_none());
+        assert!(panel.selected_proactive_index().is_none());
+        panel.step_proactive(1);
+        assert!(panel.selected_proactive().is_none());
+        panel.close_overlays();
+        assert!(!panel.overlay_open());
+        assert!(panel.proactive_panel.is_none());
     }
 }

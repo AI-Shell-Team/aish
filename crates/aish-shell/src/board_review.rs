@@ -722,6 +722,19 @@ pub trait ReviewSink {
     fn send_back(&self, ticket: &str, text: &str) -> Result<(), String>;
     /// Dispatch follow-up steps; returns the ids actually created.
     fn plan(&self, thread: &str, goal: &str, steps: &[PlanStep]) -> Result<Vec<String>, String>;
+    /// Atomically verify the review event is still current, retain its
+    /// per-criterion verdicts on the result card, and accept the ticket.
+    ///
+    /// Defaulted for simple test doubles: they accept without storing
+    /// criteria. The supervisor-backed sinks override this with an atomic
+    /// implementation.
+    fn accept_review(
+        &self,
+        event: &ReviewEvent,
+        _card_acceptance: Vec<String>,
+    ) -> Result<(), String> {
+        self.accept(&event.ticket)
+    }
 }
 
 /// What one review round did, in the order it did it.
@@ -733,6 +746,12 @@ pub struct ReviewOutcome {
     pub returned: bool,
     /// Follow-up tickets this round created.
     pub created: Vec<String>,
+    /// Per-criterion verdicts an accepted round retained.
+    ///
+    /// Stored on the ticket's result card as well, so the detail overlay shows
+    /// each criterion with its pass/fail mark and evidence; CHAT still carries
+    /// only the one-line summary.
+    pub criteria: Vec<CriterionVerdict>,
     /// Lines for CHAT, in the order they happened. The caller posts them as the
     /// supervisor; nothing here reaches the local ring on its own.
     pub lines: Vec<String>,
@@ -769,18 +788,37 @@ pub fn apply(
     let check = enforce_acceptance(event, reply);
     let last_round = event.is_last_round();
     let accepts = check.accept && event.kind == ReviewKind::Completed;
+    let mut checklist_summary: Option<(usize, usize)> = None;
     if accepts {
-        match sink.accept(&event.ticket) {
+        let card_acceptance = if reply.criteria.is_empty() {
+            Vec::new()
+        } else {
+            review_criteria_lines(event, &reply.criteria)
+        };
+        if !card_acceptance.is_empty() {
+            let met = card_acceptance
+                .iter()
+                .filter(|line| line.starts_with("✓ "))
+                .count();
+            checklist_summary = Some((met, card_acceptance.len()));
+        }
+        match sink.accept_review(event, card_acceptance) {
             Ok(()) => {
                 outcome.accepted = true;
                 // A title is the person's own sentence and can be 200 characters;
                 // pasted into every verdict line it is what turns one CHAT row
                 // into four. The summary keeps its room, the title is cut.
-                outcome.lines.push(format!(
+                let mut line = format!(
                     "✓ {} 完成：{}",
                     bounded_display(&event.title, MAX_TITLE_IN_LINE),
-                    first_line(&event.card)
-                ));
+                    aish_supervisor::card::ResultCard::chat_headline(&event.card, 180)
+                );
+                let message = reply.reply.message.trim();
+                if !message.is_empty() {
+                    line.push_str(&format!(" — {}", bounded_display(message, 160)));
+                }
+                outcome.lines.push(line);
+                outcome.criteria = reply.criteria.clone();
             }
             Err(error) => outcome
                 .lines
@@ -924,27 +962,19 @@ pub fn apply(
     // round (the ticket was already accepted) or a refused command already has
     // its own `▲` line above, and a verdict there would claim a decision nobody
     // made.
-    if outcome.accepted || outcome.returned {
+    // The acceptance line already states the verdict and result; a second
+    // "复盘通过" notice would repeat it. A hand-back still gets its explanatory
+    // verdict line because no acceptance line exists for it.
+    if outcome.returned {
         outcome
             .lines
             .push(reply.verdict_line(event, outcome.accepted));
     }
-    if outcome.accepted && !reply.criteria.is_empty() {
-        // A passing verdict is only auditable if the person can see what each
-        // criterion was checked against. Keep each line bounded: this is a
-        // receipt for the criteria, not a second copy of the report.
-        for (index, criterion) in reply.criteria.iter().enumerate() {
-            if !criterion.met {
-                continue;
-            }
-            let evidence = criterion.evidence.trim();
-            outcome.lines.push(format!(
-                "· 验收 {}/{} ✓ {} — {}",
-                index + 1,
-                reply.criteria.len(),
-                bounded_display(criterion.criterion.trim(), 80),
-                bounded_display(evidence, 140)
-            ));
+    if outcome.accepted {
+        if let Some((met, total)) = checklist_summary.filter(|(_, total)| *total > 1) {
+            // Count against the same merged checklist written to the card, so
+            // an unreturned criterion shows up as unchecked in the denominator.
+            outcome.lines.push(format!("· 验收 {met}/{total} 项通过"));
         }
     }
     // A round that reached no verdict at all — an exception the model did not
@@ -1002,6 +1032,73 @@ fn sessions_not_run(batch: &aish_supervisor::hub::SessionBatch) -> String {
     line
 }
 
+/// Format per-criterion verdicts for the result card, keeping original
+/// criteria the reviewer did not return (marked unchecked).
+pub fn review_criteria_lines(event: &ReviewEvent, criteria: &[CriterionVerdict]) -> Vec<String> {
+    let format_verdict = |criterion: &str, verdict: &CriterionVerdict| {
+        let criterion = criterion.trim();
+        let mark = if verdict.met { "✓" } else { "✗" };
+        let evidence = verdict.evidence.trim();
+        if evidence.is_empty() {
+            format!("{mark} {criterion}")
+        } else {
+            format!("{mark} {criterion} — {evidence}")
+        }
+    };
+    let mut used = vec![false; criteria.len()];
+    let mut lines: Vec<String> = Vec::new();
+    for (index, original) in event.acceptance.iter().enumerate() {
+        let matched = criteria
+            .iter()
+            .enumerate()
+            .find(|(candidate, verdict)| {
+                if used[*candidate] {
+                    return false;
+                }
+                let returned = verdict.criterion.trim();
+                (!returned.is_empty() && returned == original.trim())
+                    || (returned.is_empty() && *candidate == index)
+            })
+            .map(|(candidate, verdict)| {
+                used[candidate] = true;
+                verdict
+            });
+        match matched {
+            Some(verdict) => lines.push(format_verdict(original, verdict)),
+            // A criterion the reviewer did not return stays listed, unchecked.
+            None => lines.push(format!("☐ {}", original.trim())),
+        }
+    }
+    for (candidate, verdict) in criteria.iter().enumerate() {
+        if used[candidate] {
+            continue;
+        }
+        let criterion = verdict.criterion.trim();
+        if criterion.is_empty() {
+            continue;
+        }
+        lines.push(format_verdict(criterion, verdict));
+    }
+    lines
+}
+
+/// The supervisor-backed atomic review acceptance shared by all sinks.
+pub fn accept_review_on(
+    supervisor: &aish_supervisor::Supervisor,
+    event: &ReviewEvent,
+    card_acceptance: Vec<String>,
+) -> Result<(), String> {
+    supervisor
+        .accept_review_with_criteria(
+            &event.ticket,
+            &event.card,
+            event.card_truncated,
+            &event.acceptance,
+            card_acceptance,
+        )
+        .map_err(|refusal| refusal.to_string())
+}
+
 /// The in-process sink: the supervisor's own commands.
 ///
 /// Exists so a test can drive [`apply`] against the real state machine — real
@@ -1024,6 +1121,14 @@ impl ReviewSink for aish_supervisor::Supervisor {
         Ok(aish_supervisor::Supervisor::accept_plan(
             self, &thread, goal, steps,
         ))
+    }
+
+    fn accept_review(
+        &self,
+        event: &ReviewEvent,
+        card_acceptance: Vec<String>,
+    ) -> Result<(), String> {
+        accept_review_on(self, event, card_acceptance)
     }
 }
 
@@ -1880,6 +1985,7 @@ mod tests {
             blocked_by: String::new(),
             dependency_held: false,
             waiting_on: Vec::new(),
+            workdir: String::new(),
         }
     }
 
@@ -2001,6 +2107,10 @@ mod tests {
             origin: WatchOrigin::Default,
             kind: WatchKind::Disk,
             note: String::new(),
+            command: String::new(),
+            interval_secs: 0,
+            priority: 0,
+            failed: false,
         }
     }
 
@@ -2220,9 +2330,10 @@ mod tests {
         let reply_accept = ReviewReply {
             accept: true,
             reply: Reply {
-                message: "done".to_string(),
+                message: "done — Deployment remains unverified".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -2302,6 +2413,144 @@ mod tests {
                 == Stage::Ended,
             "the card is ended"
         );
+        let card = supervisor
+            .sessions_overview()
+            .into_iter()
+            .find(|session| session.id == live)
+            .and_then(|session| session.card)
+            .expect("accepted ticket keeps its card");
+        assert!(
+            card.acceptance
+                .iter()
+                .any(|line| line.contains("✓ the test file exists")
+                    && line.contains("tests/parser.rs")),
+            "the returned verdict is on the card: {:?}",
+            card.acceptance
+        );
+        assert!(
+            card.acceptance
+                .iter()
+                .any(|line| line.contains("☐ the test passes in CI")),
+            "a criterion the reviewer did not return stays listed unchecked: {:?}",
+            card.acceptance
+        );
+        assert!(
+            outcome.lines.iter().any(|line| line.contains("验收 1/2")),
+            "the pass count uses the merged checklist: {:?}",
+            outcome.lines
+        );
+        assert!(
+            outcome
+                .lines
+                .iter()
+                .any(|line| line.contains("Deployment remains unverified")),
+            "an accepted review keeps its qualification message: {:?}",
+            outcome.lines
+        );
+    }
+
+    #[test]
+    fn long_multibyte_criteria_are_not_reported_stale() {
+        let supervisor = Supervisor::new();
+        let thread = aish_supervisor::domain::ThreadKey("th".to_string());
+        let long = "测".repeat(200);
+        let mut step = step("write", "write the parser test", &[]);
+        step.acceptance = vec![long.clone()];
+        let created = supervisor.accept_plan(&thread, "write the test", &[step]);
+        let live = created[0].clone();
+        finish(&supervisor, &live, "wrote it");
+        let event = ReviewEvent::for_row(
+            supervisor
+                .view()
+                .rows()
+                .iter()
+                .find(|row| row.id == live)
+                .expect("row"),
+            1,
+            0,
+        )
+        .expect("event");
+        assert!(
+            event.acceptance[0].len() <= 500,
+            "the prompt copy is byte-bounded"
+        );
+        let mut reply = accept_reply("done", Vec::new());
+        reply.criteria = vec![CriterionVerdict {
+            criterion: long,
+            met: true,
+            evidence: "tests/parser.rs".to_string(),
+        }];
+        let mut ledger = ReviewLedger::new();
+        let outcome = apply(&event, &reply, &supervisor, &mut ledger);
+        assert!(
+            outcome.accepted,
+            "an unchanged long criterion must not look stale: {:?}",
+            outcome.lines
+        );
+    }
+
+    #[test]
+    fn a_delayed_review_does_not_write_verdicts_onto_a_newer_report() {
+        let supervisor = Supervisor::new();
+        let thread = aish_supervisor::domain::ThreadKey("th".to_string());
+        let mut step = step("write", "write the parser test", &[]);
+        step.acceptance = vec!["the test file exists".to_string()];
+        let created = supervisor.accept_plan(&thread, "write the test", &[step]);
+        let live = created[0].clone();
+        finish(&supervisor, &live, "first report");
+        let old_event = ReviewEvent::for_row(
+            supervisor
+                .view()
+                .rows()
+                .iter()
+                .find(|row| row.id == live)
+                .expect("row"),
+            1,
+            0,
+        )
+        .expect("event");
+
+        // A human follow-up produces a newer report while the review runs.
+        supervisor.say(&live, "actually make it pass").expect("say");
+        while supervisor.next_effect().is_some() {}
+        assert!(supervisor.assignment_started(&live, true));
+        supervisor
+            .report(
+                &live,
+                Report {
+                    state: ReportState::Ready,
+                    summary: "second report".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            )
+            .expect("second report");
+
+        let mut reply = accept_reply("done", Vec::new());
+        reply.criteria = vec![CriterionVerdict {
+            criterion: "the test file exists".to_string(),
+            met: true,
+            evidence: "tests/parser.rs".to_string(),
+        }];
+        let mut ledger = ReviewLedger::new();
+        let outcome = apply(&old_event, &reply, &supervisor, &mut ledger);
+        assert!(
+            !outcome.accepted,
+            "a stale review event must not accept the newer report"
+        );
+        let card = supervisor
+            .sessions_overview()
+            .into_iter()
+            .find(|session| session.id == live)
+            .and_then(|session| session.card)
+            .expect("card");
+        assert!(
+            card.acceptance
+                .iter()
+                .all(|line| !line.contains("tests/parser.rs")),
+            "stale verdicts must not attach to the newer card: {:?}",
+            card.acceptance
+        );
     }
 
     /// The AI's verdict is honoured whether it quotes the criterion verbatim
@@ -2317,7 +2566,8 @@ mod tests {
             reply: Reply {
                 message: "done".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -2360,7 +2610,8 @@ mod tests {
             reply: Reply {
                 message: String::new(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -2385,7 +2636,8 @@ mod tests {
             reply: Reply {
                 message: "looks done".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -2423,7 +2675,8 @@ mod tests {
             reply: Reply {
                 message: "done".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -2465,7 +2718,8 @@ mod tests {
             reply: Reply {
                 message: "done".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -2513,7 +2767,8 @@ mod tests {
             reply: Reply {
                 message: "done".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -2574,7 +2829,8 @@ mod tests {
             reply: Reply {
                 message: "done".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -2625,7 +2881,8 @@ mod tests {
             reply: Reply {
                 message: "evidence is in report.md".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -3228,7 +3485,8 @@ mod tests {
             reply: Reply {
                 message: "the worker ran out of turns".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -3336,7 +3594,8 @@ mod tests {
             reply: Reply {
                 message: String::new(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -3833,7 +4092,8 @@ mod tests {
             reply: Reply {
                 message: message.to_string(),
                 steps,
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -3914,7 +4174,7 @@ mod tests {
     }
 
     #[test]
-    fn an_accepted_review_shows_each_criterion_evidence_line() {
+    fn an_accepted_review_summarizes_criteria_without_a_notice_per_item() {
         let supervisor = Supervisor::new();
         supervisor.receive(&Trigger {
             acceptance: vec!["the parser test passes".to_string()],
@@ -3932,7 +4192,8 @@ mod tests {
             reply: Reply {
                 message: "done".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -3940,21 +4201,120 @@ mod tests {
                 refused: Vec::new(),
                 ignored_deps: Vec::new(),
             },
-            criteria: vec![CriterionVerdict {
-                criterion: "the parser test passes".to_string(),
-                met: true,
-                evidence: "cargo test: 38 passed / 0 failed".to_string(),
-            }],
+            criteria: vec![
+                CriterionVerdict {
+                    criterion: "the parser test passes".to_string(),
+                    met: true,
+                    evidence: "cargo test: 38 passed / 0 failed".to_string(),
+                },
+                CriterionVerdict {
+                    criterion: "the linter is clean".to_string(),
+                    met: true,
+                    evidence: "cargo clippy exit 0".to_string(),
+                },
+            ],
         };
         let mut ledger = ReviewLedger::new();
         let outcome = apply(&event, &reply, &supervisor, &mut ledger);
         assert!(outcome.accepted, "lines: {:?}", outcome.lines);
         assert!(
-            outcome.lines.iter().any(|line| line.contains("验收 1/1 ✓")
-                && line.contains("the parser test passes")
-                && line.contains("cargo test: 38 passed / 0 failed")),
-            "accepted review must show per-criterion evidence: {:?}",
+            outcome.lines.iter().any(|line| line == "· 验收 2/2 项通过"),
+            "accepted review should summarize criteria once: {:?}",
             outcome.lines
+        );
+        assert!(
+            !outcome
+                .lines
+                .iter()
+                .any(|line| line.contains("cargo test: 38 passed")),
+            "per-criterion evidence stays out of CHAT: {:?}",
+            outcome.lines
+        );
+        assert_eq!(outcome.criteria, reply.criteria);
+        let card = supervisor
+            .sessions_overview()
+            .into_iter()
+            .find(|session| session.id == ticket)
+            .and_then(|session| session.card)
+            .expect("accepted ticket keeps its result card");
+        assert!(
+            card.acceptance
+                .iter()
+                .any(|line| line.contains("✓ the parser test passes")
+                    && line.contains("cargo test: 38 passed / 0 failed")),
+            "card keeps criterion, met mark and evidence: {:?}",
+            card.acceptance
+        );
+        assert!(
+            card.acceptance
+                .iter()
+                .any(|line| line.contains("✓ the linter is clean")
+                    && line.contains("cargo clippy exit 0")),
+            "every criterion verdict is retained: {:?}",
+            card.acceptance
+        );
+    }
+
+    #[test]
+    fn an_accepted_review_keeps_unmet_criterion_evidence_on_the_card() {
+        let supervisor = Supervisor::new();
+        supervisor.receive(&Trigger {
+            acceptance: vec![
+                "the parser test passes".to_string(),
+                "the linter is clean".to_string(),
+            ],
+            ..trigger("h1", "fix parser", "th-evidence")
+        });
+        let ticket = supervisor.view().rows()[0].id.clone();
+        finish(
+            &supervisor,
+            &ticket,
+            "parser tests pass: 38 passed / 0 failed",
+        );
+        let event = ReviewEvent::for_row(&supervisor.view().rows()[0], 1, 0).expect("event");
+        let reply = ReviewReply {
+            accept: true,
+            reply: Reply {
+                message: "accepted".to_string(),
+                steps: Vec::new(),
+                watches: Vec::new(),
+                remember: Vec::new(),
+                sessions: Default::default(),
+                schedule: None,
+                unschedule: Vec::new(),
+                unwatch: Vec::new(),
+                refused: Vec::new(),
+                ignored_deps: Vec::new(),
+            },
+            criteria: vec![
+                CriterionVerdict {
+                    criterion: "the parser test passes".to_string(),
+                    met: true,
+                    evidence: "cargo test: 38 passed / 0 failed".to_string(),
+                },
+                CriterionVerdict {
+                    criterion: "the linter is clean".to_string(),
+                    met: false,
+                    evidence: "no clippy run in the report".to_string(),
+                },
+            ],
+        };
+        let mut ledger = ReviewLedger::new();
+        let outcome = apply(&event, &reply, &supervisor, &mut ledger);
+        assert!(outcome.accepted, "lines: {:?}", outcome.lines);
+        let card = supervisor
+            .sessions_overview()
+            .into_iter()
+            .find(|session| session.id == ticket)
+            .and_then(|session| session.card)
+            .expect("accepted ticket keeps its result card");
+        assert!(
+            card.acceptance
+                .iter()
+                .any(|line| line.contains("✗ the linter is clean")
+                    && line.contains("no clippy run in the report")),
+            "an unmet criterion keeps its mark and evidence too: {:?}",
+            card.acceptance
         );
     }
 
@@ -3971,7 +4331,8 @@ mod tests {
             reply: Reply {
                 message: "the ask was a test, not a helper".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -4098,7 +4459,8 @@ mod tests {
             reply: Reply {
                 message: "not enough".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -4175,7 +4537,8 @@ mod tests {
             reply: Reply {
                 message: "I am not fully sure".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -4259,7 +4622,8 @@ mod tests {
             reply: Reply {
                 message: "no return code in the report".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -4407,7 +4771,8 @@ mod tests {
             reply: Reply {
                 message: "this is not what was asked".to_string(),
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: Default::default(),
                 schedule: None,
                 unschedule: Vec::new(),
@@ -4529,7 +4894,8 @@ mod verdict_length_tests {
             reply: Reply {
                 message: thesis,
                 steps: Vec::new(),
-                watch: None,
+                watches: Vec::new(),
+                remember: Vec::new(),
                 sessions: aish_supervisor::hub::SessionBatch::default(),
                 schedule: None,
                 unschedule: Vec::new(),

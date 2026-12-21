@@ -42,6 +42,10 @@ pub struct ScheduledRow {
     pub thread: String,
     /// Whether the row fires once at `due_in` and is then gone.
     pub once: bool,
+    /// How many times this timer has run.
+    pub runs: usize,
+    /// The detail of the most recent run, or empty when it never ran.
+    pub last_run: String,
 }
 
 /// Everything the console needs from the supervisor besides the ticket
@@ -91,6 +95,8 @@ pub struct ConsoleData {
     /// wire, because only the daemon is the process that dispatches while the
     /// shell holds no ladder at all.
     pub backends: String,
+    /// Read-only proactive-plane summary and recent decision audit rows.
+    pub proactive: aish_supervisor::daemon::ProactiveWire,
 }
 
 /// Errors a UI action can hit. `Daemon(String)` carries the reason so the
@@ -498,16 +504,24 @@ impl SupervisorClient for InProcessClient {
                 .supervisor
                 .scheduled()
                 .into_iter()
-                .map(|timer| ScheduledRow {
-                    id: timer.id.clone(),
-                    task: timer.task.clone(),
-                    kind: timer.kind,
-                    period: timer.period_label(),
-                    // In-process there is no clock skew: the supervisor and the
-                    // panel share one.
-                    due_in: timer.next_due.saturating_sub(aish_supervisor::now_secs()),
-                    thread: timer.thread.clone(),
-                    once: timer.once,
+                .map(|timer| {
+                    let runs = self.supervisor.timer_runs(&timer.id);
+                    ScheduledRow {
+                        id: timer.id.clone(),
+                        task: timer.task.clone(),
+                        kind: timer.kind,
+                        period: timer.period_label(),
+                        // In-process there is no clock skew: the supervisor and
+                        // the panel share one.
+                        due_in: timer.next_due.saturating_sub(aish_supervisor::now_secs()),
+                        thread: timer.thread.clone(),
+                        once: timer.once,
+                        runs: runs.len(),
+                        last_run: runs
+                            .last()
+                            .map(|run| run.detail.clone())
+                            .unwrap_or_default(),
+                    }
                 })
                 .collect(),
             sessions: self.supervisor.session_rows(),
@@ -519,6 +533,7 @@ impl SupervisorClient for InProcessClient {
             // In-process the panel already holds the shell's own probe, so the
             // ladder is not duplicated here: see `ConsoleData::backends`.
             backends: String::new(),
+            proactive: aish_supervisor::daemon::ProactiveWire::from_supervisor(&self.supervisor),
         })
     }
 
@@ -1016,6 +1031,7 @@ fn wire_to_view(wire: &ViewWire) -> View {
             blocked_by: row.blocked_by.clone(),
             dependency_held: row.dependency_held,
             waiting_on: row.waiting_on.clone(),
+            workdir: row.workdir.clone(),
         })
         .collect();
     View::from_parts(rows, wire.pending_effects)
@@ -1145,6 +1161,10 @@ fn console_from_wire(wire: &ViewWire) -> ConsoleData {
             origin: item.origin.parse().unwrap_or_default(),
             kind: item.kind,
             note: item.note.clone(),
+            command: item.command.clone(),
+            interval_secs: item.interval_secs,
+            priority: item.priority,
+            failed: item.failed,
         })
         .collect();
     let schedule = wire
@@ -1159,6 +1179,8 @@ fn console_from_wire(wire: &ViewWire) -> ConsoleData {
                 due_in: entry.due_in,
                 thread: entry.thread.clone(),
                 once: entry.once,
+                runs: entry.runs,
+                last_run: entry.last_run.clone(),
             })
         })
         .collect::<Vec<_>>();
@@ -1180,6 +1202,7 @@ fn console_from_wire(wire: &ViewWire) -> ConsoleData {
         // dispatches, so its roster is the one the title bar must show. The
         // shell's probe is never taken in daemon mode.
         backends: wire.backends.clone(),
+        proactive: wire.proactive.clone(),
     }
 }
 
@@ -1307,6 +1330,68 @@ mod tests {
             .pending_decisions()
             .iter()
             .any(|d| d.id.starts_with(aish_supervisor::AUTO_UNDO_PREFIX)));
+    }
+
+    #[test]
+    fn in_process_client_records_proactive_feedback_and_refuses_unknown_signals() {
+        use aish_supervisor::proactive::{
+            CategoryPolicy, ProactiveCategory, ProactiveMode, ProactivePolicy, ProactiveSignal,
+        };
+        use aish_supervisor::watch::WatchBreach;
+
+        let supervisor = std::sync::Arc::new(Supervisor::new());
+        let mut policy = ProactivePolicy {
+            mode: ProactiveMode::Active,
+            ..ProactivePolicy::default()
+        };
+        policy.categories.insert(
+            ProactiveCategory::Watch,
+            CategoryPolicy {
+                enabled: true,
+                ..CategoryPolicy::default()
+            },
+        );
+        supervisor.set_proactive_policy(policy);
+        let signal = ProactiveSignal::watch_breach(
+            &WatchBreach {
+                id: "disk".into(),
+                name: "disk /".into(),
+                value: "95%".into(),
+                limit: "90%".into(),
+                above: true,
+            },
+            100,
+        );
+        let decision = supervisor
+            .observe_proactive_signal(signal)
+            .expect("active watch signal is recorded");
+        let client = InProcessClient::new(
+            std::sync::Arc::clone(&supervisor),
+            std::sync::Arc::new(parking_lot::Mutex::new(Default::default())),
+        );
+        client
+            .proactive_feedback(&decision.signal_id, "useful")
+            .expect("known signal accepts feedback");
+        assert_eq!(
+            supervisor.proactive_feedback().len(),
+            1,
+            "the feedback reached the supervisor state"
+        );
+        assert!(
+            client
+                .proactive_feedback(&decision.signal_id, "not-a-kind")
+                .is_err(),
+            "an unknown feedback kind is refused"
+        );
+        assert!(
+            client
+                .proactive_feedback("unknown-signal", "useful")
+                .is_err(),
+            "an unknown signal is refused"
+        );
+        let console = client.console().unwrap();
+        assert_eq!(console.proactive.mode, "active");
+        assert_eq!(console.proactive.recent_log.len(), 1);
     }
 
     #[test]
@@ -1493,6 +1578,10 @@ mod tests {
                 note: String::new(),
                 pending: false,
                 display: "71%".into(),
+                failed: false,
+                command: String::new(),
+                interval_secs: 0,
+                priority: 0,
             }],
             backends: "omp, aish-exec, aish".into(),
             ..Default::default()
@@ -1567,6 +1656,7 @@ mod tests {
                 blocked_by: String::new(),
                 dependency_held: false,
                 waiting_on: Vec::new(),
+                workdir: "/tmp/aish-project".into(),
                 output_tail: vec!["[worker] start: t".into()],
                 blocks_tail: Vec::new(),
             }],
@@ -1579,6 +1669,7 @@ mod tests {
         let view = wire_to_view(&wire);
         assert_eq!(view.rows().len(), 1);
         assert_eq!(view.rows()[0].worker, "aish");
+        assert_eq!(view.rows()[0].workdir, "/tmp/aish-project");
         assert_eq!(view.pending_effects(), 2);
     }
 
@@ -1610,6 +1701,7 @@ mod tests {
                 blocked_by: String::new(),
                 dependency_held: false,
                 waiting_on: Vec::new(),
+                workdir: String::new(),
                 output_tail: vec!["a".into(), "b".into(), "c".into()],
                 blocks_tail: Vec::new(),
             }],
@@ -1679,6 +1771,7 @@ mod tests {
                 blocked_by: String::new(),
                 dependency_held: false,
                 waiting_on: vec!["tk-1".into()],
+                workdir: String::new(),
                 output_tail: Vec::new(),
                 blocks_tail: Vec::new(),
             }],

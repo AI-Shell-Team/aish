@@ -431,12 +431,8 @@ pub fn run_supervisor_daemon_with(
         // watch a person removed does not come back, and an approved threshold
         // is the one measured (a per-tick merge of "defaults + board" would
         // sample the same id twice with two different limits).
-        let specs: Vec<_> = pass_state
-            .supervisor
-            .watch()
-            .iter()
-            .map(|item| item.spec())
-            .collect();
+        let watches = pass_state.supervisor.watch();
+        let specs: Vec<_> = watches.iter().map(|item| item.spec()).collect();
         let failure = pass_state.supervisor.command_failure_percent();
         let failure_percent = || failure;
         let proactive = pass_state.supervisor.proactive_policy();
@@ -445,6 +441,7 @@ pub fn run_supervisor_daemon_with(
             failure_percent: &failure_percent,
             work_root: Some(pass_work_root_for_watch.clone()),
             specs,
+            existing: &watches,
         };
         crate::supervisor_watch::publish_if_due(&pass, |samples| {
             for breach in pass_state.supervisor.apply_watch_samples(samples) {
@@ -698,12 +695,23 @@ type InflightReview = (ReviewEvent, std::sync::mpsc::Receiver<ReviewResult>);
 
 /// Read the bounded durable-memory block shared by the control-plane roles.
 fn memory_block(memory: &Option<aish_supervisor::memory::SharedSupervisorMemory>) -> String {
+    memory_block_for(memory, None)
+}
+
+/// The memory block with entries mentioning `hint` (the current watch
+/// subject) kept ahead of the rest, so a long watch binding fits the budget.
+fn memory_block_for(
+    memory: &Option<aish_supervisor::memory::SharedSupervisorMemory>,
+    hint: Option<&str>,
+) -> String {
     let Some(memory) = memory else {
         return String::new();
     };
-    memory
-        .lock()
-        .context_block(aish_supervisor::memory::CONTEXT_BLOCK_BYTES)
+    aish_supervisor::memory::context_block_reloaded_with_hint(
+        memory,
+        aish_supervisor::memory::CONTEXT_BLOCK_BYTES,
+        hint,
+    )
 }
 
 /// How long a review that never reached a verdict waits before it is tried again.
@@ -862,6 +870,22 @@ impl DaemonReview {
             .unwrap_or_default();
         let outcome = board_review::apply(event, reply, &sink, &mut self.ledger);
         let accepted = outcome.accepted;
+        if accepted {
+            if let Some(memory) = &self.memory {
+                let summary = aish_supervisor::card::ResultCard::chat_headline(&event.card, 180);
+                let line = format!("accepted: {} — {summary}", event.title);
+                let mut store = memory.lock();
+                if let Err(error) = store.remember(
+                    aish_supervisor::memory::MemoryKind::Task,
+                    &line,
+                    aish_supervisor::memory::MemorySource::Event,
+                    None,
+                    Some(event.thread.as_str()),
+                ) {
+                    tracing::debug!(%error, "supervisor daemon: task memory write failed");
+                }
+            }
+        }
         for line in aish_shell::app::review_lines(outcome.lines, accepted, &artifacts) {
             self.supervisor.note_ticket(&event.ticket, line);
         }
@@ -1074,16 +1098,24 @@ impl DaemonProactive {
         let view = self.supervisor.view();
         let watches = self.supervisor.watch();
         let sessions = self.supervisor.sessions_overview();
-        let memory = self.memory_block();
+        let memory = memory_block_for(&self.memory, Some(&signal.subject));
+        let proactive_state = self.supervisor.proactive_state();
+        let recent_log = self.supervisor.proactive_log();
         let base = Arc::clone(&self.base);
         let signal_id = signal.id.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.inflight = Some((signal_id, rx));
         self.handle.spawn(async move {
+            let context = aish_shell::board_proactive::ProactiveHostContext {
+                state: proactive_state,
+                recent_log,
+                now,
+            };
             let reply = aish_shell::board_proactive::plan(
                 &base,
                 &signal,
                 &policy,
+                &context,
                 &[],
                 &view,
                 &watches,
@@ -1112,6 +1144,23 @@ impl DaemonProactive {
         match outcome {
             Ok(reply) => {
                 let outcome = self.supervisor.apply_proactive_reply(&signal_id, &reply);
+                if !matches!(
+                    outcome,
+                    aish_supervisor::proactive::ProactiveOutcome::Refused(_)
+                ) {
+                    if let Some(memory) = &self.memory {
+                        let written = aish_supervisor::memory::store_drafts(
+                            memory,
+                            &reply.remember,
+                            aish_supervisor::memory::MemorySource::Planner,
+                            None,
+                            Some(signal_id.as_str()),
+                        );
+                        if written > 0 {
+                            tracing::info!(written, "supervisor daemon: stored proactive memories");
+                        }
+                    }
+                }
                 tracing::info!(
                     signal = %signal_id,
                     ?outcome,
@@ -1125,10 +1174,6 @@ impl DaemonProactive {
             }
         }
         true
-    }
-
-    fn memory_block(&self) -> String {
-        memory_block(&self.memory)
     }
 }
 
@@ -1168,6 +1213,14 @@ impl ReviewSink for DaemonSink {
             goal,
             steps,
         ))
+    }
+
+    fn accept_review(
+        &self,
+        event: &aish_shell::board_review::ReviewEvent,
+        card_acceptance: Vec<String>,
+    ) -> Result<(), String> {
+        aish_shell::board_review::accept_review_on(&self.supervisor, event, card_acceptance)
     }
 }
 

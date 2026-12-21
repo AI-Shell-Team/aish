@@ -77,6 +77,32 @@ pub struct Persisted {
     /// [`crate::proactive::PROACTIVE_LOG_KEEP`].
     #[serde(default)]
     pub proactive_log: Vec<crate::proactive::ProactiveLogEntry>,
+    /// Bounded run history per timer id, oldest first.
+    #[serde(default)]
+    pub timer_runs: std::collections::BTreeMap<String, Vec<TimerRun>>,
+    /// Lifetime completed-run totals per timer id. Kept apart from the bounded
+    /// history so `runs` reports the real count.
+    #[serde(default)]
+    pub timer_run_totals: std::collections::BTreeMap<String, u64>,
+}
+
+/// One completed run of a timer, kept after its ticket is pruned.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TimerRun {
+    pub ticket_id: String,
+    pub title: String,
+    pub started_at: u64,
+    pub ended_at: u64,
+    pub outcome: String,
+    pub detail: String,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct TimerHistoryPayload {
+    #[serde(default)]
+    runs: std::collections::BTreeMap<String, Vec<TimerRun>>,
+    #[serde(default)]
+    totals: std::collections::BTreeMap<String, u64>,
 }
 
 /// How one timer has been doing: failures in a row, and whether that paused it.
@@ -157,6 +183,20 @@ impl std::str::FromStr for TimerKind {
     }
 }
 
+/// Trigger id prefix marking a literal command timer ticket, whose input is
+/// executed directly by the runtime instead of through an LLM worker.
+pub const TIMER_COMMAND_TRIGGER_PREFIX: &str = "timer-command-";
+
+/// Trigger id prefix marking a proactive direct-command ticket, also executed
+/// without an LLM worker.
+pub const PROACTIVE_COMMAND_TRIGGER_PREFIX: &str = "proactive-command-";
+
+/// Whether a ticket input trigger is a literal command executed by the runtime.
+pub fn is_direct_command_trigger(trigger_id: &str) -> bool {
+    trigger_id.starts_with(TIMER_COMMAND_TRIGGER_PREFIX)
+        || trigger_id.starts_with(PROACTIVE_COMMAND_TRIGGER_PREFIX)
+}
+
 /// A periodic task the user registered. Content-addressed `id` makes re-registering
 /// the same schedule a no-op, and the daemon's scheduler turns a due timer into
 /// a `TriggerKind::Timer` fire.
@@ -195,32 +235,13 @@ pub struct TimerSpec {
 }
 
 impl TimerSpec {
-    /// The task as the fired ticket's input text.
+    /// The task as the fired ticket's title and input text.
     ///
-    /// A `Goal` is handed over unchanged — it is the person's own words. A
-    /// `Command` is wrapped in a fixed supervisor instruction so the worker
-    /// cannot reinterpret it, and so the mandate the approval gate judges
-    /// against names the command itself rather than a paraphrase of it.
-    ///
-    /// A command timer that also carries acceptance criteria cannot honestly
-    /// say "do not run anything else": criteria such as `bash -n` or a `grep`
-    /// count need read-only evidence. In that case the instruction allows only
-    /// the read-only checks required by the criteria, never unrelated work or
-    /// file mutations.
+    /// A `Goal` and a `Command` both hand over the person's own words. A
+    /// command timer is executed directly by the runtime, without an LLM or
+    /// aish-exec, so the literal command is both the title and the mandate.
     pub fn trigger_text(&self) -> String {
-        match self.kind {
-            TimerKind::Goal => self.task.clone(),
-            TimerKind::Command if self.acceptance.is_empty() => format!(
-                "Run exactly this command and report its output. Do not run anything else:\n{}",
-                self.task
-            ),
-            TimerKind::Command => format!(
-                "Run exactly this command and report its output:\n{}\n\
-                 Read-only checks needed to evidence the acceptance criteria below are allowed; \
-                 do not run unrelated commands or modify files.",
-                self.task
-            ),
-        }
+        self.task.clone()
     }
 
     /// The period as a person reads it (`30m`, `2h`, `1d`).
@@ -390,6 +411,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
              card TEXT,
              conversing INTEGER NOT NULL DEFAULT 0,
              origin TEXT,
+             direct_command_approved INTEGER NOT NULL DEFAULT 0,
              next_assignment INTEGER NOT NULL DEFAULT 0,
              next_input INTEGER NOT NULL DEFAULT 0
          );
@@ -463,6 +485,10 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
          CREATE TABLE IF NOT EXISTS proactive_state (
              id TEXT PRIMARY KEY,
              payload TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS timer_history (
+             id TEXT PRIMARY KEY,
+             payload TEXT NOT NULL
          );",
     )
     .map_err(|e| format!("create schema: {e}"))
@@ -495,7 +521,7 @@ fn migrate_schema(conn: &Connection) -> Result<(), String> {
     // Columns added after the first release. Each is checked by name and added
     // with `ALTER TABLE`, because `CREATE TABLE IF NOT EXISTS` cannot widen a
     // table that already exists.
-    let added: [(&str, &str); 9] = [
+    let added: [(&str, &str); 10] = [
         (
             "prereqs",
             "ALTER TABLE ticket ADD COLUMN prereqs TEXT NOT NULL DEFAULT '[]';",
@@ -534,6 +560,11 @@ fn migrate_schema(conn: &Connection) -> Result<(), String> {
         // Proactive provenance is nullable: a ticket created by a person or a
         // planner has no origin, which is also what a pre-proactive store means.
         ("origin", "ALTER TABLE ticket ADD COLUMN origin TEXT;"),
+        // Explicit approval for a direct-command ticket; false for older rows.
+        (
+            "direct_command_approved",
+            "ALTER TABLE ticket ADD COLUMN direct_command_approved INTEGER NOT NULL DEFAULT 0;",
+        ),
     ];
     let existing = ticket_columns(conn)?;
     for (name, statement) in added {
@@ -723,8 +754,9 @@ impl Store {
                 "INSERT INTO ticket
                    (id, title, thread, strength, basis, scope, ended, attention,
                     prereqs, priority, acceptance, last_progress_at, started_at, attempts,
-                    card, next_assignment, next_input, conversing, origin)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                    card, next_assignment, next_input, conversing, origin,
+                    direct_command_approved)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                 params![
                     ticket.id,
                     ticket.title,
@@ -745,6 +777,7 @@ impl Store {
                     ticket.inputs.len() as i64,
                     i64::from(ticket.conversing),
                     origin,
+                    i64::from(ticket.direct_command_approved),
                 ],
             )
             .map_err(|e| format!("insert ticket {}: {e}", ticket.id))?;
@@ -926,6 +959,19 @@ impl Store {
             .map_err(|e| format!("insert proactive log: {e}"))?;
         }
 
+        tx.execute("DELETE FROM timer_history", [])
+            .map_err(|e| format!("clear timer history: {e}"))?;
+        let payload = serde_json::to_string(&TimerHistoryPayload {
+            runs: state.timer_runs.clone(),
+            totals: state.timer_run_totals.clone(),
+        })
+        .map_err(|e| format!("encode timer history: {e}"))?;
+        tx.execute(
+            "INSERT INTO timer_history (id, payload) VALUES (?1, ?2)",
+            params!["state", payload],
+        )
+        .map_err(|e| format!("insert timer history: {e}"))?;
+
         tx.commit().map_err(|e| format!("commit: {e}"))
     }
 
@@ -999,7 +1045,7 @@ impl Store {
             &conn,
             "SELECT id, title, thread, strength, basis, scope, ended, attention, prereqs,
                     priority, acceptance, last_progress_at, started_at, attempts, card,
-                    conversing, origin
+                    conversing, origin, direct_command_approved
              FROM ticket ORDER BY rowid",
             (),
             |row| {
@@ -1029,6 +1075,7 @@ impl Store {
                     origin: row
                         .get::<_, Option<String>>(16)?
                         .and_then(|payload| serde_json::from_str(&payload).ok()),
+                    direct_command_approved: row.get::<_, i64>(17)? != 0,
                 })
             },
         ) {
@@ -1068,6 +1115,7 @@ impl Store {
                         card: row.card,
                         conversing: row.conversing,
                         origin: row.origin,
+                        direct_command_approved: row.direct_command_approved,
                     });
                 }
 
@@ -1275,6 +1323,22 @@ impl Store {
             }
             Err(err) => note_failure(failures, "read proactive log", err),
         }
+
+        match conn.query_row(
+            "SELECT payload FROM timer_history WHERE id = 'state'",
+            (),
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(payload) => match serde_json::from_str::<TimerHistoryPayload>(&payload) {
+                Ok(history) => {
+                    state.timer_runs = history.runs;
+                    state.timer_run_totals = history.totals;
+                }
+                Err(err) => tracing::warn!(%err, "supervisor store: bad timer history payload"),
+            },
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(err) => note_failure(failures, "read timer history", err.to_string()),
+        }
     }
 
     /// Whether this store actually writes anything.
@@ -1306,6 +1370,7 @@ struct TicketSeed {
     card: Option<crate::card::ResultCard>,
     conversing: bool,
     origin: Option<crate::domain::ProactiveOrigin>,
+    direct_command_approved: bool,
 }
 
 /// Collect every row of `sql` that decodes.
@@ -2444,10 +2509,10 @@ mod tests {
     }
 
     #[test]
-    fn a_command_timer_without_criteria_forbids_other_work() {
-        let timer = TimerSpec {
+    fn a_command_timer_uses_the_literal_command_as_trigger_text() {
+        let mut timer = TimerSpec {
             id: "timer-command".to_string(),
-            task: "true".to_string(),
+            task: "printf 42".to_string(),
             every_seconds: 60,
             thread: "s".to_string(),
             next_due: 0,
@@ -2455,23 +2520,44 @@ mod tests {
             once: false,
             acceptance: Vec::new(),
         };
-        assert!(timer.trigger_text().contains("Do not run anything else"));
+        assert_eq!(timer.trigger_text(), "printf 42");
+        timer.acceptance = vec!["exit code is 0".to_string()];
+        assert_eq!(timer.trigger_text(), "printf 42");
     }
 
     #[test]
-    fn a_command_timer_with_criteria_allows_read_only_evidence_checks() {
-        let timer = TimerSpec {
-            id: "timer-command-criteria".to_string(),
-            task: "true".to_string(),
-            every_seconds: 60,
-            thread: "s".to_string(),
-            next_due: 0,
-            kind: TimerKind::Command,
-            once: false,
-            acceptance: vec!["bash -n exits 0".to_string()],
+    fn timer_history_survives_a_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = temp_store(&dir);
+        let run = TimerRun {
+            ticket_id: "tk-round".to_string(),
+            title: "round trip".to_string(),
+            started_at: 10,
+            ended_at: 20,
+            outcome: "failed".to_string(),
+            detail: "first line".to_string(),
         };
-        let text = timer.trigger_text();
-        assert!(!text.contains("Do not run anything else"), "{text}");
-        assert!(text.contains("Read-only checks"), "{text}");
+        let mut persisted = Persisted::default();
+        persisted
+            .timer_runs
+            .insert("tm-round".to_string(), vec![run]);
+        store.save(&persisted).expect("saved");
+        let loaded = store.load();
+        assert_eq!(loaded.timer_runs, persisted.timer_runs);
+
+        store.save(&Persisted::default()).expect("saved empty");
+        let loaded = store.load();
+        assert!(loaded.timer_runs.is_empty());
+
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("supervisor.db")).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO timer_history (id, payload) VALUES ('state', '{bad')",
+                [],
+            )
+            .unwrap();
+        }
+        let loaded = store.load();
+        assert!(loaded.timer_runs.is_empty());
     }
 }

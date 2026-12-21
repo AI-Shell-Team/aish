@@ -31,7 +31,7 @@ pub mod state;
 pub mod text;
 pub mod view;
 
-pub use app::{run, AppHooks, Key, PanelEvent};
+pub use app::{run, run_proactive, AppHooks, Key, PanelEvent};
 pub use hub::{Hub, HubScreen};
 pub use motion::Motion;
 pub use quiet::{Quiet, RawWriter};
@@ -39,7 +39,8 @@ pub use render::{prepare_line, prepare_lines, strip_escapes, visible_width, TAB_
 pub use screen::{Cell, CellStyle, Diff, Screen};
 pub use state::{
     AgendaItem, AgendaState, AutoHeading, AutoRow, CardKind, CardState, DecisionCard, Detail,
-    DetailLine, Focus, Header, Panel, Phase, ScheduleKind, ScheduleRow, Section, SessionResult,
-    SessionRow, SessionState, SideItem, Snapshot, TimelineItem, ToolCallRow, WatchRow, Who,
+    DetailLine, Focus, Header, Panel, Phase, ProactiveDecision, ProactiveFeedbackKind,
+    ProactiveView, ScheduleKind, ScheduleRow, Section, SessionResult, SessionRow, SessionState,
+    SideItem, Snapshot, TimelineItem, ToolCallRow, WatchRow, Who, PROACTIVE_RECENT_LIMIT,
 };
 pub use view::{draw, MIN_HEIGHT, MIN_WIDTH};

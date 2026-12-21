@@ -294,6 +294,7 @@ mod tests {
             blocked_by: String::new(),
             dependency_held: false,
             waiting_on: Vec::new(),
+            workdir: String::new(),
         }
     }
 

@@ -454,6 +454,7 @@ mod tests {
             card: None,
             conversing: false,
             origin: None,
+            direct_command_approved: false,
         }
     }
 

@@ -357,8 +357,10 @@ pub fn candidate(
     let installed_ids: HashSet<&str> = watch.iter().map(|item| item.id.as_str()).collect();
     for item in watch {
         // A machine signal only: a watch a person owns is their threshold, and
-        // the plugin does not second-guess it.
-        if item.origin != WatchOrigin::Default {
+        // the plugin does not second-guess it. A custom probe is also never
+        // auto-tightened: deriving a command spec would drop the command, and
+        // the plugin should not manufacture new probes.
+        if item.origin != WatchOrigin::Default || item.kind == WatchKind::Command {
             continue;
         }
         let window = match item.history.len().checked_sub(needed) {

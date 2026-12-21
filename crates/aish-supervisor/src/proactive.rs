@@ -140,6 +140,16 @@ pub enum ProactiveVerdict {
     Act,
 }
 
+impl ProactiveVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProactiveVerdict::Silent => "silent",
+            ProactiveVerdict::Wait => "wait",
+            ProactiveVerdict::Act => "act",
+        }
+    }
+}
+
 /// Why a signal was suppressed, or why a decision is only an observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,6 +169,45 @@ pub enum SuppressionReason {
     OpenTicket,
 }
 
+impl SuppressionReason {
+    /// Short Chinese explanation of why the signal was held back.
+    pub fn why_label(self) -> &'static str {
+        match self {
+            SuppressionReason::ModeLegacy => "模式为 legacy",
+            SuppressionReason::CategoryDisabled => "类别已关闭",
+            SuppressionReason::DuplicateSignal => "重复信号",
+            SuppressionReason::Cooldown => "冷却中",
+            SuppressionReason::HourlyCap => "超出每小时上限",
+            SuppressionReason::DailyCap => "超出每日上限",
+            SuppressionReason::QuietHours => "静默时段",
+            SuppressionReason::MaxOpenCards => "待处理卡片已满",
+            SuppressionReason::DepthCap => "超过类别深度上限",
+            SuppressionReason::NoEvidence => "证据不足",
+            SuppressionReason::CategoryMuted => "类别已静音",
+            SuppressionReason::Snoozed => "已延后",
+            SuppressionReason::OpenTicket => "已有处理中工单",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SuppressionReason::ModeLegacy => "mode_legacy",
+            SuppressionReason::CategoryDisabled => "category_disabled",
+            SuppressionReason::DuplicateSignal => "duplicate_signal",
+            SuppressionReason::Cooldown => "cooldown",
+            SuppressionReason::HourlyCap => "hourly_cap",
+            SuppressionReason::DailyCap => "daily_cap",
+            SuppressionReason::QuietHours => "quiet_hours",
+            SuppressionReason::MaxOpenCards => "max_open_cards",
+            SuppressionReason::DepthCap => "depth_cap",
+            SuppressionReason::NoEvidence => "no_evidence",
+            SuppressionReason::CategoryMuted => "category_muted",
+            SuppressionReason::Snoozed => "snoozed",
+            SuppressionReason::OpenTicket => "open_ticket",
+        }
+    }
+}
+
 /// Bounded, typed evidence for a signal.
 ///
 /// Free-form text is deliberately not accepted here: the supervisor must only
@@ -175,6 +224,9 @@ pub enum SignalEvidence {
     },
     Timer {
         timer_id: String,
+        /// Scheduled task text; empty for signals persisted before it existed.
+        #[serde(default)]
+        task: String,
         failures: u32,
         muted: bool,
     },
@@ -212,11 +264,22 @@ impl SignalEvidence {
             )],
             SignalEvidence::Timer {
                 timer_id,
+                task,
                 failures,
                 muted,
-            } => vec![format!(
-                "timer {timer_id}: failures={failures}, muted={muted}"
-            )],
+            } => {
+                let task = task.trim();
+                if task.is_empty() {
+                    vec![format!(
+                        "timer {timer_id}: failures={failures}, muted={muted}"
+                    )]
+                } else {
+                    vec![format!(
+                        "timer {timer_id} ({}): failures={failures}, muted={muted}",
+                        aish_core::one_line(task, 160)
+                    )]
+                }
+            }
             SignalEvidence::Explore {
                 watch_id,
                 name,
@@ -267,13 +330,20 @@ impl SignalEvidence {
             ),
             SignalEvidence::Timer {
                 timer_id,
+                task,
                 failures,
                 muted,
             } => {
-                if *muted {
-                    format!("▲ 定时任务 {timer_id} 连续失败 {failures} 次，已暂停")
+                let task = task.trim();
+                let label = if task.is_empty() {
+                    timer_id.clone()
                 } else {
-                    format!("▲ 定时任务 {timer_id} 连续失败 {failures} 次")
+                    format!("{}（{timer_id}）", aish_core::one_line(task, 60))
+                };
+                if *muted {
+                    format!("▲ 定时任务 {label} 连续失败 {failures} 次，已暂停")
+                } else {
+                    format!("▲ 定时任务 {label} 连续失败 {failures} 次")
                 }
             }
             SignalEvidence::Explore { name, why, .. } => {
@@ -341,9 +411,15 @@ impl ProactiveSignal {
     }
 
     /// A timer that failed a turn or was paused by the fatigue limit.
-    pub fn timer_health(timer_id: &str, health: &crate::store::TimerHealth, at: u64) -> Self {
+    pub fn timer_health(
+        timer_id: &str,
+        task: &str,
+        health: &crate::store::TimerHealth,
+        at: u64,
+    ) -> Self {
         let evidence = SignalEvidence::Timer {
             timer_id: timer_id.to_string(),
+            task: task.to_string(),
             failures: health.failures,
             muted: health.muted,
         };
@@ -404,6 +480,36 @@ pub struct ProactiveDecision {
 }
 
 impl ProactiveDecision {
+    /// One short structured Chinese line explaining why the decision landed.
+    ///
+    /// The wording is derived from the structured fields only, so the board
+    /// and the timeline never have to parse free-form LLM rationale.
+    pub fn why_line(&self) -> String {
+        match self.verdict {
+            ProactiveVerdict::Silent => {
+                let detail = match self.suppressed_by {
+                    Some(reason) => reason.why_label().to_string(),
+                    None => one_line(&self.reason, 80),
+                };
+                format!("沉默：{detail}")
+            }
+            ProactiveVerdict::Wait => {
+                let detail = one_line(&self.reason, 80);
+                format!("等待：{detail}")
+            }
+            ProactiveVerdict::Act => {
+                let prefix = match self.depth {
+                    ProactiveDepth::Observe => "记录",
+                    ProactiveDepth::Notify => "提醒",
+                    ProactiveDepth::Ask => "建议",
+                    ProactiveDepth::Act => "自动处理",
+                };
+                let detail = one_line(&self.reason, 80);
+                format!("{prefix}：{detail}")
+            }
+        }
+    }
+
     pub fn suppressed(
         signal: &ProactiveSignal,
         depth: ProactiveDepth,
@@ -469,6 +575,10 @@ pub enum ProactiveAction {
         acceptance: Vec<String>,
         #[serde(default)]
         chain_depth: u8,
+        /// Execute `task` as a literal shell command in the runtime instead of
+        /// handing it to an LLM worker. Still gated by policy and security.
+        #[serde(default)]
+        direct_command: bool,
     },
 }
 
@@ -479,6 +589,15 @@ impl ProactiveAction {
             ProactiveAction::Notify { message } => format!("通知：{message}"),
             ProactiveAction::ProposeWatch { spec, why } => {
                 format!("监控建议：{} — {why}", spec.describe())
+            }
+            ProactiveAction::OpenTicket {
+                task,
+                direct_command: true,
+                ..
+            } => {
+                // The card is the consent surface: show the whole command, not
+                // a truncated preview that hides a trailing shell operator.
+                format!("运行命令：{task}")
             }
             ProactiveAction::OpenTicket { task, .. } => {
                 format!("新任务：{}", crate::proactive::one_line(task, 120))
@@ -511,6 +630,21 @@ pub enum ProactiveOutcome {
     Refused(String),
 }
 
+impl std::fmt::Display for ProactiveOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProactiveOutcome::Logged => f.write_str("logged"),
+            ProactiveOutcome::Queued => f.write_str("queued"),
+            ProactiveOutcome::Digest => f.write_str("digest"),
+            ProactiveOutcome::Applied(detail) => write!(f, "applied: {detail}"),
+            ProactiveOutcome::Notice(id) => write!(f, "notice: {id}"),
+            ProactiveOutcome::Card(id) => write!(f, "card: {id}"),
+            ProactiveOutcome::Ticket(id) => write!(f, "ticket: {id}"),
+            ProactiveOutcome::Refused(reason) => write!(f, "refused: {reason}"),
+        }
+    }
+}
+
 /// One row of the proactive audit log.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProactiveLogEntry {
@@ -525,8 +659,130 @@ pub struct ProactiveLogEntry {
     pub created_at: u64,
 }
 
+/// One state transition inside a proactive signal's timeline.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProactiveTimelineEvent {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub verdict: String,
+    #[serde(default)]
+    pub depth: String,
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub suppressed_by: String,
+    #[serde(default)]
+    pub why: String,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+/// One proactive signal, grouped across every audit row that shares its id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProactiveTimelineEntry {
+    #[serde(default)]
+    pub signal_id: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub verdict: String,
+    #[serde(default)]
+    pub silent: bool,
+    #[serde(default)]
+    pub depth: String,
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub suppressed_by: String,
+    #[serde(default)]
+    pub why: String,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub events: Vec<ProactiveTimelineEvent>,
+}
+
+/// Group audit-log rows by signal id, keeping event order and the last `keep`
+/// distinct signals (ordered by their latest event).
+pub fn timeline_from_log(log: &[ProactiveLogEntry], keep: usize) -> Vec<ProactiveTimelineEntry> {
+    let mut timeline: Vec<ProactiveTimelineEntry> = Vec::new();
+    for row in log {
+        // Disabled categories (and legacy mode) are bookkeeping noise, not
+        // decisions the person needs to see. Keep the wire log intact for
+        // audit, but keep them out of the user-facing timeline.
+        if matches!(
+            row.decision.suppressed_by,
+            Some(SuppressionReason::CategoryDisabled | SuppressionReason::ModeLegacy)
+        ) {
+            continue;
+        }
+        let suppressed_by = row
+            .decision
+            .suppressed_by
+            .map(SuppressionReason::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let event = ProactiveTimelineEvent {
+            seq: row.seq,
+            verdict: row.decision.verdict.as_str().to_string(),
+            depth: row.decision.depth.as_str().to_string(),
+            outcome: row.outcome.to_string(),
+            suppressed_by,
+            why: row.decision.why_line(),
+            created_at: row.created_at,
+        };
+        let category = row.category.as_str().to_string();
+        if let Some(index) = timeline
+            .iter()
+            .position(|entry| entry.signal_id == row.signal_id)
+        {
+            let mut entry = timeline.remove(index);
+            // A duplicate-suppressed log line only appends an event; it must
+            // not overwrite the summary of an already actioned signal with
+            // `silent/logged`.
+            let duplicate_event = matches!(
+                row.decision.suppressed_by,
+                Some(SuppressionReason::DuplicateSignal)
+            ) && matches!(row.outcome, ProactiveOutcome::Logged);
+            if !duplicate_event {
+                entry.category = category;
+                entry.verdict = event.verdict.clone();
+                entry.silent = event.verdict == ProactiveVerdict::Silent.as_str();
+                entry.depth = event.depth.clone();
+                entry.outcome = event.outcome.clone();
+                entry.suppressed_by = event.suppressed_by.clone();
+                entry.why = event.why.clone();
+            }
+            entry.updated_at = event.created_at;
+            entry.events.push(event);
+            timeline.push(entry);
+        } else {
+            timeline.push(ProactiveTimelineEntry {
+                signal_id: row.signal_id.clone(),
+                category,
+                verdict: event.verdict.clone(),
+                silent: event.verdict == ProactiveVerdict::Silent.as_str(),
+                depth: event.depth.clone(),
+                outcome: event.outcome.clone(),
+                suppressed_by: event.suppressed_by.clone(),
+                why: event.why.clone(),
+                created_at: event.created_at,
+                updated_at: event.created_at,
+                events: vec![event],
+            });
+        }
+    }
+    if timeline.len() > keep {
+        timeline.drain(..timeline.len() - keep);
+    }
+    timeline
+}
+
 /// A validated slow-planner reply, before policy checks and logging.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProactiveReply {
     pub verdict: ProactiveVerdict,
     pub depth: ProactiveDepth,
@@ -539,6 +795,18 @@ pub struct ProactiveReply {
     pub task: Option<String>,
     #[serde(default)]
     pub acceptance: Vec<String>,
+    /// Durable summaries the slow judge extracted while reasoning about the
+    /// signal (focus/project/host/skill facts, preferences, environment).
+    #[serde(default)]
+    pub remember: Vec<crate::memory::MemoryDraft>,
+    /// Optional monitor proposal. It only becomes an approval card; nothing is
+    /// installed without the person's answer.
+    #[serde(default)]
+    pub watch: Option<crate::watch::WatchProposal>,
+    /// Optional short literal command for a direct check, without a process
+    /// worker or LLM. Still gated by policy and the security layer.
+    #[serde(default)]
+    pub command: Option<String>,
     #[serde(default)]
     pub next_check_at: u64,
     #[serde(default)]
@@ -554,6 +822,19 @@ pub enum ProactiveFeedbackKind {
     NotNow,
     MuteCategory,
     UnmuteCategory,
+}
+
+impl ProactiveFeedbackKind {
+    /// Stable lowercase label used by prompts, logs and tests.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProactiveFeedbackKind::Useful => "useful",
+            ProactiveFeedbackKind::NotUseful => "not_useful",
+            ProactiveFeedbackKind::NotNow => "not_now",
+            ProactiveFeedbackKind::MuteCategory => "mute_category",
+            ProactiveFeedbackKind::UnmuteCategory => "unmute_category",
+        }
+    }
 }
 
 impl std::str::FromStr for ProactiveFeedbackKind {
@@ -700,7 +981,7 @@ fn parse_timezone_offset(timezone: &str) -> Result<Option<i32>, String> {
         _ => {
             return Err(format!(
                 "unsupported quiet-hours timezone `{timezone}` (use local, UTC, or UTC±HH:MM)"
-            ))
+            ));
         }
     };
     let (hours, minutes) = match digits.split_once(':') {
@@ -916,6 +1197,76 @@ fn prune_buckets(state: &mut ProactiveState, now: u64) {
             .and_then(|(_, value)| value.parse::<u64>().ok())
             .is_some_and(|hour| hour >= current_hour.saturating_sub(1))
     });
+}
+
+/// Per-category attention usage shown to the board and slow judge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProactiveAttentionView {
+    pub category: String,
+    pub enabled: bool,
+    pub hourly_used: u32,
+    pub hourly_cap: u32,
+    pub daily_used: u32,
+    pub daily_cap: u32,
+    pub cooldown_secs: u64,
+    pub cooldown_remaining_secs: u64,
+    pub muted: bool,
+    #[serde(default)]
+    pub snoozed_subjects: Vec<String>,
+}
+
+/// Build the bounded attention summary for one category at `now`.
+pub fn attention_view(
+    state: &ProactiveState,
+    category: ProactiveCategory,
+    policy: &CategoryPolicy,
+    now: u64,
+) -> ProactiveAttentionView {
+    let hourly_used = state
+        .hourly_counts
+        .get(&hour_bucket(category, now))
+        .copied()
+        .unwrap_or(0);
+    let daily_used = state
+        .daily_counts
+        .get(&day_bucket(category, now))
+        .copied()
+        .unwrap_or(0);
+    let prefix = format!("{}:", category.as_str());
+    let streak = state
+        .feedback_streaks
+        .get(category.as_str())
+        .copied()
+        .unwrap_or(0)
+        .min(3);
+    let cooldown = policy.cooldown_secs.saturating_mul(1 + u64::from(streak));
+    let cooldown_remaining_secs = state
+        .last_action_at
+        .iter()
+        .filter(|(key, _)| key.starts_with(&prefix))
+        .map(|(_, last)| cooldown.saturating_sub(now.saturating_sub(*last)))
+        .max()
+        .unwrap_or(0);
+    let mut snoozed_subjects: Vec<String> = state
+        .snooze_until
+        .iter()
+        .filter(|(key, until)| key.starts_with(&prefix) && now < **until)
+        .filter_map(|(key, _)| key.strip_prefix(&prefix).map(str::to_string))
+        .take(8)
+        .collect();
+    snoozed_subjects.sort();
+    ProactiveAttentionView {
+        category: category.as_str().to_string(),
+        enabled: policy.enabled,
+        hourly_used,
+        hourly_cap: policy.hourly_cap,
+        daily_used,
+        daily_cap: policy.daily_cap,
+        cooldown_secs: policy.cooldown_secs,
+        cooldown_remaining_secs,
+        muted: state.muted_categories.contains(&category),
+        snoozed_subjects,
+    }
 }
 
 /// The default depth a category asks for when its policy allows it.
@@ -1441,5 +1792,255 @@ mod tests {
             ),
             Some(SuppressionReason::MaxOpenCards)
         );
+    }
+
+    fn decision(
+        verdict: ProactiveVerdict,
+        depth: ProactiveDepth,
+        suppressed_by: Option<SuppressionReason>,
+        reason: &str,
+    ) -> ProactiveDecision {
+        ProactiveDecision {
+            signal_id: "ps-why".to_string(),
+            category: ProactiveCategory::Watch,
+            verdict,
+            depth,
+            reason: reason.to_string(),
+            evidence: Vec::new(),
+            dedupe_key: "watch:disk".to_string(),
+            suppressed_by,
+            evaluated_at: 100,
+            next_check_at: 0,
+            expires_at: 0,
+        }
+    }
+
+    #[test]
+    fn why_line_maps_every_structured_verdict_and_suppression() {
+        let silent = |reason| {
+            decision(
+                ProactiveVerdict::Silent,
+                ProactiveDepth::Observe,
+                Some(reason),
+                "ignored",
+            )
+            .why_line()
+        };
+        assert_eq!(silent(SuppressionReason::ModeLegacy), "沉默：模式为 legacy");
+        assert_eq!(
+            silent(SuppressionReason::CategoryDisabled),
+            "沉默：类别已关闭"
+        );
+        assert_eq!(silent(SuppressionReason::CategoryMuted), "沉默：类别已静音");
+        assert_eq!(silent(SuppressionReason::DuplicateSignal), "沉默：重复信号");
+        assert_eq!(silent(SuppressionReason::Cooldown), "沉默：冷却中");
+        assert_eq!(silent(SuppressionReason::HourlyCap), "沉默：超出每小时上限");
+        assert_eq!(silent(SuppressionReason::DailyCap), "沉默：超出每日上限");
+        assert_eq!(silent(SuppressionReason::QuietHours), "沉默：静默时段");
+        assert_eq!(
+            silent(SuppressionReason::MaxOpenCards),
+            "沉默：待处理卡片已满"
+        );
+        assert_eq!(
+            silent(SuppressionReason::DepthCap),
+            "沉默：超过类别深度上限"
+        );
+        assert_eq!(silent(SuppressionReason::NoEvidence), "沉默：证据不足");
+        assert_eq!(silent(SuppressionReason::Snoozed), "沉默：已延后");
+        assert_eq!(
+            silent(SuppressionReason::OpenTicket),
+            "沉默：已有处理中工单"
+        );
+
+        let notify = decision(
+            ProactiveVerdict::Act,
+            ProactiveDepth::Notify,
+            None,
+            "磁盘使用率 95%",
+        );
+        assert_eq!(notify.why_line(), "提醒：磁盘使用率 95%");
+
+        let ask = decision(
+            ProactiveVerdict::Act,
+            ProactiveDepth::Ask,
+            None,
+            "清理缓存并复查",
+        );
+        assert_eq!(ask.why_line(), "建议：清理缓存并复查");
+
+        let act = decision(
+            ProactiveVerdict::Act,
+            ProactiveDepth::Act,
+            None,
+            "直接重试任务",
+        );
+        assert_eq!(act.why_line(), "自动处理：直接重试任务");
+
+        let observe = decision(
+            ProactiveVerdict::Act,
+            ProactiveDepth::Observe,
+            None,
+            "仅记录",
+        );
+        assert_eq!(observe.why_line(), "记录：仅记录");
+
+        let wait = decision(
+            ProactiveVerdict::Wait,
+            ProactiveDepth::Observe,
+            None,
+            "稍后复查",
+        );
+        assert_eq!(wait.why_line(), "等待：稍后复查");
+
+        // An empty rationale renders only the structural prefix; the UI
+        // replaces the empty tail with a locale-specific wording without
+        // matching fixed strings.
+        assert_eq!(
+            decision(ProactiveVerdict::Silent, ProactiveDepth::Observe, None, "").why_line(),
+            "沉默："
+        );
+        assert_eq!(
+            decision(ProactiveVerdict::Wait, ProactiveDepth::Observe, None, "").why_line(),
+            "等待："
+        );
+        assert_eq!(
+            decision(ProactiveVerdict::Act, ProactiveDepth::Notify, None, "").why_line(),
+            "提醒："
+        );
+    }
+
+    #[test]
+    fn timeline_groups_by_signal_and_keeps_latest_outcome() {
+        let ask = decision(
+            ProactiveVerdict::Act,
+            ProactiveDepth::Ask,
+            None,
+            "清理缓存并复查",
+        );
+        let mut card_decision = ask.clone();
+        card_decision.signal_id = "ps-ask".to_string();
+        let mut latest_decision = ask.clone();
+        latest_decision.signal_id = "ps-ask".to_string();
+        let cooldown = decision(
+            ProactiveVerdict::Silent,
+            ProactiveDepth::Observe,
+            Some(SuppressionReason::Cooldown),
+            "Cooldown",
+        );
+        let log = vec![
+            ProactiveLogEntry {
+                seq: 1,
+                signal_id: "ps-ask".to_string(),
+                category: ProactiveCategory::Watch,
+                decision: card_decision,
+                action: None,
+                outcome: ProactiveOutcome::Card("d-1".to_string()),
+                created_at: 100,
+            },
+            ProactiveLogEntry {
+                seq: 2,
+                signal_id: "ps-silent".to_string(),
+                category: ProactiveCategory::Watch,
+                decision: cooldown,
+                action: None,
+                outcome: ProactiveOutcome::Logged,
+                created_at: 150,
+            },
+            ProactiveLogEntry {
+                seq: 3,
+                signal_id: "ps-ask".to_string(),
+                category: ProactiveCategory::Watch,
+                decision: latest_decision,
+                action: None,
+                outcome: ProactiveOutcome::Ticket("tk-1".to_string()),
+                created_at: 200,
+            },
+        ];
+
+        let timeline = timeline_from_log(&log, 10);
+        assert_eq!(timeline.len(), 2);
+        let ask = timeline
+            .iter()
+            .find(|entry| entry.signal_id == "ps-ask")
+            .expect("grouped entry");
+        assert_eq!(ask.created_at, 100);
+        assert_eq!(ask.updated_at, 200);
+        assert_eq!(ask.outcome, "ticket: tk-1");
+        assert_eq!(ask.events.len(), 2);
+        assert_eq!(ask.events[0].outcome, "card: d-1");
+        assert_eq!(ask.events[1].outcome, "ticket: tk-1");
+        assert_eq!(ask.events[1].why, "建议：清理缓存并复查");
+        assert!(!ask.silent);
+
+        let silent = timeline
+            .iter()
+            .find(|entry| entry.signal_id == "ps-silent")
+            .expect("silent entry");
+        assert!(silent.silent);
+        assert_eq!(silent.verdict, "silent");
+        assert_eq!(silent.suppressed_by, "cooldown");
+        assert_eq!(silent.why, "沉默：冷却中");
+    }
+
+    #[test]
+    fn timeline_hides_disabled_category_bookkeeping() {
+        let log = vec![
+            ProactiveLogEntry {
+                seq: 1,
+                signal_id: "ps-disabled".to_string(),
+                category: ProactiveCategory::Review,
+                decision: decision(
+                    ProactiveVerdict::Silent,
+                    ProactiveDepth::Observe,
+                    Some(SuppressionReason::CategoryDisabled),
+                    "CategoryDisabled",
+                ),
+                action: None,
+                outcome: ProactiveOutcome::Logged,
+                created_at: 100,
+            },
+            ProactiveLogEntry {
+                seq: 2,
+                signal_id: "ps-real".to_string(),
+                category: ProactiveCategory::Watch,
+                decision: decision(
+                    ProactiveVerdict::Act,
+                    ProactiveDepth::Notify,
+                    None,
+                    "磁盘使用率 95%",
+                ),
+                action: None,
+                outcome: ProactiveOutcome::Notice("n-1".to_string()),
+                created_at: 110,
+            },
+        ];
+        let timeline = timeline_from_log(&log, 10);
+        assert_eq!(timeline.len(), 1);
+        assert_eq!(timeline[0].signal_id, "ps-real");
+        assert_eq!(timeline[0].outcome, "notice: n-1");
+    }
+
+    #[test]
+    fn timeline_limits_to_the_last_ten_distinct_signals() {
+        let log: Vec<_> = (0..12)
+            .map(|i| ProactiveLogEntry {
+                seq: i + 1,
+                signal_id: format!("ps-{i}"),
+                category: ProactiveCategory::Watch,
+                decision: decision(
+                    ProactiveVerdict::Silent,
+                    ProactiveDepth::Observe,
+                    Some(SuppressionReason::DuplicateSignal),
+                    "DuplicateSignal",
+                ),
+                action: None,
+                outcome: ProactiveOutcome::Logged,
+                created_at: 100 + i,
+            })
+            .collect();
+        let timeline = timeline_from_log(&log, 10);
+        assert_eq!(timeline.len(), 10);
+        assert_eq!(timeline[0].signal_id, "ps-2");
+        assert_eq!(timeline[9].signal_id, "ps-11");
     }
 }
