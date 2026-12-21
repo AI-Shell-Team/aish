@@ -560,9 +560,11 @@ impl DaemonState {
                 }
             }
             Request::Schedule { timer } => {
-                if timer.kind == crate::store::TimerKind::Goal && timer.id.starts_with("command-") {
+                if timer.kind == crate::store::TimerKind::Goal
+                    && (timer.id == "command" || timer.id.starts_with("command-"))
+                {
                     return ResponseBody::no(
-                        "goal timer id must not start with 'command-'".to_string(),
+                        "goal timer id must not be 'command' or start with 'command-'".to_string(),
                     );
                 }
                 self.supervisor.schedule(timer.clone());
@@ -1282,7 +1284,7 @@ impl ViewWire {
                     due_in: timer.next_due.saturating_sub(now),
                     thread: timer.thread.clone(),
                     once: timer.once,
-                    runs: runs.len(),
+                    runs: supervisor.timer_run_count(&timer.id),
                     last_run: runs
                         .last()
                         .map(|run| run.detail.clone())

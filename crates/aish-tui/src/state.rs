@@ -1803,6 +1803,50 @@ mod tests {
     }
 
     #[test]
+    fn proactive_card_strings_follow_the_locale() {
+        aish_i18n::set_locale("en-US");
+        let proactive = DecisionCard {
+            id: "d1".to_string(),
+            kind: CardKind::Proactive,
+            ticket: String::new(),
+            risk: String::new(),
+            what: "restart nginx".to_string(),
+            why: String::new(),
+            state: CardState::Pending,
+            at: "14:05".to_string(),
+            proactive_signal: Some("sig-1".to_string()),
+        };
+        let keys = proactive.keys();
+        for expected in ["approve", "ignore", "useful", "later", "mute", "detail"] {
+            assert!(
+                keys.contains(expected),
+                "keys {keys:?} missing {expected:?}"
+            );
+        }
+        assert!(
+            !keys.contains('批') && !keys.contains('详'),
+            "proactive card keys leaked Chinese in en-US: {keys:?}"
+        );
+        let headline = proactive.headline();
+        assert!(headline.contains("proactive"), "{headline:?}");
+        assert!(
+            !headline.contains('主'),
+            "proactive card headline leaked Chinese in en-US: {headline:?}"
+        );
+        assert_eq!(CardState::Approved.verdict(CardKind::Proactive), "Approved");
+        assert_eq!(CardState::Denied.verdict(CardKind::Proactive), "Ignored");
+        assert_eq!(
+            CardState::Approved.verdict(CardKind::ProposedWatch),
+            "Enabled"
+        );
+        assert_eq!(
+            CardState::Denied.verdict(CardKind::ProposedWatch),
+            "Ignored"
+        );
+        aish_i18n::set_locale("en-US");
+    }
+
+    #[test]
     fn card_stepping_cycles_only_pending_cards() {
         let mut panel = Panel::default();
         panel.apply_snapshot(snapshot(vec![

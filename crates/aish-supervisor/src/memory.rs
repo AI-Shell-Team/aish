@@ -297,11 +297,21 @@ impl MemoryDraft {
 /// Long-lived shells and daemons share the file with other processes; reloading
 /// before rendering keeps a prompt from using a stale snapshot.
 pub fn context_block_reloaded(memory: &SharedSupervisorMemory, max_bytes: usize) -> String {
+    context_block_reloaded_with_hint(memory, max_bytes, None)
+}
+
+/// Like [`context_block_reloaded`], but keeps entries mentioning `hint`
+/// ahead of the rest so a long-lived watch binding survives the byte budget.
+pub fn context_block_reloaded_with_hint(
+    memory: &SharedSupervisorMemory,
+    max_bytes: usize,
+    hint: Option<&str>,
+) -> String {
     let mut store = memory.lock();
     if let Err(error) = store.reload() {
         tracing::debug!(%error, "supervisor memory reload failed; using cached entries");
     }
-    store.context_block(max_bytes)
+    store.context_block_with_hint(max_bytes, hint)
 }
 
 /// Validate a reply's memory drafts: bounded count, valid kinds, trimmed text,
@@ -618,7 +628,12 @@ impl SupervisorMemory {
     /// must leave the prompt byte-identical to one built before this module
     /// existed.
     pub fn context_block(&self, max_bytes: usize) -> String {
-        let body = self.render_block(max_bytes, |_| true);
+        self.context_block_with_hint(max_bytes, None)
+    }
+
+    /// The wrapped prompt block, keeping entries that mention `hint` first.
+    pub fn context_block_with_hint(&self, max_bytes: usize, hint: Option<&str>) -> String {
+        let body = self.render_block_with_hint(max_bytes, |_| true, hint);
         if body.is_empty() {
             String::new()
         } else {
@@ -652,18 +667,38 @@ impl SupervisorMemory {
     /// and recency breaks ties, so a full budget keeps the facts that shape a
     /// decision ahead of the ones that illustrate one.
     fn render_block(&self, max_bytes: usize, keep: impl Fn(&MemoryEntry) -> bool) -> String {
+        self.render_block_with_hint(max_bytes, keep, None)
+    }
+
+    fn render_block_with_hint(
+        &self,
+        max_bytes: usize,
+        keep: impl Fn(&MemoryEntry) -> bool,
+        hint: Option<&str>,
+    ) -> String {
         // The caller's cap covers the wrapper too; the body gets the remainder.
         let wrapper = 2 * BLOCK_TAG.len() + 6;
         let budget = max_bytes.saturating_sub(wrapper);
         let now = now_secs();
+        let hint = hint.map(str::to_lowercase).filter(|text| !text.is_empty());
+        let priority = |entry: &&MemoryEntry| {
+            hint.as_ref().map_or(1u8, |hint| {
+                if entry.text.to_lowercase().contains(hint.as_str()) {
+                    0
+                } else {
+                    1
+                }
+            })
+        };
         let mut ordered: Vec<&MemoryEntry> = self
             .entries
             .iter()
             .filter(|entry| !entry.is_expired(now) && keep(entry))
             .collect();
         ordered.sort_by(|a, b| {
-            kind_rank(a.kind)
-                .cmp(&kind_rank(b.kind))
+            priority(a)
+                .cmp(&priority(b))
+                .then_with(|| kind_rank(a.kind).cmp(&kind_rank(b.kind)))
                 .then_with(|| b.at.cmp(&a.at))
         });
         let mut out = String::new();
@@ -1077,7 +1112,9 @@ pub fn requested_facts(text: &str) -> Vec<(MemoryKind, String)> {
         "watch ",
         "monitor ",
     ] {
-        if starts_with_marker(trimmed, &lower, marker) {
+        if starts_with_marker(trimmed, &lower, marker)
+            && focus_target_meaningful(trimmed, &lower, marker)
+        {
             push_fact(&mut facts, MemoryKind::Focus, trimmed);
             return facts;
         }
@@ -1104,6 +1141,30 @@ pub fn requested_facts(text: &str) -> Vec<(MemoryKind, String)> {
         }
     }
     facts
+}
+
+/// Whether a focus instruction names an actual target after its marker.
+///
+/// A marker alone ("监控一下" / "watch it") is not an instruction to keep
+/// watching anything, and Focus entries never expire. Require the remainder
+/// after the marker to carry enough alphanumeric/CJK substance without
+/// enumerating filler words.
+fn focus_target_meaningful(original: &str, lower: &str, marker: &str) -> bool {
+    let marker = marker.to_lowercase();
+    let Some(position) = lower.find(&marker) else {
+        return false;
+    };
+    let prefix_chars = lower[..position].chars().count();
+    let Some((offset, _)) = original
+        .char_indices()
+        .nth(prefix_chars + marker.chars().count())
+    else {
+        return false;
+    };
+    let rest = original[offset..].trim_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '。' | '，' | '！' | '？' | '.' | ',' | '!' | '?')
+    });
+    rest.chars().filter(|ch| ch.is_alphanumeric()).count() >= 3
 }
 
 /// Whether `text` starts with `marker`, allowing a short Chinese polite prefix
@@ -1570,7 +1631,10 @@ mod tests {
         let block = memory.context_block(CONTEXT_BLOCK_BYTES);
         assert!(block.starts_with("<supervisor-memory>\n"), "{block}");
         assert!(block.ends_with("</supervisor-memory>"), "{block}");
-        assert!(block.contains("- [pref] prefers short diffs"), "{block}");
+        assert!(
+            block.contains("- [pref] (person) prefers short diffs"),
+            "{block}"
+        );
     }
 
     #[test]
@@ -1875,6 +1939,37 @@ mod tests {
     }
 
     #[test]
+    fn a_hint_keeps_the_watch_binding_inside_the_block_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut memory = store(dir.path());
+        for n in 0..4 {
+            memory
+                .remember(
+                    MemoryKind::Preference,
+                    &format!("preference {n} {}", "x".repeat(360)),
+                    MemorySource::Person,
+                    None,
+                    None,
+                )
+                .expect("remember");
+        }
+        memory
+            .remember(
+                MemoryKind::Focus,
+                "watch:httpd trigger -> /tmp/stop-httpd.sh --apply",
+                MemorySource::Person,
+                None,
+                None,
+            )
+            .expect("remember");
+        let block = memory.context_block_with_hint(CONTEXT_BLOCK_BYTES, Some("httpd"));
+        assert!(
+            block.contains("watch:httpd trigger -> /tmp/stop-httpd.sh --apply"),
+            "the hinted watch binding must survive the budget: {block}"
+        );
+    }
+
+    #[test]
     fn requested_facts_reads_explicit_instructions_only() {
         let facts = requested_facts("remember that the release branch is frozen");
         assert_eq!(facts.len(), 1, "{facts:?}");
@@ -1902,6 +1997,10 @@ mod tests {
             requested_facts("你能监控一下吗？").is_empty(),
             "a question without a target is not a focus instruction"
         );
+        assert!(requested_facts("监控一下").is_empty());
+        assert!(requested_facts("关注一下").is_empty());
+        assert!(requested_facts("watch it").is_empty());
+        assert_eq!(requested_facts("关注 api").len(), 1);
 
         let draft = MemoryDraft {
             kind: MemoryKind::Focus,

@@ -1451,7 +1451,14 @@ pub(crate) fn tool_error_message(call: &ToolCall, error: &str) -> ChatMessage {
 /// result beside the assistant's call, so the next turn replays a standard
 /// ReAct trace instead of a prose paraphrase of it.
 fn tool_success_message(call: &ToolCall, reply: &Reply) -> ChatMessage {
-    ChatMessage::tool_result(call.id.clone(), planner_tool_result(reply, &[], &[]))
+    // The host has not applied the decision yet; the application outcome
+    // replaces this placeholder with the actual saved count before it is
+    // replayed. Reporting zero here keeps an unapplied draft from reading as a
+    // stored memory.
+    ChatMessage::tool_result(
+        call.id.clone(),
+        planner_tool_result(reply, &[], &[], 0, &[]),
+    )
 }
 
 /// The `tool` result the shell records after applying a planner decision.
@@ -3105,7 +3112,10 @@ mod tests {
             context.contains(aish_supervisor::memory::SECTION_HEADER),
             "{context}"
         );
-        assert!(context.contains("[pref] prefers short diffs"), "{context}");
+        assert!(
+            context.contains("[pref] (person) prefers short diffs"),
+            "{context}"
+        );
         // Exactly one section, and it sits between the dialogue and the agenda.
         assert_eq!(context.matches("<supervisor-memory>").count(), 1);
         let dialogue = context.find("Recent supervisor conversation").unwrap();
@@ -3380,7 +3390,8 @@ mod tests {
             assistant_tool_message(&call),
             tool_success_message(&call, &reply),
         ];
-        let actual = planner_tool_result(&reply, &["新增 1 项议程".into()], &["tk-1".into()]);
+        let actual =
+            planner_tool_result(&reply, &["新增 1 项议程".into()], &["tk-1".into()], 0, &[]);
         transcript.last_mut().expect("tool result").content = Some(MessageContent::Text(actual));
         conversation.record_tool_messages(transcript);
         conversation.record_display("sup", &reply.message);
@@ -3839,6 +3850,14 @@ mod tests {
         let reply = parse_reply(fragment).expect("a fragment is not a plan");
         assert_eq!(reply.message, fragment);
         assert!(reply.steps.is_empty());
+
+        // The legacy singular watch key is an action key too: wrapping it in a
+        // sentence must not smuggle a monitor proposal through as prose.
+        let watch_wrapped = r#"I would add {"watch":[{"spec":{"id":"http","name":"api","kind":"disk","limit":90},"why":"x"}]} now"#;
+        let error = parse_reply(watch_wrapped).unwrap_err();
+        assert!(error.contains("embeds a JSON action"), "{error}");
+        assert!(embeds_action(r#"{"watch":[]}"#));
+        assert!(embeds_action(r#"{"watches":[]}"#));
     }
 
     #[test]

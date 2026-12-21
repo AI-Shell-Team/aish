@@ -483,9 +483,10 @@ sys.exit(0)
         "the child works in the named project directory"
     );
     let argv = std::fs::read_to_string(&argv_file).expect("argv proof");
+    let expected_project = std::fs::canonicalize(&project).expect("canonical project");
     assert!(
-        argv.contains(&format!("--exec-cwd {}", project.display())),
-        "the effective project directory is forwarded as --exec-cwd: {argv}"
+        argv.contains(&format!("--exec-cwd {}", expected_project.display())),
+        "the effective project directory is forwarded as an absolute --exec-cwd: {argv}"
     );
     assert_eq!(
         std::fs::read_to_string(&log_file).expect("log proof"),

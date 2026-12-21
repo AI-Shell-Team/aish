@@ -803,15 +803,21 @@ current user:
   探针只有显式配置或人工批准后运行，超时 2s，输出首 token 必须是有限数值；explore 不对
   `command` 自动收紧阈值。
 - **supervisor 记忆与总结**：`MemoryKind` 新增 `focus`（关注的项目/主机/服务/skill/持续检查），
-  无过期；planner 的 `remember` 与 slow judge 的 `remember` 最多 4 条、单条 400 字，经脱敏
-  后写入 `SUPERVISOR_MEMORY.md`；daemon 每次读 prompt 前 reload，review 接受后写入 task 摘要，
-  解决跨进程陈旧。用户显式“关注/盯住/监控（带具体目标）”等，即使模型轮失败也会先落一条 focus；
-  `check` 这类不在 marker 列表中的说法不会走兜底。
+  无过期；planner 的 `remember` 与 slow judge 的 `remember` 最多 4 条、单条 640 字，经脱敏
+  后写入 `SUPERVISOR_MEMORY.md`；prompt 中每行带来源标记（如 `- [focus] (person) ...`），
+  proactive 决策读取 memory 时优先保留提及当前 watch subject 的条目。daemon 每次读 prompt
+  前 reload，review 接受后写入 task 摘要，解决跨进程陈旧。用户显式“关注/盯住/监控（带具体
+  目标）”等，即使模型轮失败也会先落一条 focus；marker 之后剩余内容不足 3 个字母/数字/汉字
+  的纯语气句（如“监控一下”）不保存。
 - **主动决策与直接执行**：slow judge 可在 ask/act 深度提出 `watch`（审批卡）或 `command`
   （ask 建审批卡，act 按策略直接执行）；直接命令通过 `proactive-command-` ticket 标记，
   runtime 在 `run_direct_command` 中经 `aish_security` 低风险检查后 fork `/bin/sh -c`，不调用
-  aish-exec/LLM 或复盘；定时器 `TimerKind::Command` 同样走该 direct-command 路径并以命令本身
-  作为 ticket 标题，成功且无验收条件时自动收尾，CHAT 直接给出命令首行输出。
+  aish-exec/LLM 或复盘；安全策略加载失败时 direct command 与 command probe 均 fail-closed。
+  定时器 `TimerKind::Command` 同样走该 direct-command 路径并以命令本身作为 ticket 标题，成功
+  且无验收条件时自动收尾，CHAT 直接给出命令首行输出。watch 的 `act`/`command` 绑定只接受
+  `(person)` 来源 memory 行；慢判断结算时 watch 已删除、已恢复或定义变更均按 stale 拒绝；
+  删除 watch 后在途 probe 样本不会使其复活；command probe 在后台线程执行，结果在下一次采样
+  按 cadence 合并，不阻塞 daemon pass 线程。
 - **CHAT 结果呈现**：接受行与交付行改用 `ResultCard::chat_headline`（跳过 tool noise、把
   report 路径/ack 后的实质行提到前面）；`report.md`/`report.txt` 仅作为详情证据，不再进入
   CHAT 的“产物”子句；通过多个验收条件时只发一条 `· 验收 N/N 项通过`，逐条证据留在卡片/详情。
@@ -819,7 +825,8 @@ current user:
   定时任务失败、被疲劳暂停以及因工单等待/重试被跳过的 fire 都进入主动决策平面，证据包含
   `timer_id`、任务文本、连续失败次数和暂停状态，slow judge 可据此决定沉默、提醒或建议排查；
   老信号 JSON 缺任务文本时按空串兼容。跳过提示每个失败周期只发一条（到疲劳上限仍发暂停
-  提示）；同一 dedupe key 的信号在 slow judge 待决时按 duplicate 抑制，不再重复占队列或
-  消耗小时预算。
-- **验证**：相关单测与 client/daemon 集成测试覆盖自定义探针、proactive 审批、direct command、
-  focus memory、headline 与 artifact 过滤。
+  提示）；同一 signal id 在 slow judge 待决时按 duplicate 抑制，不重复占队列或消耗小时
+  预算；watch 恢复后再次越界的新 signal id 仍会进入评估。
+- **验证**：相关单测覆盖自定义探针（后台执行、截断输出拒绝）、proactive 审批、direct command
+  的授权绑定/安全策略 fail-closed、focus memory 来源标记与无目标拒绝、headline 与 artifact
+  过滤；client/daemon 集成测试覆盖 watch 采样、定时任务与 proactive 信号链路。

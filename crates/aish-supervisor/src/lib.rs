@@ -343,6 +343,8 @@ pub(crate) struct State {
     timer_health: std::collections::HashMap<String, crate::store::TimerHealth>,
     /// Bounded completed-run history per timer id.
     pub(crate) timer_runs: std::collections::BTreeMap<String, Vec<crate::store::TimerRun>>,
+    /// Lifetime completed-run totals per timer id.
+    pub(crate) timer_run_totals: std::collections::BTreeMap<String, u64>,
     /// Proactive decision-plane runtime state (dedupe, cooldown, caps).
     proactive: crate::proactive::ProactiveState,
     /// Bounded audit log of proactive evaluations, including silence.
@@ -684,6 +686,7 @@ impl Supervisor {
                 explore: crate::explore::ExploreMemory::default(),
                 timer_health: std::collections::HashMap::new(),
                 timer_runs: std::collections::BTreeMap::new(),
+                timer_run_totals: std::collections::BTreeMap::new(),
                 grants: Vec::new(),
                 proactive: crate::proactive::ProactiveState::default(),
                 proactive_log: Vec::new(),
@@ -1373,12 +1376,27 @@ impl Supervisor {
                 return ProactiveOutcome::Refused("unknown_signal".to_string());
             };
             let signal = state.proactive.pending_slow.remove(index);
+            // The watch must still be in breach and still measure with the
+            // definition the signal was raised against. Removal paths clear
+            // `pending_slow` (see `remove_watch` and `seed_default_watches`),
+            // so a missing row here is a synthetic/never-boarded signal rather
+            // than a watch that was just withdrawn.
             let stale_watch = signal.category == crate::proactive::ProactiveCategory::Watch
                 && state
                     .watch
                     .iter()
                     .find(|item| item.id == signal.subject)
-                    .is_some_and(|item| !item.is_bad());
+                    .is_some_and(|item| {
+                        let (limit, above) = match &signal.evidence {
+                            crate::proactive::SignalEvidence::Watch { limit, above, .. } => {
+                                (Some(limit), Some(*above))
+                            }
+                            _ => (None, None),
+                        };
+                        !item.is_bad()
+                            || limit.is_some_and(|expected| item.display_limit() != *expected)
+                            || above.is_some_and(|expected| item.above_is_bad != expected)
+                    });
             let chain_depth = state
                 .tickets
                 .iter()
@@ -1565,7 +1583,10 @@ impl Supervisor {
                         if let Some(record) =
                             state.decisions.iter_mut().find(|record| record.id == id)
                         {
-                            if record.spec.as_ref() == Some(&watch.spec) {
+                            // A reused pending card keeps the action/audit
+                            // attribution of the signal that created it.
+                            if record.spec.as_ref() == Some(&watch.spec) && record.action.is_none()
+                            {
                                 record.action = Some(action.clone());
                             }
                         }
@@ -2328,6 +2349,8 @@ impl Supervisor {
         // state lock and posted after it: `post_notice` takes the same lock.
         let mut failure: Option<(String, ReportState, String)> = None;
         let mut direct_notice: Option<String> = None;
+        let mut direct_finished = false;
+        let proactive_for_timer = self.proactive_policy();
         let mut state = self.state.lock();
         let ends_turn = {
             let ticket = state
@@ -2420,6 +2443,7 @@ impl Supervisor {
                             // tokens to re-read what the shell already proved.
                             ticket.ended = true;
                             ticket.attention = None;
+                            direct_finished = true;
                             direct_notice =
                                 Some(format!("✓ {} · {}", ticket.title.trim(), headline));
                         }
@@ -2431,6 +2455,12 @@ impl Supervisor {
         // A turn that ended releases its worker slot for the next ticket.
         if ends_turn {
             state.running.retain(|id| id != ticket_id);
+        }
+        if direct_finished {
+            // Update timer health before this ended ticket can be pruned; the
+            // worker-side call runs after the lock is released and may find the
+            // ticket already gone.
+            Self::record_timer_outcome_locked(&proactive_for_timer, &mut state, ticket_id);
         }
 
         // A failure with budget left is re-dispatched here rather than handed
@@ -3174,6 +3204,7 @@ impl Supervisor {
             proactive_state: state.proactive.clone(),
             proactive_log: state.proactive_log.clone(),
             timer_runs: state.timer_runs.clone(),
+            timer_run_totals: state.timer_run_totals.clone(),
         }
     }
 
@@ -3421,6 +3452,16 @@ impl Supervisor {
     /// Register a periodic task. Re-registering the same id updates the
     /// schedule in place (and resets its clock) instead of duplicating.
     pub fn schedule(&self, timer: TimerSpec) {
+        if timer.kind == crate::store::TimerKind::Goal
+            && (timer.id == "command" || timer.id.starts_with("command-"))
+        {
+            // The trigger id encodes the timer kind as a prefix; a goal timer
+            // whose id starts with `command` would be executed as a shell
+            // command by the runtime. Refuse it at the one choke point every
+            // caller goes through.
+            tracing::warn!(id = %timer.id, "supervisor: refused goal timer with command-* id");
+            return;
+        }
         let mut state = self.state.lock();
         let id = timer.id.clone();
         if let Some(existing) = state.timers.iter_mut().find(|t| t.id == id) {
@@ -3457,11 +3498,27 @@ impl Supervisor {
     pub fn record_timer_outcome(&self, ticket_id: &str) {
         let proactive = self.proactive_policy();
         let mut state = self.state.lock();
+        Self::record_timer_outcome_locked(&proactive, &mut state, ticket_id);
+    }
+
+    /// The lock-held half of [`Self::record_timer_outcome`], also called from
+    /// `report_delivery` before a finished direct-command ticket becomes
+    /// pruneable.
+    fn record_timer_outcome_locked(
+        proactive: &crate::proactive::ProactivePolicy,
+        state: &mut State,
+        ticket_id: &str,
+    ) {
         let (timer_id, task, timer_exists, failed, ready) = {
             let Some(ticket) = state.tickets.iter().find(|t| t.id == ticket_id) else {
                 return;
             };
-            let Some(timer_id) = timer_origin_of(ticket) else {
+            // A timer can be a follow-up on a ticket a person opened, so scan
+            // the latest timer input rather than only the creating one.
+            let Some((timer_id, input_text)) = ticket.inputs.iter().rev().find_map(|input| {
+                timer_id_from_trigger(&input.trigger_id)
+                    .map(|id| (id.to_string(), input.text.clone()))
+            }) else {
                 return;
             };
             let Some(report) = ticket.latest_report() else {
@@ -3472,14 +3529,7 @@ impl Supervisor {
                 Some(timer) => (true, timer.task.clone()),
                 // A one-shot is removed when it fires; its ticket input still
                 // carries the task, so its outcome can still be judged.
-                None => (
-                    false,
-                    ticket
-                        .inputs
-                        .first()
-                        .map(|input| input.text.clone())
-                        .unwrap_or_default(),
-                ),
+                None => (false, input_text),
             };
             (
                 timer_id,
@@ -3500,7 +3550,7 @@ impl Supervisor {
         }
         let at = now_secs();
         if timer_exists {
-            note_timer_failure(&mut state, &timer_id, &task, at);
+            note_timer_failure(state, &timer_id, &task, at);
         }
         let health = if timer_exists {
             state.timer_health.get(&timer_id).copied()
@@ -3515,7 +3565,7 @@ impl Supervisor {
         if let Some(health) = health {
             let signal =
                 crate::proactive::ProactiveSignal::timer_health(&timer_id, &task, &health, at);
-            record_proactive_signal_locked(&mut state, &proactive, signal);
+            record_proactive_signal_locked(state, proactive, signal);
         }
     }
 
@@ -3675,6 +3725,13 @@ impl Supervisor {
     }
 
     /// Completed run history for one timer, oldest first.
+    pub fn timer_run_count(&self, timer_id: &str) -> usize {
+        let state = self.state.lock();
+        let total = state.timer_run_totals.get(timer_id).copied().unwrap_or(0);
+        let retained = state.timer_runs.get(timer_id).map_or(0, Vec::len);
+        total.max(retained as u64) as usize
+    }
+
     pub fn timer_runs(&self, timer_id: &str) -> Vec<crate::store::TimerRun> {
         self.state
             .lock()
@@ -4049,16 +4106,13 @@ impl Supervisor {
         let mut state = self.state.lock();
         let before = std::mem::take(&mut state.watch);
         // A watch removed while its probe was in flight must not come back as
-        // a fresh default row. When the board is still empty (first sample or
-        // unit tests seeding a signal), keep accepting the initial readings.
-        let samples: Vec<WatchItem> = if before.is_empty() {
-            samples
-        } else {
-            samples
-                .into_iter()
-                .filter(|sample| before.iter().any(|old| old.id == sample.id))
-                .collect()
-        };
+        // a fresh default row. An empty board accepts nothing: initial seeding
+        // goes through `seed_default_watches`/`set_watch`, never through a
+        // sampling pass.
+        let samples: Vec<WatchItem> = samples
+            .into_iter()
+            .filter(|sample| before.iter().any(|old| old.id == sample.id))
+            .collect();
         let after = crate::watch::merge_samples(before.clone(), samples);
         let breaches = crate::watch::breach_transitions(&before, &after);
         state.watch = after;
@@ -4100,6 +4154,14 @@ impl Supervisor {
                 return plan.specs.iter().any(|spec| spec.id == item.id);
             }
             true
+        });
+        // A watch that left the board must not settle a queued slow-judge
+        // decision later.
+        let live_watch_ids: std::collections::HashSet<String> =
+            state.watch.iter().map(|item| item.id.clone()).collect();
+        state.proactive.pending_slow.retain(|signal| {
+            signal.category != crate::proactive::ProactiveCategory::Watch
+                || live_watch_ids.contains(&signal.subject)
         });
         // An id the config names is a later decision than a row deleted from
         // the board, so the delete no longer blocks it.
@@ -4608,7 +4670,16 @@ impl Supervisor {
         let supervisor = Self::new();
         let mut state = supervisor.state.lock();
         state.tickets = persisted.tickets;
-        state.timers = persisted.timers;
+        // A store written before the goal-id guard could hold a timer whose
+        // trigger id would be read as a direct command; drop it on load.
+        state.timers = persisted
+            .timers
+            .into_iter()
+            .filter(|timer| {
+                !(timer.kind == crate::store::TimerKind::Goal
+                    && (timer.id == "command" || timer.id.starts_with("command-")))
+            })
+            .collect();
         state.decisions = persisted.decisions;
         state.watch = persisted.watch;
         state.notices = persisted.notices;
@@ -4618,6 +4689,7 @@ impl Supervisor {
         state.proactive = persisted.proactive_state;
         state.proactive_log = persisted.proactive_log;
         state.timer_runs = persisted.timer_runs;
+        state.timer_run_totals = persisted.timer_run_totals;
 
         // Nothing survived the process that was running these assignments, so
         // a persisted `Running` is wrong twice over: the row claims work is in
@@ -4876,20 +4948,20 @@ fn record_proactive_signal_locked(
         let queued = state.proactive.pending_slow.len() as u32;
         let used = calls.saturating_add(queued);
         let budget = policy.slow_judge.budget_per_hour;
-        let dedupe_key = signal.dedupe_key();
         let already_pending = state
             .proactive
             .pending_slow
             .iter()
-            .any(|queued| queued.id == signal_id || queued.dedupe_key() == dedupe_key);
+            .any(|queued| queued.id == signal_id);
         if already_pending {
-            // Single-flight slow judge: a timer that fails again while its
-            // first signal is still waiting must not fill the queue (or burn
-            // the hourly budget) with identical work.
+            // Single-flight slow judge: the same signal must not fill the queue
+            // (or burn the hourly budget) twice. A fresh crossing has a new
+            // signal id even when the dedupe key matches, and must be judged
+            // rather than discarded behind the older breach.
             let mut duplicate = decision.clone();
             duplicate.verdict = crate::proactive::ProactiveVerdict::Silent;
             duplicate.depth = crate::proactive::ProactiveDepth::Observe;
-            duplicate.reason = "same subject already waiting for slow judge".to_string();
+            duplicate.reason = "same signal already waiting for slow judge".to_string();
             duplicate.suppressed_by = Some(crate::proactive::SuppressionReason::DuplicateSignal);
             decision = duplicate;
             outcome = crate::proactive::ProactiveOutcome::Logged;
@@ -5159,9 +5231,14 @@ fn prune_history_locked(state: &mut State, now: u64) -> usize {
             continue;
         }
         if let Some(timer_id) = timer_origin_of(ticket) {
-            let failed = ticket.latest_report().is_some_and(|report| {
-                matches!(report.state, ReportState::Failed | ReportState::Blocked)
-            });
+            let outcome = match ticket.latest_report().map(|report| report.state) {
+                Some(ReportState::Failed | ReportState::Blocked) => "failed",
+                Some(ReportState::Ready) => "done",
+                // A stopped/cancelled ticket with no card never produced a
+                // result and is not a `done` run.
+                _ if ticket.card.is_some() => "done",
+                _ => "stopped",
+            };
             new_runs.push((
                 timer_id,
                 crate::store::TimerRun {
@@ -5169,7 +5246,7 @@ fn prune_history_locked(state: &mut State, now: u64) -> usize {
                     title: ticket.title.clone(),
                     started_at: ticket.started_at,
                     ended_at: now,
-                    outcome: if failed { "failed" } else { "done" }.to_string(),
+                    outcome: outcome.to_string(),
                     detail: timer_run_detail(ticket),
                 },
             ));
@@ -5187,12 +5264,13 @@ fn prune_history_locked(state: &mut State, now: u64) -> usize {
     }
 
     for (timer_id, run) in new_runs {
-        let runs = state.timer_runs.entry(timer_id).or_default();
+        let runs = state.timer_runs.entry(timer_id.clone()).or_default();
         runs.push(run);
         if runs.len() > TIMER_RUN_KEEP {
             let excess = runs.len() - TIMER_RUN_KEEP;
             runs.drain(..excess);
         }
+        *state.timer_run_totals.entry(timer_id).or_insert(0) += 1;
     }
     if !drop_ids.is_empty() {
         state

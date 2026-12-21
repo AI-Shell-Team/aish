@@ -288,6 +288,15 @@ impl Drop for ExecWorker {
     }
 }
 
+/// Create `path` if absent and return its absolute, canonical form.
+///
+/// Used for directories handed to a child process, which resolves relative
+/// paths from its own working directory.
+fn absolute_dir(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(path)?;
+    std::fs::canonicalize(path)
+}
+
 /// Spawn one worker child for `ticket`.
 ///
 /// `program` is the binary that owns `--exec` — usually `Agent::self_executable`,
@@ -303,6 +312,13 @@ impl Drop for ExecWorker {
 /// one. The child's cwd and `--exec-cwd` follow it; the log and other scratch
 /// artifacts stay in `dir`, so the project tree is never polluted by worker
 /// bookkeeping.
+///
+/// Both directories are created if absent and resolved to absolute paths
+/// before the spawn. A relative scratch directory or relative work directory
+/// would otherwise be reinterpreted by the child after `.current_dir` moved
+/// it: the state directory would point at the wrong tree (losing the dialog)
+/// and `--exec-cwd` would be resolved against the child's own cwd instead of
+/// the supervisor's.
 pub fn spawn_exec_worker(
     program: &Path,
     ticket: &str,
@@ -312,12 +328,16 @@ pub fn spawn_exec_worker(
     max_turns: u32,
     converse: bool,
 ) -> std::io::Result<(Arc<ExecWorker>, Arc<WorkerChannel>)> {
-    std::fs::create_dir_all(dir)?;
+    let dir = absolute_dir(dir)?;
+    let work_dir = match work_dir {
+        Some(path) => Some(absolute_dir(path)?),
+        None => None,
+    };
     let channel = Arc::new(WorkerChannel::bind(ticket)?);
     let log_path = dir.join(".aish-worker.log");
     let log = std::fs::File::create(&log_path)?;
     let log_err = log.try_clone()?;
-    let cwd = work_dir.unwrap_or(dir);
+    let cwd = work_dir.as_deref().unwrap_or(dir.as_path());
 
     let mut command = Command::new(program);
     command
@@ -346,7 +366,7 @@ pub fn spawn_exec_worker(
         .env(aish_supervisor::worker_channel::TICKET_ENV, ticket)
         .env(WORKER_ENV, "1")
         .env(CONVERSE_ENV, if converse { "1" } else { "0" })
-        .env(WORKER_STATE_DIR_ENV, dir)
+        .env(WORKER_STATE_DIR_ENV, &dir)
         // A worker must never start a PTY daemon or another supervisor: it is
         // one turn, and both would outlive it.
         .env("AISH_PTY_DAEMON", "0")
@@ -1221,6 +1241,19 @@ pub fn run_child_turn_with(
     use aish_supervisor::worker_channel::{CHANNEL_ENV, CONNECT_BUDGET};
 
     let _ = CHANNEL_ENV;
+    let dialog_dir = match std::env::var_os(WORKER_STATE_DIR_ENV) {
+        Some(value) => std::path::PathBuf::from(value),
+        None => {
+            // Never fall back to the project directory: a worker's dialog
+            // belongs beside the ticket's scratch artifacts, and writing it
+            // into the project tree would leak the conversation into a repo.
+            let why = format!(
+                "{WORKER_STATE_DIR_ENV} is not set; refusing to write the dialog into the project directory"
+            );
+            eprintln!("aish exec: {why}");
+            return ChildEnd::Failed(why);
+        }
+    };
     let base = Arc::new(crate::llm_session_from_config(config));
     let cancel = aish_supervisor::runtime::CancelToken::new();
     let client = match WorkerClient::connect(channel_path, CONNECT_BUDGET, cancel.clone()) {
@@ -1421,9 +1454,6 @@ pub fn run_child_turn_with(
     // everything the worker already learned. Only the text turns are replayed:
     // the tool calls of a past turn are not something this model can re-execute,
     // and replaying them as prose would tell it work happened that did not.
-    let dialog_dir = std::env::var_os(WORKER_STATE_DIR_ENV)
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| dir.to_path_buf());
     let dialog = crate::dialog::Dialog::in_dir(&dialog_dir);
     // A conversation on disk outlives the process, is replayed into every later
     // turn, and sits in a directory an earlier agent on the same ticket may
@@ -1766,6 +1796,35 @@ mod tests {
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Restores one environment variable when the test ends.
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
     #[test]
     fn worker_user_message_separates_environment_and_task() {
         let message = crate::worker_user_message("do it", Some(std::path::Path::new("/tmp/work")));
@@ -1907,9 +1966,10 @@ mod tests {
         );
         let argv = std::fs::read_to_string(tmp.path().join("argv.txt")).unwrap();
         assert!(argv.contains("--exec"), "{argv}");
+        let expected_cwd = std::fs::canonicalize(tmp.path()).unwrap();
         assert!(
-            argv.contains(&format!("--exec-cwd {}", tmp.path().display())),
-            "the fallback cwd is forwarded as --exec-cwd: {argv}"
+            argv.contains(&format!("--exec-cwd {}", expected_cwd.display())),
+            "the fallback cwd is forwarded as an absolute --exec-cwd: {argv}"
         );
         // The turn budget is forwarded: the child is a separate process, so
         // `supervisor.max_turns` only reaches it as argv.
@@ -1968,9 +2028,10 @@ mod tests {
             "the child runs in the named project directory"
         );
         let argv = std::fs::read_to_string(&argv_file).unwrap();
+        let expected_project = std::fs::canonicalize(&project).unwrap();
         assert!(
-            argv.contains(&format!("--exec-cwd {}", project.display())),
-            "the effective project directory is forwarded as --exec-cwd: {argv}"
+            argv.contains(&format!("--exec-cwd {}", expected_project.display())),
+            "the effective project directory is forwarded as an absolute --exec-cwd: {argv}"
         );
         assert!(
             scratch.join(".aish-worker.log").exists(),
@@ -2575,6 +2636,8 @@ mod tests {
     fn the_exec_child_sends_the_shared_contract_as_its_system_message() {
         let _guard = env_lock();
         let sandbox = ConfigSandbox::new();
+        let state = tempfile::tempdir().expect("state dir");
+        let _state_env = EnvVarGuard::set(WORKER_STATE_DIR_ENV, state.path());
         // A provider that answers one completion and records the request body.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind provider");
         let port = listener.local_addr().expect("addr").port();
@@ -2686,6 +2749,175 @@ mod tests {
         );
         channel.close();
         drop(sandbox);
+    }
+
+    /// Relative scratch and work directories must be resolved against the
+    /// supervisor before the spawn: the child reinterprets relative paths from
+    /// its own cwd, so an unabsolutized state directory would lose the dialog
+    /// and an unabsolutized `--exec-cwd` would fail to start.
+    #[test]
+    fn relative_directories_are_absolutized_before_the_child_spawns() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let root = tempfile::Builder::new()
+            .prefix(".aish-rel-test-")
+            .tempdir_in(&cwd)
+            .expect("tempdir in cwd");
+        let root_rel = root
+            .path()
+            .strip_prefix(&cwd)
+            .expect("relative fixture root")
+            .to_path_buf();
+        assert!(!root_rel.is_absolute(), "fixture is relative: {root_rel:?}");
+        let scratch_rel = root_rel.join("scratch");
+        let cwd_file = root.path().join("cwd.txt");
+        let argv_file = root.path().join("argv.txt");
+        let state_file = root.path().join("state.txt");
+        let program = stub_program(
+            root.path(),
+            &format!(
+                "#!/bin/sh\n\
+                 pwd -P > '{}'\n\
+                 printf '%s' \"$*\" > '{}'\n\
+                 printf '%s' \"$AISH_WORKER_STATE_DIR\" > '{}'\n\
+                 exit 0\n",
+                cwd_file.display(),
+                argv_file.display(),
+                state_file.display()
+            ),
+        );
+        let (worker, channel) = spawn_exec_worker(
+            &program,
+            "tk-rel",
+            "do it",
+            &scratch_rel,
+            None,
+            crate::WORKER_MAX_TURNS,
+            false,
+        )
+        .unwrap();
+        assert!(
+            wait_for_exit(&worker, Duration::from_secs(10)).is_some(),
+            "the stub exits"
+        );
+        let expected_scratch = std::fs::canonicalize(root.path().join("scratch")).unwrap();
+        let child_cwd = std::fs::read_to_string(&cwd_file).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(child_cwd.trim()).unwrap(),
+            expected_scratch,
+            "without a named workdir the child runs in its absolutized scratch directory"
+        );
+        let argv = std::fs::read_to_string(&argv_file).unwrap();
+        assert!(
+            argv.contains(&format!("--exec-cwd {}", expected_scratch.display())),
+            "the relative scratch directory is forwarded as an absolute --exec-cwd: {argv}"
+        );
+        let state = std::fs::read_to_string(&state_file).unwrap();
+        assert_eq!(
+            PathBuf::from(state.trim()),
+            expected_scratch,
+            "the state directory is absolute before the spawn"
+        );
+        assert!(expected_scratch.join(".aish-worker.log").exists());
+        channel.close();
+    }
+
+    #[test]
+    fn a_relative_named_workdir_is_created_and_absolutized_before_the_spawn() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let root = tempfile::Builder::new()
+            .prefix(".aish-rel-test-")
+            .tempdir_in(&cwd)
+            .expect("tempdir in cwd");
+        let root_rel = root
+            .path()
+            .strip_prefix(&cwd)
+            .expect("relative fixture root")
+            .to_path_buf();
+        let scratch_rel = root_rel.join("scratch");
+        let project_rel = root_rel.join("project");
+        assert!(!project_rel.exists(), "the named workdir starts absent");
+        let cwd_file = root.path().join("cwd.txt");
+        let argv_file = root.path().join("argv.txt");
+        let state_file = root.path().join("state.txt");
+        let program = stub_program(
+            root.path(),
+            &format!(
+                "#!/bin/sh\n\
+                 pwd -P > '{}'\n\
+                 printf '%s' \"$*\" > '{}'\n\
+                 printf '%s' \"$AISH_WORKER_STATE_DIR\" > '{}'\n\
+                 exit 0\n",
+                cwd_file.display(),
+                argv_file.display(),
+                state_file.display()
+            ),
+        );
+        let (worker, channel) = spawn_exec_worker(
+            &program,
+            "tk-rel-project",
+            "do it",
+            &scratch_rel,
+            Some(&project_rel),
+            crate::WORKER_MAX_TURNS,
+            false,
+        )
+        .unwrap();
+        assert!(
+            wait_for_exit(&worker, Duration::from_secs(10)).is_some(),
+            "the stub exits"
+        );
+        let expected_project = std::fs::canonicalize(root.path().join("project")).unwrap();
+        let expected_scratch = std::fs::canonicalize(root.path().join("scratch")).unwrap();
+        let child_cwd = std::fs::read_to_string(&cwd_file).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(child_cwd.trim()).unwrap(),
+            expected_project,
+            "the child runs in the named relative workdir"
+        );
+        let argv = std::fs::read_to_string(&argv_file).unwrap();
+        assert!(
+            argv.contains(&format!("--exec-cwd {}", expected_project.display())),
+            "the named workdir is forwarded as an absolute --exec-cwd: {argv}"
+        );
+        let state = std::fs::read_to_string(&state_file).unwrap();
+        assert_eq!(
+            PathBuf::from(state.trim()),
+            expected_scratch,
+            "the state directory stays in the absolutized scratch tree"
+        );
+        assert!(
+            expected_scratch.join(".aish-worker.log").exists(),
+            "the log stays in the scratch tree"
+        );
+        assert!(
+            !expected_project.join(".aish-worker.log").exists(),
+            "the project directory must not receive worker bookkeeping"
+        );
+        channel.close();
+    }
+
+    #[test]
+    fn a_child_without_a_state_dir_refuses_to_write_the_dialog_into_the_project() {
+        let _guard = env_lock();
+        let _env = EnvVarGuard::remove(WORKER_STATE_DIR_ENV);
+        let project = tempfile::tempdir().unwrap();
+        let ended = run_child_turn_with(
+            &ConfigModel::default(),
+            "probe",
+            project.path(),
+            1,
+            Path::new("/nonexistent-aish-channel.sock"),
+            "tk-no-state",
+            false,
+        );
+        assert!(
+            matches!(ended, ChildEnd::Failed(ref why) if why.contains(WORKER_STATE_DIR_ENV)),
+            "missing state dir is an explicit failure: {ended:?}"
+        );
+        assert!(
+            !project.path().join(crate::dialog::DIALOG_FILE).exists(),
+            "the dialog must never fall back into the project directory"
+        );
     }
 
     #[test]

@@ -866,6 +866,108 @@ mod tests {
     }
 
     #[test]
+    fn proactive_why_fallbacks_follow_the_locale() {
+        aish_i18n::set_locale("en-US");
+        let base = ProactiveDecision {
+            signal_id: "sig-1".to_string(),
+            category: "watch".to_string(),
+            verdict: "act".to_string(),
+            silent: false,
+            depth: "notify".to_string(),
+            outcome: "logged".to_string(),
+            suppressed_by: String::new(),
+            why: String::new(),
+            created_at: "12-17 16:28".to_string(),
+        };
+        let is_han = |ch: char| matches!(ch as u32, 0x3400..=0x9fff | 0xf900..=0xfaff);
+        let cases = [
+            (
+                "silent",
+                "observe",
+                "沉默：未触发",
+                "shell.board.proactive_why_silent",
+            ),
+            (
+                "silent",
+                "observe",
+                "沉默：",
+                "shell.board.proactive_why_silent",
+            ),
+            (
+                "wait",
+                "observe",
+                "等待后续评估",
+                "shell.board.proactive_why_wait",
+            ),
+            (
+                "wait",
+                "observe",
+                "等待：",
+                "shell.board.proactive_why_wait",
+            ),
+            (
+                "act",
+                "observe",
+                "记录：已评估",
+                "shell.board.proactive_why_act_observe",
+            ),
+            (
+                "act",
+                "notify",
+                "提醒：已评估",
+                "shell.board.proactive_why_act_notify",
+            ),
+            (
+                "act",
+                "ask",
+                "建议：已评估",
+                "shell.board.proactive_why_act_ask",
+            ),
+            (
+                "act",
+                "act",
+                "自动处理：已评估",
+                "shell.board.proactive_why_act_act",
+            ),
+            ("act", "ask", "", "shell.board.proactive_why_act_ask"),
+            (
+                "unknown",
+                "observe",
+                "",
+                "shell.board.proactive_why_unknown",
+            ),
+        ];
+        for (verdict, depth, why, key) in cases {
+            let decision = ProactiveDecision {
+                verdict: verdict.to_string(),
+                depth: depth.to_string(),
+                why: why.to_string(),
+                ..base.clone()
+            };
+            let rendered = proactive_why(&decision);
+            let expected = line("shell.board.proactive_why", &[("why", &aish_i18n::t(key))]);
+            assert_eq!(rendered, expected, "case {verdict}/{depth} {why:?}");
+            assert!(
+                !rendered.chars().any(is_han),
+                "a non-Chinese locale must not inherit a Chinese fallback: {rendered:?}"
+            );
+        }
+        let observe = proactive_why(&ProactiveDecision {
+            verdict: "act".to_string(),
+            depth: "observe".to_string(),
+            why: "记录：已评估".to_string(),
+            ..base.clone()
+        });
+        let notify = proactive_why(&ProactiveDecision {
+            depth: "notify".to_string(),
+            why: "提醒：已评估".to_string(),
+            ..base
+        });
+        assert_ne!(observe, notify, "act depth must stay distinguishable");
+        aish_i18n::set_locale("en-US");
+    }
+
+    #[test]
     fn proactive_labels_are_friendly_and_bound_long_errors() {
         aish_i18n::set_locale("zh-CN");
         let decision = ProactiveDecision {

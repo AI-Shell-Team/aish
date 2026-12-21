@@ -80,6 +80,10 @@ pub struct Persisted {
     /// Bounded run history per timer id, oldest first.
     #[serde(default)]
     pub timer_runs: std::collections::BTreeMap<String, Vec<TimerRun>>,
+    /// Lifetime completed-run totals per timer id. Kept apart from the bounded
+    /// history so `runs` reports the real count.
+    #[serde(default)]
+    pub timer_run_totals: std::collections::BTreeMap<String, u64>,
 }
 
 /// One completed run of a timer, kept after its ticket is pruned.
@@ -97,6 +101,8 @@ pub struct TimerRun {
 struct TimerHistoryPayload {
     #[serde(default)]
     runs: std::collections::BTreeMap<String, Vec<TimerRun>>,
+    #[serde(default)]
+    totals: std::collections::BTreeMap<String, u64>,
 }
 
 /// How one timer has been doing: failures in a row, and whether that paused it.
@@ -957,6 +963,7 @@ impl Store {
             .map_err(|e| format!("clear timer history: {e}"))?;
         let payload = serde_json::to_string(&TimerHistoryPayload {
             runs: state.timer_runs.clone(),
+            totals: state.timer_run_totals.clone(),
         })
         .map_err(|e| format!("encode timer history: {e}"))?;
         tx.execute(
@@ -1325,6 +1332,7 @@ impl Store {
             Ok(payload) => match serde_json::from_str::<TimerHistoryPayload>(&payload) {
                 Ok(history) => {
                     state.timer_runs = history.runs;
+                    state.timer_run_totals = history.totals;
                 }
                 Err(err) => tracing::warn!(%err, "supervisor store: bad timer history payload"),
             },

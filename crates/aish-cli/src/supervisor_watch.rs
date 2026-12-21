@@ -29,6 +29,8 @@
 //! unit-tested against synthetic fixtures instead of whatever this machine
 //! happens to be doing.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -327,18 +329,48 @@ pub fn sample_if_due(pass: &Pass<'_>) -> Option<Vec<WatchItem>> {
     Some(sample_specs(pass, now))
 }
 
+/// One in-flight or finished custom command probe.
+#[derive(Default)]
+struct ProbeSlot {
+    in_flight: bool,
+    ready: Option<f64>,
+}
+
+/// Probe results keyed by watch id and command text, so a spec edit drops the
+/// old command's result instead of attributing it to the new one.
+static PROBE_SLOTS: Mutex<Option<HashMap<String, ProbeSlot>>> = Mutex::new(None);
+static POLICY_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn probe_key(spec: &WatchSpec) -> String {
+    format!("{}\0{}", spec.id, spec.command)
+}
+
 /// One reading of every requested signal, stamped with the sample time.
 ///
 /// Each item's history contains only this reading; the supervisor merges trends.
 /// A custom command probe is skipped while its own interval has not elapsed,
 /// returning its existing row unchanged so the merge keeps the old reading.
 pub fn sample_specs(pass: &Pass<'_>, at: u64) -> Vec<WatchItem> {
-    let policy = pass
+    let has_command = pass
         .specs
         .iter()
-        .any(|spec| spec.kind == WatchKind::Command)
-        .then(|| aish_security::try_load_policy(None).ok())
-        .flatten();
+        .any(|spec| spec.kind == WatchKind::Command);
+    let policy = if has_command {
+        match aish_security::try_load_policy(None) {
+            Ok(policy) => {
+                POLICY_WARNED.store(false, Ordering::Relaxed);
+                Some(policy)
+            }
+            Err(error) => {
+                if !POLICY_WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(%error, "supervisor watch: security policy unavailable; command probes skipped");
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
     sample_specs_with_policy(pass, at, policy.as_ref())
 }
 
@@ -347,6 +379,19 @@ fn sample_specs_with_policy(
     at: u64,
     policy: Option<&aish_security::SecurityPolicy>,
 ) -> Vec<WatchItem> {
+    // Drop slots for watches or commands that are no longer configured.
+    let active: std::collections::HashSet<String> = pass
+        .specs
+        .iter()
+        .filter(|spec| spec.kind == WatchKind::Command)
+        .map(probe_key)
+        .collect();
+    {
+        let mut slots = PROBE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = slots.as_mut() {
+            map.retain(|key, slot| active.contains(key) || slot.in_flight);
+        }
+    }
     let mut samples = Vec::with_capacity(pass.specs.len());
     for spec in &pass.specs {
         if spec.kind == WatchKind::Command {
@@ -359,10 +404,48 @@ fn sample_specs_with_policy(
                 }
             }
             let timeout = Duration::from_secs(aish_supervisor::watch::COMMAND_PROBE_TIMEOUT_SECS);
-            let value = policy
-                .and_then(|policy| run_command_probe_with_policy(&spec.command, timeout, policy))
-                .unwrap_or(f64::NAN);
-            samples.push(WatchItem::sample(spec, value, at));
+            let Some(policy) = policy else {
+                // Fail closed: an unreadable policy never runs the probe.
+                samples.push(WatchItem::sample(spec, f64::NAN, at));
+                continue;
+            };
+            let key = probe_key(spec);
+            {
+                let mut slots = PROBE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+                let map = slots.get_or_insert_with(HashMap::new);
+                if let Some(slot) = map.get_mut(&key) {
+                    if let Some(value) = slot.ready.take() {
+                        slot.in_flight = false;
+                        drop(slots);
+                        samples.push(WatchItem::sample(spec, value, at));
+                        continue;
+                    }
+                    if slot.in_flight {
+                        // Wait for the background probe; keep the existing row.
+                        continue;
+                    }
+                }
+                map.insert(
+                    key.clone(),
+                    ProbeSlot {
+                        in_flight: true,
+                        ready: None,
+                    },
+                );
+            }
+            let command = spec.command.clone();
+            let policy = policy.clone();
+            std::thread::Builder::new()
+                .name("aish-watch-probe".to_string())
+                .spawn(move || {
+                    let value = run_command_probe_with_policy(&command, timeout, &policy)
+                        .unwrap_or(f64::NAN);
+                    let mut slots = PROBE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(slot) = slots.as_mut().and_then(|map| map.get_mut(&key)) {
+                        slot.ready = Some(value);
+                    }
+                })
+                .ok();
             continue;
         }
         let value = match spec.kind {
@@ -532,6 +615,11 @@ fn run_command_probe_with_policy(
         return None;
     }
     if !run.status?.success() {
+        return None;
+    }
+    // A retained prefix may cut the first token; never parse a fragment as a
+    // complete reading.
+    if run.stdout_truncated {
         return None;
     }
     parse_probe_number(&run.stdout)
@@ -932,6 +1020,22 @@ mod tests {
         );
     }
 
+    /// Poll the background command probe until its result is published.
+    fn sample_until_probe_returns(
+        pass: &Pass<'_>,
+        at: u64,
+        policy: &aish_security::SecurityPolicy,
+    ) -> Vec<WatchItem> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let samples = sample_specs_with_policy(pass, at, Some(policy));
+            if !samples.is_empty() || Instant::now() >= deadline {
+                return samples;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn a_command_probe_respects_its_interval_and_returns_old_row_when_skipped() {
         let policy = aish_security::SecurityPolicy::default();
@@ -942,7 +1046,7 @@ mod tests {
             specs: vec![spec.clone()],
             existing: &[],
         };
-        let first = sample_specs_with_policy(&pass, 100, Some(&policy));
+        let first = sample_until_probe_returns(&pass, 100, &policy);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].value, 7.0);
         assert_eq!(first[0].at, 100);
@@ -960,7 +1064,7 @@ mod tests {
         let merged = aish_supervisor::watch::merge_samples(existing.to_vec(), skipped);
         assert_eq!(merged[0].at, 100);
         assert_eq!(merged[0].value, 5.0, "the existing command row is kept");
-        let due = sample_specs_with_policy(&waiting, 110, Some(&policy));
+        let due = sample_until_probe_returns(&waiting, 110, &policy);
         assert_eq!(due[0].at, 110);
         assert_eq!(due[0].value, 7.0, "due again: run the probe");
     }

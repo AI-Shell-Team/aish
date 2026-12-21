@@ -755,13 +755,22 @@ pub fn timeline_from_log(log: &[ProactiveLogEntry], keep: usize) -> Vec<Proactiv
             .position(|entry| entry.signal_id == row.signal_id)
         {
             let mut entry = timeline.remove(index);
-            entry.category = category;
-            entry.verdict = event.verdict.clone();
-            entry.silent = event.verdict == ProactiveVerdict::Silent.as_str();
-            entry.depth = event.depth.clone();
-            entry.outcome = event.outcome.clone();
-            entry.suppressed_by = event.suppressed_by.clone();
-            entry.why = event.why.clone();
+            // A duplicate-suppressed log line only appends an event; it must
+            // not overwrite the summary of an already actioned signal with
+            // `silent/logged`.
+            let duplicate_event = matches!(
+                row.decision.suppressed_by,
+                Some(SuppressionReason::DuplicateSignal)
+            ) && matches!(row.outcome, ProactiveOutcome::Logged);
+            if !duplicate_event {
+                entry.category = category;
+                entry.verdict = event.verdict.clone();
+                entry.silent = event.verdict == ProactiveVerdict::Silent.as_str();
+                entry.depth = event.depth.clone();
+                entry.outcome = event.outcome.clone();
+                entry.suppressed_by = event.suppressed_by.clone();
+                entry.why = event.why.clone();
+            }
             entry.updated_at = event.created_at;
             entry.events.push(event);
             timeline.push(entry);

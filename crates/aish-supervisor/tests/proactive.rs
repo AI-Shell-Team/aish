@@ -184,6 +184,11 @@ fn active_explore_ask_creates_card_and_records_outcome() {
     });
 
     let spec = WatchSpec::new("disk", "disk usage", WatchKind::Disk, "%", 90.0, true);
+    supervisor.set_watch(vec![aish_supervisor::watch::WatchItem::define(
+        &spec,
+        aish_supervisor::watch::WatchOrigin::Default,
+        0,
+    )]);
     // Three consecutive readings in the approach band (>= 80, < 90).
     for (at, value) in [(10, 80.0), (20, 81.0), (30, 82.0)] {
         supervisor.apply_watch_samples(vec![aish_supervisor::watch::WatchItem::sample(
@@ -232,6 +237,11 @@ fn active_explore_depth_cap_suppresses_without_a_card() {
     });
 
     let spec = WatchSpec::new("disk", "disk usage", WatchKind::Disk, "%", 90.0, true);
+    supervisor.set_watch(vec![aish_supervisor::watch::WatchItem::define(
+        &spec,
+        aish_supervisor::watch::WatchOrigin::Default,
+        0,
+    )]);
     for (at, value) in [(10, 80.0), (20, 81.0), (30, 82.0)] {
         supervisor.apply_watch_samples(vec![aish_supervisor::watch::WatchItem::sample(
             &spec, value, at,
@@ -659,7 +669,7 @@ fn slow_judge_budget_stops_queueing_after_the_hourly_limit() {
 fn a_pending_duplicate_signal_is_suppressed_before_the_slow_judge_budget() {
     let supervisor = Supervisor::new();
     let mut policy = slow_policy(ProactiveDepth::Notify, false);
-    policy.slow_judge.budget_per_hour = 2;
+    policy.slow_judge.budget_per_hour = 3;
     supervisor.set_proactive_policy(policy);
 
     let now = aish_supervisor::now_secs();
@@ -669,22 +679,22 @@ fn a_pending_duplicate_signal_is_suppressed_before_the_slow_judge_budget() {
     repeat.value = "96%".to_string();
     let second = supervisor
         .observe_proactive_signal(ProactiveSignal::watch_breach(&repeat, now + 5))
-        .expect("duplicate evaluates");
+        .expect("a new crossing evaluates");
     assert_eq!(
-        second.suppressed_by,
-        Some(aish_supervisor::proactive::SuppressionReason::DuplicateSignal)
+        second.suppressed_by, None,
+        "a new crossing with a new signal id is not a duplicate of the old one"
     );
     assert_eq!(
         supervisor.proactive_state().pending_slow.len(),
-        1,
-        "the pending subject keeps one slow-judge candidate"
+        2,
+        "each distinct signal keeps its own slow-judge candidate"
     );
     assert!(
         !supervisor
             .proactive_log()
             .iter()
             .any(|entry| matches!(&entry.outcome, ProactiveOutcome::Refused(_))),
-        "a duplicate must not burn the slow-judge budget: {:?}",
+        "a new crossing within budget must not be refused: {:?}",
         supervisor.proactive_log()
     );
 }
@@ -811,6 +821,11 @@ fn internal_followup_refires_a_signal_once_when_due() {
     supervisor.set_proactive_policy(policy(ProactiveMode::Active));
     let now = aish_supervisor::now_secs();
     let spec = WatchSpec::new("disk", "disk usage", WatchKind::Disk, "%", 90.0, true);
+    supervisor.set_watch(vec![aish_supervisor::watch::WatchItem::define(
+        &spec,
+        aish_supervisor::watch::WatchOrigin::Default,
+        0,
+    )]);
     supervisor.apply_watch_samples(vec![aish_supervisor::watch::WatchItem::sample(
         &spec, 95.0, now,
     )]);
@@ -1019,6 +1034,11 @@ fn explore_with_slow_judge_enabled_still_raises_a_proposed_watch_card() {
     );
     supervisor.set_proactive_policy(policy);
     let spec = WatchSpec::new("disk", "disk usage", WatchKind::Disk, "%", 90.0, true);
+    supervisor.set_watch(vec![aish_supervisor::watch::WatchItem::define(
+        &spec,
+        aish_supervisor::watch::WatchOrigin::Default,
+        0,
+    )]);
     for (at, value) in [(10, 80.0), (20, 81.0), (30, 82.0)] {
         supervisor.apply_watch_samples(vec![aish_supervisor::watch::WatchItem::sample(
             &spec, value, at,
@@ -1175,6 +1195,11 @@ fn a_recovered_watch_drops_its_pending_followup() {
     supervisor.set_proactive_policy(policy(ProactiveMode::Active));
     let now = aish_supervisor::now_secs();
     let spec = WatchSpec::new("disk", "disk usage", WatchKind::Disk, "%", 90.0, true);
+    supervisor.set_watch(vec![aish_supervisor::watch::WatchItem::define(
+        &spec,
+        aish_supervisor::watch::WatchOrigin::Default,
+        0,
+    )]);
     supervisor.apply_watch_samples(vec![aish_supervisor::watch::WatchItem::sample(
         &spec, 95.0, now,
     )]);

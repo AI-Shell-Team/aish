@@ -740,7 +740,7 @@ fn muted_feedback_suppresses_later_slow_judge_act() {
             "decision": "act",
             "depth": "notify",
             "rationale": "timer keeps failing",
-            "evidence": ["timer tmux-mute: failures=1, muted=false"],
+            "evidence": ["timer tmux-mute"],
             "message": "timer notice"
         })
         .to_string()
@@ -1515,22 +1515,19 @@ fn timeline_groups_multiple_decisions_per_signal_chronologically() {
         "timeline rows must group by signal id in chronological order"
     );
     let grouped = ours[0];
-    assert_eq!(grouped["verdict"], "silent");
-    assert_eq!(grouped["silent"], serde_json::json!(true));
-    assert_eq!(grouped["suppressed_by"], "duplicate_signal");
-    assert_eq!(grouped["outcome"], "logged");
-    assert!(
-        grouped["why"]
-            .as_str()
-            .is_some_and(|why| why.contains("沉默") && why.contains("重复信号")),
-        "the latest grouped decision must explain its silence: {grouped:?}"
-    );
+    // A duplicate-suppressed event only appends to the event list; it must not
+    // overwrite the summary of the already actioned signal.
+    assert_eq!(grouped["verdict"], "act");
+    assert_eq!(grouped["silent"], serde_json::json!(false));
+    assert_eq!(grouped["suppressed_by"], "");
+    assert_eq!(grouped["outcome"], "notice: n-proactive-ps-tl-order-1");
     let events = grouped["events"].as_array().expect("grouped events");
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["verdict"], "act");
     assert_eq!(events[0]["outcome"], "notice: n-proactive-ps-tl-order-1");
     assert_eq!(events[1]["verdict"], "silent");
     assert_eq!(events[1]["suppressed_by"], "duplicate_signal");
+    assert_eq!(events[1]["outcome"], "logged");
     assert!(
         events[0]["seq"].as_u64() < events[1]["seq"].as_u64(),
         "events must stay in audit order: {events:?}"

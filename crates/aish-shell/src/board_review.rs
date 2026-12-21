@@ -4095,6 +4095,69 @@ mod tests {
     }
 
     #[test]
+    fn an_accepted_review_keeps_unmet_criterion_evidence_on_the_card() {
+        let supervisor = Supervisor::new();
+        supervisor.receive(&Trigger {
+            acceptance: vec![
+                "the parser test passes".to_string(),
+                "the linter is clean".to_string(),
+            ],
+            ..trigger("h1", "fix parser", "th-evidence")
+        });
+        let ticket = supervisor.view().rows()[0].id.clone();
+        finish(
+            &supervisor,
+            &ticket,
+            "parser tests pass: 38 passed / 0 failed",
+        );
+        let event = ReviewEvent::for_row(&supervisor.view().rows()[0], 1, 0).expect("event");
+        let reply = ReviewReply {
+            accept: true,
+            reply: Reply {
+                message: "accepted".to_string(),
+                steps: Vec::new(),
+                watches: Vec::new(),
+                remember: Vec::new(),
+                sessions: Default::default(),
+                schedule: None,
+                unschedule: Vec::new(),
+                unwatch: Vec::new(),
+                refused: Vec::new(),
+                ignored_deps: Vec::new(),
+            },
+            criteria: vec![
+                CriterionVerdict {
+                    criterion: "the parser test passes".to_string(),
+                    met: true,
+                    evidence: "cargo test: 38 passed / 0 failed".to_string(),
+                },
+                CriterionVerdict {
+                    criterion: "the linter is clean".to_string(),
+                    met: false,
+                    evidence: "no clippy run in the report".to_string(),
+                },
+            ],
+        };
+        let mut ledger = ReviewLedger::new();
+        let outcome = apply(&event, &reply, &supervisor, &mut ledger);
+        assert!(outcome.accepted, "lines: {:?}", outcome.lines);
+        let card = supervisor
+            .sessions_overview()
+            .into_iter()
+            .find(|session| session.id == ticket)
+            .and_then(|session| session.card)
+            .expect("accepted ticket keeps its result card");
+        assert!(
+            card.acceptance
+                .iter()
+                .any(|line| line.contains("✗ the linter is clean")
+                    && line.contains("no clippy run in the report")),
+            "an unmet criterion keeps its mark and evidence too: {:?}",
+            card.acceptance
+        );
+    }
+
+    #[test]
     fn a_rejected_review_returns_the_session_and_keeps_the_ticket_open() {
         let supervisor = Supervisor::new();
         supervisor.receive(&trigger("h1", "write the test", "th"));

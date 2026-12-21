@@ -695,12 +695,22 @@ type InflightReview = (ReviewEvent, std::sync::mpsc::Receiver<ReviewResult>);
 
 /// Read the bounded durable-memory block shared by the control-plane roles.
 fn memory_block(memory: &Option<aish_supervisor::memory::SharedSupervisorMemory>) -> String {
+    memory_block_for(memory, None)
+}
+
+/// The memory block with entries mentioning `hint` (the current watch
+/// subject) kept ahead of the rest, so a long watch binding fits the budget.
+fn memory_block_for(
+    memory: &Option<aish_supervisor::memory::SharedSupervisorMemory>,
+    hint: Option<&str>,
+) -> String {
     let Some(memory) = memory else {
         return String::new();
     };
-    aish_supervisor::memory::context_block_reloaded(
+    aish_supervisor::memory::context_block_reloaded_with_hint(
         memory,
         aish_supervisor::memory::CONTEXT_BLOCK_BYTES,
+        hint,
     )
 }
 
@@ -1088,7 +1098,7 @@ impl DaemonProactive {
         let view = self.supervisor.view();
         let watches = self.supervisor.watch();
         let sessions = self.supervisor.sessions_overview();
-        let memory = self.memory_block();
+        let memory = memory_block_for(&self.memory, Some(&signal.subject));
         let proactive_state = self.supervisor.proactive_state();
         let recent_log = self.supervisor.proactive_log();
         let base = Arc::clone(&self.base);
@@ -1165,10 +1175,6 @@ impl DaemonProactive {
         }
         true
     }
-
-    fn memory_block(&self) -> String {
-        memory_block(&self.memory)
-    }
 }
 
 /// The daemon's review sink: the supervisor's own commands.
@@ -1207,6 +1213,14 @@ impl ReviewSink for DaemonSink {
             goal,
             steps,
         ))
+    }
+
+    fn record_criteria(
+        &self,
+        event: &aish_shell::board_review::ReviewEvent,
+        criteria: &[aish_shell::board_review::CriterionVerdict],
+    ) -> Result<(), String> {
+        aish_shell::board_review::record_criteria_on_card(&self.supervisor, event, criteria)
     }
 }
 

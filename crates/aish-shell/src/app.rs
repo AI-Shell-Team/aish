@@ -832,6 +832,21 @@ fn proactive_card_signal(
     }
 }
 
+/// Whether a planner memory draft repeats the person's own words.
+///
+/// A single-line draft whose trimmed text already appears in the current user
+/// request is the person's explicit wording (for example an authorized watch
+/// binding), so it keeps `Person` provenance. Everything else — summaries the
+/// planner wrote itself — stays `Planner`.
+fn planner_memory_source(draft: &str, request: &str) -> aish_supervisor::memory::MemorySource {
+    let trimmed = draft.trim();
+    if !trimmed.is_empty() && !trimmed.contains('\n') && request.contains(trimmed) {
+        aish_supervisor::memory::MemorySource::Person
+    } else {
+        aish_supervisor::memory::MemorySource::Planner
+    }
+}
+
 /// Now, in unix seconds.
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -3957,12 +3972,18 @@ impl AishShell {
                 // `thread` is the session uuid: the panel's thread is the
                 // shell's session, and the store records it as provenance.
                 let uuid = self.thread.to_string();
-                if let Err(error) =
-                    memory
-                        .lock()
-                        .remember(kind, text, source, Some(uuid.as_str()), thread)
-                {
-                    tracing::debug!(%error, "supervisor memory write failed");
+                let persisted = memory
+                    .lock()
+                    .remember(kind, text, source, Some(uuid.as_str()), thread)
+                    .map_err(|error| error.to_string())?;
+                if persisted {
+                    Ok(())
+                } else {
+                    tracing::debug!("supervisor memory write was not persisted");
+                    Err(
+                        "memory entry was not persisted (store read-only or empty after redaction)"
+                            .to_string(),
+                    )
                 }
             }
 
@@ -4592,12 +4613,15 @@ impl AishShell {
                             let mut remembered = 0usize;
                             let mut remember_errors = Vec::new();
                             for draft in &reply.remember {
-                                self.remember(
-                                    draft.kind,
-                                    &draft.text,
-                                    aish_supervisor::memory::MemorySource::Planner,
-                                    Some(thread),
-                                );
+                                let source = planner_memory_source(&draft.text, &self.goal);
+                                match self.remember(draft.kind, &draft.text, source, Some(thread)) {
+                                    Ok(()) => remembered += 1,
+                                    Err(error) => {
+                                        let error = format!("{}: {error}", draft.kind.as_str());
+                                        self.note(format!("记忆保存失败：{error}"));
+                                        remember_errors.push(error);
+                                    }
+                                }
                             }
                             if !reply.steps.is_empty() {
                                 let thread =
@@ -23723,6 +23747,48 @@ mod proactive_board_tests {
             "ordinary tool cards never carry proactive feedback"
         );
     }
+
+    #[test]
+    fn proactive_card_signal_survives_more_than_ten_newer_signals() {
+        use aish_supervisor::decision::DecisionKind;
+        let mut store = ProactiveCardSignals::default();
+        store.observe(&ProactiveWire {
+            timeline: vec![ProactiveTimelineEntry {
+                signal_id: "sig-old".to_string(),
+                outcome: "card: d-old".to_string(),
+                ..Default::default()
+            }],
+            ..ProactiveWire::default()
+        });
+        // The wire only ever carries the newest ten signals. Feed twelve newer
+        // signals across frames; the last frame no longer contains sig-old in
+        // its bounded window.
+        let mut latest = ProactiveWire::default();
+        for seq in 0u32..12 {
+            let start = seq.saturating_sub(4);
+            latest = ProactiveWire {
+                timeline: (start..=seq)
+                    .map(|n| ProactiveTimelineEntry {
+                        signal_id: format!("sig-new-{n}"),
+                        outcome: "logged".to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..ProactiveWire::default()
+            };
+            store.observe(&latest);
+        }
+        assert!(
+            !proactive_card_signals(&latest).contains_key("d-old"),
+            "the bounded wire alone has already forgotten the pending card"
+        );
+        let old = card_decision("d-old", DecisionKind::ProposedWatch, None);
+        assert_eq!(
+            proactive_card_signal(&old, store.map()).as_deref(),
+            Some("sig-old"),
+            "the shell keeps the mapping after the timeline drops it"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -23751,6 +23817,7 @@ mod planner_memory_source_tests {
             MemorySource::Planner,
             "multi-line drafts stay planner-authored"
         );
+        assert_eq!(planner_memory_source("   ", request), MemorySource::Planner);
         assert_eq!(
             planner_memory_source("nightly 构建", ""),
             MemorySource::Planner

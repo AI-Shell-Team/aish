@@ -45,6 +45,8 @@ pub struct ShellRun {
     pub stdout: String,
     pub stderr: String,
     pub aborted: Option<ShellAbort>,
+    /// Whether stdout produced bytes beyond `max_output` that were discarded.
+    pub stdout_truncated: bool,
 }
 
 /// Run one literal shell command in its own process group, with a deadline,
@@ -66,10 +68,14 @@ pub fn run_shell_command(
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    fn drain<R: Read + Send + 'static>(mut reader: R, max_output: usize) -> mpsc::Receiver<String> {
+    fn drain<R: Read + Send + 'static>(
+        mut reader: R,
+        max_output: usize,
+    ) -> mpsc::Receiver<(String, bool)> {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut out = Vec::new();
+            let mut truncated = false;
             let mut chunk = [0u8; 1024];
             loop {
                 match reader.read(&mut chunk) {
@@ -79,14 +85,17 @@ pub fn run_shell_command(
                         if room > 0 {
                             out.extend_from_slice(&chunk[..room.min(n)]);
                         }
+                        if n > room {
+                            truncated = true;
+                        }
                     }
                 }
             }
-            let _ = tx.send(String::from_utf8_lossy(&out).trim().to_string());
+            let _ = tx.send((String::from_utf8_lossy(&out).trim().to_string(), truncated));
         });
         rx
     }
-    fn finish(rx: Option<mpsc::Receiver<String>>) -> String {
+    fn finish(rx: Option<mpsc::Receiver<(String, bool)>>) -> (String, bool) {
         rx.and_then(|rx| rx.recv_timeout(Duration::from_millis(250)).ok())
             .unwrap_or_default()
     }
@@ -97,6 +106,7 @@ pub fn run_shell_command(
             stdout: String::new(),
             stderr: String::new(),
             aborted: Some(ShellAbort::Cancelled),
+            stdout_truncated: false,
         });
     }
 
@@ -148,10 +158,49 @@ pub fn run_shell_command(
             }
         }
     };
+    let (stdout, stdout_truncated) = finish(stdout);
+    let (stderr, _) = finish(stderr);
     Ok(ShellRun {
         status,
-        stdout: finish(stdout),
-        stderr: finish(stderr),
+        stdout,
+        stderr,
         aborted,
+        stdout_truncated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn run(command: &str, max_output: usize) -> ShellRun {
+        run_shell_command(
+            command,
+            std::path::Path::new("/"),
+            Duration::from_secs(5),
+            max_output,
+            false,
+            || false,
+        )
+        .expect("shell runs")
+    }
+
+    #[test]
+    fn stdout_truncation_is_reported_only_when_bytes_are_dropped() {
+        let exact = run("printf '1234'", 4);
+        assert_eq!(exact.stdout, "1234");
+        assert!(
+            !exact.stdout_truncated,
+            "output at the cap is not truncated"
+        );
+
+        let over = run("printf '1234567890'", 4);
+        assert_eq!(over.stdout, "1234");
+        assert!(over.stdout_truncated, "output past the cap is truncated");
+
+        let empty_cap = run("printf 'x'", 0);
+        assert!(empty_cap.stdout.is_empty());
+        assert!(empty_cap.stdout_truncated);
+    }
 }

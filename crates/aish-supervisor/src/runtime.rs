@@ -991,8 +991,8 @@ fn run_direct_command(
     let request = aish_security::SecurityRequest::ai_command()
         .with_cwd(actual_cwd.clone())
         .with_repo_root(actual_cwd.clone());
-    let decision = aish_security::SecurityManager::new(aish_security::load_policy(None))
-        .decide_with_request(command, &request);
+    let decision =
+        aish_security::SecurityManager::new(policy).decide_with_request(command, &request);
     if !decision.allow || matches!(decision.level, aish_security::RiskLevel::High) {
         return failure("command blocked by security policy".to_string());
     }

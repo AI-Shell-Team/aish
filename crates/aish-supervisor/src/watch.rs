@@ -623,8 +623,13 @@ impl WatchItem {
     }
 
     /// Refresh a row's definition while keeping its readings and origin.
+    ///
+    /// Changing what is measured (kind or command) invalidates the old
+    /// readings: history, value, failure state, note and sample time belong to
+    /// the previous definition. A threshold edit keeps the trend.
     pub fn apply_spec(&mut self, spec: &WatchSpec) {
         let spec = spec.resolved();
+        let measurement_changed = self.kind != spec.kind || self.command != spec.command;
         self.name = spec.name;
         self.kind = spec.kind;
         self.unit = spec.unit.unwrap_or_default();
@@ -633,6 +638,13 @@ impl WatchItem {
         self.command = spec.command;
         self.interval_secs = spec.interval_secs;
         self.priority = spec.priority;
+        if measurement_changed {
+            self.value = 0.0;
+            self.history.clear();
+            self.failed = false;
+            self.note.clear();
+            self.at = 0;
+        }
     }
 
     /// The definition this item was created from.
@@ -683,6 +695,16 @@ impl WatchItem {
     /// A watch with no reading is not out of range: there is nothing to compare.
     pub fn is_bad(&self) -> bool {
         if self.is_pending() || self.failed {
+            return false;
+        }
+        self.value_is_bad()
+    }
+
+    /// Whether the last finite reading is out of range, ignoring a failed
+    /// probe. A failed sample has no new value; the standing breach from the
+    /// last finite reading is still standing for transition and note purposes.
+    pub fn value_is_bad(&self) -> bool {
+        if self.is_pending() {
             return false;
         }
         if self.above_is_bad {
@@ -778,7 +800,7 @@ pub fn merge_samples(existing: Vec<WatchItem>, samples: Vec<WatchItem>) -> Vec<W
                 // reading: a re-sampling pass must not erase it while the
                 // watch is still out of range. Leaving the breach clears it, so
                 // a recovered row never shows the reaction to an old alarm.
-                merged.note = if old.is_bad() && merged.is_bad() {
+                merged.note = if old.value_is_bad() && merged.is_bad() {
                     old.note.clone()
                 } else {
                     String::new()
@@ -925,7 +947,7 @@ pub fn breach_transitions(before: &[WatchItem], after: &[WatchItem]) -> Vec<Watc
         let was_bad = before
             .iter()
             .find(|old| old.id == item.id)
-            .is_some_and(|old| old.is_bad());
+            .is_some_and(|old| old.value_is_bad());
         if was_bad {
             continue;
         }
@@ -1343,6 +1365,42 @@ mod tests {
         assert_eq!(window.len(), COMMAND_WINDOW);
         window.record(false);
         assert_eq!(window.percent_failed(), 10.0);
+    }
+
+    #[test]
+    fn changing_what_a_watch_measures_resets_its_readings() {
+        let mut watch = WatchItem::sample(&spec("disk"), 95.0, 10);
+        watch.note = "已提醒".to_string();
+        let mut command = WatchSpec::for_kind("disk", "disk", WatchKind::Command, 10.0);
+        command.command = "printf '1\\n'".to_string();
+        watch.apply_spec(&command);
+        assert!(watch.is_pending());
+        assert!(watch.history.is_empty());
+        assert!(!watch.failed);
+        assert!(watch.note.is_empty());
+        assert_eq!(watch.at, 0);
+
+        // A threshold edit keeps the trend and only updates the limit.
+        let mut threshold = spec("disk");
+        threshold.limit = 70.0;
+        let mut watch = WatchItem::sample(&spec("disk"), 80.0, 10);
+        watch.apply_spec(&threshold);
+        assert_eq!(watch.history, vec![80.0]);
+        assert_eq!(watch.limit, 70.0);
+        assert_eq!(watch.at, 10);
+    }
+
+    #[test]
+    fn a_failed_sample_does_not_repeat_a_standing_breach() {
+        let before = WatchItem::sample(&spec("disk"), 95.0, 10);
+        let mut failed = WatchItem::sample(&spec("disk"), 95.0, 12);
+        failed.failed = true;
+        assert!(breach_transitions(&[before], &[failed.clone()]).is_empty());
+
+        let mut recovered = WatchItem::sample(&spec("disk"), 95.0, 14);
+        recovered.failed = false;
+        let breaches = breach_transitions(&[failed], &[recovered]);
+        assert!(breaches.is_empty(), "the breach was already standing");
     }
 
     #[test]

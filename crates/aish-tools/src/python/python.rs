@@ -129,7 +129,7 @@ impl Tool for PythonTool {
     /// A gated call asks before it runs.
     ///
     /// `python_exec` takes a program, not a command or a path, so the security
-    /// analyzer has nothing to inspect; the worker marks it MEDIUM so the
+    /// analyzer has nothing to inspect; the worker marks it High so the
     /// supervisor's autonomy policy can decide it instead of forcing every
     /// worker program through a person. The target still carries the full
     /// program, so a judge or an approving person can read exactly what runs.

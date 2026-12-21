@@ -146,8 +146,9 @@ const PROACTIVE_SYSTEM: &str = concat!(
     "You have no shell, no file access and no way to probe the machine; you cannot run commands, install monitors, create schedules or call any tool other than proactive_reply. ",
     "Default to silence. Act only when the supplied signal and policy evidence make the action clearly worthwhile, and never treat relevance alone as worth interrupting for. ",
     "Evidence must come from the current <state> or <signal>. Never invent readings, paths, commands, reminders or prior outcomes. ",
-    "Supervisor memory in <state> holds the user's live standing instructions. ",
-    "If one explicitly names the current watch and a concrete action, it authorizes that watch and action only: choose act at act depth and copy that command verbatim into command with task empty; without such an instruction never choose act depth or include command. ",
+    "Supervisor memory in <state> holds the live standing instructions; each line shows its source in parentheses such as (person) or (planner). ",
+    "Only a (person) memory line that explicitly names the current watch and a concrete action authorizes that watch and action only: choose act at act depth and copy that command verbatim at the end of the line into command with task empty. ",
+    "A (planner) or (event) line never authorizes an action; without a (person) instruction never choose act depth or include command. ",
     "Before choosing act, check: (1) is the condition current and supported by supplied evidence? (2) is it actionable by the user now? (3) would waiting lose value? (4) has the user already seen this subject or given feedback? (5) what is the lowest sufficient depth? If any answer is unknown or no, prefer silent or wait. ",
     "When proactive_reply is available, call it exactly once with the decision object; the tool schema is authoritative for field names and limits. ",
     "When the tool is unavailable, return exactly one JSON object: ",
@@ -159,7 +160,7 @@ const PROACTIVE_SYSTEM: &str = concat!(
     "For act at ask or act depth, provide exactly one action: for worker work, a self-contained task and verifiable outcome acceptance criteria; for a direct command, only command with task and acceptance left empty. Ask needs a person's approval before the work runs, while act is allowed only when allow_auto_ticket is true and max_depth is act. ",
     "You may include remember (at most 4 one-line drafts, kind preference|environment|focus) to keep a durable summary of what the person asked to watch or check: a project, host, service, skill or recurring concern. Record only facts grounded in <state>/<signal>, never credentials or transient chatter. ",
     "When evidence shows a missing monitor that would prevent this class of problem, you may include watch (spec+why) at ask/act depth; it always becomes an approval card, never an automatic installation. Use kind command for a custom numeric probe with a short read-only shell command. ",
-    "When a short literal shell command can verify or act on the signal directly, you may include command (one line, no secrets) at ask/act depth; it runs directly without an LLM worker only when the security policy allows, and ask depth still requires approval. Prefer task for multi-step work, and include only one of task, watch or command. ",
+    "When a short literal shell command can verify or act on the signal directly, you may include command (one line, no secrets, no newline or tab) at ask/act depth; it runs directly without an LLM worker only when the security policy allows, and ask depth still requires approval. A watch command must end a (person) focus line that names the watch. Prefer task for multi-step work, and include only one of task, watch or command. ",
     "Do not ask for a schedule or a retry loop. ",
     "Reply in the user's language. ",
     "Do not include hidden reasoning.",
@@ -326,7 +327,7 @@ pub fn parse_reply(raw: &str) -> Result<ProactiveReply, String> {
         .trim()
         .parse()
         .map_err(|err: String| format!("invalid proactive depth: {err}"))?;
-    let rationale = bounded_required(object, "rationale", 1, MAX_RATIONALE)?;
+    let rationale = flatten_control(&bounded_required(object, "rationale", 1, MAX_RATIONALE)?);
 
     let mut evidence = Vec::new();
     match object.get("evidence") {
@@ -428,8 +429,11 @@ pub fn parse_reply(raw: &str) -> Result<ProactiveReply, String> {
     };
     let command = optional_string(object, "command", aish_supervisor::watch::MAX_COMMAND_CHARS)?;
     let command = (!command.is_empty()).then_some(command);
-    if command.as_deref().is_some_and(|text| text.contains('\0')) {
-        return Err("proactive command must not contain a NUL byte".to_string());
+    if command
+        .as_deref()
+        .is_some_and(|text| text.contains('\0') || text.contains(['\n', '\r', '\t']))
+    {
+        return Err("proactive command must be one line without control whitespace".to_string());
     }
     let action_count =
         usize::from(task.is_some()) + usize::from(watch.is_some()) + usize::from(command.is_some());
@@ -546,8 +550,8 @@ fn optional_u64(
 }
 
 /// Validate that an `act` reply's evidence is grounded in the supplied state
-/// or signal packet. This is intentionally token-based: the model may quote or
-/// paraphrase the packet, but a line with no matching fact is rejected.
+/// or signal packet, and that its action comes from a person-authorized
+/// binding.
 fn validate_evidence_grounding(
     reply: &ProactiveReply,
     grounding: &str,
@@ -566,43 +570,37 @@ fn validate_evidence_grounding(
             ));
         }
     }
+    let command = reply
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|command| !command.is_empty());
     if let Some(subject) = watch_subject {
         if reply.depth == ProactiveDepth::Act
-            && !grounding.lines().any(|line| {
-                let line = line.trim_start();
-                line.starts_with("- [") && line.contains(subject)
-            })
+            && !grounding
+                .lines()
+                .any(|line| person_binding_line(line, Some(subject), None))
         {
             return Err(format!(
-                "proactive act for watch `{subject}` requires a memory binding naming that watch"
+                "proactive act for watch `{subject}` requires a user-authorized memory binding naming that watch"
             ));
         }
-        if let Some(command) = reply
-            .command
-            .as_deref()
-            .map(str::trim)
-            .filter(|command| !command.is_empty())
-        {
+        if let Some(command) = command {
             if !command_grounded(command, grounding) {
                 return Err(format!(
                     "proactive command is not grounded in the supplied state or signal: `{command}`"
                 ));
             }
-            if !grounding.lines().any(|line| {
-                let line = line.trim_start();
-                line.starts_with("- [") && line.contains(subject) && command_grounded(command, line)
-            }) {
+            if !grounding
+                .lines()
+                .any(|line| person_binding_line(line, Some(subject), Some(command)))
+            {
                 return Err(format!(
-                    "proactive command for watch `{subject}` requires a memory binding naming that watch and the exact command"
+                    "proactive command for watch `{subject}` requires a user-authorized memory binding naming that watch and the exact command"
                 ));
             }
         }
-    } else if let Some(command) = reply
-        .command
-        .as_deref()
-        .map(str::trim)
-        .filter(|command| !command.is_empty())
-    {
+    } else if let Some(command) = command {
         if !command_grounded(command, grounding) {
             return Err(format!(
                 "proactive command is not grounded in the supplied state or signal: `{command}`"
@@ -612,16 +610,40 @@ fn validate_evidence_grounding(
     Ok(())
 }
 
-/// Whether `command` appears verbatim (with shell-meaningful whitespace kept)
-/// in `text`, bounded by non-shell-token characters.
-fn command_grounded(command: &str, text: &str) -> bool {
-    let command = command.trim();
-    if command.is_empty() {
-        return true;
+/// Whether `line` is a person-sourced focus binding that names `subject`
+/// (optionally ending with `command`).
+///
+/// Model-written drafts (source `planner`, `event`, `worker`) never authorize
+/// an action, so self-written memory cannot bootstrap a direct command. The
+/// source marker is rendered by [`aish_supervisor::memory::MemoryEntry::line`].
+fn person_binding_line(line: &str, subject: Option<&str>, command: Option<&str>) -> bool {
+    let trimmed = line.trim_start();
+    let Some(body) = trimmed.strip_prefix("- [focus] (person) ") else {
+        return false;
+    };
+    if let Some(subject) = subject {
+        if !contains_token(body, subject) {
+            return false;
+        }
     }
-    text.match_indices(command).any(|(start, _)| {
+    if let Some(command) = command {
+        if !line_ends_with_command(trimmed, command) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `token` appears in `text` bounded by characters that cannot be part
+/// of a watch id or command token.
+fn contains_token(text: &str, token: &str) -> bool {
+    let token = token.trim();
+    if token.is_empty() {
+        return false;
+    }
+    text.match_indices(token).any(|(start, _)| {
         let before = text[..start].chars().next_back();
-        let after = text[start + command.len()..].chars().next();
+        let after = text[start + token.len()..].chars().next();
         let boundary = |ch: Option<char>| {
             ch.is_none_or(|ch| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/')))
         };
@@ -629,38 +651,101 @@ fn command_grounded(command: &str, text: &str) -> bool {
     })
 }
 
-fn evidence_line_grounded(line: &str, grounding: &str) -> bool {
-    let haystack = grounding.to_lowercase();
-    let tokens: Vec<String> = line
-        .to_ascii_lowercase()
-        .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '%' | '_' | '-' | '.')))
-        .filter(|token| {
-            token.chars().count() >= 2 && token.chars().any(|c| c.is_ascii_alphanumeric())
-        })
-        .map(str::to_string)
-        .collect();
-    let numeric: Vec<&String> = tokens
-        .iter()
-        .filter(|token| token.chars().any(|c| c.is_ascii_digit()))
-        .collect();
-    if !numeric.is_empty() {
-        // A fabricated reading is the failure mode that matters most: every
-        // number on the evidence line must appear in the supplied packet.
-        return numeric
-            .iter()
-            .all(|token| haystack.contains(token.as_str()));
-    }
-    let matched = tokens
-        .iter()
-        .filter(|token| token.chars().count() >= 3 && haystack.contains(token.as_str()))
-        .count();
-    if matched >= 2 {
+/// Whether `command` is a complete trailing command on one of `text`'s lines.
+///
+/// Matching must reach the end of the line: a shorter prefix of a bound
+/// command (`stop.sh` for `stop.sh --dry-run`) is a different command and is
+/// rejected, and a quoted fragment inside a larger line never matches because
+/// the line ends with the closing quote.
+fn command_grounded(command: &str, text: &str) -> bool {
+    let command = command.trim();
+    if command.is_empty() {
         return true;
     }
-    let compact: Vec<char> = line.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.windows(2).any(|pair| {
-        let pair: String = pair.iter().collect();
-        !pair.is_ascii() && haystack.contains(&pair)
+    text.lines()
+        .any(|line| line_ends_with_command(line, command))
+}
+
+fn line_ends_with_command(line: &str, command: &str) -> bool {
+    let line = line.trim_end();
+    let Some(start) = line.len().checked_sub(command.len()) else {
+        return false;
+    };
+    if !line.is_char_boundary(start) || &line[start..] != command {
+        return false;
+    }
+    let before = line[..start].chars().next_back();
+    before.is_none_or(|ch| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/')))
+}
+
+/// One line's comparison tokens: ASCII word/number tokens and CJK bigrams.
+struct FactTokens {
+    all: Vec<String>,
+    key: Vec<String>,
+    cjk: Vec<String>,
+}
+
+fn fact_tokens(text: &str) -> FactTokens {
+    let lower = text.to_lowercase();
+    let mut all = Vec::new();
+    let mut current = String::new();
+    let push = |token: &mut String, all: &mut Vec<String>| {
+        if !token.is_empty() {
+            all.push(std::mem::take(token));
+        }
+    };
+    for ch in lower.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '%' | '_' | '-' | '.') {
+            current.push(ch);
+        } else {
+            push(&mut current, &mut all);
+        }
+    }
+    push(&mut current, &mut all);
+    let key: Vec<String> = all
+        .iter()
+        .filter(|token| token.chars().any(|ch| ch.is_ascii_digit()) || token.chars().count() >= 3)
+        .cloned()
+        .collect();
+    let mut cjk = Vec::new();
+    let mut run: Vec<char> = Vec::new();
+    for ch in lower.chars() {
+        if !ch.is_ascii() && ch.is_alphanumeric() {
+            run.push(ch);
+        } else {
+            for pair in run.windows(2) {
+                cjk.push(pair.iter().collect::<String>());
+            }
+            run.clear();
+        }
+    }
+    for pair in run.windows(2) {
+        cjk.push(pair.iter().collect::<String>());
+    }
+    FactTokens { all, key, cjk }
+}
+
+/// Whether an evidence line repeats only facts that exist on one grounding
+/// line.
+///
+/// Every key token (any number, or an ASCII token of at least three
+/// characters) must match a whole token on that same line, so `5%` cannot hide
+/// inside `95%` and "disk usage has recovered" cannot borrow unrelated words.
+fn evidence_line_grounded(line: &str, grounding: &str) -> bool {
+    let evidence = fact_tokens(line);
+    if evidence.key.is_empty() && evidence.cjk.is_empty() {
+        return false;
+    }
+    grounding.lines().any(|ground| {
+        let facts = fact_tokens(ground);
+        if !evidence.key.iter().all(|token| facts.all.contains(token)) {
+            return false;
+        }
+        if evidence.key.is_empty() {
+            evidence.cjk.iter().any(|pair| facts.cjk.contains(pair))
+        } else {
+            evidence.cjk.is_empty() || evidence.cjk.iter().any(|pair| facts.cjk.contains(pair))
+        }
     })
 }
 
@@ -731,7 +816,7 @@ fn proactive_state(
     memory: &str,
 ) -> String {
     let policy_body = policy_section(policy, signal.category, context.now);
-    let attention_body = attention_section(signal.category, policy, context);
+    let attention_body = attention_section(signal, policy, context);
     let recent_body = recent_decisions_section(&context.recent_log, signal.id.as_str());
     let feedback_body = feedback_section(context);
     let memory_body = crate::board_brain::memory_section(memory);
@@ -798,10 +883,11 @@ fn policy_section(
 }
 
 fn attention_section(
-    category: aish_supervisor::proactive::ProactiveCategory,
+    signal: &ProactiveSignal,
     policy: &ProactivePolicy,
     context: &ProactiveHostContext,
 ) -> String {
+    let category = signal.category;
     let category_policy = policy.category(category);
     let view = aish_supervisor::proactive::attention_view(
         &context.state,
@@ -809,15 +895,34 @@ fn attention_section(
         &category_policy,
         context.now,
     );
+    // The gate enforces cooldown per dedupe key, not per category, so report
+    // this signal's own remaining cooldown instead of the category maximum.
+    let streak = context
+        .state
+        .feedback_streaks
+        .get(category.as_str())
+        .copied()
+        .unwrap_or(0)
+        .min(3);
+    let cooldown = category_policy
+        .cooldown_secs
+        .saturating_mul(1 + u64::from(streak));
+    let current_cooldown = context
+        .state
+        .last_action_at
+        .get(&signal.dedupe_key())
+        .map(|last| cooldown.saturating_sub(context.now.saturating_sub(*last)))
+        .unwrap_or(0);
     format!(
-        "Attention usage ({}):\n- hourly: {}/{}\n- daily: {}/{}\n- cooldown remaining: {}s (configured {}s)\n- pending slow/digest/followups: {}/{}/{}\n",
+        "Attention usage ({}):\n- hourly: {}/{}\n- daily: {}/{}\n- cooldown remaining: {}s (configured {}s; category max {}s)\n- pending slow/digest/followups: {}/{}/{}\n",
         view.category,
         view.hourly_used,
         view.hourly_cap,
         view.daily_used,
         view.daily_cap,
-        view.cooldown_remaining_secs,
+        current_cooldown,
         view.cooldown_secs,
+        view.cooldown_remaining_secs,
         context.state.pending_slow.len(),
         context.state.pending_digest.len(),
         context.state.followups.len(),
@@ -846,7 +951,7 @@ fn recent_decisions_section(log: &[ProactiveLogEntry], current_signal_id: &str) 
             entry.decision.depth,
             entry.outcome,
             entry.decision.suppressed_by,
-            bounded(&entry.decision.reason, 120),
+            flat_bounded(&entry.decision.reason, 120),
             entry.created_at,
         );
         out.push_str(&line);
@@ -911,7 +1016,7 @@ fn feedback_section(context: &ProactiveHostContext) -> String {
             out.push_str(&format!(
                 "- {} {} {} {} ({}s ago)\n",
                 row.category.as_str(),
-                bounded(&row.subject, 80),
+                flat_bounded(&row.subject, 80),
                 row.kind.as_str(),
                 row.signal_id,
                 age
@@ -926,10 +1031,10 @@ fn agenda_section(view: &View) -> String {
     for row in view.rows().iter().take(16) {
         let line = format!(
             "{} [{}] {} — {}\n",
-            bounded(&row.id, 64),
+            flat_bounded(&row.id, 64),
             row.stage.label(),
-            bounded(&row.title, 160),
-            bounded(&row.detail, 200),
+            flat_bounded(&row.title, 160),
+            flat_bounded(&row.detail, 200),
         );
         if out.len() + line.len() > MAX_STATE {
             break;
@@ -944,11 +1049,11 @@ fn monitor_section(watches: &[WatchItem]) -> String {
     for item in watches.iter().take(16) {
         let line = format!(
             "{} {} = {} (limit {}) {}\n",
-            bounded(&item.id, 64),
-            bounded(&item.name, 80),
+            flat_bounded(&item.id, 64),
+            flat_bounded(&item.name, 80),
             bounded(&item.display_value(), 40),
             bounded(&item.display_limit(), 40),
-            bounded(&item.note, 120),
+            flat_bounded(&item.note, 120),
         );
         if out.len() + line.len() > MAX_STATE {
             break;
@@ -963,9 +1068,9 @@ fn session_section(sessions: &[HubSession]) -> String {
     for session in sessions.iter().take(8) {
         let line = format!(
             "{} [{:?}] {}\n",
-            bounded(&session.id, 64),
+            flat_bounded(&session.id, 64),
             session.lifecycle,
-            bounded(&session.title, 160),
+            flat_bounded(&session.title, 160),
         );
         if out.len() + line.len() > MAX_STATE {
             break;
@@ -980,15 +1085,15 @@ fn signal_packet(signal: &ProactiveSignal) -> String {
         .evidence
         .summary()
         .into_iter()
-        .map(|line| format!("- {}", bounded(&line, MAX_EVIDENCE_CHARS)))
+        .map(|line| format!("- {}", flat_bounded(&line, MAX_EVIDENCE_CHARS)))
         .collect::<Vec<_>>()
         .join("\n");
     let out = format!(
         "Category: {}\nSignal id: {}\nSubject: {}\nDedupe key: {}\nObserved at (unix): {}\nEvidence:\n{}",
         signal.category.as_str(),
-        bounded(&signal.id, 120),
-        bounded(&signal.subject, 160),
-        bounded(&signal.dedupe_key(), 160),
+        flat_bounded(&signal.id, 120),
+        flat_bounded(&signal.subject, 160),
+        flat_bounded(&signal.dedupe_key(), 160),
         signal.observed_at,
         evidence,
     );
@@ -1002,6 +1107,24 @@ fn bounded(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars).collect();
     out.push('…');
     out
+}
+
+/// Replace control whitespace so a rendered state field cannot forge a new
+/// state line (for example a fake `- [focus] (person)` binding).
+fn flatten_control(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if matches!(ch, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+fn flat_bounded(text: &str, max_chars: usize) -> String {
+    bounded(&flatten_control(text), max_chars)
 }
 
 #[cfg(test)]
@@ -1172,16 +1295,19 @@ mod tests {
         assert!(evidence_line_grounded("disk usage 95% >= 90%", packet));
         assert!(!evidence_line_grounded("disk usage 12%", packet));
         assert!(!evidence_line_grounded("disk is fine", packet));
+        // A substring number must not borrow a larger reading's digits.
+        assert!(!evidence_line_grounded("disk usage 5% >= 90%", packet));
+        assert!(!evidence_line_grounded("disk usage has recovered", packet));
     }
 
     #[test]
     fn proactive_commands_must_come_from_state_or_signal() {
         let command = "/tmp/httpd-watch/stop-httpd.sh --apply";
         let packet = format!(
-            "Supervisor memory:\n- [focus] watch:httpd-130-running trigger -> {command}\nSignal: watch httpd-130-running = 1 (limit 0.5)"
+            "Supervisor memory:\n- [focus] (person) watch:httpd-130-running trigger -> {command}\nSignal: watch httpd-130-running = 1 (limit 0.5)"
         );
         let mut reply = parse_reply(&format!(
-            r#"{{"decision":"act","depth":"act","rationale":"user instruction matches the triggered watch","evidence":["watch httpd-130-running = 1 (limit 0.5)","Supervisor memory: {command}"],"command":"{command}"}}"#
+            r#"{{"decision":"act","depth":"act","rationale":"user instruction matches the triggered watch","evidence":["watch httpd-130-running = 1 (limit 0.5)","watch:httpd-130-running trigger -> {command}"],"command":"{command}"}}"#
         ))
         .expect("valid act reply");
         assert!(validate_evidence_grounding(&reply, &packet, Some("httpd-130-running")).is_ok());
@@ -1193,13 +1319,35 @@ mod tests {
 
         // A command mentioned for a different watch is not a binding for this one.
         let other = format!(
-            "Supervisor memory:\n- [focus] watch:other-watch trigger -> {command}\nSignal: watch httpd-130-running = 1 (limit 0.5)"
+            "Supervisor memory:\n- [focus] (person) watch:other-watch trigger -> {command}\nSignal: watch httpd-130-running = 1 (limit 0.5)"
         );
         let original = parse_reply(&format!(
             r#"{{"decision":"act","depth":"act","rationale":"x","evidence":["watch httpd-130-running = 1 (limit 0.5)"],"command":"{command}"}}"#
         ))
         .expect("valid act reply");
         assert!(validate_evidence_grounding(&original, &other, Some("httpd-130-running")).is_err());
+
+        // A model-written (planner) binding never authorizes an action.
+        let planner = format!(
+            "Supervisor memory:\n- [focus] (planner) watch:httpd-130-running trigger -> {command}\nSignal: watch httpd-130-running = 1 (limit 0.5)"
+        );
+        assert!(
+            validate_evidence_grounding(&original, &planner, Some("httpd-130-running")).is_err()
+        );
+
+        // A shorter prefix or a quoted fragment of the bound command is not the bound command.
+        let longer = command.replace(" --apply", " --apply --dry-run");
+        let truncated = parse_reply(&format!(
+            r#"{{"decision":"act","depth":"act","rationale":"x","evidence":["watch httpd-130-running = 1 (limit 0.5)"],"command":"{command}"}}"#
+        ))
+        .expect("valid act reply");
+        let bound_longer = format!(
+            "Supervisor memory:\n- [focus] (person) watch:httpd-130-running trigger -> {longer}\nSignal: watch httpd-130-running = 1 (limit 0.5)"
+        );
+        assert!(
+            validate_evidence_grounding(&truncated, &bound_longer, Some("httpd-130-running"))
+                .is_err()
+        );
     }
 
     #[test]
