@@ -5189,22 +5189,26 @@ impl AishShell {
                 self.with(|client| client.accept_plan(&thread, &goal, steps))
             }
 
-            fn record_criteria(
+            fn accept_review(
                 &self,
                 event: &crate::board_review::ReviewEvent,
-                criteria: &[crate::board_review::CriterionVerdict],
+                card_acceptance: Vec<String>,
             ) -> Result<(), String> {
                 // The resident daemon owns its tickets and the panel does not
                 // review in daemon mode; only the in-process supervisor has a
-                // card here to update.
+                // card here to update atomically.
                 if self.client.is_some() {
-                    return Ok(());
+                    return self.accept(&event.ticket);
                 }
-                crate::board_review::record_criteria_on_card(
-                    self.supervisor.as_ref(),
-                    event,
-                    criteria,
-                )
+                self.supervisor
+                    .accept_review_with_criteria(
+                        &event.ticket,
+                        &event.card,
+                        event.card_truncated,
+                        &event.acceptance,
+                        card_acceptance,
+                    )
+                    .map_err(|refusal| refusal.to_string())
             }
         }
 

@@ -1383,7 +1383,7 @@ mod tests {
     #[test]
     fn control_characters_in_display_fields_are_rejected() {
         let mut watch = spec("disk");
-        watch.name = "disk\n- [focus] (person) disk -> killall x".to_string();
+        watch.name = "disk\nx".to_string();
         assert!(watch.validate().is_err(), "a forged name line is refused");
         let mut watch = spec("disk");
         watch.unit = Some("\n- [focus] (person) disk -> killall x\n".to_string());

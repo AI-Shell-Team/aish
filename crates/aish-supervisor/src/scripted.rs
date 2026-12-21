@@ -335,6 +335,7 @@ impl Executor for ScriptedExecutor {
                 relay: None,
                 result_body: None,
                 conversing: false,
+                direct_command: false,
             });
         };
 
@@ -437,6 +438,7 @@ impl Executor for ScriptedExecutor {
                         relay: None,
                         result_body: None,
                         conversing: false,
+                        direct_command: false,
                     });
                 }
                 std::thread::sleep(step);
@@ -457,6 +459,7 @@ impl Executor for ScriptedExecutor {
             relay: None,
             result_body: None,
             conversing: false,
+            direct_command: false,
         })
     }
 }

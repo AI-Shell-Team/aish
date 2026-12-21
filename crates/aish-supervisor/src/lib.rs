@@ -2341,6 +2341,19 @@ impl Supervisor {
         worker: &str,
         result_body: Option<String>,
     ) -> Result<(), Refusal> {
+        self.report_delivery_from(ticket_id, report, worker, result_body, false)
+    }
+
+    /// Record a delivery that also says whether this turn ran a literal
+    /// direct command. Only such a ready turn may auto-complete its ticket.
+    pub fn report_delivery_from(
+        &self,
+        ticket_id: &str,
+        report: Report,
+        worker: &str,
+        result_body: Option<String>,
+        ran_direct_command: bool,
+    ) -> Result<(), Refusal> {
         // The card is built from the live session row's tool calls (the paths a
         // worker actually touched), so it is taken *before* the state lock:
         // nesting the two locks here would let a delete (state → sessions)
@@ -2368,10 +2381,6 @@ impl Supervisor {
             }
             let question = report.question.clone();
             let report_state = report.state;
-            let direct_command = ticket
-                .inputs
-                .first()
-                .is_some_and(|input| crate::store::is_direct_command_trigger(&input.trigger_id));
             // A report ends the turn whenever the worker stopped working:
             // `Waiting`, `Ready` and `Dropped` hand the ticket back, and
             // `Blocked` / `Failed` are the worker saying it cannot go on. The
@@ -2439,7 +2448,7 @@ impl Supervisor {
                     if !card.is_empty() {
                         let headline = crate::card::ResultCard::chat_headline(&card.body, 180);
                         ticket.card = Some(card);
-                        if direct_command
+                        if ran_direct_command
                             && report_state == ReportState::Ready
                             && ticket.acceptance.is_empty()
                         {
@@ -3133,13 +3142,31 @@ impl Supervisor {
                 texts.insert(0, format!("Completed prerequisite results (use as context; do not repeat their work):\n{}", cards.join("\n\n")));
             }
         }
-        let consumed_timers: Vec<String> = state.tickets[index]
+        let mut consumed_timers: Vec<String> = state.tickets[index]
             .inputs
             .iter()
             .filter(|input| !input.read)
             .filter_map(|input| timer_id_from_trigger(&input.trigger_id))
             .map(str::to_string)
             .collect();
+        // A retry turn consumes a `retry-` input but still belongs to the
+        // timer that fired the ticket, so carry its historical timer id.
+        if consumed_timers.is_empty()
+            && state.tickets[index]
+                .inputs
+                .iter()
+                .any(|input| !input.read && input.trigger_id.starts_with("retry-"))
+        {
+            if let Some(timer_id) = state.tickets[index]
+                .inputs
+                .iter()
+                .rev()
+                .filter_map(|input| timer_id_from_trigger(&input.trigger_id))
+                .next()
+            {
+                consumed_timers.push(timer_id.to_string());
+            }
+        }
         state
             .turn_timer_inputs
             .insert(ticket_id.to_string(), consumed_timers);
@@ -7951,6 +7978,63 @@ mod tests {
             .expect("report");
         supervisor.record_timer_outcome(&id);
         assert_eq!(supervisor.state.lock().timer_health["tm-1"].failures, 0);
+    }
+
+    #[test]
+    fn a_retry_turn_keeps_the_timers_health_attribution() {
+        let supervisor = Supervisor::new();
+        supervisor.schedule(TimerSpec {
+            id: "tm-retry".to_string(),
+            task: "run the check".to_string(),
+            every_seconds: 60,
+            thread: "th-retry".to_string(),
+            next_due: 0,
+            kind: crate::TimerKind::Goal,
+            once: false,
+            acceptance: Vec::new(),
+        });
+        assert_eq!(supervisor.fire_due_timers(1), 1);
+        let id = supervisor.view().rows()[0].id.clone();
+        let _ = supervisor.take_inputs(&id);
+        supervisor
+            .report(
+                &id,
+                Report {
+                    state: ReportState::Failed,
+                    summary: "first try failed".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            )
+            .expect("report");
+        supervisor.record_timer_outcome(&id);
+        assert_eq!(supervisor.state.lock().timer_health["tm-retry"].failures, 1);
+
+        supervisor.retry(&id).expect("retry queued");
+        assert!(
+            supervisor
+                .take_inputs(&id)
+                .iter()
+                .any(|text| text.contains("retry") || text.contains("run the check")),
+            "the retry input is consumed"
+        );
+        supervisor
+            .report(
+                &id,
+                Report {
+                    state: ReportState::Ready,
+                    summary: "retry worked".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            )
+            .expect("report");
+        supervisor.record_timer_outcome(&id);
+        assert_eq!(
+            supervisor.state.lock().timer_health["tm-retry"].failures,
+            0,
+            "a successful retry clears the timer's failure streak"
+        );
     }
 
     #[test]

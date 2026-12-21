@@ -979,6 +979,82 @@ impl crate::Supervisor {
             }
         }
     }
+
+    /// Atomically verify the review card still matches the reviewed event,
+    /// attach the per-criterion verdicts, and accept the ticket.
+    ///
+    /// A delayed review must not write verdicts onto a newer report's card or
+    /// accept work the person has since replaced with a follow-up turn.
+    pub fn accept_review_with_criteria(
+        &self,
+        ticket_id: &str,
+        expected_card: &str,
+        expected_card_truncated: bool,
+        expected_acceptance: &[String],
+        card_acceptance: Vec<String>,
+    ) -> Result<(), crate::Refusal> {
+        let mut state = self.state.lock();
+        let stage = {
+            let ticket = state
+                .tickets
+                .iter()
+                .find(|t| t.id == ticket_id)
+                .ok_or_else(|| crate::Refusal::UnknownTicket(ticket_id.to_string()))?;
+            if ticket.ended {
+                return Err(crate::Refusal::AlreadyEnded(ticket_id.to_string()));
+            }
+            crate::stage::ticket_stage_in(ticket, &state.tickets)
+        };
+        if !matches!(
+            stage,
+            crate::stage::Stage::Person(crate::stage::PersonAction::Review)
+        ) {
+            return Err(crate::Refusal::NotApplicable(
+                "only finished work can be accepted",
+            ));
+        }
+        {
+            let ticket = state
+                .tickets
+                .iter_mut()
+                .find(|t| t.id == ticket_id)
+                .ok_or_else(|| crate::Refusal::UnknownTicket(ticket_id.to_string()))?;
+            if ticket.acceptance.as_slice() != expected_acceptance {
+                return Err(crate::Refusal::NotApplicable(
+                    "the review event is stale (criteria changed)",
+                ));
+            }
+            let source = ticket
+                .card
+                .as_ref()
+                .map(|card| card.body.as_str())
+                .filter(|body| !body.is_empty())
+                .or_else(|| ticket.latest_report().map(|report| report.summary.as_str()))
+                .unwrap_or("");
+            let current = source == expected_card
+                || (expected_card_truncated && source.starts_with(expected_card));
+            if !current {
+                return Err(crate::Refusal::NotApplicable(
+                    "the review event is stale (report changed)",
+                ));
+            }
+            if !card_acceptance.is_empty() {
+                let Some(card) = ticket.card.as_mut() else {
+                    return Err(crate::Refusal::NotApplicable(
+                        "the review card is no longer available",
+                    ));
+                };
+                card.acceptance = card_acceptance;
+            }
+            ticket.ended = true;
+            ticket.attention = None;
+        }
+        state.running.retain(|running| running != ticket_id);
+        Self::launch_ready_dependents(&mut state);
+        drop(state);
+        crate::session::retire(&self.sessions(), &self.session_generations, ticket_id);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

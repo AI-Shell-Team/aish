@@ -1774,6 +1774,7 @@ impl aish_supervisor::Executor for DetachedExecutor {
                 relay: None,
                 result_body,
                 conversing: false,
+                direct_command: false,
             });
         }
         if looks_like_unescaped_tool_call(&outcome.text) {
@@ -1834,6 +1835,7 @@ impl aish_supervisor::Executor for DetachedExecutor {
                         relay: None,
                         result_body: None,
                         conversing: false,
+                        direct_command: false,
                     });
                 }
                 let handoff = aish_supervisor::card::handoff_for(row, &outcome.text);
@@ -2128,6 +2130,7 @@ impl DetachedExecutor {
                 relay: None,
                 result_body: None,
                 conversing: false,
+                direct_command: false,
             });
         }
         Dispatch::GiveUp(reason)
@@ -2258,6 +2261,7 @@ impl DetachedExecutor {
                 relay: None,
                 result_body: None,
                 conversing: false,
+                direct_command: false,
             });
         }
         if let Some(failure) = outcome.failure {
@@ -2299,6 +2303,7 @@ impl DetachedExecutor {
                 relay: None,
                 result_body,
                 conversing: false,
+                direct_command: false,
             });
         }
         if outcome.text.trim().is_empty() {
@@ -2332,6 +2337,7 @@ impl DetachedExecutor {
                 relay: None,
                 result_body: None,
                 conversing: true,
+                direct_command: false,
             });
         }
         let row = turn.row();
@@ -2359,6 +2365,7 @@ impl DetachedExecutor {
                         relay: None,
                         result_body: None,
                         conversing: false,
+                        direct_command: false,
                     });
                 }
                 let handoff = aish_supervisor::card::handoff_for(row, &outcome.text);
@@ -2403,6 +2410,7 @@ impl DetachedExecutor {
             relay: None,
             result_body: Some(outcome.text),
             conversing: false,
+            direct_command: false,
         })
     }
 
@@ -2452,6 +2460,7 @@ impl DetachedExecutor {
             relay: None,
             result_body: Some(result_body),
             conversing,
+            direct_command: false,
         }
     }
 

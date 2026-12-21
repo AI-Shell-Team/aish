@@ -387,9 +387,12 @@ where
         Many(Vec<WatchProposal>),
         One(WatchProposal),
     }
-    match OneOrMany::deserialize(deserializer)? {
-        OneOrMany::Many(watches) => Ok(watches),
-        OneOrMany::One(watch) => Ok(vec![watch]),
+    // Legacy replies used `Option<WatchProposal>`, so `"watch": null` means no
+    // proposal rather than an invalid document.
+    match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Ok(Vec::new()),
+        Some(OneOrMany::Many(watches)) => Ok(watches),
+        Some(OneOrMany::One(watch)) => Ok(vec![watch]),
     }
 }
 
@@ -3660,6 +3663,9 @@ mod tests {
         let parsed = parse_reply(legacy_object).expect("legacy single watch object parses");
         assert_eq!(parsed.watches.len(), 1);
         assert_eq!(parsed.watches[0].spec.id, "disk");
+        let no_watch = parse_reply(r#"{"message":"ok","watch":null}"#)
+            .expect("legacy null watch parses as no proposal");
+        assert!(no_watch.watches.is_empty());
 
         // Too many watches or non-model-writable memory kinds fail the turn cleanly.
         let too_many = format!(
