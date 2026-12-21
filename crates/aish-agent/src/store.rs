@@ -110,7 +110,80 @@ impl AgentStore {
             )
             .map_err(|e| format!("migrate agent schema owner column: {e}"))?;
         }
-        Ok(Self { conn })
+        let mut store = Self { conn };
+        store.recover_stale_turns()?;
+        Ok(store)
+    }
+
+    /// Clean up rows left active by an unclean daemon exit: no executor is
+    /// running for them after restart, so mark them terminal and append an
+    /// explicit event so clients see the recovered state.
+    fn recover_stale_turns(&mut self) -> Result<(), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("start stale turn recovery: {e}"))?;
+        let now = now_string();
+        let stale_sessions: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, active_turn_id FROM agent_sessions
+                     WHERE active_turn_id IS NOT NULL",
+                )
+                .map_err(|e| format!("prepare stale session query: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| format!("query stale sessions: {e}"))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        for (session_id, turn_id) in &stale_sessions {
+            tx.execute(
+                "UPDATE agent_sessions SET active_turn_id = NULL, updated_at = ?1 WHERE id = ?2",
+                params![now, session_id],
+            )
+            .map_err(|e| format!("clear stale active turn: {e}"))?;
+            let _ = append_event_on(
+                &tx,
+                session_id,
+                "turn_failed",
+                json!({
+                    "turn_id": turn_id,
+                    "error": "daemon restarted before turn completed",
+                }),
+            );
+        }
+        tx.execute(
+            "UPDATE agent_inputs SET state = 'failed' WHERE state = 'running'",
+            [],
+        )
+        .map_err(|e| format!("fail stale running inputs: {e}"))?;
+        let pending_requests: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, session_id FROM agent_requests WHERE state = 'pending'")
+                .map_err(|e| format!("prepare stale request query: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| format!("query stale requests: {e}"))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        for (request_id, session_id) in &pending_requests {
+            tx.execute(
+                "UPDATE agent_requests
+                 SET state = 'cancelled', decision = 'cancelled', resolved_at = ?1
+                 WHERE id = ?2 AND state = 'pending'",
+                params![now, request_id],
+            )
+            .map_err(|e| format!("cancel stale request: {e}"))?;
+            let _ = append_event_on(
+                &tx,
+                session_id,
+                "approval_resolved",
+                json!({"request_id": request_id, "decision": "cancelled"}),
+            );
+        }
+        tx.commit()
+            .map_err(|e| format!("commit stale turn recovery: {e}"))?;
+        Ok(())
     }
 
     pub fn create_session(

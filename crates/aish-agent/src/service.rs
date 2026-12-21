@@ -685,84 +685,113 @@ impl AgentService {
         input_row_id: i64,
         result: Result<TurnOutcome, TurnFailure>,
     ) {
-        let next = {
-            let mut inner = self.inner.lock().await;
-            let active_matches = inner
-                .active_turns
-                .get(session_id)
-                .is_some_and(|turn| turn.turn_id == turn_id);
-            if !active_matches {
-                return;
-            }
-            let (input_state, assistant_text, terminal_kind, terminal_data) = match result {
-                Ok(outcome) => (
-                    "done",
-                    Some(outcome.text),
-                    "turn_completed",
-                    json!({"turn_id": turn_id}),
-                ),
-                Err(failure) if failure.cancelled => (
-                    "cancelled",
-                    None,
-                    "turn_cancelled",
-                    json!({"turn_id": turn_id}),
-                ),
-                Err(failure) => (
-                    "failed",
-                    None,
-                    "turn_failed",
-                    json!({"turn_id": turn_id, "error": failure.message}),
-                ),
+        let (input_state, assistant_text, terminal_kind, terminal_data) = match result {
+            Ok(outcome) => (
+                "done",
+                Some(outcome.text),
+                "turn_completed",
+                json!({"turn_id": turn_id}),
+            ),
+            Err(failure) if failure.cancelled => (
+                "cancelled",
+                None,
+                "turn_cancelled",
+                json!({"turn_id": turn_id}),
+            ),
+            Err(failure) => (
+                "failed",
+                None,
+                "turn_failed",
+                json!({"turn_id": turn_id, "error": failure.message}),
+            ),
+        };
+        const MAX_PERSIST_ATTEMPTS: u32 = 3;
+        let mut attempt = 0u32;
+        let mut next = None;
+        loop {
+            attempt += 1;
+            let outcome = {
+                let mut inner = self.inner.lock().await;
+                let active_matches = inner
+                    .active_turns
+                    .get(session_id)
+                    .is_some_and(|turn| turn.turn_id == turn_id);
+                if !active_matches {
+                    return;
+                }
+                match inner.store.complete_turn_atomic(
+                    session_id,
+                    turn_id,
+                    input_row_id,
+                    input_state,
+                    assistant_text.as_deref(),
+                    terminal_kind,
+                    terminal_data.clone(),
+                ) {
+                    Ok(events) => {
+                        inner.active_turns.remove(session_id);
+                        for event in &events {
+                            broadcast_event(&inner, session_id, event);
+                        }
+                        let start = if inner.shutting_down {
+                            None
+                        } else if let Some(queued) =
+                            inner.store.next_queued_input(session_id).ok().flatten()
+                        {
+                            let next_turn_id = Uuid::new_v4().to_string();
+                            let cancel = Arc::new(CancelFlag::new());
+                            let session_cwd = inner
+                                .store
+                                .get_session(session_id)
+                                .ok()
+                                .flatten()
+                                .map(|session| PathBuf::from(session.cwd))
+                                .unwrap_or_default();
+                            start_promoted_turn(
+                                &mut inner,
+                                session_id,
+                                next_turn_id,
+                                queued,
+                                session_cwd,
+                                cancel,
+                            )
+                        } else {
+                            None
+                        };
+                        Ok(start)
+                    }
+                    Err(error) => Err(error),
+                }
             };
-            let events = match inner.store.complete_turn_atomic(
-                session_id,
-                turn_id,
-                input_row_id,
-                input_state,
-                assistant_text.as_deref(),
-                terminal_kind,
-                terminal_data,
-            ) {
-                Ok(events) => events,
+            match outcome {
+                Ok(start) => {
+                    next = start;
+                    break;
+                }
+                Err(error) if attempt < MAX_PERSIST_ATTEMPTS => {
+                    tracing::warn!(
+                        %error,
+                        session_id,
+                        turn_id,
+                        attempt,
+                        "retrying turn completion persistence"
+                    );
+                    tokio::time::sleep(Duration::from_millis(100 * u64::from(attempt))).await;
+                }
                 Err(error) => {
                     tracing::error!(
                         %error,
                         session_id,
                         turn_id,
-                        "failed to persist turn completion; keeping active turn"
+                        "failed to persist turn completion after retries"
                     );
-                    return;
+                    let mut inner = self.inner.lock().await;
+                    inner.active_turns.remove(session_id);
+                    let _ = inner.store.set_active_turn(session_id, None);
+                    break;
                 }
-            };
-            inner.active_turns.remove(session_id);
-            for event in &events {
-                broadcast_event(&inner, session_id, event);
             }
-
-            if inner.shutting_down {
-                None
-            } else if let Some(queued) = inner.store.next_queued_input(session_id).ok().flatten() {
-                let next_turn_id = Uuid::new_v4().to_string();
-                let cancel = Arc::new(CancelFlag::new());
-                let session_cwd = inner
-                    .store
-                    .get_session(session_id)
-                    .ok()
-                    .flatten()
-                    .map(|session| PathBuf::from(session.cwd))
-                    .unwrap_or_default();
-                start_promoted_turn(
-                    &mut inner,
-                    session_id,
-                    next_turn_id,
-                    queued,
-                    session_cwd,
-                    cancel,
-                )
-            } else {
-                None
-            }
-        };
+        }
         if let Some(start) = next {
             self.spawn_turn(start);
         }
