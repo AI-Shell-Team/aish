@@ -722,18 +722,18 @@ pub trait ReviewSink {
     fn send_back(&self, ticket: &str, text: &str) -> Result<(), String>;
     /// Dispatch follow-up steps; returns the ids actually created.
     fn plan(&self, thread: &str, goal: &str, steps: &[PlanStep]) -> Result<Vec<String>, String>;
-    /// Retain the per-criterion verdicts on the accepted ticket's result card.
+    /// Atomically verify the review event is still current, retain its
+    /// per-criterion verdicts on the result card, and accept the ticket.
     ///
-    /// Defaulted so a sink without access to the card (a test double, or a
-    /// transport that does not expose it) still compiles; the supervisor sink
-    /// writes them into the card's `acceptance` slot, which the detail overlay
-    /// already renders.
-    fn record_criteria(
+    /// Defaulted for simple test doubles: they accept without storing
+    /// criteria. The supervisor-backed sinks override this with an atomic
+    /// implementation.
+    fn accept_review(
         &self,
-        _event: &ReviewEvent,
-        _criteria: &[CriterionVerdict],
+        event: &ReviewEvent,
+        _card_acceptance: Vec<String>,
     ) -> Result<(), String> {
-        Ok(())
+        self.accept(&event.ticket)
     }
 }
 
@@ -789,16 +789,12 @@ pub fn apply(
     let last_round = event.is_last_round();
     let accepts = check.accept && event.kind == ReviewKind::Completed;
     if accepts {
-        // Record the per-criterion verdicts BEFORE accepting: acceptance ends
-        // the ticket, and `sessions_overview` prunes finished timer tickets
-        // before a later lookup could attach the evidence to their card.
-        let mut criteria_error = None;
-        if !reply.criteria.is_empty() {
-            if let Err(error) = sink.record_criteria(event, &reply.criteria) {
-                criteria_error = Some(error);
-            }
-        }
-        match sink.accept(&event.ticket) {
+        let card_acceptance = if reply.criteria.is_empty() {
+            Vec::new()
+        } else {
+            review_criteria_lines(event, &reply.criteria)
+        };
+        match sink.accept_review(event, card_acceptance) {
             Ok(()) => {
                 outcome.accepted = true;
                 // A title is the person's own sentence and can be 200 characters;
@@ -810,11 +806,6 @@ pub fn apply(
                     aish_supervisor::card::ResultCard::chat_headline(&event.card, 180)
                 ));
                 outcome.criteria = reply.criteria.clone();
-                if let Some(error) = criteria_error {
-                    outcome
-                        .lines
-                        .push(format!("▲ {} 验收明细未保存：{error}", event.title));
-                }
             }
             Err(error) => outcome
                 .lines
@@ -1034,28 +1025,9 @@ fn sessions_not_run(batch: &aish_supervisor::hub::SessionBatch) -> String {
     line
 }
 
-/// Format and retain per-criterion verdicts in the ticket's result card.
-///
-/// `ResultCard.acceptance` is the card's existing criteria slot and is what the
-/// detail overlay and the agent-hub inspector render under "验收"; replacing
-/// the plain criteria with marked verdict lines keeps each criterion alongside
-/// its met state and evidence without changing the supervisor wire shape.
-pub fn record_criteria_on_card(
-    supervisor: &aish_supervisor::Supervisor,
-    event: &ReviewEvent,
-    criteria: &[CriterionVerdict],
-) -> Result<(), String> {
-    if criteria.is_empty() {
-        return Ok(());
-    }
-    let Some(mut card) = supervisor
-        .sessions_overview()
-        .into_iter()
-        .find(|session| session.id == event.ticket)
-        .and_then(|session| session.card)
-    else {
-        return Err("ticket result card is no longer available".to_string());
-    };
+/// Format per-criterion verdicts for the result card, keeping original
+/// criteria the reviewer did not return (marked unchecked).
+pub fn review_criteria_lines(event: &ReviewEvent, criteria: &[CriterionVerdict]) -> Vec<String> {
     let format_verdict = |criterion: &str, verdict: &CriterionVerdict| {
         let criterion = criterion.trim();
         let mark = if verdict.met { "✓" } else { "✗" };
@@ -1100,9 +1072,7 @@ pub fn record_criteria_on_card(
         }
         lines.push(format_verdict(criterion, verdict));
     }
-    card.acceptance = lines;
-    supervisor.record_card(&event.ticket, card);
-    Ok(())
+    lines
 }
 
 /// The in-process sink: the supervisor's own commands.
@@ -1129,12 +1099,19 @@ impl ReviewSink for aish_supervisor::Supervisor {
         ))
     }
 
-    fn record_criteria(
+    fn accept_review(
         &self,
         event: &ReviewEvent,
-        criteria: &[CriterionVerdict],
+        card_acceptance: Vec<String>,
     ) -> Result<(), String> {
-        record_criteria_on_card(self, event, criteria)
+        self.accept_review_with_criteria(
+            &event.ticket,
+            &event.card,
+            event.card_truncated,
+            &event.acceptance,
+            card_acceptance,
+        )
+        .map_err(|refusal| refusal.to_string())
     }
 }
 
@@ -2438,6 +2415,70 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("☐ the test passes in CI")),
             "a criterion the reviewer did not return stays listed unchecked: {:?}",
+            card.acceptance
+        );
+    }
+
+    #[test]
+    fn a_delayed_review_does_not_write_verdicts_onto_a_newer_report() {
+        let supervisor = Supervisor::new();
+        let thread = aish_supervisor::domain::ThreadKey("th".to_string());
+        let mut step = step("write", "write the parser test", &[]);
+        step.acceptance = vec!["the test file exists".to_string()];
+        let created = supervisor.accept_plan(&thread, "write the test", &[step]);
+        let live = created[0].clone();
+        finish(&supervisor, &live, "first report");
+        let old_event = ReviewEvent::for_row(
+            supervisor
+                .view()
+                .rows()
+                .iter()
+                .find(|row| row.id == live)
+                .expect("row"),
+            1,
+            0,
+        )
+        .expect("event");
+
+        // A human follow-up produces a newer report while the review runs.
+        supervisor.say(&live, "actually make it pass").expect("say");
+        while supervisor.next_effect().is_some() {}
+        assert!(supervisor.assignment_started(&live, true));
+        supervisor
+            .report(
+                &live,
+                Report {
+                    state: ReportState::Ready,
+                    summary: "second report".to_string(),
+                    question: None,
+                    reviewed: false,
+                },
+            )
+            .expect("second report");
+
+        let mut reply = accept_reply("done", Vec::new());
+        reply.criteria = vec![CriterionVerdict {
+            criterion: "the test file exists".to_string(),
+            met: true,
+            evidence: "tests/parser.rs".to_string(),
+        }];
+        let mut ledger = ReviewLedger::new();
+        let outcome = apply(&old_event, &reply, &supervisor, &mut ledger);
+        assert!(
+            !outcome.accepted,
+            "a stale review event must not accept the newer report"
+        );
+        let card = supervisor
+            .sessions_overview()
+            .into_iter()
+            .find(|session| session.id == live)
+            .and_then(|session| session.card)
+            .expect("card");
+        assert!(
+            card.acceptance
+                .iter()
+                .all(|line| !line.contains("tests/parser.rs")),
+            "stale verdicts must not attach to the newer card: {:?}",
             card.acceptance
         );
     }

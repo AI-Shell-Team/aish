@@ -188,6 +188,10 @@ pub struct Delivery {
     /// owns the process), and the supervisor only has to know that the
     /// conversation is open.
     pub conversing: bool,
+    /// Whether this turn actually executed a literal direct command. Completion
+    /// handling may auto-end only such a turn, never an executor follow-up on a
+    /// ticket that happened to start as a direct command.
+    pub direct_command: bool,
 }
 
 impl Delivery {
@@ -199,6 +203,7 @@ impl Delivery {
             relay: None,
             result_body: None,
             conversing: false,
+            direct_command: false,
         }
     }
 
@@ -210,6 +215,7 @@ impl Delivery {
             relay: Some(handoff),
             result_body: None,
             conversing: false,
+            direct_command: false,
         }
     }
 }
@@ -537,11 +543,12 @@ impl Runtime {
         // produced, and a `Ready` report here would put the board into "accept
         // this work" for a conversation that is still going.
         supervisor.set_conversing(ticket_id, delivery.conversing);
-        if let Err(refusal) = supervisor.report_delivery(
+        if let Err(refusal) = supervisor.report_delivery_from(
             ticket_id,
             delivery.report,
             &delivery.worker,
             delivery.result_body,
+            delivery.direct_command,
         ) {
             tracing::warn!(%ticket_id, ?refusal, "worker report rejected");
         }
@@ -916,12 +923,14 @@ fn dispatch_turn(
     cancel: &CancelToken,
 ) -> Delivery {
     if let Some(command) = direct_command {
-        return run_direct_command(
+        let mut delivery = run_direct_command(
             &command,
             supervisor.ticket_workdir(ticket_id).as_deref(),
             supervisor.direct_command_approved(ticket_id),
             cancel,
         );
+        delivery.direct_command = true;
+        return delivery;
     }
     executor
         .run(ticket_id, prompt, cancel)
@@ -938,6 +947,7 @@ fn dispatch_turn(
             relay: None,
             result_body: None,
             conversing: false,
+            direct_command: false,
         })
 }
 
@@ -966,6 +976,7 @@ fn run_direct_command(
             relay: None,
             result_body: Some(summary),
             conversing: false,
+            direct_command: true,
         }
     }
     fn clip(text: &str, max: usize) -> String {
@@ -991,8 +1002,8 @@ fn run_direct_command(
     let request = aish_security::SecurityRequest::ai_command()
         .with_cwd(actual_cwd.clone())
         .with_repo_root(actual_cwd.clone());
-    let decision =
-        aish_security::SecurityManager::new(policy).decide_with_request(command, &request);
+    let manager = aish_security::SecurityManager::new(policy);
+    let decision = manager.decide_with_request(command, &request);
     if !decision.allow || matches!(decision.level, aish_security::RiskLevel::High) {
         return failure("command blocked by security policy".to_string());
     }
@@ -1018,7 +1029,9 @@ fn run_direct_command(
         }
         combined.push_str(&run.stderr);
     }
-    let combined = combined.trim().to_string();
+    // A direct command's output reaches cards, CHAT and the durable store, so
+    // screen secrets before any summary or result body is built.
+    let combined = aish_security::secret::redact_secrets(combined.trim(), manager.secret_scanner());
     let Some(status) = run.status else {
         let reason = match run.aborted {
             Some(crate::process::ShellAbort::Cancelled) => "command cancelled",
@@ -1074,6 +1087,7 @@ fn run_direct_command(
         relay: None,
         result_body: Some(body),
         conversing: false,
+        direct_command: true,
     }
 }
 
@@ -1281,6 +1295,50 @@ mod tests {
             prompts[0].1.contains("explain the failure"),
             "the human message reaches the worker, not the old command: {prompts:?}"
         );
+        drop(prompts);
+        assert_eq!(
+            supervisor.view().rows()[0].stage.label(),
+            "Awaiting review",
+            "an executor follow-up Ready must not auto-complete the direct-command ticket"
+        );
+    }
+
+    #[test]
+    fn direct_command_output_is_redacted_before_it_reaches_the_board() {
+        use crate::store::{TimerKind, TimerSpec};
+        let secret = "sk-abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv";
+        let supervisor = Arc::new(Supervisor::new());
+        supervisor.schedule(TimerSpec {
+            id: "timer-secret".to_string(),
+            task: format!("printf 'sk-%s' '{}'", secret.trim_start_matches("sk-")),
+            every_seconds: 60,
+            thread: "th1".to_string(),
+            next_due: 5,
+            kind: TimerKind::Command,
+            once: true,
+            acceptance: Vec::new(),
+        });
+        assert_eq!(supervisor.fire_due_timers(10), 1);
+        let executor = RecordingExecutor::new(ready());
+        let runtime = Runtime::new(Arc::clone(&supervisor));
+        runtime.pass(&executor);
+        let notices = supervisor.notices();
+        assert!(
+            notices.iter().all(|notice| !notice.text.contains(secret)),
+            "no notice may leak the secret: {notices:?}"
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.text.contains("[REDACTED")),
+            "the printed secret is redacted, not dropped: {notices:?}"
+        );
+        let runs = supervisor.timer_runs("timer-secret");
+        assert!(
+            runs.iter()
+                .all(|run| !run.detail.contains(secret) && !run.title.contains(secret)),
+            "timer history must not leak the secret: {runs:?}"
+        );
     }
 
     #[test]
@@ -1347,6 +1405,7 @@ mod tests {
                     relay: None,
                     result_body: None,
                     conversing: false,
+                    direct_command: false,
                 })
             }
         }
