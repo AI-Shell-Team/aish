@@ -223,6 +223,8 @@ pub struct AiHandler {
     /// as standing rules (preferences and environment facts only). `None`
     /// leaves the prompt exactly as it was before this existed.
     supervisor_memory: Option<aish_supervisor::memory::SharedSupervisorMemory>,
+    /// Optional shared-agent mirror; `None` when the shell is not opted in.
+    agent_bridge: Option<Arc<crate::agent_bridge::AgentBridge>>,
 }
 
 impl AiHandler {
@@ -263,7 +265,12 @@ impl AiHandler {
             last_partial_turn_steps: 0,
             last_partial_turn_limit: false,
             supervisor_memory: None,
+            agent_bridge: None,
         }
+    }
+
+    pub fn set_agent_bridge(&mut self, bridge: Arc<crate::agent_bridge::AgentBridge>) {
+        self.agent_bridge = Some(bridge);
     }
 
     /// Install the supervisor's durable memory for worker turns.
@@ -811,6 +818,10 @@ impl AiHandler {
     pub async fn handle_question(&mut self, question: &str) -> aish_core::Result<String> {
         // Step 1: Process @skill references in the question
         let question_processed = self.inject_skill_prefix(question);
+        let bridge_turn_id = self
+            .agent_bridge
+            .as_ref()
+            .map(|bridge| bridge.begin_turn(&question_processed));
 
         // Step 2: Auto-recall relevant memories into context
         self.recall_memories(&question_processed);
@@ -954,6 +965,15 @@ impl AiHandler {
                 // incomplete response. Persist usage before propagating the
                 // error so an immediate exit does not lose the request.
                 self.persist_token_usage();
+                if let (Some(bridge), Some(turn_id)) =
+                    (self.agent_bridge.as_ref(), bridge_turn_id.as_deref())
+                {
+                    bridge.finish_turn_failed(
+                        turn_id,
+                        &err.to_string(),
+                        matches!(err, aish_core::AishError::Cancelled),
+                    );
+                }
                 return Err(err);
             }
         };
@@ -991,6 +1011,16 @@ impl AiHandler {
 
         // Step 9: Persist token usage delta to disk
         self.persist_token_usage();
+
+        if let (Some(bridge), Some(turn_id)) =
+            (self.agent_bridge.as_ref(), bridge_turn_id.as_deref())
+        {
+            if self.llm_session.cancellation_token().is_cancelled() {
+                bridge.finish_turn_failed(turn_id, "interrupted", true);
+            } else {
+                bridge.finish_turn_success(turn_id, &response);
+            }
+        }
 
         Ok(response)
     }

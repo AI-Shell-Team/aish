@@ -2587,6 +2587,8 @@ pub struct AishShell {
     session_model_override: bool,
     /// Baseline endpoint triple for an active `session_model_override`.
     session_override_baseline: Option<(String, String, String)>,
+    /// Best-effort mirror of this shell's AI session into the shared daemon.
+    agent_bridge: Option<Arc<crate::agent_bridge::AgentBridge>>,
 }
 
 impl AishShell {
@@ -6608,6 +6610,14 @@ impl AishShell {
         // OpenCode Go routes requests by conversation; reuse the persisted
         // session UUID so prompt caching stays stable across turns.
         llm_session.set_opencode_session_id(format!("ses_{session_uuid}"));
+        let agent_bridge = crate::agent_bridge::AgentBridge::from_env();
+        if let Some(bridge) = &agent_bridge {
+            let cwd = std::env::current_dir()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            bridge.set_session(&session_uuid, &cwd, &config.model, &config.api_base);
+        }
         let audit_host = sysinfo::System::host_name();
         // Initialize shared memory manager (best-effort)
         let memory_manager: SharedMemoryManager = Arc::new(Mutex::new(
@@ -6959,8 +6969,12 @@ impl AishShell {
         let op_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let ai_op_generation_cb_ref = ai_op_generation_cb.clone();
 
+        let agent_bridge_cb = agent_bridge.clone();
         let event_callback: Arc<dyn Fn(LlmEvent) -> Option<LlmCallbackResult> + Send + Sync> =
             Arc::new(move |event: LlmEvent| {
+                if let Some(bridge) = &agent_bridge_cb {
+                    bridge.on_llm_event(&event);
+                }
                 // This callback exists to draw: tool panels, streaming text,
                 // spinners. On a pipe or a file — `aish --exec`, a caller
                 // capturing the answer, output redirected to a log — those
@@ -7619,10 +7633,26 @@ impl AishShell {
         llm_session.set_event_callback(event_callback.clone());
 
         // Set up confirmation callback for tool approval flow
+        let agent_bridge_confirm = agent_bridge.clone();
         let confirmation_callback: Arc<
             dyn Fn(&aish_llm::PreflightSecurityContext) -> aish_llm::ApprovalChoice + Send + Sync,
-        > = Arc::new(|ctx: &aish_llm::PreflightSecurityContext| {
-            render_security_context_panel(ctx, true)
+        > = Arc::new(move |ctx: &aish_llm::PreflightSecurityContext| {
+            let request_id = agent_bridge_confirm
+                .as_ref()
+                .map(|bridge| bridge.request_approval(ctx));
+            let choice = render_security_context_panel(ctx, true);
+            if let (Some(bridge), Some(request_id)) =
+                (agent_bridge_confirm.as_ref(), request_id.as_deref())
+            {
+                let decision = match &choice {
+                    aish_llm::ApprovalChoice::Once | aish_llm::ApprovalChoice::RememberSession => {
+                        "approve"
+                    }
+                    aish_llm::ApprovalChoice::ReplyToAi | aish_llm::ApprovalChoice::Deny => "deny",
+                };
+                bridge.resolve_approval(request_id, decision);
+            }
+            choice
         });
 
         let security_notice_callback: Arc<
@@ -7729,6 +7759,9 @@ impl AishShell {
         // rules and the environment facts, never decisions or other threads'
         // outcomes (`aish_supervisor::memory::MemoryKind::is_work_rule`).
         ai_handler.set_supervisor_memory(supervisor_memory.clone());
+        if let Some(bridge) = &agent_bridge {
+            ai_handler.set_agent_bridge(Arc::clone(bridge));
+        }
 
         // Project instruction loading (issue #562): config-driven limits and
         // enable switch; content passes the secret redactor before entering
@@ -7985,6 +8018,7 @@ impl AishShell {
             inline_ai: None,
             approval_memory,
             snapshot_store,
+            agent_bridge,
         })
     }
 
@@ -8006,8 +8040,11 @@ impl AishShell {
             return Err(err);
         }
         if shell.session_uuid != transient_session_uuid {
-            if let Some(ref store) = shell.session_store {
+            if let Some(store) = &shell.session_store {
                 let _ = store.delete_session(&transient_session_uuid);
+            }
+            if let Some(bridge) = &shell.agent_bridge {
+                bridge.delete_session(&transient_session_uuid);
             }
         }
         Ok(shell)
@@ -14298,6 +14335,14 @@ impl AishShell {
             self.state.prev_cwd = Some(self.state.cwd.clone());
             self.state.cwd = target_cwd.clone();
             let _ = std::env::set_current_dir(&target_cwd);
+        }
+        if let Some(bridge) = &self.agent_bridge {
+            bridge.set_session(
+                &self.session_uuid,
+                &self.state.cwd,
+                &self.config.model,
+                &self.config.api_base,
+            );
         }
 
         self.restart_pty_with_notice(false)?;

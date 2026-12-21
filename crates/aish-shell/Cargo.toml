@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 aish-core.workspace = true
+aish-agent.workspace = true
 aish-md-table.workspace = true
 aish-md-render.workspace = true
 base64.workspace = true

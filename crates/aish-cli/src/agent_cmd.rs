@@ -1,0 +1,378 @@
+//! Minimal `aish agent` validation front end for the shared agent daemon.
+//!
+//! The commands here are deliberately thin: they exercise the real Unix-socket
+//! JSON-RPC backend so multiple terminals can be pointed at one session before
+//! the interactive shell is migrated onto it.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use aish_agent::{
+    default_db_path, default_socket_path, AgentClient, AgentEvent, ApprovalDecision, DaemonOptions,
+    LlmExecutor, SessionInfo,
+};
+use clap::Subcommand;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Subcommand, Debug)]
+pub enum AgentAction {
+    /// List sessions owned by the shared agent daemon
+    List,
+    /// Create a new agent session and print its id
+    New {
+        /// Working directory stored with the session
+        #[arg(long)]
+        cwd: Option<String>,
+    },
+    /// Show one session snapshot and its replayed events, then exit
+    Resume {
+        session: String,
+        /// Only return events with seq greater than this cursor
+        #[arg(long)]
+        after: Option<i64>,
+    },
+    /// Subscribe to a session and print live events
+    Watch {
+        session: String,
+        #[arg(long)]
+        after: Option<i64>,
+    },
+    /// Submit a user prompt to a session
+    Prompt {
+        session: String,
+        text: String,
+        /// Stable client id for idempotent retries (generated when omitted)
+        #[arg(long)]
+        input_id: Option<String>,
+        /// Require this turn to still be active
+        #[arg(long)]
+        expected_turn: Option<String>,
+    },
+    /// Answer a pending approval request
+    Approve {
+        session: String,
+        request: String,
+        /// approve or deny
+        decision: String,
+    },
+    /// Interrupt a running turn
+    Interrupt { session: String, turn: String },
+}
+
+pub fn run_daemon(socket: Option<String>, config_path: Option<String>) -> Result<(), String> {
+    let socket_path = match socket {
+        Some(path) => PathBuf::from(path),
+        None => default_socket_path()?,
+    };
+    aish_config::ConfigLoader::load(config_path.as_deref().map(Path::new))
+        .map_err(|error| format!("config load failed: {error}"))?;
+    let options = DaemonOptions {
+        socket_path,
+        db_path: default_db_path(),
+    };
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| format!("runtime: {e}"))?;
+    runtime.block_on(aish_agent::daemon::run_daemon(
+        options,
+        std::sync::Arc::new(LlmExecutor::from_config_path(
+            config_path.map(PathBuf::from),
+        )),
+    ))
+}
+
+pub fn prepare_shell_agent(socket: Option<String>, config_path: Option<String>) {
+    let socket_path = match socket {
+        Some(path) => PathBuf::from(path),
+        None => match default_socket_path() {
+            Ok(path) => path,
+            Err(_) => return,
+        },
+    };
+    let reachable = std::os::unix::net::UnixStream::connect(&socket_path).is_ok();
+    if !reachable && spawn_daemon(&socket_path, config_path.as_deref()).is_err() {
+        return;
+    }
+    std::env::set_var("AISH_AGENT_ENABLED", "1");
+    std::env::set_var("AISH_AGENT_SOCKET", &socket_path);
+}
+
+pub fn run_action(
+    action: AgentAction,
+    socket: Option<String>,
+    config_path: Option<String>,
+) -> Result<(), String> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| format!("runtime: {e}"))?;
+    runtime.block_on(run_action_async(action, socket, config_path))
+}
+
+async fn run_action_async(
+    action: AgentAction,
+    socket: Option<String>,
+    config_path: Option<String>,
+) -> Result<(), String> {
+    let socket_path = match socket {
+        Some(path) => PathBuf::from(path),
+        None => default_socket_path()?,
+    };
+    let client = ensure_client(&socket_path, config_path.as_deref()).await?;
+    match action {
+        AgentAction::List => {
+            let sessions = client
+                .list_sessions()
+                .await
+                .map_err(|error| error.message)?;
+            if sessions.sessions.is_empty() {
+                println!("no agent sessions");
+            }
+            for session in sessions.sessions {
+                print_session(&session);
+            }
+        }
+        AgentAction::New { cwd } => {
+            let cwd = cwd.unwrap_or_else(|| {
+                std::env::current_dir()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string()
+            });
+            let session = client
+                .create_session(&cwd)
+                .await
+                .map_err(|error| error.message)?;
+            println!("{}", session.id);
+        }
+        AgentAction::Resume { session, after } => {
+            let snapshot = client
+                .resume_session(&session, after)
+                .await
+                .map_err(|error| error.message)?;
+            print_session(&snapshot.session);
+            let mut printer = EventPrinter::default();
+            for event in &snapshot.events {
+                printer.print(event);
+            }
+            printer.finish();
+            if !snapshot.pending_requests.is_empty() {
+                println!("pending approvals:");
+                for request in snapshot.pending_requests {
+                    println!("  {} {} {}", request.id, request.kind, request.payload);
+                }
+            }
+        }
+        AgentAction::Watch { session, after } => {
+            let snapshot = client
+                .resume_session(&session, after)
+                .await
+                .map_err(|error| error.message)?;
+            print_session(&snapshot.session);
+            let mut printer = EventPrinter::default();
+            for event in &snapshot.events {
+                printer.print(event);
+            }
+            let mut client = client;
+            while let Ok(Some(event)) = client.next_event(Duration::from_secs(3600)).await {
+                printer.print(&event.event);
+            }
+            printer.finish();
+        }
+        AgentAction::Prompt {
+            session,
+            text,
+            input_id,
+            expected_turn,
+        } => {
+            let input_id = input_id.unwrap_or_else(|| format!("cli-{}", uuid::Uuid::new_v4()));
+            let result = client
+                .prompt(&session, &input_id, &text, expected_turn.as_deref())
+                .await
+                .map_err(|error| error.message)?;
+            println!("{}", serde_json::to_string(&result).unwrap_or_default());
+        }
+        AgentAction::Approve {
+            session,
+            request,
+            decision,
+        } => {
+            let decision = ApprovalDecision::parse(&decision)
+                .ok_or_else(|| format!("unknown decision '{decision}' (use approve or deny)"))?;
+            let result = client
+                .approval_reply(&session, &request, decision)
+                .await
+                .map_err(|error| error.message)?;
+            println!("{}", serde_json::to_string(&result).unwrap_or_default());
+        }
+        AgentAction::Interrupt { session, turn } => {
+            let result = client
+                .interrupt(&session, &turn)
+                .await
+                .map_err(|error| error.message)?;
+            println!("{}", serde_json::to_string(&result).unwrap_or_default());
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_client(socket: &Path, config_path: Option<&str>) -> Result<AgentClient, String> {
+    if let Ok(client) = connect_initialized(socket).await {
+        return Ok(client);
+    }
+    spawn_daemon(socket, config_path)?;
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    loop {
+        if let Ok(client) = connect_initialized(socket).await {
+            return Ok(client);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "agent daemon did not become ready at {}",
+                socket.display()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn connect_initialized(socket: &Path) -> Result<AgentClient, String> {
+    let client = AgentClient::connect(socket)
+        .await
+        .map_err(|error| error.message)?;
+    client
+        .initialize("aish-cli", env!("CARGO_PKG_VERSION"))
+        .await
+        .map_err(|error| error.message)?;
+    Ok(client)
+}
+
+fn spawn_daemon(socket: &Path, config_path: Option<&str>) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe().map_err(|e| format!("resolve aish executable: {e}"))?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("--agent-daemon").arg("--agent-socket").arg(socket);
+    if let Some(config) = config_path {
+        cmd.arg("--config").arg(config);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("spawn agent daemon: {e}"))?;
+    Ok(())
+}
+
+fn print_session(session: &SessionInfo) {
+    let active = session
+        .active_turn_id
+        .as_deref()
+        .map(|turn| format!(" running:{turn}"))
+        .unwrap_or_else(|| " idle".to_string());
+    println!(
+        "{}  [{}]  {}{}  {}  {}",
+        session.id, session.owner, session.cwd, active, session.model, session.updated_at
+    );
+}
+
+#[derive(Default)]
+struct EventPrinter {
+    delta_open: bool,
+}
+
+impl EventPrinter {
+    fn print(&mut self, event: &AgentEvent) {
+        match event.kind.as_str() {
+            "assistant_delta" => {
+                let delta = event.data["delta"].as_str().unwrap_or_default();
+                print!("{delta}");
+                let _ = std::io::stdout().flush();
+                self.delta_open = true;
+            }
+            "assistant_message" => {
+                let text = event.data["text"].as_str().unwrap_or_default();
+                if self.delta_open {
+                    println!();
+                    self.delta_open = false;
+                } else {
+                    println!("[assistant] {text}");
+                }
+            }
+            "user_message" => {
+                self.break_delta();
+                println!("[user] {}", event.data["text"].as_str().unwrap_or_default());
+            }
+            "input_queued" => {
+                self.break_delta();
+                println!(
+                    "[queued] {}",
+                    event.data["text"].as_str().unwrap_or_default()
+                );
+            }
+            "turn_started" => {
+                self.break_delta();
+                println!(
+                    "[turn] started {}",
+                    event.data["turn_id"].as_str().unwrap_or_default()
+                );
+            }
+            "turn_completed" => {
+                self.break_delta();
+                println!(
+                    "[turn] completed {}",
+                    event.data["turn_id"].as_str().unwrap_or_default()
+                );
+            }
+            "turn_failed" => {
+                self.break_delta();
+                println!(
+                    "[turn] failed {}: {}",
+                    event.data["turn_id"].as_str().unwrap_or_default(),
+                    event.data["error"].as_str().unwrap_or_default()
+                );
+            }
+            "turn_cancelled" => {
+                self.break_delta();
+                println!(
+                    "[turn] cancelled {}",
+                    event.data["turn_id"].as_str().unwrap_or_default()
+                );
+            }
+            "approval_requested" => {
+                self.break_delta();
+                let request = &event.data["request"];
+                println!(
+                    "[approval] {} {} {}",
+                    request["id"].as_str().unwrap_or_default(),
+                    request["kind"].as_str().unwrap_or_default(),
+                    request["payload"]
+                );
+            }
+            "approval_resolved" => {
+                self.break_delta();
+                println!(
+                    "[approval] resolved {} {}",
+                    event.data["request_id"].as_str().unwrap_or_default(),
+                    event.data["decision"].as_str().unwrap_or_default()
+                );
+            }
+            other => {
+                self.break_delta();
+                println!("[{other}] seq={} {}", event.seq, event.data);
+            }
+        }
+    }
+
+    fn break_delta(&mut self) {
+        if self.delta_open {
+            println!();
+            self.delta_open = false;
+        }
+    }
+
+    fn finish(&mut self) {
+        self.break_delta();
+    }
+}

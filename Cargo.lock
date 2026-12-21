@@ -30,9 +30,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "aish-agent"
+version = "1.1.2"
+dependencies = [
+ "aish-config",
+ "aish-core",
+ "aish-llm",
+ "async-trait",
+ "chrono",
+ "dirs 5.0.1",
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "aish-cli"
 version = "1.1.2"
 dependencies = [
+ "aish-agent",
  "aish-config",
  "aish-core",
  "aish-i18n",
@@ -285,6 +306,7 @@ dependencies = [
 name = "aish-shell"
 version = "1.1.2"
 dependencies = [
+ "aish-agent",
  "aish-config",
  "aish-context",
  "aish-core",
