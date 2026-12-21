@@ -89,12 +89,29 @@ pub fn prepare_shell_agent(socket: Option<String>, config_path: Option<String>) 
             Err(_) => return,
         },
     };
-    let reachable = std::os::unix::net::UnixStream::connect(&socket_path).is_ok();
+    let reachable = daemon_reachable(&socket_path);
     if !reachable && spawn_daemon(&socket_path, config_path.as_deref()).is_err() {
         return;
     }
     std::env::set_var("AISH_AGENT_ENABLED", "1");
     std::env::set_var("AISH_AGENT_SOCKET", &socket_path);
+}
+
+/// Bounded reachability probe: a connect call can stall indefinitely when the
+/// daemon listener backlog is full, so the probe runs on a helper thread and
+/// shell startup keeps its existing best-effort fallback.
+fn daemon_reachable(socket_path: &Path) -> bool {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let path = socket_path.to_path_buf();
+    let spawned = std::thread::Builder::new()
+        .name("aish-agent-probe".to_string())
+        .spawn(move || {
+            let _ = tx.send(std::os::unix::net::UnixStream::connect(&path).is_ok());
+        });
+    if spawned.is_err() {
+        return false;
+    }
+    rx.recv_timeout(Duration::from_millis(500)).unwrap_or(false)
 }
 
 pub fn run_action(

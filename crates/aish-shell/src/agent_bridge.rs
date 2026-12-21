@@ -7,6 +7,7 @@
 //! status) to the daemon in a background thread. Failures are silently dropped:
 //! the local shell never blocks on or reports a broken mirror.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
@@ -355,7 +356,7 @@ fn worker_loop(
         socket,
         client: None,
         registered_session: None,
-        last_registration: None,
+        registrations: HashMap::new(),
     };
     // Streaming deltas can arrive per token. Coalesce unchanged stream text for
     // the current (session, turn) and flush it at most every 50ms (or
@@ -377,8 +378,10 @@ fn worker_loop(
         };
         // Apply the latest registration before any queued event so a session
         // change (including one that raced with `recv_timeout`) never drops
-        // events against a stale registration filter.
-        if let Some(registration) = pending_registration.lock().take() {
+        // events against a stale registration filter. Release the lock before
+        // daemon RPCs so `set_session` on the shell thread cannot stall.
+        let pending = pending_registration.lock().take();
+        if let Some(registration) = pending {
             flush_delta(&mut worker, &mut pending_delta);
             pending_since = None;
             worker.register(registration);
@@ -454,7 +457,7 @@ struct Worker {
     socket: PathBuf,
     client: Option<AgentClient>,
     registered_session: Option<String>,
-    last_registration: Option<Registration>,
+    registrations: HashMap<String, Registration>,
 }
 
 impl Worker {
@@ -481,7 +484,8 @@ impl Worker {
     }
 
     fn register(&mut self, registration: Registration) {
-        self.last_registration = Some(registration.clone());
+        self.registrations
+            .insert(registration.session_id.clone(), registration.clone());
         if !self.ensure_client() {
             return;
         }
@@ -516,8 +520,11 @@ impl Worker {
         {
             self.client = None;
             self.registered_session = None;
-        } else if self.registered_session.as_deref() == Some(session_id) {
-            self.registered_session = None;
+        } else {
+            self.registrations.remove(session_id);
+            if self.registered_session.as_deref() == Some(session_id) {
+                self.registered_session = None;
+            }
         }
     }
 
@@ -526,12 +533,7 @@ impl Worker {
             return;
         }
         if self.registered_session.as_deref() != Some(session_id) {
-            let Some(registration) = self
-                .last_registration
-                .as_ref()
-                .filter(|registration| registration.session_id == session_id)
-                .cloned()
-            else {
+            let Some(registration) = self.registrations.get(session_id).cloned() else {
                 return;
             };
             let Some(client) = self.client.as_ref() else {

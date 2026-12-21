@@ -88,7 +88,6 @@ impl AgentService {
             for turn in inner.active_turns.values() {
                 turn.cancel.cancel();
             }
-            inner.pending_waits.clear();
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -832,7 +831,11 @@ impl AgentService {
 
         tokio::select! {
             decision = &mut rx => {
-                decision.map_err(|_| TurnFailure::failed("approval waiter closed"))
+                if cancel.is_cancelled() {
+                    Err(TurnFailure::cancelled("turn cancelled while waiting for approval"))
+                } else {
+                    decision.map_err(|_| TurnFailure::failed("approval waiter closed"))
+                }
             }
             _ = cancel.cancelled() => {
                 let mut inner = self.inner.lock().await;
