@@ -8,7 +8,7 @@
 //! - Local behavior is untouched: all new code paths live behind explicit
 //!   subcommands; the single-machine shell/daemon flow never calls into here.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -225,6 +225,7 @@ pub(crate) fn ssh_json_lines(
         timeout,
         crate::remote_hosts::env_password(),
     )
+    .map_err(|err| err.to_string())
 }
 
 /// `ssh_json_lines` with an explicit per-call password (diagnosis fan-out
@@ -234,9 +235,10 @@ pub(crate) fn ssh_json_lines_with_password(
     remote_args: &[String],
     timeout: Option<Duration>,
     password: Option<String>,
-) -> Result<Vec<serde_json::Value>, String> {
-    let mut ch = SshChannel::spawn_with_password(host, remote_args, password)?;
-    let (reader, mut stdin) = ch.split()?;
+) -> io::Result<Vec<serde_json::Value>> {
+    let mut ch =
+        SshChannel::spawn_with_password(host, remote_args, password).map_err(io::Error::other)?;
+    let (reader, mut stdin) = ch.split().map_err(io::Error::other)?;
     // Operator identity: when the target enforces trust, the first stdin
     // line is the signed challenge response. Harmless in open mode.
     let action = agent_action_from_args(remote_args);
@@ -293,14 +295,14 @@ pub(crate) fn ssh_json_lines_with_password(
     };
     if timed_out {
         ch.kill();
-        return Err(format!(
-            "ssh timed out after {:?}",
-            timeout.unwrap_or_default()
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("ssh timed out after {:?}", timeout.unwrap_or_default()),
         ));
     }
     // An empty stdout with a failed ssh (auth rejection, unreachable host)
     // must surface as an error, not as "no sessions".
-    ch.wait_ok()?;
+    ch.wait_ok().map_err(io::Error::other)?;
     Ok(values)
 }
 

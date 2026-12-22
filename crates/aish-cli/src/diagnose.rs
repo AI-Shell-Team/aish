@@ -204,7 +204,7 @@ fn diagnose_host(t: &HostTarget, checks: &[String]) -> Result<Vec<serde_json::Va
     args.push(checks.join(","));
     args.push("--enforce-read-only".to_string());
 
-    let values = match std::thread::scope(|scope| {
+    let result = std::thread::scope(|scope| {
         // Per-host credentials passed explicitly to the ssh call — no
         // shared process env, so concurrent workers cannot read another
         // host's password.
@@ -217,12 +217,18 @@ fn diagnose_host(t: &HostTarget, checks: &[String]) -> Result<Vec<serde_json::Va
             )
         });
         handle.join()
-    }) {
-        Ok(Ok(values)) => values,
-        Ok(Err(_)) => return Err(HostStatus::Unreachable),
-        Err(_) => return Err(HostStatus::Unreachable),
-    };
+    })
+    .map_err(|_| HostStatus::Unreachable)?;
+    classify_collection(result)
+}
 
+fn classify_collection(
+    result: std::io::Result<Vec<serde_json::Value>>,
+) -> Result<Vec<serde_json::Value>, HostStatus> {
+    let values = result.map_err(|err| match err.kind() {
+        std::io::ErrorKind::TimedOut => HostStatus::Timeout,
+        _ => HostStatus::Unreachable,
+    })?;
     if values.is_empty() {
         return Err(HostStatus::EvidenceInsufficient);
     }
@@ -372,6 +378,19 @@ mod tests {
         results.insert("down-host".to_string(), Err(HostStatus::Unreachable));
         results.insert("slow-host".to_string(), Err(HostStatus::Timeout));
         results
+    }
+
+    #[test]
+    fn collection_deadline_is_distinct_from_connection_failure() {
+        use std::io::{Error, ErrorKind};
+
+        let timeout = Error::from(ErrorKind::TimedOut);
+        assert_eq!(classify_collection(Err(timeout)), Err(HostStatus::Timeout));
+        let failure = Error::other("ssh connection failed");
+        assert_eq!(
+            classify_collection(Err(failure)),
+            Err(HostStatus::Unreachable)
+        );
     }
 
     #[test]
