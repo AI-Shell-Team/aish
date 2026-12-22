@@ -344,6 +344,18 @@ impl AgentClient {
             }
         }
     }
+
+    /// Receive the next server notification without filtering by kind.
+    pub async fn next_notification(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<RpcMessage>, RpcError> {
+        match tokio::time::timeout(timeout, self.notifications.recv()).await {
+            Ok(Some(message)) => Ok(Some(message)),
+            Ok(None) => Ok(None),
+            Err(_) => Err(RpcError::new(ERR_INTERNAL, "timed out waiting for event")),
+        }
+    }
 }
 
 pub fn configured_socket_path() -> Result<PathBuf, RpcError> {

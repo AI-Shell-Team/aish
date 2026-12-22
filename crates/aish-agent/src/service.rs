@@ -14,7 +14,8 @@ use crate::executor::{
 };
 use crate::protocol::{
     AgentEvent, ApprovalDecision, ApprovalReplyParams, ApprovalReplyResult, InitializeParams,
-    InitializeResult, PromptStatus, RequestInfo, RpcError, RpcMessage, SessionCreateParams,
+    InitializeResult, OwnerApprovalNotification, OwnerInterruptNotification,
+    OwnerPromptNotification, PromptStatus, RequestInfo, RpcError, RpcMessage, SessionCreateParams,
     SessionDeleteExternalParams, SessionEventNotification, SessionInterruptParams,
     SessionInterruptResult, SessionListResult, SessionPromptParams, SessionPromptResult,
     SessionPublishEventParams, SessionRegisterParams, SessionResumeParams, SessionResumeResult,
@@ -32,6 +33,7 @@ struct Inner {
     connections: HashMap<u64, mpsc::UnboundedSender<RpcMessage>>,
     initialized: HashSet<u64>,
     subscriptions: HashMap<String, HashSet<u64>>,
+    owner_connections: HashMap<String, u64>,
     active_turns: HashMap<String, ActiveTurn>,
     pending_waits: HashMap<String, oneshot::Sender<ApprovalDecision>>,
     next_connection_id: u64,
@@ -62,6 +64,7 @@ impl AgentService {
                 connections: HashMap::new(),
                 initialized: HashSet::new(),
                 subscriptions: HashMap::new(),
+                owner_connections: HashMap::new(),
                 active_turns: HashMap::new(),
                 pending_waits: HashMap::new(),
                 next_connection_id: 1,
@@ -118,6 +121,21 @@ impl AgentService {
         }
         for session_id in empty {
             inner.subscriptions.remove(&session_id);
+        }
+        let owned: Vec<String> = inner
+            .owner_connections
+            .iter()
+            .filter(|(_, owner)| **owner == conn_id)
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        for session_id in owned {
+            inner.owner_connections.remove(&session_id);
+            inner.active_turns.remove(&session_id);
+            if let Ok(events) = inner.store.fail_external_disconnect(&session_id) {
+                for event in &events {
+                    broadcast_event(&inner, &session_id, event);
+                }
+            }
         }
     }
 
@@ -207,13 +225,25 @@ impl AgentService {
                     .map_err(RpcError::internal)?
                     .flatten()
                 {
-                    if existing.owner != "external" {
-                        return Err(RpcError::conflict(format!(
-                            "session {} is daemon-managed",
-                            existing.id
-                        )));
+                    if existing.owner == "daemon" {
+                        let active = existing.active_turn_id.is_some()
+                            || inner.active_turns.contains_key(&existing.id);
+                        if active {
+                            return Err(RpcError::conflict(format!(
+                                "session {} has an active turn and cannot be claimed by a shell",
+                                existing.id
+                            )));
+                        }
+                        inner
+                            .store
+                            .set_session_owner(&existing.id, "external")
+                            .map_err(RpcError::internal)?;
+                        let mut claimed = existing;
+                        claimed.owner = "external".into();
+                        claimed
+                    } else {
+                        existing
                     }
-                    existing
                 } else {
                     inner
                         .store
@@ -225,6 +255,7 @@ impl AgentService {
                         )
                         .map_err(RpcError::internal)?
                 };
+                inner.owner_connections.insert(session.id.clone(), conn_id);
                 send_response(inner, conn_id, Some(id), Ok(session));
                 Ok(None)
             }
@@ -340,21 +371,33 @@ impl AgentService {
                     .store
                     .append_event(&params.session_id, &params.kind, event_data)
                     .map_err(RpcError::internal)?;
-                match params.kind.as_str() {
+                let terminal_state = match params.kind.as_str() {
                     "turn_started" => {
                         if let Some(turn_id) = event.data.get("turn_id").and_then(Value::as_str) {
                             let _ = inner
                                 .store
                                 .set_active_turn(&params.session_id, Some(turn_id));
                         }
+                        None
                     }
                     "turn_completed" | "turn_failed" | "turn_cancelled" => {
+                        let state = match params.kind.as_str() {
+                            "turn_completed" => "done",
+                            "turn_cancelled" => "cancelled",
+                            _ => "failed",
+                        };
+                        let _ = inner.store.finish_running_input(&params.session_id, state);
                         let _ = inner.store.set_active_turn(&params.session_id, None);
+                        inner.active_turns.remove(&params.session_id);
+                        Some(state)
                     }
-                    _ => {}
-                }
+                    _ => None,
+                };
                 send_response(inner, conn_id, Some(id), Ok(event.clone()));
                 broadcast_event(inner, &params.session_id, &event);
+                if terminal_state.is_some() {
+                    return promote_queued_input(inner, &params.session_id);
+                }
                 Ok(None)
             }
             "session/delete_external" => {
@@ -431,18 +474,49 @@ impl AgentService {
             "session/prompt" => self.handle_prompt_locked(inner, conn_id, id, params),
             "session/interrupt" => {
                 let params: SessionInterruptParams = parse_params(params)?;
-                let active = inner
+                let session = inner
+                    .store
+                    .get_session(&params.session_id)
+                    .map_err(RpcError::internal)?
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            ERR_INVALID_PARAMS,
+                            format!("session not found: {}", params.session_id),
+                        )
+                    })?;
+                let active_turn_id = inner
                     .active_turns
                     .get(&params.session_id)
+                    .map(|turn| turn.turn_id.clone())
+                    .or_else(|| session.active_turn_id.clone())
                     .ok_or_else(|| RpcError::conflict("no active turn to interrupt"))?;
-                if !params.turn_id.is_empty() && params.turn_id != active.turn_id {
+                if !params.turn_id.is_empty() && params.turn_id != active_turn_id {
                     return Err(RpcError::conflict(format!(
                         "expected active turn {} but found {}",
-                        params.turn_id, active.turn_id
+                        params.turn_id, active_turn_id
                     )));
                 }
-                let turn_id = active.turn_id.clone();
-                active.cancel.cancel();
+                let turn_id = active_turn_id;
+                if session.owner == "external" {
+                    let sent = send_owner_notification(
+                        inner,
+                        &params.session_id,
+                        RpcMessage::notification(
+                            "session/owner_interrupt",
+                            OwnerInterruptNotification {
+                                session_id: params.session_id.clone(),
+                                turn_id: turn_id.clone(),
+                            },
+                        ),
+                    );
+                    if !sent {
+                        return Err(RpcError::conflict(
+                            "session owner is not connected; cannot interrupt its turn",
+                        ));
+                    }
+                } else if let Some(active) = inner.active_turns.get(&params.session_id) {
+                    active.cancel.cancel();
+                }
                 send_response(
                     inner,
                     conn_id,
@@ -466,12 +540,6 @@ impl AgentService {
                             format!("session not found: {}", params.session_id),
                         )
                     })?;
-                if session.owner != "daemon" {
-                    return Err(RpcError::conflict(format!(
-                        "session {} is owned by an interactive shell; answer its approval prompt in that shell",
-                        session.id
-                    )));
-                }
                 let decision = params.decision.as_str();
                 let resolved_by = format!("connection-{conn_id}");
                 let (outcome, event) = inner
@@ -510,6 +578,20 @@ impl AgentService {
                 };
                 send_response(inner, conn_id, Some(id), Ok(response));
                 broadcast_event(inner, &params.session_id, &event);
+                if session.owner == "external" {
+                    let _ = send_owner_notification(
+                        inner,
+                        &params.session_id,
+                        RpcMessage::notification(
+                            "session/owner_approval",
+                            OwnerApprovalNotification {
+                                session_id: params.session_id.clone(),
+                                request_id: params.request_id.clone(),
+                                decision: params.decision.as_str().to_string(),
+                            },
+                        ),
+                    );
+                }
                 if let Some(waiter) = inner.pending_waits.remove(&request.id) {
                     let _ = waiter.send(params.decision);
                 }
@@ -546,12 +628,6 @@ impl AgentService {
                     format!("session not found: {}", params.session_id),
                 )
             })?;
-        if session.owner != "daemon" {
-            return Err(RpcError::conflict(format!(
-                "session {} is owned by an interactive shell; the daemon cannot drive it",
-                session.id
-            )));
-        }
 
         if let Some(existing) = inner
             .store
@@ -572,7 +648,8 @@ impl AgentService {
         let active_turn_id = inner
             .active_turns
             .get(&params.session_id)
-            .map(|turn| turn.turn_id.clone());
+            .map(|turn| turn.turn_id.clone())
+            .or(session.active_turn_id.clone());
         if let Some(expected) = params.expected_turn_id.as_deref() {
             match active_turn_id.as_deref() {
                 Some(actual) if actual == expected => {}
@@ -590,6 +667,86 @@ impl AgentService {
         }
 
         if active_turn_id.is_none() {
+            if session.owner == "external" {
+                let owner_alive = inner
+                    .owner_connections
+                    .get(&params.session_id)
+                    .is_some_and(|owner| inner.connections.contains_key(owner));
+                if owner_alive {
+                    let turn_id = Uuid::new_v4().to_string();
+                    let cancel = Arc::new(CancelFlag::new());
+                    let (user_event, turn_event, input) = inner
+                        .store
+                        .admit_prompt_atomic(
+                            &params.session_id,
+                            &params.input_id,
+                            &params.text,
+                            &turn_id,
+                        )
+                        .map_err(RpcError::internal)?;
+                    let history = build_history(
+                        inner
+                            .store
+                            .messages_before(&params.session_id, user_event.seq)
+                            .map_err(RpcError::internal)?,
+                    );
+                    let response = SessionPromptResult {
+                        input_id: params.input_id.clone(),
+                        admitted_seq: user_event.seq,
+                        message_seq: Some(user_event.seq),
+                        turn_id: Some(turn_id.clone()),
+                        status: PromptStatus::Started,
+                    };
+                    inner.active_turns.insert(
+                        params.session_id.clone(),
+                        ActiveTurn {
+                            turn_id: turn_id.clone(),
+                            cancel: Arc::clone(&cancel),
+                        },
+                    );
+                    send_response(inner, conn_id, Some(id), Ok(response));
+                    broadcast_event(inner, &params.session_id, &user_event);
+                    broadcast_event(inner, &params.session_id, &turn_event);
+                    let delivered = send_owner_notification(
+                        inner,
+                        &params.session_id,
+                        RpcMessage::notification(
+                            "session/owner_prompt",
+                            OwnerPromptNotification {
+                                session_id: params.session_id.clone(),
+                                turn_id: turn_id.clone(),
+                                input_id: params.input_id.clone(),
+                                text: params.text.clone(),
+                            },
+                        ),
+                    );
+                    if delivered {
+                        return Ok(None);
+                    }
+                    inner.owner_connections.remove(&params.session_id);
+                    inner
+                        .store
+                        .set_session_owner(&params.session_id, "daemon")
+                        .map_err(RpcError::internal)?;
+                    return Ok(Some(TurnStart {
+                        session_id: params.session_id,
+                        turn_id,
+                        input_row_id: input.row_id,
+                        input_id: params.input_id,
+                        user_text: params.text,
+                        cwd: PathBuf::from(session.cwd),
+                        history,
+                        cancel,
+                    }));
+                }
+                // The interactive shell is gone: the daemon takes the session
+                // over so another client can keep the conversation going.
+                inner
+                    .store
+                    .set_session_owner(&params.session_id, "daemon")
+                    .map_err(RpcError::internal)?;
+            }
+
             let turn_id = Uuid::new_v4().to_string();
             let cancel = Arc::new(CancelFlag::new());
             let (user_event, turn_event, input) = inner
@@ -958,6 +1115,95 @@ fn start_promoted_turn(
         history,
         cancel,
     })
+}
+
+/// Start the next queued input after a shell-owned turn finishes. When the
+/// shell owner is still connected the prompt is forwarded to it; otherwise the
+/// session becomes daemon-owned and the returned turn is spawned locally.
+fn promote_queued_input(
+    inner: &mut Inner,
+    session_id: &str,
+) -> Result<Option<TurnStart>, RpcError> {
+    let Some(queued) = inner
+        .store
+        .next_queued_input(session_id)
+        .map_err(RpcError::internal)?
+    else {
+        return Ok(None);
+    };
+    let Some(session) = inner
+        .store
+        .get_session(session_id)
+        .map_err(RpcError::internal)?
+    else {
+        return Ok(None);
+    };
+    let turn_id = Uuid::new_v4().to_string();
+    let cancel = Arc::new(CancelFlag::new());
+    let (user_event, turn_event) = inner
+        .store
+        .promote_input_atomic(session_id, &queued, &turn_id)
+        .map_err(RpcError::internal)?;
+    let history = build_history(
+        inner
+            .store
+            .messages_before(session_id, user_event.seq)
+            .map_err(RpcError::internal)?,
+    );
+    inner.active_turns.insert(
+        session_id.to_string(),
+        ActiveTurn {
+            turn_id: turn_id.clone(),
+            cancel: Arc::clone(&cancel),
+        },
+    );
+    broadcast_event(inner, session_id, &user_event);
+    broadcast_event(inner, session_id, &turn_event);
+
+    if session.owner == "external" {
+        let delivered = send_owner_notification(
+            inner,
+            session_id,
+            RpcMessage::notification(
+                "session/owner_prompt",
+                OwnerPromptNotification {
+                    session_id: session_id.to_string(),
+                    turn_id: turn_id.clone(),
+                    input_id: queued.client_input_id.clone(),
+                    text: queued.text.clone(),
+                },
+            ),
+        );
+        if delivered {
+            return Ok(None);
+        }
+        inner.owner_connections.remove(session_id);
+        inner
+            .store
+            .set_session_owner(session_id, "daemon")
+            .map_err(RpcError::internal)?;
+    }
+
+    Ok(Some(TurnStart {
+        session_id: session_id.to_string(),
+        turn_id,
+        input_row_id: queued.row_id,
+        input_id: queued.client_input_id,
+        user_text: queued.text,
+        cwd: PathBuf::from(session.cwd),
+        history,
+        cancel,
+    }))
+}
+
+fn send_owner_notification(inner: &Inner, session_id: &str, message: RpcMessage) -> bool {
+    let Some(conn_id) = inner.owner_connections.get(session_id) else {
+        return false;
+    };
+    let Some(tx) = inner.connections.get(conn_id) else {
+        return false;
+    };
+    tx.send(message).is_ok()
 }
 
 fn build_history(events: Vec<AgentEvent>) -> Vec<aish_llm::ChatMessage> {

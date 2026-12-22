@@ -1,8 +1,8 @@
-//! Minimal `aish agent` validation front end for the shared agent daemon.
+//! Hidden advanced/debug/automation CLI for the shared agent daemon.
 //!
-//! The commands here are deliberately thin: they exercise the real Unix-socket
-//! JSON-RPC backend so multiple terminals can be pointed at one session before
-//! the interactive shell is migrated onto it.
+//! The commands are intentionally a thin protocol client: normal users use the
+//! shell's `;` prompt and `aish resume`, while scripts and diagnostics use the
+//! Unix-socket JSON-RPC backend directly or through these commands.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

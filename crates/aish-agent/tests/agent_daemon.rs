@@ -453,13 +453,13 @@ async fn approval_is_broadcast_and_only_first_reply_wins() {
 }
 
 #[tokio::test]
-async fn external_shell_session_is_visible_but_cannot_be_driven_by_daemon() {
+async fn external_shell_session_accepts_forwarded_prompts_approvals_and_interrupts() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let env = TestEnv::start(Arc::new(EchoExecutor {
         calls: Arc::clone(&calls),
     }))
     .await;
-    let shell = env.client().await;
+    let mut shell = env.client().await;
     let mut viewer = env.client().await;
     let registered = shell
         .register_external_session(
@@ -472,101 +472,124 @@ async fn external_shell_session_is_visible_but_cannot_be_driven_by_daemon() {
         .unwrap();
     assert_eq!(registered.id, "shell-session-1");
     assert_eq!(registered.owner, "external");
-
-    shell
-        .publish_event(
-            "shell-session-1",
-            "user_message",
-            json!({"text": "hello", "turn_id": "turn-1"}),
-        )
-        .await
-        .unwrap();
-    shell
-        .publish_event(
-            "shell-session-1",
-            "turn_started",
-            json!({"turn_id": "turn-1"}),
-        )
-        .await
-        .unwrap();
-    let snapshot = viewer
+    let _ = viewer
         .resume_session("shell-session-1", None)
         .await
         .unwrap();
-    assert_eq!(snapshot.session.owner, "external");
-    assert_eq!(snapshot.active_turn_id.as_deref(), Some("turn-1"));
-    assert_eq!(snapshot.events.len(), 2);
 
-    let prompt = viewer
-        .prompt("shell-session-1", "u1", "hijack", None)
+    let started = viewer
+        .prompt("shell-session-1", "u1", "first", None)
         .await
-        .unwrap_err();
-    assert_eq!(prompt.code, aish_agent::ERR_CONFLICT);
-    let reply = viewer
-        .approval_reply("shell-session-1", "req-1", ApprovalDecision::Approve)
-        .await
-        .unwrap_err();
-    assert_eq!(reply.code, aish_agent::ERR_CONFLICT);
-    assert!(calls.lock().unwrap().is_empty());
+        .unwrap();
+    assert_eq!(started.status.as_str(), "started");
+    let turn_id = started.turn_id.clone().unwrap();
+    let prompt = next_owner_prompt(&mut shell).await;
+    assert_eq!(prompt.session_id, "shell-session-1");
+    assert_eq!(prompt.turn_id, turn_id);
+    assert_eq!(prompt.text, "first");
+    let events = collect_until_kind(&mut viewer, "turn_started").await;
+    assert_eq!(events[0].kind, "user_message");
+    assert_eq!(events[0].data["text"], "first");
 
+    let queued = viewer
+        .prompt("shell-session-1", "u2", "second", None)
+        .await
+        .unwrap();
+    assert_eq!(queued.status.as_str(), "queued");
+
+    shell
+        .publish_event(
+            "shell-session-1",
+            "assistant_message",
+            json!({"turn_id": turn_id, "text": "first answer"}),
+        )
+        .await
+        .unwrap();
     shell
         .publish_event(
             "shell-session-1",
             "turn_completed",
-            json!({"turn_id": "turn-1"}),
+            json!({"turn_id": turn_id}),
         )
         .await
         .unwrap();
-    let event = viewer
-        .next_event(Duration::from_secs(5))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(event.event.kind, "turn_completed");
+    let events = collect_until_kind(&mut viewer, "turn_completed").await;
+    assert!(events
+        .iter()
+        .any(|event| event.kind == "assistant_message" && event.data["text"] == "first answer"));
+
+    let second = next_owner_prompt(&mut shell).await;
+    assert_eq!(second.input_id, "u2");
+    assert_eq!(second.text, "second");
+    let events = collect_until_kind(&mut viewer, "turn_started").await;
+    assert!(events
+        .iter()
+        .any(|event| event.kind == "user_message" && event.data["text"] == "second"));
 
     shell
         .publish_event(
             "shell-session-1",
             "approval_requested",
             json!({
-                "request_id": "req-pending",
+                "request_id": "req-1",
+                "turn_id": second.turn_id,
                 "kind": "tool",
                 "payload": {"tool": "bash", "command": "echo hi"},
             }),
         )
         .await
         .unwrap();
-    let snapshot = viewer
-        .resume_session("shell-session-1", None)
+    let events = collect_until_kind(&mut viewer, "approval_requested").await;
+    assert!(events
+        .iter()
+        .any(|event| event.kind == "approval_requested"));
+
+    let reply = viewer
+        .approval_reply("shell-session-1", "req-1", ApprovalDecision::Approve)
         .await
         .unwrap();
-    assert_eq!(snapshot.pending_requests.len(), 1);
-    assert_eq!(snapshot.pending_requests[0].id, "req-pending");
+    assert_eq!(reply.decision, "approve");
+    let approval = next_owner_approval(&mut shell).await;
+    assert_eq!(approval.request_id, "req-1");
+    assert_eq!(approval.decision, "approve");
+    let events = collect_until_kind(&mut viewer, "approval_resolved").await;
+    assert!(events
+        .iter()
+        .any(|event| event.kind == "approval_resolved" && event.data["request_id"] == "req-1"));
+
+    let interrupt = viewer
+        .interrupt("shell-session-1", &second.turn_id)
+        .await
+        .unwrap();
+    assert!(interrupt.interrupted);
+    let owner_interrupt = next_owner_interrupt(&mut shell).await;
+    assert_eq!(owner_interrupt.turn_id, second.turn_id);
+
     shell
         .publish_event(
             "shell-session-1",
-            "approval_resolved",
-            json!({"request_id": "req-pending", "decision": "approve"}),
+            "turn_cancelled",
+            json!({"turn_id": second.turn_id}),
         )
         .await
         .unwrap();
-    let snapshot = viewer
-        .resume_session("shell-session-1", None)
-        .await
-        .unwrap();
-    assert!(snapshot.pending_requests.is_empty());
+    let _ = collect_until_kind(&mut viewer, "turn_cancelled").await;
 
     let daemon_session = create_session(&shell, "/tmp").await;
-    let conflict = shell
-        .register_external_session(Some(&daemon_session), "/tmp", "test-echo", None)
-        .await
-        .unwrap_err();
-    assert_eq!(conflict.code, aish_agent::ERR_CONFLICT);
     let publish = shell
         .publish_event(&daemon_session, "user_message", json!({"text": "x"}))
         .await
         .unwrap_err();
     assert_eq!(publish.code, aish_agent::ERR_CONFLICT);
+    let claimed = shell
+        .register_external_session(Some(&daemon_session), "/tmp", "test-echo", None)
+        .await
+        .unwrap();
+    assert_eq!(claimed.owner, "external");
+    shell
+        .publish_event(&daemon_session, "user_message", json!({"text": "claimed"}))
+        .await
+        .unwrap();
 
     assert!(shell
         .delete_external_session("shell-session-1")
@@ -576,8 +599,158 @@ async fn external_shell_session_is_visible_but_cannot_be_driven_by_daemon() {
         .resume_session("shell-session-1", None)
         .await
         .is_err());
+    assert!(calls.lock().unwrap().is_empty());
     drop((shell, viewer));
     env.shutdown().await;
+}
+
+#[tokio::test]
+async fn shell_cannot_claim_daemon_session_with_active_turn() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let env = TestEnv::start(Arc::new(GateExecutor {
+        started: started_tx,
+        release: Arc::clone(&release),
+        calls,
+    }))
+    .await;
+    let daemon = env.client().await;
+    let shell = env.client().await;
+    let session_id = create_session(&daemon, "/tmp").await;
+    let started = daemon
+        .prompt(&session_id, "u1", "busy", None)
+        .await
+        .unwrap();
+    assert_eq!(started.status.as_str(), "started");
+    assert_eq!(started_rx.recv().await.unwrap(), "busy");
+    let conflict = shell
+        .register_external_session(Some(&session_id), "/tmp", "test-gate", None)
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, aish_agent::ERR_CONFLICT);
+    let turn_id = started.turn_id.unwrap();
+    let _ = daemon.interrupt(&session_id, &turn_id).await.unwrap();
+    release.notify_one();
+    drop((daemon, shell));
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn external_session_promotes_to_daemon_when_shell_owner_is_offline() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let env = TestEnv::start(Arc::new(EchoExecutor {
+        calls: Arc::clone(&calls),
+    }))
+    .await;
+    let shell = env.client().await;
+    let mut viewer = env.client().await;
+    shell
+        .register_external_session(
+            Some("shell-session-2"),
+            "/work",
+            "test-echo",
+            Some("http://localhost"),
+        )
+        .await
+        .unwrap();
+    shell
+        .publish_event(
+            "shell-session-2",
+            "user_message",
+            json!({"text": "old question", "turn_id": "old-turn"}),
+        )
+        .await
+        .unwrap();
+    shell
+        .publish_event(
+            "shell-session-2",
+            "assistant_message",
+            json!({"text": "old answer", "turn_id": "old-turn"}),
+        )
+        .await
+        .unwrap();
+    shell
+        .publish_event(
+            "shell-session-2",
+            "turn_completed",
+            json!({"turn_id": "old-turn"}),
+        )
+        .await
+        .unwrap();
+    let _ = viewer
+        .resume_session("shell-session-2", None)
+        .await
+        .unwrap();
+    drop(shell);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let result = viewer
+        .prompt("shell-session-2", "u3", "continue offline", None)
+        .await
+        .unwrap();
+    assert_eq!(result.status.as_str(), "started");
+    let events = collect_until_kind(&mut viewer, "turn_completed").await;
+    assert!(events
+        .iter()
+        .any(|event| event.kind == "assistant_message"
+            && event.data["text"] == "echo: continue offline"));
+    let snapshot = viewer
+        .resume_session("shell-session-2", None)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.session.owner, "daemon");
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &["continue offline".to_string()]
+    );
+    drop(viewer);
+    env.shutdown().await;
+}
+
+async fn next_owner_prompt(client: &mut AgentClient) -> aish_agent::OwnerPromptNotification {
+    loop {
+        let message = client
+            .next_notification(Duration::from_secs(5))
+            .await
+            .unwrap()
+            .unwrap();
+        if let Some(aish_agent::OwnerNotification::Prompt(prompt)) =
+            aish_agent::parse_owner_notification(&message)
+        {
+            return prompt;
+        }
+    }
+}
+
+async fn next_owner_approval(client: &mut AgentClient) -> aish_agent::OwnerApprovalNotification {
+    loop {
+        let message = client
+            .next_notification(Duration::from_secs(5))
+            .await
+            .unwrap()
+            .unwrap();
+        if let Some(aish_agent::OwnerNotification::Approval(approval)) =
+            aish_agent::parse_owner_notification(&message)
+        {
+            return approval;
+        }
+    }
+}
+
+async fn next_owner_interrupt(client: &mut AgentClient) -> aish_agent::OwnerInterruptNotification {
+    loop {
+        let message = client
+            .next_notification(Duration::from_secs(5))
+            .await
+            .unwrap()
+            .unwrap();
+        if let Some(aish_agent::OwnerNotification::Interrupt(interrupt)) =
+            aish_agent::parse_owner_notification(&message)
+        {
+            return interrupt;
+        }
+    }
 }
 
 #[tokio::test]

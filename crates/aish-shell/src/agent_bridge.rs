@@ -1,16 +1,17 @@
-//! Best-effort mirror of an interactive shell session into the shared agent
-//! daemon.
+//! Shared-state bridge between an interactive shell session and the global
+//! agent daemon.
 //!
-//! The shell remains the owner of its AI turn so the terminal experience is
-//! unchanged. This bridge publishes the session metadata and semantic events
-//! (`user_message`, streaming deltas, tool start/end, assistant result, turn
-//! status) to the daemon in a background thread. Failures are silently dropped:
-//! the local shell never blocks on or reports a broken mirror.
+//! The shell still owns execution for its live session so the terminal
+//! experience is unchanged. The bridge mirrors events to the daemon and also
+//! receives daemon-forwarded owner commands (prompts, approvals, interrupts)
+//! from other clients. Failures are silent and non-blocking on the shell thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,9 +20,33 @@ use aish_security::secret::{redact_secrets, SecretScanner};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use aish_agent::AgentClient;
+use aish_agent::{parse_owner_notification, AgentClient, OwnerNotification};
 
 const BRIDGE_QUEUE_CAPACITY: usize = 1024;
+
+static PROMPT_IDLE: AtomicBool = AtomicBool::new(false);
+static EXTERNAL_APPROVAL: LazyLock<parking_lot::Mutex<Option<String>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(None));
+static EXTERNAL_APPROVAL_USED: AtomicBool = AtomicBool::new(false);
+
+/// Tell the bridge whether the main REPL is currently blocked reading input.
+pub fn set_prompt_idle(idle: bool) {
+    PROMPT_IDLE.store(idle, Ordering::SeqCst);
+}
+
+/// Consume an approval decision resolved by another connected client.
+pub fn take_external_approval_decision() -> Option<String> {
+    let decision = EXTERNAL_APPROVAL.lock().take();
+    if decision.is_some() {
+        EXTERNAL_APPROVAL_USED.store(true, Ordering::SeqCst);
+    }
+    decision
+}
+
+/// Whether the last confirmation panel choice came from a remote client.
+pub fn take_external_approval_used() -> bool {
+    EXTERNAL_APPROVAL_USED.swap(false, Ordering::SeqCst)
+}
 
 #[derive(Clone)]
 struct Registration {
@@ -29,6 +54,25 @@ struct Registration {
     cwd: String,
     model: String,
     api_base: String,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPrompt {
+    session_id: String,
+    turn_id: String,
+    input_id: String,
+    text: String,
+}
+
+struct AdoptedTurn {
+    session_id: String,
+    turn_id: String,
+}
+
+struct BridgeShared {
+    pending_prompts: parking_lot::Mutex<VecDeque<PendingPrompt>>,
+    adopted_next: parking_lot::Mutex<Option<AdoptedTurn>>,
+    current_approval_request: parking_lot::Mutex<Option<String>>,
 }
 
 enum BridgeCommand {
@@ -44,9 +88,10 @@ enum BridgeCommand {
 }
 
 pub struct AgentBridge {
-    current_session_id: parking_lot::Mutex<String>,
-    current_turn_id: parking_lot::Mutex<Option<String>>,
+    current_session_id: Arc<parking_lot::Mutex<String>>,
+    current_turn_id: Arc<parking_lot::Mutex<Option<String>>>,
     pending_registration: Arc<parking_lot::Mutex<Option<Registration>>>,
+    shared: Arc<BridgeShared>,
     tx: SyncSender<BridgeCommand>,
 }
 
@@ -76,21 +121,40 @@ impl AgentBridge {
     fn start(socket: PathBuf) -> std::sync::Arc<Self> {
         let (tx, rx) = mpsc::sync_channel(BRIDGE_QUEUE_CAPACITY);
         let pending_registration = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let current_session_id = Arc::new(parking_lot::Mutex::new(String::new()));
+        let current_turn_id = Arc::new(parking_lot::Mutex::new(None));
+        let shared = Arc::new(BridgeShared {
+            pending_prompts: parking_lot::Mutex::new(VecDeque::new()),
+            adopted_next: parking_lot::Mutex::new(None),
+            current_approval_request: parking_lot::Mutex::new(None),
+        });
         let bridge = std::sync::Arc::new(Self {
-            current_session_id: parking_lot::Mutex::new(String::new()),
-            current_turn_id: parking_lot::Mutex::new(None),
-            pending_registration: std::sync::Arc::clone(&pending_registration),
+            current_session_id: Arc::clone(&current_session_id),
+            current_turn_id: Arc::clone(&current_turn_id),
+            pending_registration: Arc::clone(&pending_registration),
+            shared: Arc::clone(&shared),
             tx,
         });
         let _ = thread::Builder::new()
             .name("aish-agent-bridge".to_string())
-            .spawn(move || worker_loop(socket, rx, pending_registration));
+            .spawn(move || {
+                worker_loop(
+                    socket,
+                    rx,
+                    pending_registration,
+                    current_session_id,
+                    current_turn_id,
+                    shared,
+                )
+            });
         bridge
     }
 
     pub fn set_session(&self, session_id: &str, cwd: &str, model: &str, api_base: &str) {
         *self.current_session_id.lock() = session_id.to_string();
         *self.current_turn_id.lock() = None;
+        *self.shared.adopted_next.lock() = None;
+        self.shared.pending_prompts.lock().clear();
         // Registration is kept outside the droppable event queue so a full
         // queue can never strand the bridge on a stale session id.
         *self.pending_registration.lock() = Some(Registration {
@@ -132,6 +196,9 @@ impl AgentBridge {
         if session_id.is_empty() {
             return request_id;
         }
+        EXTERNAL_APPROVAL.lock().take();
+        EXTERNAL_APPROVAL_USED.store(false, Ordering::SeqCst);
+        *self.shared.current_approval_request.lock() = Some(request_id.clone());
         let turn_id = self.current_turn_id.lock().clone();
         let payload = json!({
             "tool": ctx.tool_name,
@@ -156,6 +223,12 @@ impl AgentBridge {
     }
 
     pub fn resolve_approval(&self, request_id: &str, decision: &str) {
+        {
+            let mut current = self.shared.current_approval_request.lock();
+            if current.as_deref() == Some(request_id) {
+                *current = None;
+            }
+        }
         let session_id = self.current_session_id.lock().clone();
         if session_id.is_empty() {
             return;
@@ -172,9 +245,15 @@ impl AgentBridge {
     }
 
     pub fn begin_turn(&self, text: &str) -> String {
+        let session_id = self.current_session_id.lock().clone();
+        if let Some(adopted) = self.shared.adopted_next.lock().take() {
+            if !session_id.is_empty() && adopted.session_id == session_id {
+                *self.current_turn_id.lock() = Some(adopted.turn_id.clone());
+                return adopted.turn_id;
+            }
+        }
         let turn_id = Uuid::new_v4().to_string();
         *self.current_turn_id.lock() = Some(turn_id.clone());
-        let session_id = self.current_session_id.lock().clone();
         if !session_id.is_empty() {
             self.enqueue(BridgeCommand::Publish {
                 session_id: session_id.clone(),
@@ -344,6 +423,9 @@ fn worker_loop(
     socket: PathBuf,
     rx: Receiver<BridgeCommand>,
     pending_registration: std::sync::Arc<parking_lot::Mutex<Option<Registration>>>,
+    current_session_id: Arc<parking_lot::Mutex<String>>,
+    current_turn_id: Arc<parking_lot::Mutex<Option<String>>>,
+    shared: Arc<BridgeShared>,
 ) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -357,6 +439,9 @@ fn worker_loop(
         client: None,
         registered_session: None,
         registrations: HashMap::new(),
+        shared,
+        current_session_id,
+        current_turn_id,
     };
     // Streaming deltas can arrive per token. Coalesce unchanged stream text for
     // the current (session, turn) and flush it at most every 50ms (or
@@ -369,7 +454,7 @@ fn worker_loop(
         let wait = if pending_delta.is_some() {
             Duration::from_millis(10)
         } else {
-            Duration::from_millis(50)
+            Duration::from_millis(20)
         };
         let command = match rx.recv_timeout(wait) {
             Ok(command) => Some(command),
@@ -436,6 +521,8 @@ fn worker_loop(
                 }
             }
         }
+        worker.poll_notifications();
+        deliver_pending_prompt(&worker);
         if pending_delta.is_some()
             && pending_since.is_some_and(|since| since.elapsed() >= Duration::from_millis(50))
         {
@@ -458,6 +545,133 @@ struct Worker {
     client: Option<AgentClient>,
     registered_session: Option<String>,
     registrations: HashMap<String, Registration>,
+    shared: Arc<BridgeShared>,
+    current_session_id: Arc<parking_lot::Mutex<String>>,
+    current_turn_id: Arc<parking_lot::Mutex<Option<String>>>,
+}
+
+impl Worker {
+    fn poll_notifications(&mut self) {
+        for _ in 0..32 {
+            let notification = {
+                let Worker {
+                    rt,
+                    client: client_slot,
+                    registered_session,
+                    ..
+                } = self;
+                let Some(client) = client_slot.as_mut() else {
+                    return;
+                };
+                match rt.block_on(client.next_notification(Duration::from_millis(1))) {
+                    Ok(Some(message)) => Some(parse_owner_notification(&message)),
+                    Ok(None) => {
+                        *client_slot = None;
+                        *registered_session = None;
+                        return;
+                    }
+                    Err(_) => None,
+                }
+            };
+            let Some(Some(notification)) = notification else {
+                return;
+            };
+            match notification {
+                OwnerNotification::Prompt(prompt) => {
+                    let mut queue = self.shared.pending_prompts.lock();
+                    if !queue.iter().any(|pending| {
+                        pending.session_id == prompt.session_id
+                            && pending.input_id == prompt.input_id
+                    }) {
+                        queue.push_back(PendingPrompt {
+                            session_id: prompt.session_id,
+                            turn_id: prompt.turn_id,
+                            input_id: prompt.input_id,
+                            text: prompt.text,
+                        });
+                    }
+                }
+                OwnerNotification::Approval(approval) => {
+                    let current_session = self.current_session_id.lock().clone();
+                    if approval.session_id != current_session {
+                        continue;
+                    }
+                    let current_request = self.shared.current_approval_request.lock().clone();
+                    if current_request.as_deref() == Some(approval.request_id.as_str()) {
+                        *EXTERNAL_APPROVAL.lock() = Some(approval.decision);
+                    }
+                }
+                OwnerNotification::Interrupt(interrupt) => {
+                    let current_session = self.current_session_id.lock().clone();
+                    let current_turn = self.current_turn_id.lock().clone();
+                    if interrupt.session_id == current_session
+                        && current_turn.as_deref() == Some(interrupt.turn_id.as_str())
+                    {
+                        // The AI path installed the SIGINT handler before
+                        // `begin_turn` exposed this turn id.
+                        unsafe {
+                            libc::kill(libc::getpid(), libc::SIGINT);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn deliver_pending_prompt(worker: &Worker) {
+    if !PROMPT_IDLE.load(Ordering::SeqCst) {
+        return;
+    }
+    if worker.current_turn_id.lock().is_some() {
+        return;
+    }
+    if worker.shared.adopted_next.lock().is_some() {
+        return;
+    }
+    let current_session = worker.current_session_id.lock().clone();
+    if current_session.is_empty() {
+        return;
+    }
+    let mut queue = worker.shared.pending_prompts.lock();
+    let Some(index) = queue
+        .iter()
+        .position(|pending| pending.session_id == current_session)
+    else {
+        return;
+    };
+    let prompt = queue.remove(index).unwrap();
+    drop(queue);
+    let line = prompt.text.replace(['\r', '\n'], " ");
+    if inject_tty_line(&line) {
+        *worker.shared.adopted_next.lock() = Some(AdoptedTurn {
+            session_id: prompt.session_id.clone(),
+            turn_id: prompt.turn_id.clone(),
+        });
+    } else {
+        worker.shared.pending_prompts.lock().push_front(prompt);
+    }
+}
+
+fn inject_tty_line(line: &str) -> bool {
+    use std::io::Write;
+    let Ok(mut tty) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+    else {
+        return false;
+    };
+    let bytes = format!("\x15;{line}\r");
+    for byte in bytes.bytes() {
+        let ch = byte as libc::c_char;
+        let rc = unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCSTI, &ch) };
+        if rc != 0 {
+            return false;
+        }
+    }
+    let _ = tty.flush();
+    true
 }
 
 impl Worker {
@@ -645,6 +859,70 @@ mod tests {
         assert!(seen.iter().any(|kind| kind == "assistant_message"));
         assert!(seen.iter().any(|kind| kind == "turn_completed"));
         drop(bridge);
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bridge_receives_owner_prompt_and_adopts_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("agent.sock");
+        let db = tmp.path().join("agent.db");
+        let handle = aish_agent::start_daemon(
+            DaemonOptions {
+                socket_path: socket.clone(),
+                db_path: db,
+            },
+            std::sync::Arc::new(NoopExecutor),
+        )
+        .await
+        .unwrap();
+        let bridge = AgentBridge::start(socket.clone());
+        bridge.set_session("bridge-forward", "/work", "test", "http://localhost");
+
+        // Wait until the bridge has registered its shell-owned session.
+        let mut client = None;
+        for _ in 0..200 {
+            if let Ok(connected) = AgentClient::connect(&socket).await {
+                let _ = connected.initialize("forward-test", "0.1").await;
+                if connected
+                    .resume_session("bridge-forward", None)
+                    .await
+                    .is_ok()
+                {
+                    client = Some(connected);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let client = client.expect("bridge registered session");
+        let queued = client
+            .prompt("bridge-forward", "external-1", "from another client", None)
+            .await
+            .unwrap();
+        assert_eq!(queued.status.as_str(), "started");
+        let turn_id = queued.turn_id.clone().expect("started turn id");
+
+        let mut received = None;
+        for _ in 0..200 {
+            if let Some(prompt) = bridge.shared.pending_prompts.lock().front().cloned() {
+                received = Some(prompt);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let received = received.expect("owner prompt notification");
+        assert_eq!(received.session_id, "bridge-forward");
+        assert_eq!(received.turn_id, turn_id);
+        assert_eq!(received.input_id, "external-1");
+        assert_eq!(received.text, "from another client");
+
+        *bridge.shared.adopted_next.lock() = Some(AdoptedTurn {
+            session_id: "bridge-forward".into(),
+            turn_id: turn_id.clone(),
+        });
+        assert_eq!(bridge.begin_turn("from another client"), turn_id);
+        drop((bridge, client));
         handle.shutdown().await;
     }
 }

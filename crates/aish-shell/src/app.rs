@@ -7641,16 +7641,20 @@ impl AishShell {
                 .as_ref()
                 .map(|bridge| bridge.request_approval(ctx));
             let choice = render_security_context_panel(ctx, true);
-            if let (Some(bridge), Some(request_id)) =
-                (agent_bridge_confirm.as_ref(), request_id.as_deref())
-            {
-                let decision = match &choice {
-                    aish_llm::ApprovalChoice::Once | aish_llm::ApprovalChoice::RememberSession => {
-                        "approve"
-                    }
-                    aish_llm::ApprovalChoice::ReplyToAi | aish_llm::ApprovalChoice::Deny => "deny",
-                };
-                bridge.resolve_approval(request_id, decision);
+            let from_external = crate::agent_bridge::take_external_approval_used();
+            if !from_external {
+                if let (Some(bridge), Some(request_id)) =
+                    (agent_bridge_confirm.as_ref(), request_id.as_deref())
+                {
+                    let decision = match &choice {
+                        aish_llm::ApprovalChoice::Once
+                        | aish_llm::ApprovalChoice::RememberSession => "approve",
+                        aish_llm::ApprovalChoice::ReplyToAi | aish_llm::ApprovalChoice::Deny => {
+                            "deny"
+                        }
+                    };
+                    bridge.resolve_approval(request_id, decision);
+                }
             }
             choice
         });
@@ -8033,7 +8037,11 @@ impl AishShell {
     ) -> aish_core::Result<Self> {
         let mut shell = Self::new(config, config_source)?;
         let transient_session_uuid = shell.session_uuid.clone();
-        if let Err(err) = shell.resume_session_with_options(session_id, false, false) {
+        let mut resumed = shell.resume_session_with_options(session_id, false, false);
+        if resumed.is_err() && shell.import_agent_session(session_id).is_ok() {
+            resumed = shell.resume_session_with_options(session_id, false, false);
+        }
+        if let Err(err) = resumed {
             if let Some(ref store) = shell.session_store {
                 let _ = store.delete_session(&transient_session_uuid);
             }
@@ -8054,6 +8062,87 @@ impl AishShell {
             }
         }
         Ok(shell)
+    }
+
+    /// Seed a local shell session from a daemon-owned AI session so
+    /// `aish resume <id>` can open conversations started by other clients.
+    fn import_agent_session(&mut self, session_id: &str) -> Result<(), String> {
+        if std::env::var("AISH_AGENT_ENABLED").as_deref() != Ok("1") {
+            return Err("agent bridge is disabled".into());
+        }
+        let socket = std::env::var("AISH_AGENT_SOCKET")
+            .map(std::path::PathBuf::from)
+            .ok()
+            .or_else(|| aish_agent::default_socket_path().ok())
+            .ok_or_else(|| "agent socket path is unavailable".to_string())?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("agent runtime: {error}"))?;
+        let snapshot = runtime.block_on(async {
+            let client = aish_agent::AgentClient::connect(&socket)
+                .await
+                .map_err(|error| error.message)?;
+            client
+                .initialize("aish-shell-resume", env!("CARGO_PKG_VERSION"))
+                .await
+                .map_err(|error| error.message)?;
+            client
+                .resume_session(session_id, None)
+                .await
+                .map_err(|error| error.message)
+        })?;
+        let store = self
+            .session_store
+            .as_ref()
+            .ok_or_else(|| "session store is unavailable".to_string())?;
+        if store
+            .get_session(session_id)
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
+            store
+                .create_session_with_uuid(
+                    session_id,
+                    &self.config.model,
+                    Some(&self.config.api_base),
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        let messages: Vec<aish_session::SessionContextMessage> = snapshot
+            .events
+            .iter()
+            .filter_map(|event| {
+                let role = match event.kind.as_str() {
+                    "user_message" => "user",
+                    "assistant_message" => "assistant",
+                    _ => return None,
+                };
+                let text = event.data.get("text").and_then(|value| value.as_str())?;
+                if text.is_empty() {
+                    return None;
+                }
+                Some(aish_session::SessionContextMessage {
+                    role: role.to_string(),
+                    content: text.to_string(),
+                    memory_type: aish_core::MemoryType::Llm,
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                    reasoning_content: None,
+                })
+            })
+            .collect();
+        let snapshot = SessionStateSnapshot {
+            cwd: (!snapshot.session.cwd.trim().is_empty()).then(|| snapshot.session.cwd.clone()),
+            summary_preview: None,
+            context_messages_snapshot: messages,
+            updated_at: Some(chrono::Utc::now()),
+        };
+        store
+            .update_session_state(session_id, &snapshot)
+            .map_err(|error| error.to_string())?;
+        Ok(())
     }
 
     /// Install a POSIX SIGINT handler that atomically sets the LLM
@@ -8485,7 +8574,10 @@ impl AishShell {
                     &format!("\r\x1b[2K{}", prompt_str),
                 );
             }
-            let input = match rl.read_line(&prompt_str) {
+            crate::agent_bridge::set_prompt_idle(true);
+            let read_result = rl.read_line(&prompt_str);
+            crate::agent_bridge::set_prompt_idle(false);
+            let input = match read_result {
                 Ok(Some(line)) => {
                     // Flush new readline entries to disk after every accepted
                     // line: save() is a no-op when nothing is new, and this
@@ -21019,22 +21111,59 @@ fn read_approval_choice() -> (u8, aish_llm::ApprovalChoice) {
     let _raw = crate::keyboard::InputRawGuard::enter().ok();
 
     let mut byte = [0u8; 1];
-    let (pressed, choice) = match io::stdin().read(&mut byte) {
-        Ok(1) => {
-            let ch = byte[0];
-            let choice = match ch {
-                b'y' | b'Y' => aish_llm::ApprovalChoice::Once,
-                b'a' | b'A' => aish_llm::ApprovalChoice::RememberSession,
-                b'r' | b'R' => aish_llm::ApprovalChoice::ReplyToAi,
-                _ => aish_llm::ApprovalChoice::Deny,
+    let stdin_fd = libc::STDIN_FILENO;
+    let (pressed, choice) = loop {
+        if let Some(decision) = crate::agent_bridge::take_external_approval_decision() {
+            let approved = decision == "approve";
+            break if approved {
+                (b'y', aish_llm::ApprovalChoice::Once)
+            } else {
+                (b'n', aish_llm::ApprovalChoice::Deny)
             };
-            (ch, choice)
         }
-        _ => (0, aish_llm::ApprovalChoice::Deny),
+        let mut fds: libc::fd_set = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::FD_ZERO(&mut fds);
+            libc::FD_SET(stdin_fd, &mut fds);
+        }
+        let mut tv = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 50_000,
+        };
+        let sel = unsafe {
+            libc::select(
+                stdin_fd + 1,
+                &mut fds,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut tv,
+            )
+        };
+        if sel == 0 {
+            continue;
+        }
+        if sel < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break (0, aish_llm::ApprovalChoice::Deny);
+        }
+        break match io::stdin().read(&mut byte) {
+            Ok(1) => {
+                let ch = byte[0];
+                let choice = match ch {
+                    b'y' | b'Y' => aish_llm::ApprovalChoice::Once,
+                    b'a' | b'A' => aish_llm::ApprovalChoice::RememberSession,
+                    b'r' | b'R' => aish_llm::ApprovalChoice::ReplyToAi,
+                    _ => aish_llm::ApprovalChoice::Deny,
+                };
+                (ch, choice)
+            }
+            _ => (0, aish_llm::ApprovalChoice::Deny),
+        };
     };
     // Drain trailing bytes with timeout (e.g. \r after 'y').
     let mut drain_buf = [0u8; 64];
-    let stdin_fd = libc::STDIN_FILENO;
     loop {
         let mut fds: libc::fd_set = unsafe { std::mem::zeroed() };
         unsafe {

@@ -298,9 +298,56 @@ pub struct SessionEventNotification {
     pub event: AgentEvent,
 }
 
+/// Server-to-shell notification asking the owning interactive shell to run a
+/// daemon-admitted prompt for a shell-owned session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OwnerPromptNotification {
+    pub session_id: String,
+    pub turn_id: String,
+    pub input_id: String,
+    pub text: String,
+}
+
+/// Server-to-shell notification carrying a decision resolved by any client.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OwnerApprovalNotification {
+    pub session_id: String,
+    pub request_id: String,
+    pub decision: String,
+}
+
+/// Server-to-shell notification asking the owning shell to interrupt a turn.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OwnerInterruptNotification {
+    pub session_id: String,
+    pub turn_id: String,
+}
+
+pub enum OwnerNotification {
+    Prompt(OwnerPromptNotification),
+    Approval(OwnerApprovalNotification),
+    Interrupt(OwnerInterruptNotification),
+}
+
 pub fn parse_event_notification(message: &RpcMessage) -> Option<SessionEventNotification> {
     if message.method.as_deref() != Some("session/event") {
         return None;
     }
     serde_json::from_value(message.params.clone()?).ok()
+}
+
+pub fn parse_owner_notification(message: &RpcMessage) -> Option<OwnerNotification> {
+    let params = message.params.clone()?;
+    match message.method.as_deref()? {
+        "session/owner_prompt" => serde_json::from_value(params)
+            .ok()
+            .map(OwnerNotification::Prompt),
+        "session/owner_approval" => serde_json::from_value(params)
+            .ok()
+            .map(OwnerNotification::Approval),
+        "session/owner_interrupt" => serde_json::from_value(params)
+            .ok()
+            .map(OwnerNotification::Interrupt),
+        _ => None,
+    }
 }

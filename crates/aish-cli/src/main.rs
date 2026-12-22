@@ -342,7 +342,8 @@ enum Commands {
         action: SkillSubcommand,
     },
 
-    /// Manage the shared AI agent backend (MVP validation surface)
+    /// Hidden advanced/debug/automation client for the shared AI agent daemon
+    #[command(hide = true)]
     Agent {
         #[command(subcommand)]
         action: agent_cmd::AgentAction,

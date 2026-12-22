@@ -739,6 +739,91 @@ impl AgentStore {
         Ok((user_event, turn_event))
     }
 
+    pub fn set_session_owner(&mut self, session_id: &str, owner: &str) -> Result<(), String> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE agent_sessions SET owner = ?1, updated_at = ?2 WHERE id = ?3",
+                params![owner, now_string(), session_id],
+            )
+            .map_err(|e| format!("update session owner: {e}"))?;
+        if updated == 0 {
+            return Err(format!("session not found: {session_id}"));
+        }
+        Ok(())
+    }
+
+    pub fn finish_running_input(&mut self, session_id: &str, state: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE agent_inputs SET state = ?1
+                 WHERE session_id = ?2 AND state = 'running'",
+                params![state, session_id],
+            )
+            .map_err(|e| format!("finish running input: {e}"))?;
+        Ok(())
+    }
+
+    /// Drop the in-memory work of a shell owner that disconnected.
+    ///
+    /// A shell-owned session has no daemon executor behind it while the shell
+    /// is gone. Leaving `active_turn_id` set would make every later client see
+    /// a phantom running turn, so the open turn and queued inputs are closed
+    /// with explicit events for subscribers and resumed clients.
+    pub fn fail_external_disconnect(
+        &mut self,
+        session_id: &str,
+    ) -> Result<Vec<AgentEvent>, String> {
+        let Some(session) = self.get_session(session_id)? else {
+            return Ok(Vec::new());
+        };
+        if session.owner != "external" {
+            return Ok(Vec::new());
+        }
+        let pending = self.pending_requests(session_id)?;
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("start external disconnect transaction: {e}"))?;
+        let now = now_string();
+        for request in &pending {
+            tx.execute(
+                "UPDATE agent_requests
+                 SET state = 'cancelled', decision = 'cancelled', resolved_at = ?1
+                 WHERE id = ?2 AND state = 'pending'",
+                params![now, request.id],
+            )
+            .map_err(|e| format!("cancel request on disconnect: {e}"))?;
+        }
+        tx.execute(
+            "UPDATE agent_inputs SET state = 'failed'
+             WHERE session_id = ?1 AND state IN ('running', 'queued')",
+            params![session_id],
+        )
+        .map_err(|e| format!("fail inputs on disconnect: {e}"))?;
+        let mut events = Vec::new();
+        for request in &pending {
+            events.push(append_event_on(
+                &tx,
+                session_id,
+                "approval_resolved",
+                json!({"request_id": request.id, "decision": "cancelled"}),
+            )?);
+        }
+        if let Some(turn_id) = session.active_turn_id.as_deref() {
+            events.push(append_event_on(
+                &tx,
+                session_id,
+                "turn_failed",
+                json!({"turn_id": turn_id, "error": "shell owner disconnected"}),
+            )?);
+        }
+        set_active_turn_on(&tx, session_id, None)?;
+        tx.commit()
+            .map_err(|e| format!("commit external disconnect: {e}"))?;
+        Ok(events)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn complete_turn_atomic(
         &mut self,
