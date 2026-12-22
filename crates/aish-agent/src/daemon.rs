@@ -84,6 +84,10 @@ fn prepare_socket_dir(socket_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn pid_path(socket_path: &Path) -> PathBuf {
+    socket_path.with_extension("pid")
+}
+
 fn acquire_lock(socket_path: &Path) -> Result<File, String> {
     let lock_path = socket_path.with_extension("lock");
     let file = std::fs::OpenOptions::new()
@@ -108,6 +112,14 @@ fn acquire_lock(socket_path: &Path) -> Result<File, String> {
 struct SocketFileGuard(PathBuf);
 
 impl Drop for SocketFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct PidFileGuard(PathBuf);
+
+impl Drop for PidFileGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
@@ -153,6 +165,9 @@ pub async fn start_daemon(
     let listener = UnixListener::bind(&options.socket_path)
         .map_err(|e| format!("bind agent socket {}: {e}", options.socket_path.display()))?;
     let _ = std::fs::set_permissions(&options.socket_path, std::fs::Permissions::from_mode(0o600));
+    let pid_file = pid_path(&options.socket_path);
+    let _ = std::fs::write(&pid_file, std::process::id().to_string());
+    let _ = std::fs::set_permissions(&pid_file, std::fs::Permissions::from_mode(0o600));
 
     let store = AgentStore::open(&options.db_path)?;
     let service = Arc::new(AgentService::new(store, executor));
@@ -160,10 +175,11 @@ pub async fn start_daemon(
     let socket_path = options.socket_path.clone();
     let task = tokio::spawn(async move {
         // Hold the singleton lock until all connection tasks are stopped and
-        // the socket path has been removed; declaration order makes the guard
-        // drop before the lock on every exit path, including abort.
+        // the socket/pid files have been removed; declaration order makes the
+        // guards drop before the lock on every exit path, including abort.
         let _lock = lock;
         let _socket_guard = SocketFileGuard(socket_path);
+        let _pid_guard = PidFileGuard(pid_file);
         let mut connections = tokio::task::JoinSet::new();
         loop {
             tokio::select! {

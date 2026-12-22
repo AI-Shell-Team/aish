@@ -305,10 +305,51 @@ fn strip_escapes(raw: &str) -> String {
     out
 }
 
+fn kill_pid(pid: i32) {
+    if pid <= 0 {
+        return;
+    }
+    // SAFETY: `kill` accepts any pid; a missing/reaped process just returns an
+    // error. The sandbox pid came from a file written by its own daemon.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
+        // The shell can start detached daemons inside its sandbox
+        // (`--supervisor-daemon` when opening the panel, and the shared agent
+        // daemon on launch). Killing only the shell leaves those processes
+        // reparented to systemd with their temp socket paths still running.
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Ok(pid) = std::fs::read_to_string(self.root.join("run/aish/agent.pid")) {
+            if let Ok(pid) = pid.trim().parse::<i32>() {
+                kill_pid(pid);
+            }
+        }
+        if let Ok(sidecar) =
+            std::fs::read_to_string(self.root.join("data/aish/supervisor-daemon.json"))
+        {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&sidecar) {
+                if let Some(pid) = value.get("pid").and_then(serde_json::Value::as_i64) {
+                    kill_pid(pid as i32);
+                }
+            }
+        }
+        // Give the killed daemons a moment to release their cwd/files before
+        // deleting the sandbox tree.
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(5));
+            let agent_alive = std::fs::read_to_string(self.root.join("run/aish/agent.pid"))
+                .ok()
+                .and_then(|pid| pid.trim().parse::<i32>().ok())
+                .is_some_and(|pid| unsafe { libc::kill(pid, 0) == 0 });
+            if !agent_alive {
+                break;
+            }
+        }
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
