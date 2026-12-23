@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/aish-core",
+    "crates/aish-agent",
     "crates/aish-md-table",
     "crates/aish-md-render",
     "crates/aish-config",
@@ -129,6 +130,7 @@ tempfile = "3"
 
 # Internal crates
 aish-core = { path = "crates/aish-core" }
+aish-agent = { path = "crates/aish-agent" }
 aish-md-table = { path = "crates/aish-md-table" }
 aish-md-render = { path = "crates/aish-md-render" }
 aish-config = { path = "crates/aish-config" }

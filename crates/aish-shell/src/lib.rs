@@ -14,6 +14,7 @@
     clippy::useless_conversion
 )]
 
+pub mod agent_bridge;
 pub mod ai_handler;
 pub mod animation;
 pub mod app;

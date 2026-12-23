@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::future::Future;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,7 @@ use aish_llm::{CancellationToken, LlmSession, Tool, ToolResult};
 use futures::future::FutureExt;
 
 use super::prompt;
+use crate::working_dir::resolve_root;
 
 /// Directories excluded by default (shared with GlobTool).
 const DEFAULT_EXCLUDE_DIRS: &[&str] = &[
@@ -42,11 +43,18 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_CHECK_INTERVAL: usize = 64;
 
 /// Tool for searching file contents by regex pattern.
-pub struct GrepTool;
+pub struct GrepTool {
+    working_dir: Option<PathBuf>,
+}
 
 impl GrepTool {
     pub fn new() -> Self {
-        Self
+        Self { working_dir: None }
+    }
+
+    pub fn with_working_dir(mut self, working_dir: Option<PathBuf>) -> Self {
+        self.working_dir = working_dir;
+        self
     }
 }
 
@@ -68,7 +76,7 @@ impl Tool for GrepTool {
     }
 
     fn execute(&self, args: serde_json::Value) -> ToolResult {
-        run_grep(&args, None)
+        run_grep_in(&args, None, self.working_dir.as_deref())
     }
 
     /// Runs the blocking scan on a dedicated thread so a huge or stalled
@@ -81,8 +89,12 @@ impl Tool for GrepTool {
         session: &'a LlmSession,
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
         let token = session.cancellation_token_arc();
+        let working_dir = self.working_dir.clone();
         async move {
-            let res = tokio::task::spawn_blocking(move || run_grep(&args, Some(&token))).await;
+            let res = tokio::task::spawn_blocking(move || {
+                run_grep_in(&args, Some(&token), working_dir.as_deref())
+            })
+            .await;
             match res {
                 Ok(r) => r,
                 Err(e) => ToolResult::error(format!("Error: grep task failed: {e}")),
@@ -153,7 +165,16 @@ fn skipped_note(root: &std::path::Path, skipped: &SkippedPaths) -> Option<String
     Some(lines.join("\n"))
 }
 
+#[cfg(test)]
 fn run_grep(args: &serde_json::Value, cancel: Option<&CancellationToken>) -> ToolResult {
+    run_grep_in(args, cancel, None)
+}
+
+fn run_grep_in(
+    args: &serde_json::Value,
+    cancel: Option<&CancellationToken>,
+    working_dir: Option<&Path>,
+) -> ToolResult {
     let pattern_str = match args.get("pattern").and_then(|p| p.as_str()) {
         Some(p) if !p.trim().is_empty() => p,
         _ => return ToolResult::error(aish_i18n::t("tools.grep.missing_pattern")),
@@ -174,7 +195,7 @@ fn run_grep(args: &serde_json::Value, cancel: Option<&CancellationToken>) -> Too
         }
     };
 
-    let root = normalize_root(args.get("root").and_then(|r| r.as_str()));
+    let root = resolve_root(args.get("root").and_then(|r| r.as_str()), working_dir);
     if !root.exists() || !root.is_dir() {
         return ToolResult::error(format!(
             "Error: root directory not found: {}",
@@ -485,16 +506,6 @@ fn is_excluded_dir_name(path: &std::path::Path) -> bool {
         .and_then(|n| n.to_str())
         .map(|s| DEFAULT_EXCLUDE_DIRS.contains(&s))
         .unwrap_or(false)
-}
-
-fn normalize_root(root: Option<&str>) -> PathBuf {
-    match root {
-        Some(r) if !r.trim().is_empty() => {
-            let expanded = shellexpand::tilde(r).to_string();
-            PathBuf::from(expanded)
-        }
-        _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-    }
 }
 
 #[cfg(test)]

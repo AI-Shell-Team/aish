@@ -1,11 +1,12 @@
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aish_i18n;
 use aish_llm::{PreflightResult, Tool, ToolResult};
 
 use super::prompt;
 use crate::fs::{atomic_write, SharedSnapshotStore, SnapshotOp, SnapshotTag};
+use crate::working_dir::resolve_path_string;
 
 /// Upper bound on the total content write_file accepts in a single call.
 /// Files larger than this are rejected to avoid unbounded memory use.
@@ -20,6 +21,7 @@ const SNAPSHOT_MAX_BYTES: usize = 32 * 1024; // 32 KiB
 /// Write file tool (creates or overwrites).
 pub struct WriteFileTool {
     store: Option<SharedSnapshotStore>,
+    working_dir: Option<PathBuf>,
 }
 
 impl Default for WriteFileTool {
@@ -30,11 +32,22 @@ impl Default for WriteFileTool {
 
 impl WriteFileTool {
     pub fn new() -> Self {
-        Self { store: None }
+        Self {
+            store: None,
+            working_dir: None,
+        }
     }
 
     pub fn with_store(store: SharedSnapshotStore) -> Self {
-        Self { store: Some(store) }
+        Self {
+            store: Some(store),
+            working_dir: None,
+        }
+    }
+
+    pub fn with_working_dir(mut self, working_dir: Option<PathBuf>) -> Self {
+        self.working_dir = working_dir;
+        self
     }
 }
 
@@ -63,10 +76,12 @@ impl Tool for WriteFileTool {
         // Without a snapshot store there is no rollback layer at all, so
         // every overwrite is best-effort; confirm those too.
         let store_missing = self.store.is_none();
-        let path = match args.get("path").and_then(|p| p.as_str()) {
+        let raw_path = match args.get("path").and_then(|p| p.as_str()) {
             Some(p) => p,
             None => return PreflightResult::Allow,
         };
+        let path = resolve_path_string(self.working_dir.as_deref(), raw_path);
+        let path = path.as_str();
         if !Path::new(path).exists() {
             return PreflightResult::Allow;
         }
@@ -92,10 +107,12 @@ impl Tool for WriteFileTool {
     }
 
     fn execute(&self, args: serde_json::Value) -> ToolResult {
-        let path = match args.get("path").and_then(|p| p.as_str()) {
+        let raw_path = match args.get("path").and_then(|p| p.as_str()) {
             Some(p) => p,
             None => return ToolResult::error(aish_i18n::t("tools.fs.write_file.missing_path")),
         };
+        let path = resolve_path_string(self.working_dir.as_deref(), raw_path);
+        let path = path.as_str();
         let content = match args.get("content").and_then(|c| c.as_str()) {
             Some(c) => c,
             None => return ToolResult::error(aish_i18n::t("tools.fs.write_file.missing_content")),

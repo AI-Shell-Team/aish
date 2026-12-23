@@ -1976,6 +1976,7 @@ impl LlmSession {
                 "tool_call_id": tool_call.id,
                 "ok": result.ok,
                 "tool_args": args,
+                "duration_ms": started.elapsed().as_millis() as u64,
             });
             if let Some(preview) = output_preview.filter(|p| !p.is_empty()) {
                 event_data["output_preview"] = serde_json::Value::String(preview);

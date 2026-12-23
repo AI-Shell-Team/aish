@@ -8,6 +8,7 @@ use aish_llm::{CancellationToken, LlmSession, Tool, ToolResult};
 use futures::future::FutureExt;
 
 use super::prompt;
+use crate::working_dir::resolve_root;
 
 /// Directories excluded by default (VCS and common large generated trees).
 /// Traversal PRUNES these directories instead of post-filtering results.
@@ -42,11 +43,18 @@ const TRAVERSAL_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_CHECK_INTERVAL: usize = 256;
 
 /// Tool for enumerating files by glob pattern within a directory.
-pub struct GlobTool;
+pub struct GlobTool {
+    working_dir: Option<PathBuf>,
+}
 
 impl GlobTool {
     pub fn new() -> Self {
-        Self
+        Self { working_dir: None }
+    }
+
+    pub fn with_working_dir(mut self, working_dir: Option<PathBuf>) -> Self {
+        self.working_dir = working_dir;
+        self
     }
 }
 
@@ -236,13 +244,22 @@ fn walk_pattern(
 
 /// Run the glob query synchronously. Shared by `execute` and the
 /// cancellable async path.
+#[cfg(test)]
 fn run_glob(args: &serde_json::Value, cancel: Option<&CancellationToken>) -> ToolResult {
+    run_glob_in(args, cancel, None)
+}
+
+fn run_glob_in(
+    args: &serde_json::Value,
+    cancel: Option<&CancellationToken>,
+    working_dir: Option<&Path>,
+) -> ToolResult {
     let pattern = match args.get("pattern").and_then(|p| p.as_str()) {
         Some(p) if !p.trim().is_empty() => p.to_string(),
         _ => return ToolResult::error(aish_i18n::t("tools.glob.missing_pattern")),
     };
 
-    let root = normalize_root(args.get("root").and_then(|r| r.as_str()));
+    let root = resolve_root(args.get("root").and_then(|r| r.as_str()), working_dir);
     if !root.exists() || !root.is_dir() {
         return ToolResult::error(format!(
             "Error: root directory not found: {}",
@@ -373,17 +390,6 @@ fn run_glob(args: &serde_json::Value, cancel: Option<&CancellationToken>) -> Too
     ToolResult::success(text)
 }
 
-/// Resolve the root directory from the optional argument.
-fn normalize_root(root: Option<&str>) -> PathBuf {
-    match root {
-        Some(r) if !r.trim().is_empty() => {
-            let expanded = shellexpand::tilde(r).to_string();
-            PathBuf::from(expanded)
-        }
-        _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-    }
-}
-
 impl Tool for GlobTool {
     fn name(&self) -> &str {
         "glob"
@@ -402,7 +408,7 @@ impl Tool for GlobTool {
     }
 
     fn execute(&self, args: serde_json::Value) -> ToolResult {
-        run_glob(&args, None)
+        run_glob_in(&args, None, self.working_dir.as_deref())
     }
 
     /// Runs the blocking traversal on a dedicated thread so a slow or stalled
@@ -414,8 +420,12 @@ impl Tool for GlobTool {
         session: &'a LlmSession,
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
         let token = session.cancellation_token_arc();
+        let working_dir = self.working_dir.clone();
         async move {
-            let res = tokio::task::spawn_blocking(move || run_glob(&args, Some(&token))).await;
+            let res = tokio::task::spawn_blocking(move || {
+                run_glob_in(&args, Some(&token), working_dir.as_deref())
+            })
+            .await;
             match res {
                 Ok(r) => r,
                 Err(e) => ToolResult::error(format!("Error: glob task failed: {e}")),

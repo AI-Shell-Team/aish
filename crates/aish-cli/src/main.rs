@@ -30,6 +30,7 @@ impl<'a> MakeWriter<'a> for AnimationAwareMakeWriter {
     }
 }
 
+mod agent_cmd;
 mod attach_remote;
 mod diag_tasks;
 mod diagnose;
@@ -112,6 +113,14 @@ struct Cli {
     // Attach to an existing PTY daemon via socket path (raw terminal passthrough).
     #[arg(long, hide = true)]
     pty_attach: Option<String>,
+
+    // Hidden entry point: run as the shared AI agent daemon.
+    #[arg(long, hide = true)]
+    agent_daemon: bool,
+
+    // Unix socket path for the agent daemon to listen on.
+    #[arg(long, hide = true)]
+    agent_socket: Option<String>,
 
     // Hidden entry point: run as the resident supervisor daemon.
     #[arg(long, hide = true)]
@@ -331,6 +340,13 @@ enum Commands {
     Skill {
         #[command(subcommand)]
         action: SkillSubcommand,
+    },
+
+    /// Hidden advanced/debug/automation client for the shared AI agent daemon
+    #[command(hide = true)]
+    Agent {
+        #[command(subcommand)]
+        action: agent_cmd::AgentAction,
     },
 
     /// Remote C/S extensions: take over sessions, distribute policy,
@@ -736,6 +752,17 @@ fn main() {
         tty_watchdog::disarm();
         if let Err(error) = aish_security::run_sandbox_worker() {
             eprintln!("sandbox worker failed: {}", error);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // Hidden shared AI agent daemon entry. Loads config inside the daemon and
+    // serves the newline JSON-RPC protocol on a per-user Unix socket.
+    if cli.agent_daemon {
+        tty_watchdog::disarm();
+        if let Err(error) = agent_cmd::run_daemon(cli.agent_socket.clone(), cli.config.clone()) {
+            eprintln!("agent daemon failed: {error}");
             std::process::exit(1);
         }
         return;
@@ -1148,6 +1175,13 @@ fn main() {
         std::process::exit(code);
     }
 
+    if matches!(
+        &cli.command,
+        None | Some(Commands::Run) | Some(Commands::Resume { .. })
+    ) {
+        agent_cmd::prepare_shell_agent(cli.agent_socket.clone(), cli.config.clone());
+    }
+
     match cli.command {
         // `aish` or `aish run`: start a fresh shell by default.
         // Use --continue/-c to attach to an existing live session.
@@ -1195,6 +1229,24 @@ fn main() {
         }
         Some(Commands::Uninstall { purge }) => {
             uninstall::run_uninstall(purge);
+        }
+        Some(Commands::Agent { action }) => {
+            if model_override.is_some()
+                || api_key_override.is_some()
+                || api_base_override.is_some()
+                || api_override.is_some()
+            {
+                eprintln!(
+                    "aish agent does not accept --model/--api-key/--api-base/--api overrides; configure them in the shared config"
+                );
+                std::process::exit(2);
+            }
+            if let Err(error) =
+                agent_cmd::run_action(action, cli.agent_socket.clone(), cli.config.clone())
+            {
+                eprintln!("agent error: {error}");
+                std::process::exit(1);
+            }
         }
         Some(Commands::Doctor { fix, json }) => {
             let doctor = aish_shell::doctor::Doctor::new();

@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 aish-core.workspace = true
+aish-agent.workspace = true
 aish-config.workspace = true
 aish-security.workspace = true
 aish-shell.workspace = true

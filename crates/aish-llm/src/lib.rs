@@ -17,6 +17,7 @@ pub mod agents;
 pub mod api;
 pub mod approval_memory;
 pub mod client;
+pub mod context_budget;
 pub mod langfuse;
 pub mod llm_stream;
 pub mod model_id;
@@ -51,6 +52,7 @@ pub use api::{
 };
 pub use approval_memory::{ApprovalChoice, ApprovalMemory};
 pub use client::{LlmClient, LlmResponse};
+pub use context_budget::context_budget_policy_from_config;
 pub use langfuse::{LangfuseClient, LangfuseConfig};
 pub use model_id::{normalize_model_for_provider, resolve_model_for_api, trim_model_name};
 pub use models::{
