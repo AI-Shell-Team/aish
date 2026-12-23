@@ -699,6 +699,7 @@ shell:
     incomplete_response: "Der Anbieter hat die Antwort vorzeitig beendet. Prüfe das Ausgabelimit oder versuche ein anderes Modell."
     partial_turn_saved: "Die abgeschlossenen Werkzeugschritte dieses Durchgangs wurden gespeichert ({steps} Schritte). Die Arbeit vor dem Fehler geht nicht verloren; geben Sie eine neue Aufgabe ein oder ;retry, um ab dem gespeicherten Punkt fortzufahren."
     partial_turn_saved_limit: "Die abgeschlossenen Werkzeugschritte dieses Durchgangs wurden vor dem Stopp am Iterationslimit gespeichert ({steps} Schritte). Die Arbeit bleibt erhalten; geben Sie eine neue Aufgabe ein oder ;retry, um ab dem gespeicherten Punkt fortzufahren."
+    partial_turn_saved_cancelled: "Die abgeschlossenen Werkzeugschritte dieses Durchgangs wurden vor dem Abbruch gespeichert ({steps} Schritte). Die Arbeit bleibt erhalten; geben Sie eine neue Aufgabe ein oder ;retry, um ab dem gespeicherten Punkt fortzufahren."
     llm_error_details_title: "Debug-Details"
     tool_args_json_invalid_hint: "❌ Anfrage fehlgeschlagen, bitte erneut versuchen."
   prompt:

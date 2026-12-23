@@ -30,12 +30,21 @@ pub fn is_turn_note(content: &str) -> bool {
     content.trim_start().starts_with(TURN_NOTE_PREFIX)
 }
 
+/// Synthetic note appended after a cancelled turn's completed tool evidence.
+pub const TURN_NOTE_CANCELLED: &str =
+    "[turn interrupted by user cancellation; the tool results above are completed evidence — do not re-run completed side effects]";
+
+/// Synthetic note appended after a provider-error turn's completed tool evidence.
+pub const TURN_NOTE_PROVIDER_ERROR: &str =
+    "[turn interrupted by a provider error before completion; the tool results above are partial evidence — do not re-run completed side effects]";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PartialTurnStop {
     ProviderError,
     EmptyResponse,
     IncompleteResponse,
     IterationLimit,
+    Cancelled,
 }
 
 /// Classify a fact string into a memory category using keyword matching.
@@ -242,6 +251,9 @@ pub struct AiHandler {
     project_instructions_limits: ProjectInstructionsLimits,
     project_instructions_redactor: Option<Arc<dyn Fn(&str) -> String + Send + Sync>>,
     last_partial_turn_limit: bool,
+    /// Whether the most recent partial turn was stopped by user
+    /// cancellation; selects the matching user hint.
+    last_partial_turn_cancelled: bool,
     /// The supervisor's durable memory, injected into a worker's system prompt
     /// as standing rules (preferences and environment facts only). `None`
     /// leaves the prompt exactly as it was before this existed.
@@ -287,6 +299,7 @@ impl AiHandler {
             project_instructions_redactor: None,
             last_partial_turn_steps: 0,
             last_partial_turn_limit: false,
+            last_partial_turn_cancelled: false,
             supervisor_memory: None,
             agent_bridge: None,
         }
@@ -837,8 +850,20 @@ impl AiHandler {
         self.prompt_manager.render("failure_diagnose", &vars)
     }
 
+    /// Reset hints from the previous partial turn before a new turn starts.
+    fn reset_partial_turn_hint(&mut self) {
+        self.last_partial_turn_steps = 0;
+        self.last_partial_turn_limit = false;
+        self.last_partial_turn_cancelled = false;
+    }
+
     /// Handle an AI question: send to LLM and return the response text.
     pub async fn handle_question(&mut self, question: &str) -> aish_core::Result<String> {
+        // Reset hints from the previous turn before any await; a cancelled
+        // turn that is dropped before process_input must not report stale
+        // saved-step counts.
+        self.reset_partial_turn_hint();
+
         // Step 1: Process @skill references in the question
         let question_processed = self.inject_skill_prefix(question);
         let mut bridge_turn = self.agent_bridge.as_ref().map(|bridge| {
@@ -972,8 +997,7 @@ impl AiHandler {
             Ok(result) => {
                 // Clear the stale partial-turn count so a later error path
                 // never reports evidence from an already-completed turn.
-                self.last_partial_turn_steps = 0;
-                self.last_partial_turn_limit = false;
+                self.reset_partial_turn_hint();
                 result
             }
             Err(err) => {
@@ -1071,6 +1095,7 @@ impl AiHandler {
         let stop = match error {
             aish_core::AishError::EmptyResponse => PartialTurnStop::EmptyResponse,
             aish_core::AishError::IncompleteResponse => PartialTurnStop::IncompleteResponse,
+            aish_core::AishError::Cancelled => PartialTurnStop::Cancelled,
             _ => PartialTurnStop::ProviderError,
         };
         self.commit_partial_messages(question_processed, &partial, stop);
@@ -1089,6 +1114,29 @@ impl AiHandler {
         );
     }
 
+    /// Issue #779: commit evidence from a turn whose future was dropped by
+    /// the shell's Ctrl+C select before `handle_question` returned. The
+    /// session snapshots each completed tool round before awaiting the
+    /// provider, so the drained slice is complete and paired. The user
+    /// question is recovered from the slice's leading user message.
+    ///
+    /// Safe to call after `handle_question`'s own `Cancelled` path already
+    /// committed the turn: an empty buffer is a no-op and keeps the recorded
+    /// step count for the user hint.
+    pub fn commit_cancelled_turn(&mut self) {
+        let partial = self.llm_session.take_last_partial_turn();
+        if partial.is_empty() {
+            return;
+        }
+        let question = partial
+            .first()
+            .filter(|m| m.role == "user")
+            .and_then(|m| m.content.as_ref())
+            .and_then(|content| content.to_text())
+            .unwrap_or_default();
+        self.commit_partial_messages(&question, &partial, PartialTurnStop::Cancelled);
+    }
+
     /// Shared commit path: append the user message, the completed
     /// tool-call/tool-result pairs (redacted), and a synthetic assistant
     /// note describing why the turn stopped. `stop` selects the note text
@@ -1100,8 +1148,7 @@ impl AiHandler {
         stop: PartialTurnStop,
     ) {
         if partial.is_empty() {
-            self.last_partial_turn_steps = 0;
-            self.last_partial_turn_limit = false;
+            self.reset_partial_turn_hint();
             return;
         }
         // The session prepends the user message; the shell commits it here
@@ -1111,8 +1158,12 @@ impl AiHandler {
         } else {
             partial
         };
-        self.last_partial_turn_steps = tool_messages.len();
+        self.last_partial_turn_steps = tool_messages
+            .iter()
+            .filter(|message| message.role == "tool")
+            .count();
         self.last_partial_turn_limit = stop == PartialTurnStop::IterationLimit;
+        self.last_partial_turn_cancelled = stop == PartialTurnStop::Cancelled;
 
         if tool_messages.is_empty() {
             return;
@@ -1130,15 +1181,14 @@ impl AiHandler {
             PartialTurnStop::IterationLimit => {
                 "[turn stopped by the user at the tool-call iteration limit; the tool results above are completed evidence — do not re-run completed side effects]"
             }
+            PartialTurnStop::Cancelled => TURN_NOTE_CANCELLED,
             PartialTurnStop::EmptyResponse => {
                 "[turn status: inconclusive; reason: empty_response; the tool results above are completed evidence — do not re-run completed side effects]"
             }
             PartialTurnStop::IncompleteResponse => {
                 "[turn status: incomplete; reason: incomplete_response; the tool results above are completed evidence — do not re-run completed side effects]"
             }
-            PartialTurnStop::ProviderError => {
-                "[turn interrupted by a provider error before completion; the tool results above are partial evidence — do not re-run completed side effects]"
-            }
+            PartialTurnStop::ProviderError => TURN_NOTE_PROVIDER_ERROR,
         };
         debug_assert!(
             is_turn_note(note),
@@ -1149,6 +1199,7 @@ impl AiHandler {
         self.context_manager.trim();
         let reason = match stop {
             PartialTurnStop::IterationLimit => "iteration-limit stop",
+            PartialTurnStop::Cancelled => "user cancellation",
             PartialTurnStop::EmptyResponse => "empty provider response",
             PartialTurnStop::IncompleteResponse => "incomplete provider response",
             PartialTurnStop::ProviderError => "provider failure",
@@ -1172,6 +1223,12 @@ impl AiHandler {
     /// shell to pick the matching user hint.
     pub fn last_partial_turn_stopped_at_limit(&self) -> bool {
         self.last_partial_turn_limit
+    }
+
+    /// Whether the most recent partial turn was stopped by user cancellation
+    /// (issue #779); selects the cancellation-specific user hint.
+    pub fn last_partial_turn_stopped_by_cancel(&self) -> bool {
+        self.last_partial_turn_cancelled
     }
 
     /// Convert a turn's intermediate ChatMessages into persistable
@@ -4028,7 +4085,8 @@ mod tests {
 
         // The flag the shell hint reads is set.
         assert!(handler.last_partial_turn_stopped_at_limit());
-        assert_eq!(handler.last_partial_turn_step_count(), 2);
+        assert!(!handler.last_partial_turn_stopped_by_cancel());
+        assert_eq!(handler.last_partial_turn_step_count(), 1);
 
         let context = handler.build_context_messages();
         let roles: Vec<&str> = context.iter().map(|m| m.role.as_str()).collect();
@@ -4050,6 +4108,7 @@ mod tests {
             PartialTurnStop::EmptyResponse,
             PartialTurnStop::IncompleteResponse,
             PartialTurnStop::IterationLimit,
+            PartialTurnStop::Cancelled,
         ] {
             let mut handler = test_handler();
             let partial = [
@@ -4708,6 +4767,162 @@ mod tests {
             20,
             "no tool re-executed when the evidence was replayed"
         );
+
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Issue #779 end-to-end: the shell races `handle_question` against a
+    /// cancellation poll and drops the losing future while it waits on the
+    /// provider. After the first tool round completed and the second request
+    /// was in flight, committing the dropped turn must persist the original
+    /// question, the paired tool evidence, and a cancellation note so the
+    /// next turn can answer from what already ran.
+    #[tokio::test]
+    async fn handle_question_dropped_by_cancel_commits_tool_evidence_end_to_end() {
+        use std::io::{Read, Write};
+
+        struct LocalProbe {
+            executions: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Tool for LocalProbe {
+            fn name(&self) -> &str {
+                "grep"
+            }
+            fn description(&self) -> &str {
+                "local counting probe"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            fn execute(&self, _args: serde_json::Value) -> aish_llm::ToolResult {
+                self.executions
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                aish_llm::ToolResult::success("host is offline")
+            }
+        }
+
+        let tool_chunk = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            serde_json::json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_779",
+                            "type": "function",
+                            "function": {"name": "grep", "arguments": "{}"},
+                        }],
+                    },
+                    "finish_reason": null,
+                }],
+            })
+        );
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served_c = served.clone();
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_c = shutdown.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !shutdown_c.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 65536];
+                        let _ = stream.read(&mut buf);
+                        let n = served_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if n == 0 {
+                            let http = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                tool_chunk.len(),
+                                tool_chunk
+                            );
+                            let _ = stream.write_all(http.as_bytes());
+                        } else {
+                            // Hold the second request open: the future is
+                            // dropped here by the cancellation branch.
+                            while !shutdown_c.load(std::sync::atomic::Ordering::SeqCst) {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handler = AiHandler::new(
+            LlmSession::new(&format!("http://{addr}/v1"), "key", "model", None, None),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(SkillManager::new())),
+            MemoryConfig::default(),
+            100,
+            100,
+            None,
+            ContextBudgetPolicy {
+                enabled: false,
+                ..Default::default()
+            },
+            false,
+        );
+        handler.register_tool(Box::new(LocalProbe {
+            executions: executions.clone(),
+        }));
+
+        let token = handler.llm_session.cancellation_token_arc();
+        let token_c = token.clone();
+        let served_wait = served.clone();
+        let result = tokio::select! {
+            r = handler.handle_question("investigate why the host is offline") => r,
+            _ = async {
+                while served_wait.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                token_c.cancel();
+            } => Err(aish_core::AishError::Cancelled),
+        };
+        assert!(
+            matches!(result, Err(aish_core::AishError::Cancelled)),
+            "expected Cancelled after dropping the stalled request"
+        );
+        assert_eq!(
+            executions.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the first tool round really executed once"
+        );
+
+        handler.commit_cancelled_turn();
+        assert!(handler.last_partial_turn_stopped_by_cancel());
+        assert_eq!(handler.last_partial_turn_step_count(), 1);
+
+        let context = handler.build_context_messages();
+        let turn: Vec<&ChatMessage> = context.iter().filter(|m| m.role != "system").collect();
+        let roles: Vec<&str> = turn.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool", "assistant"]);
+        assert_eq!(
+            turn[0].text_content(),
+            Some("investigate why the host is offline")
+        );
+        assert_eq!(
+            turn[2].tool_call_id.as_deref(),
+            Some("call_779"),
+            "tool result stays paired with the assistant call"
+        );
+        let note = turn[3].text_content().unwrap_or_default();
+        assert!(note.contains("user cancellation"), "{note}");
+        assert!(!note.contains("provider error"), "{note}");
+        assert!(is_turn_note(&note));
+
+        // A second call after the turn was already committed is a no-op and
+        // keeps the recorded step count for the shell hint.
+        handler.commit_cancelled_turn();
+        assert_eq!(handler.last_partial_turn_step_count(), 1);
+        assert!(handler.last_partial_turn_stopped_by_cancel());
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
     }

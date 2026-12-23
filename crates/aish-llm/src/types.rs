@@ -732,6 +732,18 @@ impl Default for CancellationToken {
     }
 }
 
+/// Resolve once the cancellation token fires. Races in-flight provider awaits
+/// so a cancelled turn returns (and preserves partial evidence) even when the
+/// transport stalls without sending another chunk.
+pub(crate) async fn wait_for_cancellation(token: &CancellationToken) {
+    loop {
+        if token.is_cancelled() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

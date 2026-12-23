@@ -699,6 +699,7 @@ shell:
     incomplete_response: "Le fournisseur a terminé cette réponse avant qu’elle soit complète. Vérifiez la limite de sortie ou essayez un autre modèle."
     partial_turn_saved: "Les etapes d'outils completees de ce tour ont ete sauvegardees ({steps} etapes). Le travail precedent l'erreur n'est pas perdu ; saisissez une nouvelle tache ou ;retry pour reprendre depuis le point sauvegarde."
     partial_turn_saved_limit: "Les etapes d'outils completees de ce tour ont ete sauvegardees ({steps} etapes) avant l'arret a la limite d'iterations. Le travail est conserve ; saisissez une nouvelle tache ou ;retry pour reprendre depuis le point sauvegarde."
+    partial_turn_saved_cancelled: "Les etapes d'outils completees de ce tour ont ete sauvegardees ({steps} etapes) avant l'annulation du tour. Le travail est conserve ; saisissez une nouvelle tache ou ;retry pour reprendre depuis le point sauvegarde."
     llm_error_details_title: "Details de debogage"
     tool_args_json_invalid_hint: "❌ La requete a echoue, veuillez reessayer."
   prompt:

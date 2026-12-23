@@ -10,7 +10,7 @@ use crate::notice::{NoticeSource, StepNotice, LAST_STEP_NOTICE, LOOP_NOTICE_AT};
 use crate::prompt::{PromptAssembly, PromptContext};
 use crate::session::LlmSession;
 use crate::streaming::{SseEvent, StreamParser};
-use crate::types::{ChatMessage, MessageContent, ToolCall, ToolSpec};
+use crate::types::{wait_for_cancellation, ChatMessage, MessageContent, ToolCall, ToolSpec};
 use crate::usage::TokenUsage;
 use aish_core::AishError;
 
@@ -92,8 +92,15 @@ impl LoopOutcome {
     }
 
     pub fn cancelled() -> Self {
+        Self::cancelled_with_messages(Vec::new())
+    }
+
+    /// Cancellation that keeps the completed assistant/tool rounds already
+    /// accumulated, so the parent can show the evidence collected before the
+    /// user interrupted (issue #779).
+    pub fn cancelled_with_messages(messages: Vec<ChatMessage>) -> Self {
         let outcome = extract_spawn_outcome(TerminationKind::Cancelled, &OutcomeConfig::default());
-        Self::from_spawn_outcome(outcome, Vec::new(), Some(AishError::Cancelled))
+        Self::from_spawn_outcome(outcome, messages, Some(AishError::Cancelled))
     }
 
     /// Fatal outcome that retains messages accumulated before the error.
@@ -136,10 +143,11 @@ pub async fn run_tool_loop_until_done(
     let mut pending: Vec<StepNotice> = Vec::new();
     let mut injected: Vec<StepNotice> = Vec::new();
     let mut repeat = RepeatTrack::default();
+    session.replace_partial_turn(Vec::new());
 
     loop {
         if session.cancellation_token().is_cancelled() {
-            return LoopOutcome::cancelled();
+            return LoopOutcome::cancelled_with_messages(loop_messages);
         }
 
         if iterations >= config.max_turns {
@@ -217,7 +225,7 @@ pub async fn run_tool_loop_until_done(
             Err(AishError::Cancelled) => {
                 session.restore_step_notices(std::mem::take(&mut injected));
                 emit_generation_end(session);
-                return LoopOutcome::cancelled();
+                return LoopOutcome::cancelled_with_messages(loop_messages);
             }
             Err(first) if config.stream => {
                 tracing::warn!(
@@ -241,7 +249,7 @@ pub async fn run_tool_loop_until_done(
                     Err(AishError::Cancelled) => {
                         session.restore_step_notices(std::mem::take(&mut injected));
                         emit_generation_end(session);
-                        return LoopOutcome::cancelled();
+                        return LoopOutcome::cancelled_with_messages(loop_messages);
                     }
                     Err(second) => {
                         session.restore_step_notices(std::mem::take(&mut injected));
@@ -338,6 +346,17 @@ pub async fn run_tool_loop_until_done(
         }
 
         for (index, tc) in normalized.calls.iter().enumerate() {
+            // Never dispatch a new tool after cancellation. Backfill the
+            // pending calls so the returned partial slice stays paired.
+            if session.cancellation_token().is_cancelled() {
+                for rest in &normalized.calls[index..] {
+                    loop_messages.push(ChatMessage::tool_result(
+                        &rest.id,
+                        "[skipped: turn interrupted by cancellation]",
+                    ));
+                }
+                return LoopOutcome::cancelled_with_messages(loop_messages);
+            }
             let result = if normalized.conflicting_ids.contains(&tc.id) {
                 crate::types::ToolResult::error(format!(
                     "conflicting duplicate tool call ID rejected: {}; no call was dispatched",
@@ -361,10 +380,23 @@ pub async fn run_tool_loop_until_done(
             let tool_msg = ChatMessage::tool_result(&tc.id, result.output);
             messages.push(tool_msg.clone());
             loop_messages.push(tool_msg);
+
+            // Publish a paired snapshot after every completed result so a
+            // cancellation fallback keeps earlier results even when a later
+            // call in the same batch hangs.
+            let mut snapshot = loop_messages.clone();
+            for rest in &normalized.calls[index + 1..] {
+                snapshot.push(ChatMessage::tool_result(
+                    &rest.id,
+                    "[skipped: turn interrupted by cancellation]",
+                ));
+            }
+            session.replace_partial_turn(snapshot.clone());
+
             // User Ctrl+C during a tool cancels the session token; stop before
             // another LLM "thinking" turn invents a timeout story.
             if session.cancellation_token().is_cancelled() {
-                return LoopOutcome::cancelled();
+                return LoopOutcome::cancelled_with_messages(snapshot);
             }
             if end_turn {
                 // The tool ended the turn. Asking the model to continue would
@@ -465,15 +497,18 @@ async fn request_turn(
     stream: bool,
     turn_seq: u32,
 ) -> Result<TurnReply, AishError> {
-    let response = session
-        .chat_completion_raw(
+    let cancel = session.cancellation_token_arc();
+    let response = tokio::select! {
+        biased;
+        _ = wait_for_cancellation(&cancel) => return Err(AishError::Cancelled),
+        r = session.chat_completion_raw(
             messages,
             tools,
             stream,
             session.loop_temperature(),
             session.loop_max_tokens(),
-        )
-        .await?;
+        ) => r?,
+    };
 
     match response {
         LlmResponse::Json(json) => {
@@ -579,13 +614,19 @@ async fn consume_turn_stream(
     let mut reasoning_started = false;
     let mut content_preview_started = false;
     let mut usage = TokenUsage::default();
+    let cancel = session.cancellation_token_arc();
 
     while !stream_done {
         if session.cancellation_token().is_cancelled() {
             return Err(AishError::Cancelled);
         }
 
-        match stream.chunk().await {
+        let chunk_result = tokio::select! {
+            biased;
+            _ = wait_for_cancellation(&cancel) => return Err(AishError::Cancelled),
+            r = stream.chunk() => r,
+        };
+        match chunk_result {
             Ok(Some(chunk)) => {
                 push_utf8(&mut text_buffer, &mut pending_utf8, &chunk);
             }
@@ -1339,6 +1380,16 @@ mod tests {
             session.cancellation_token().is_cancelled(),
             "session token must stay cancelled"
         );
+        assert_eq!(
+            outcome
+                .new_messages
+                .iter()
+                .map(|m| m.role.as_str())
+                .collect::<Vec<_>>(),
+            vec!["assistant", "tool"],
+            "cancellation must keep the completed tool round"
+        );
+        assert_eq!(outcome.new_messages[1].text_content(), Some("已中断"));
     }
 
     /// A tool that ends the turn, like `ask_supervisor` does.

@@ -1251,6 +1251,7 @@ shell:
     incomplete_response: "提供方在回答完成前结束了响应。请检查输出上限或尝试其他模型。"
     partial_turn_saved: "已保存本轮已完成的工具执行记录（{steps} 步），失败前的工作不会丢失；输入新任务或 ;重试 可从保存点继续。"
     partial_turn_saved_limit: "已在达到轮次上限停止前保存本轮已完成的工具执行记录（{steps} 步），已完成的工作不会丢失；输入新任务或 ;重试 可从保存点继续。"
+    partial_turn_saved_cancelled: "已在本轮取消前保存已完成的工具执行记录（{steps} 步），已完成的工作不会丢失；输入新任务或 ;重试 可从保存点继续。"
     llm_error_details_title: "调试详情"
     tool_args_json_invalid_hint: "❌ 请求失败，请重试。"
     pty_error: "PTY 错误：{error}"

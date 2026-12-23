@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -1424,6 +1425,29 @@ extern "C" fn install_sigint_handler(_: std::ffi::c_int) {
 async fn poll_cancelled(token: *const CancellationToken) {
     while !unsafe { &*token }.is_cancelled() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Race an AI turn against Ctrl+C, but let cancellation-aware session and
+/// sub-agent loops finish their partial-evidence commit before dropping the
+/// future. Falls back to cancelling immediately after the grace window.
+async fn await_ai_with_cancel<F>(
+    future: F,
+    token: *const CancellationToken,
+) -> aish_core::Result<String>
+where
+    F: Future<Output = aish_core::Result<String>>,
+{
+    tokio::pin!(future);
+    tokio::select! {
+        biased;
+        result = &mut future => result,
+        _ = poll_cancelled(token) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), &mut future).await {
+                Ok(result) => result,
+                Err(_) => Err(aish_core::AishError::Cancelled),
+            }
+        }
     }
 }
 
@@ -8890,14 +8914,10 @@ impl AishShell {
                     let token_ptr =
                         self.ai_handler.cancellation_token() as *const CancellationToken;
                     let ai_start = std::time::Instant::now();
-                    let result = runtime.block_on(async {
-                        tokio::select! {
-                            r = self.ai_handler.handle_question(&question) => r,
-                            _ = poll_cancelled(token_ptr) => {
-                                Err(aish_core::AishError::Cancelled)
-                            }
-                        }
-                    });
+                    let result = runtime.block_on(await_ai_with_cancel(
+                        self.ai_handler.handle_question(&question),
+                        token_ptr,
+                    ));
                     let ai_elapsed = ai_start.elapsed().as_secs_f64();
                     esc_watcher.stop();
                     Self::restore_ai_sigint_handler(old_sigint);
@@ -8981,7 +9001,9 @@ impl AishShell {
                         Err(aish_core::AishError::Cancelled) => {
                             self.animation.stop();
                             self.sub_agent_animation.stop();
+                            self.ai_handler.commit_cancelled_turn();
                             println!("{}", theme::warning(&t("shell.interrupted")));
+                            self.report_partial_turn_saved();
                         }
                         Err(e) => {
                             if !matches!(
@@ -9069,14 +9091,10 @@ impl AishShell {
                                 );
                                 let token_ptr = self.ai_handler.cancellation_token()
                                     as *const CancellationToken;
-                                let result = runtime.block_on(async {
-                                    tokio::select! {
-                                        r = self.ai_handler.handle_question(&question) => r,
-                                        _ = poll_cancelled(token_ptr) => {
-                                            Err(aish_core::AishError::Cancelled)
-                                        }
-                                    }
-                                });
+                                let result = runtime.block_on(await_ai_with_cancel(
+                                    self.ai_handler.handle_question(&question),
+                                    token_ptr,
+                                ));
                                 esc_watcher.stop();
                                 Self::restore_ai_sigint_handler(old_sigint);
                                 self.sync_state_from_pty_cwd();
@@ -9111,7 +9129,9 @@ impl AishShell {
                                     Err(aish_core::AishError::Cancelled) => {
                                         self.animation.stop();
                                         self.sub_agent_animation.stop();
+                                        self.ai_handler.commit_cancelled_turn();
                                         println!("{}", theme::warning(&t("shell.interrupted")));
+                                        self.report_partial_turn_saved();
                                     }
                                     Err(e) => {
                                         if !matches!(
@@ -9513,14 +9533,10 @@ impl AishShell {
                         return false;
                     }
                 };
-                let result = runtime.block_on(async {
-                    tokio::select! {
-                        r = self.ai_handler.handle_question(&question) => r,
-                        _ = poll_cancelled(token_ptr) => {
-                            Err(aish_core::AishError::Cancelled)
-                        }
-                    }
-                });
+                let result = runtime.block_on(await_ai_with_cancel(
+                    self.ai_handler.handle_question(&question),
+                    token_ptr,
+                ));
                 esc_watcher.stop();
                 Self::restore_ai_sigint_handler(old_sigint);
                 self.sync_state_from_pty_cwd();
@@ -9544,7 +9560,9 @@ impl AishShell {
                     }
                     Err(aish_core::AishError::Cancelled) => {
                         self.sub_agent_animation.stop();
+                        self.ai_handler.commit_cancelled_turn();
                         println!("{}", theme::warning(&t("shell.interrupted")));
+                        self.report_partial_turn_saved();
                     }
                     Err(e) => {
                         if !matches!(
@@ -9646,6 +9664,8 @@ impl AishShell {
         // use the matching hint so the saved evidence is not misdescribed.
         let key = if self.ai_handler.last_partial_turn_stopped_at_limit() {
             "shell.error.partial_turn_saved_limit"
+        } else if self.ai_handler.last_partial_turn_stopped_by_cancel() {
+            "shell.error.partial_turn_saved_cancelled"
         } else {
             "shell.error.partial_turn_saved"
         };
@@ -17367,6 +17387,57 @@ impl AishShell {
         ))
     }
 
+    /// Return the tool-loop tail of a partial slice, skipping its leading
+    /// user message because callers push that entry once themselves.
+    fn partial_tail(partial: &[ChatMessage]) -> &[ChatMessage] {
+        if partial.first().is_some_and(|m| m.role == "user") {
+            &partial[1..]
+        } else {
+            partial
+        }
+    }
+
+    fn append_remote_history_tail(
+        history: &Arc<Mutex<Vec<ChatMessage>>>,
+        user: &str,
+        tail: &[ChatMessage],
+        note: Option<&str>,
+    ) {
+        if tail.is_empty() {
+            return;
+        }
+        let mut h = history.lock().unwrap();
+        h.push(ChatMessage::user(user));
+        h.extend_from_slice(tail);
+        if let Some(note) = note {
+            h.push(ChatMessage::assistant(note));
+        }
+        truncate_ssh_history(&mut h);
+    }
+
+    /// Append a cancelled (or failed) remote-session turn's completed tool
+    /// evidence to the shared SSH conversation history.
+    fn append_remote_partial_turn(
+        history: &Arc<Mutex<Vec<ChatMessage>>>,
+        user: &str,
+        partial: &[ChatMessage],
+        note: &str,
+    ) {
+        Self::append_remote_history_tail(history, user, Self::partial_tail(partial), Some(note));
+    }
+
+    /// Wait briefly for a detached remote LLM thread to finish committing
+    /// its partial-turn history before the shell returns the prompt to the
+    /// user, so an immediate follow-up sees the evidence (issue #779).
+    fn wait_for_remote_history_commit(committed: &std::sync::atomic::AtomicBool) {
+        let start = std::time::Instant::now();
+        while !committed.load(std::sync::atomic::Ordering::SeqCst)
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     /// Build an AI callback for session commands (SSH, telnet).
     /// Uses the same oracle prompt as local aish (with remote host context),
     /// streaming output, thinking animation, and ShellRenderer for display.
@@ -17427,6 +17498,10 @@ impl AishShell {
                 let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let cancelled_cb = cancelled.clone();
                 let cancelled_fu = cancelled.clone();
+                let cancelled_th = cancelled.clone();
+                let history_committed =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let history_committed_th = history_committed.clone();
 
                 // Shared reasoning state for cleanup after cancellation
                 let reasoning_active_main =
@@ -17726,19 +17801,33 @@ impl AishShell {
                     }
                     let process_result = result.ok();
                     let text = process_result.as_ref().map(|r| r.text.clone());
+                    let partial = session.take_last_partial_turn();
 
                     // Update conversation history
                     {
                         let mut h = conversation_history_th.lock().unwrap();
                         h.push(ChatMessage::user(&followup_prompt));
-                        if let Some(ref pr) = process_result {
+                        if let Some(pr) = &process_result {
                             h.extend(pr.new_messages.clone());
                             if pr.new_messages.is_empty() {
                                 h.push(ChatMessage::assistant(&pr.text));
                             }
+                        } else if !partial.is_empty() {
+                            let tail = Self::partial_tail(&partial);
+                            h.extend_from_slice(tail);
+                            if !tail.is_empty() {
+                                h.push(ChatMessage::assistant(
+                                    if cancelled_th.load(std::sync::atomic::Ordering::SeqCst) {
+                                        crate::ai_handler::TURN_NOTE_CANCELLED
+                                    } else {
+                                        crate::ai_handler::TURN_NOTE_PROVIDER_ERROR
+                                    },
+                                ));
+                            }
                         }
                         truncate_ssh_history(&mut h);
                     }
+                    history_committed_th.store(true, std::sync::atomic::Ordering::SeqCst);
 
                     // Render analysis
                     if let Some(ref t) = text {
@@ -17814,6 +17903,7 @@ impl AishShell {
                             let osender = output_sender.clone();
                             let done_rx = std::sync::Mutex::new(llm_done_rx);
                             let cancelled_f = cancelled_fu.clone();
+                            let history_committed_fu = history_committed.clone();
                             let session_cancel_token_f = session_cancel_token.clone();
                             let anim_fu = anim_f.clone();
                             let followup: Box<aish_pty::FollowupCallback> = Box::new(
@@ -17969,6 +18059,9 @@ impl AishShell {
                                         }
                                     }
                                 }
+                                if cancelled_f.load(std::sync::atomic::Ordering::SeqCst) {
+                                    Self::wait_for_remote_history_commit(&history_committed_fu);
+                                }
                                 None
                             },
                         );
@@ -18118,6 +18211,10 @@ impl AishShell {
                         reasoning_lines_main.store(0, std::sync::atomic::Ordering::SeqCst);
                         let _ = std::io::stdout().flush();
                     }
+                }
+
+                if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                    Self::wait_for_remote_history_commit(&history_committed);
                 }
 
                 result
@@ -18377,6 +18474,7 @@ impl AishShell {
             let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let cancelled_t = cancelled.clone();
             let cancelled_fu = cancelled.clone();
+            let history_committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
             // Done signal: LLM thread sends when all rendering is complete.
             // The followup closure waits on this so the forwarding loop only
@@ -18422,10 +18520,11 @@ impl AishShell {
             let audit_user_th = audit_user_cb.clone();
             let audit_host_th = dossier_host.clone();
             let usage_merge_th = usage_merge_cb.clone();
+            let history_committed_th = history_committed.clone();
 
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Runtime::new().unwrap();
-                let result = rt.block_on(async {
+                let (result, partial) = rt.block_on(async {
                     let mut session = LlmSession::with_context(
                         stream_context_from_parts(
                             &api_base_t,
@@ -18739,9 +18838,30 @@ impl AishShell {
                     if let Some(merge) = &usage_merge_th {
                         merge(&aux_stats);
                     }
-                    result
+                    let partial = session.take_last_partial_turn();
+                    (result, partial)
                 });
                 if cancelled_t.load(std::sync::atomic::Ordering::SeqCst) {
+                    if !partial.is_empty() {
+                        Self::append_remote_partial_turn(
+                            &conversation_history_t,
+                            &context_for_thread,
+                            &partial,
+                            crate::ai_handler::TURN_NOTE_CANCELLED,
+                        );
+                    } else if let Ok(pr) = &result {
+                        // An Agent short-circuit cancel returns Ok with the
+                        // parent-side tool call plus the sub-agent's completed
+                        // evidence inside the tool result. Keep that pair in
+                        // history so the next turn can answer from it.
+                        Self::append_remote_history_tail(
+                            &conversation_history_t,
+                            &context_for_thread,
+                            &pr.new_messages,
+                            Some(crate::ai_handler::TURN_NOTE_CANCELLED),
+                        );
+                    }
+                    history_committed_th.store(true, std::sync::atomic::Ordering::SeqCst);
                     return;
                 }
                 let process_result = result.ok();
@@ -18751,14 +18871,23 @@ impl AishShell {
                 {
                     let mut h = conversation_history_t.lock().unwrap();
                     h.push(ChatMessage::user(&context_for_thread));
-                    if let Some(ref pr) = process_result {
+                    if let Some(pr) = &process_result {
                         h.extend(pr.new_messages.clone());
                         if pr.new_messages.is_empty() {
                             h.push(ChatMessage::assistant(&pr.text));
                         }
+                    } else if !partial.is_empty() {
+                        let tail = Self::partial_tail(&partial);
+                        h.extend_from_slice(tail);
+                        if !tail.is_empty() {
+                            h.push(ChatMessage::assistant(
+                                crate::ai_handler::TURN_NOTE_PROVIDER_ERROR,
+                            ));
+                        }
                     }
                     truncate_ssh_history(&mut h);
                 }
+                history_committed_th.store(true, std::sync::atomic::Ordering::SeqCst);
 
                 // Build AiResponse from text
                 let ai_response = match text {
@@ -19050,6 +19179,7 @@ impl AishShell {
                         output_sender: std::sync::mpsc::Sender<aish_pty::BashExecResult>,
                         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
                         cancel_token: Option<std::sync::Arc<CancellationToken>>,
+                        history_committed: std::sync::Arc<std::sync::atomic::AtomicBool>,
                         animation: std::sync::Arc<crate::animation::SharedAnimation>,
                     ) -> Box<aish_pty::FollowupCallback> {
                         Box::new(
@@ -19076,6 +19206,7 @@ impl AishShell {
                                     if let Some(rx) = event_rx.lock().unwrap().take() {
                                         drop(rx);
                                     }
+                                    AishShell::wait_for_remote_history_commit(&history_committed);
                                     return None;
                                 }
                                 let _ = output_sender.send(aish_pty::BashExecResult {
@@ -19108,6 +19239,7 @@ impl AishShell {
                                                     new_sender,
                                                     cancelled.clone(),
                                                     cancel_token.clone(),
+                                                    history_committed.clone(),
                                                     animation.clone(),
                                                 )),
                                                 ask_user: None,
@@ -19380,7 +19512,11 @@ impl AishShell {
                                         }
                                     }
                                 }
-                                chain_result.unwrap_or(None)
+                                let result = chain_result.unwrap_or(None);
+                                if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                                    AishShell::wait_for_remote_history_commit(&history_committed);
+                                }
+                                result
                             },
                         )
                     }
@@ -19392,6 +19528,7 @@ impl AishShell {
                         output_sender,
                         cancelled_fu,
                         session_cancel_token,
+                        history_committed.clone(),
                         animation.clone(),
                     );
                     Some(aish_pty::AiResponse {
@@ -19403,7 +19540,12 @@ impl AishShell {
                 }
                 // Normal completion — AiResponse already built by LLM thread
                 Some(CallbackEvent::Done(ai_response)) => ai_response,
-                None => None,
+                None => {
+                    if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                        AishShell::wait_for_remote_history_commit(&history_committed);
+                    }
+                    None
+                }
             }
         }))
     }
@@ -21196,6 +21338,57 @@ fn extract_remote_host(command: &str) -> Option<String> {
 #[cfg(test)]
 mod extract_remote_host_tests {
     use super::extract_remote_host;
+
+    /// Issue #779 remote-session helper: a cancelled turn's completed
+    /// tool round must be appended to the shared SSH history with the
+    /// original user question, paired call/result, and a cancellation note.
+    #[test]
+    fn remote_cancelled_turn_appends_paired_evidence_and_note() {
+        use std::sync::{Arc, Mutex};
+
+        let history: Arc<Mutex<Vec<aish_llm::ChatMessage>>> = Arc::new(Mutex::new(Vec::new()));
+        let partial = [
+            aish_llm::ChatMessage::user("check host"),
+            {
+                let mut assistant = aish_llm::ChatMessage::assistant("");
+                assistant.content = None;
+                assistant.tool_calls = Some(vec![aish_llm::ToolCall {
+                    id: "call_779".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"hostname"}"#.into(),
+                    provider_metadata: None,
+                }]);
+                assistant
+            },
+            aish_llm::ChatMessage::tool_result("call_779", "xzxserver"),
+        ];
+
+        super::AishShell::append_remote_partial_turn(
+            &history,
+            "check host",
+            &partial,
+            crate::ai_handler::TURN_NOTE_CANCELLED,
+        );
+        let h = history.lock().unwrap();
+        let roles: Vec<&str> = h.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool", "assistant"]);
+        assert_eq!(h[0].text_content(), Some("check host"));
+        assert_eq!(h[2].tool_call_id.as_deref(), Some("call_779"));
+        let note = h[3].text_content().unwrap_or_default();
+        assert!(crate::ai_handler::is_turn_note(&note), "{note}");
+        assert!(note.contains("cancellation"), "{note}");
+        drop(h);
+
+        // An empty partial slice (no completed tool evidence) is a no-op.
+        let before = history.lock().unwrap().len();
+        super::AishShell::append_remote_partial_turn(
+            &history,
+            "no evidence",
+            &[],
+            crate::ai_handler::TURN_NOTE_CANCELLED,
+        );
+        assert_eq!(history.lock().unwrap().len(), before);
+    }
 
     // Regression: ssh -q is the quiet flag (no argument). Treating -q as an
     // option-with-arg caused `ssh -q host` to skip `host` and return None,
