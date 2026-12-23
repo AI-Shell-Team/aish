@@ -1010,6 +1010,7 @@ shell:
     not_found: "Session not found: {session_id}"
     cwd_missing: "Saved cwd no longer exists, staying in current directory: {cwd}"
     resumed: "Resumed session: {session_id}"
+    resumed_empty: "Resumed session: {session_id} (no conversation context)"
     selector_title: "Resume session"
     search_placeholder: "Search..."
     no_matches: "No matching sessions."

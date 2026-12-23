@@ -1076,6 +1076,7 @@ shell:
     not_found: "Sitzung nicht gefunden: {session_id}"
     cwd_missing: "Das gespeicherte Arbeitsverzeichnis existiert nicht mehr; aktuelles Verzeichnis wird beibehalten: {cwd}"
     resumed: "Sitzung fortgesetzt: {session_id}"
+    resumed_empty: "Sitzung fortgesetzt: {session_id} (kein Gesprächskontext)"
     selector_title: "Sitzung fortsetzen"
     search_placeholder: "Suchen..."
     no_matches: "Keine passenden Sitzungen."

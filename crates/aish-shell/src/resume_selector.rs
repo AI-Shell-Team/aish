@@ -17,6 +17,7 @@ pub struct ResumeSessionItem {
     pub search_text: String,
     pub project: String,
     pub is_current: bool,
+    pub has_context: bool,
 }
 
 impl ResumeSessionItem {
@@ -52,6 +53,7 @@ impl ResumeSessionItem {
             search_text,
             project,
             is_current: record.session_uuid == current_session_id,
+            has_context: !snapshot.context_messages_snapshot.is_empty(),
         }
     }
 }
@@ -67,6 +69,7 @@ pub fn select_resume_session(items: &[ResumeSessionItem]) -> io::Result<Option<S
         t("shell.resume.search_placeholder"),
         panel_items,
     )
+    .with_selected_value(initial_session_id(items))
     .with_empty_message(t("shell.resume.no_matches"))
     .with_footer(t("shell.resume.selector_footer"));
 
@@ -80,6 +83,14 @@ pub fn select_resume_session(items: &[ResumeSessionItem]) -> io::Result<Option<S
         PanelOutcome::Submitted(SearchSelectOutcome::Action(_, _)) => Ok(None),
         PanelOutcome::Cancelled => Ok(None),
     }
+}
+
+// Sessions arrive newest first. Leave the panel default intact if all are empty.
+fn initial_session_id(items: &[ResumeSessionItem]) -> Option<&str> {
+    items
+        .iter()
+        .find(|item| item.has_context)
+        .map(|item| item.session_id.as_str())
 }
 
 fn to_search_select_item(item: &ResumeSessionItem) -> SearchSelectItem {
@@ -149,6 +160,52 @@ fn truncate_display(value: &str, max_width: usize) -> String {
 mod tests {
     use super::*;
 
+    fn item(id: &str, has_context: bool) -> ResumeSessionItem {
+        let mut state = serde_json::json!({"summary_preview": "deploy docs"});
+        if has_context {
+            state["context_messages_snapshot"] = serde_json::json!([{
+                "role": "user", "content": "publish the guide", "memory_type": "Llm"
+            }]);
+        }
+        let record = SessionRecord {
+            session_uuid: id.to_string(),
+            created_at: Utc::now(),
+            model: "model".to_string(),
+            api_base: None,
+            run_user: None,
+            state,
+            parent_session_uuid: None,
+            branch_point_message_id: None,
+        };
+        ResumeSessionItem::from_record(&record, "current")
+    }
+
+    #[test]
+    fn starts_on_the_newest_session_with_context() {
+        let items = [
+            item("current", false),
+            item("empty", false),
+            item("recent", true),
+            item("older", true),
+        ];
+
+        assert_eq!(initial_session_id(&items), Some("recent"));
+    }
+
+    #[test]
+    fn keeps_a_current_session_with_context_eligible() {
+        let items = [item("current", true), item("older", true)];
+
+        assert_eq!(initial_session_id(&items), Some("current"));
+    }
+
+    #[test]
+    fn keeps_the_panel_default_when_all_sessions_are_empty() {
+        let items = [item("current", false), item("empty", false)];
+
+        assert_eq!(initial_session_id(&items), None);
+    }
+
     #[test]
     fn converts_resume_item_to_search_select_item() {
         let item = ResumeSessionItem {
@@ -158,6 +215,7 @@ mod tests {
             search_text: "abc123 deploy docs".to_string(),
             project: "aish".to_string(),
             is_current: false,
+            has_context: true,
         };
 
         let select_item = to_search_select_item(&item);
