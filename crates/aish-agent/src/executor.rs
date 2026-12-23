@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aish_config::ConfigModel;
-use aish_llm::{ChatMessage, LlmSession};
+use aish_llm::{
+    run_tool_loop_until_done, ChatMessage, LlmSession, LoopStatus, PromptContext, ToolLoopConfig,
+};
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -182,9 +184,8 @@ impl TurnExecutor for LlmExecutor {
         let token = session.cancellation_token_arc();
         let watcher = tokio::spawn(async move {
             cancel.cancelled().await;
-            // `process_input` resets the token when it starts. Repeat the
-            // cancellation until the session observes it so a cancel issued
-            // during startup is never cleared by that reset.
+            // Repeat the cancellation while the turn winds down: a start-time
+            // reset or a late listener must never leave the session running.
             loop {
                 token.cancel();
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -192,23 +193,37 @@ impl TurnExecutor for LlmExecutor {
         });
 
         let user_msg = ChatMessage::user(ctx.user_text.clone());
-        let result = session
-            .process_input(&user_msg, &ctx.history, Some(MVP_SYSTEM_PROMPT), true)
-            .await;
+        let loop_config = ToolLoopConfig {
+            max_turns: 2,
+            system_message: Some(MVP_SYSTEM_PROMPT.to_string()),
+            prompt_context: PromptContext::MainChat,
+            stream: true,
+            ..ToolLoopConfig::default()
+        };
+        let outcome =
+            run_tool_loop_until_done(&session, &user_msg, &ctx.history, &loop_config).await;
 
         drop(session);
         watcher.abort();
         let _ = forwarder.await;
 
-        match result {
-            Ok(process) => Ok(TurnOutcome { text: process.text }),
-            Err(error)
-                if ctx.cancel.is_cancelled()
-                    || matches!(error, aish_core::AishError::Cancelled) =>
-            {
-                Err(TurnFailure::cancelled(error.to_string()))
-            }
-            Err(error) => Err(TurnFailure::failed(error.to_string())),
+        if ctx.cancel.is_cancelled() || outcome.status == LoopStatus::Cancelled {
+            return Err(TurnFailure::cancelled("cancelled"));
+        }
+        match outcome.status {
+            LoopStatus::Complete => Ok(TurnOutcome { text: outcome.text }),
+            LoopStatus::Incomplete => Err(TurnFailure::failed(aish_llm::incomplete_summary(
+                loop_config.max_turns,
+                &outcome.text,
+            ))),
+            LoopStatus::Cancelled => Err(TurnFailure::cancelled("cancelled")),
+            LoopStatus::Fatal => Err(TurnFailure::failed(
+                outcome
+                    .error
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "daemon turn failed".to_string()),
+            )),
         }
     }
 }
