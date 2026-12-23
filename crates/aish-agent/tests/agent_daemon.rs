@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use aish_agent::{
     AgentClient, AgentEventKind, ApprovalDecision, ApprovalRequest, DaemonHandle, DaemonOptions,
-    RequestState, SessionOwner, TurnContext, TurnExecutor, TurnFailure, TurnOutcome,
+    MappedLlmEvent, RequestState, SessionOwner, TurnContext, TurnExecutor, TurnFailure,
+    TurnOutcome,
 };
 use async_trait::async_trait;
 use serde_json::json;
@@ -98,7 +99,12 @@ impl TurnExecutor for EchoExecutor {
     async fn run(&self, ctx: TurnContext) -> Result<TurnOutcome, TurnFailure> {
         self.calls.lock().unwrap().push(ctx.user_text.clone());
         let text = format!("echo: {}", ctx.user_text);
-        ctx.sink.emit_delta(&text, &text).await;
+        ctx.sink
+            .emit_mapped_event(MappedLlmEvent::Delta {
+                delta: text.clone(),
+                accumulated: text.clone(),
+            })
+            .await;
         Ok(TurnOutcome { text })
     }
 }
@@ -283,13 +289,23 @@ impl TurnExecutor for StreamingGateExecutor {
     }
 
     async fn run(&self, ctx: TurnContext) -> Result<TurnOutcome, TurnFailure> {
-        ctx.sink.emit_delta("part1", "part1").await;
+        ctx.sink
+            .emit_mapped_event(MappedLlmEvent::Delta {
+                delta: "part1".into(),
+                accumulated: "part1".into(),
+            })
+            .await;
         let _ = self.emitted.send(ctx.user_text);
         tokio::select! {
             _ = self.release.notified() => {}
             _ = ctx.cancel.cancelled() => return Err(TurnFailure::cancelled("cancelled")),
         }
-        ctx.sink.emit_delta("part2", "part1part2").await;
+        ctx.sink
+            .emit_mapped_event(MappedLlmEvent::Delta {
+                delta: "part2".into(),
+                accumulated: "part1part2".into(),
+            })
+            .await;
         Ok(TurnOutcome {
             text: "part1part2".into(),
         })
@@ -320,7 +336,10 @@ async fn resume_mid_turn_replays_snapshot_then_live_events_without_gap() {
 
     let mut late = env.client().await;
     let snapshot = late.resume_session(&session_id, None).await.unwrap();
-    assert_eq!(snapshot.active_turn_id.as_deref(), Some(turn_id.as_str()));
+    assert_eq!(
+        snapshot.session.active_turn_id.as_deref(),
+        Some(turn_id.as_str())
+    );
     assert!(snapshot
         .events
         .iter()
@@ -378,7 +397,12 @@ impl TurnExecutor for ApprovalExecutor {
     }
 
     async fn run(&self, ctx: TurnContext) -> Result<TurnOutcome, TurnFailure> {
-        ctx.sink.emit_delta("need approval", "need approval").await;
+        ctx.sink
+            .emit_mapped_event(MappedLlmEvent::Delta {
+                delta: "need approval".into(),
+                accumulated: "need approval".into(),
+            })
+            .await;
         let decision = ctx
             .sink
             .request_approval(ApprovalRequest {
@@ -496,7 +520,10 @@ async fn external_shell_session_accepts_forwarded_prompts_approvals_and_interrup
         .unwrap();
     assert_eq!(started.status.as_str(), "started");
     let turn_id = started.turn_id.clone().unwrap();
-    let prompt = next_owner_prompt(&mut shell).await;
+    let aish_agent::OwnerNotification::Prompt(prompt) = next_owner_notification(&mut shell).await
+    else {
+        panic!("expected owner prompt notification");
+    };
     assert_eq!(prompt.session_id, "shell-session-1");
     assert_eq!(prompt.turn_id, turn_id);
     assert_eq!(prompt.text, "first");
@@ -532,7 +559,10 @@ async fn external_shell_session_accepts_forwarded_prompts_approvals_and_interrup
         .any(|event| event.kind == AgentEventKind::AssistantMessage
             && event.data["text"] == "first answer"));
 
-    let second = next_owner_prompt(&mut shell).await;
+    let aish_agent::OwnerNotification::Prompt(second) = next_owner_notification(&mut shell).await
+    else {
+        panic!("expected owner prompt notification");
+    };
     assert_eq!(second.input_id, "u2");
     assert_eq!(second.text, "second");
     let events = collect_until_kind(&mut viewer, AgentEventKind::TurnStarted).await;
@@ -563,7 +593,11 @@ async fn external_shell_session_accepts_forwarded_prompts_approvals_and_interrup
         .await
         .unwrap();
     assert_eq!(reply.decision, ApprovalDecision::Approve);
-    let approval = next_owner_approval(&mut shell).await;
+    let aish_agent::OwnerNotification::Approval(approval) =
+        next_owner_notification(&mut shell).await
+    else {
+        panic!("expected owner approval notification");
+    };
     assert_eq!(approval.request_id, "req-1");
     assert_eq!(approval.decision, ApprovalDecision::Approve);
     let events = collect_until_kind(&mut viewer, AgentEventKind::ApprovalResolved).await;
@@ -577,7 +611,11 @@ async fn external_shell_session_accepts_forwarded_prompts_approvals_and_interrup
         .await
         .unwrap();
     assert!(interrupt.interrupted);
-    let owner_interrupt = next_owner_interrupt(&mut shell).await;
+    let aish_agent::OwnerNotification::Interrupt(owner_interrupt) =
+        next_owner_notification(&mut shell).await
+    else {
+        panic!("expected owner interrupt notification");
+    };
     assert_eq!(owner_interrupt.turn_id, second.turn_id);
 
     shell
@@ -731,56 +769,23 @@ async fn external_session_promotes_to_daemon_when_shell_owner_is_offline() {
     env.shutdown().await;
 }
 
-async fn next_owner_prompt(client: &mut AgentClient) -> aish_agent::OwnerPromptNotification {
+async fn next_owner_notification(client: &mut AgentClient) -> aish_agent::OwnerNotification {
     loop {
         let message = client
             .next_notification(Duration::from_secs(5))
             .await
             .unwrap()
             .unwrap();
-        if let Some(aish_agent::OwnerNotification::Prompt(prompt)) =
-            aish_agent::parse_owner_notification(&message)
-        {
-            return prompt;
-        }
-    }
-}
-
-async fn next_owner_approval(client: &mut AgentClient) -> aish_agent::OwnerApprovalNotification {
-    loop {
-        let message = client
-            .next_notification(Duration::from_secs(5))
-            .await
-            .unwrap()
-            .unwrap();
-        if let Some(aish_agent::OwnerNotification::Approval(approval)) =
-            aish_agent::parse_owner_notification(&message)
-        {
-            return approval;
-        }
-    }
-}
-
-async fn next_owner_interrupt(client: &mut AgentClient) -> aish_agent::OwnerInterruptNotification {
-    loop {
-        let message = client
-            .next_notification(Duration::from_secs(5))
-            .await
-            .unwrap()
-            .unwrap();
-        if let Some(aish_agent::OwnerNotification::Interrupt(interrupt)) =
-            aish_agent::parse_owner_notification(&message)
-        {
-            return interrupt;
+        if let Some(notification) = aish_agent::parse_owner_notification(&message) {
+            return notification;
         }
     }
 }
 
 #[tokio::test]
 async fn second_daemon_on_same_socket_is_rejected() {
-    let calls = Arc::new(Mutex::new(Vec::new()));
     let executor: Arc<dyn TurnExecutor> = Arc::new(EchoExecutor {
-        calls: Arc::clone(&calls),
+        calls: Arc::new(Mutex::new(Vec::new())),
     });
     let env = TestEnv::start(Arc::clone(&executor)).await;
     let options = DaemonOptions {
@@ -803,8 +808,10 @@ async fn second_daemon_on_same_socket_is_rejected() {
 
 #[tokio::test]
 async fn next_event_timeout_uses_structured_error_code() {
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let env = TestEnv::start(Arc::new(EchoExecutor { calls })).await;
+    let env = TestEnv::start(Arc::new(EchoExecutor {
+        calls: Arc::new(Mutex::new(Vec::new())),
+    }))
+    .await;
     let mut client = env.client().await;
     let error = client
         .next_event(Duration::from_millis(20))

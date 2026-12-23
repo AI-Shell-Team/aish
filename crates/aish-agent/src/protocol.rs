@@ -15,7 +15,8 @@ pub const ERR_TIMEOUT: i32 = -32002;
 macro_rules! string_enum {
     ($(#[$meta:meta])* $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
         pub enum $name {
             $($variant),+
         }
@@ -32,52 +33,6 @@ macro_rules! string_enum {
                     $($text => Some(Self::$variant),)+
                     _ => None,
                 }
-            }
-        }
-
-        impl std::fmt::Display for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(self.as_str())
-            }
-        }
-
-        impl std::str::FromStr for $name {
-            type Err = String;
-
-            fn from_str(value: &str) -> Result<Self, Self::Err> {
-                Self::parse(value).ok_or_else(|| {
-                    format!("unknown {}: {value}", stringify!($name))
-                })
-            }
-        }
-
-        impl Serialize for $name {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.serialize_str(self.as_str())
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(
-                deserializer: D,
-            ) -> Result<Self, D::Error> {
-                struct Visitor;
-
-                impl<'de> serde::de::Visitor<'de> for Visitor {
-                    type Value = $name;
-
-                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        write!(f, "a valid {}", stringify!($name))
-                    }
-
-                    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                        $name::parse(value).ok_or_else(|| {
-                            E::custom(format!("unknown {}: {value}", stringify!($name)))
-                        })
-                    }
-                }
-
-                deserializer.deserialize_str(Visitor)
             }
         }
     };
@@ -350,7 +305,6 @@ pub struct SessionResumeResult {
     pub session: SessionInfo,
     pub events: Vec<AgentEvent>,
     pub pending_requests: Vec<RequestInfo>,
-    pub active_turn_id: Option<String>,
     pub last_seq: i64,
 }
 

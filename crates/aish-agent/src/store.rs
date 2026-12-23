@@ -184,24 +184,7 @@ impl AgentStore {
             rows.filter_map(Result::ok).collect()
         };
         for (request_id, session_id) in &pending_requests {
-            tx.execute(
-                "UPDATE agent_requests
-                 SET state = ?1, decision = NULL, resolved_at = ?2
-                 WHERE id = ?3 AND state = ?4",
-                params![
-                    RequestState::Cancelled.as_str(),
-                    now,
-                    request_id,
-                    RequestState::Pending.as_str()
-                ],
-            )
-            .map_err(|e| format!("cancel stale request: {e}"))?;
-            append_event_on(
-                &tx,
-                session_id,
-                AgentEventKind::ApprovalResolved,
-                json!({"request_id": request_id, "decision": "cancelled"}),
-            )?;
+            let _ = cancel_pending_request_on(&tx, session_id, request_id, &now)?;
         }
         tx.commit()
             .map_err(|e| format!("commit stale turn recovery: {e}"))?;
@@ -214,27 +197,14 @@ impl AgentStore {
         model: &str,
         api_base: Option<&str>,
     ) -> Result<SessionInfo, String> {
-        let id = Uuid::new_v4().to_string();
-        let now = now_string();
-        let owner = SessionOwner::Daemon;
-        self.conn
-            .execute(
-                "INSERT INTO agent_sessions
-                 (id, created_at, updated_at, cwd, model, api_base, active_turn_id, owner)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
-                params![id, now, now, cwd, model, api_base, owner.as_str()],
-            )
-            .map_err(|e| format!("insert agent session: {e}"))?;
-        Ok(SessionInfo {
-            id,
-            created_at: now.clone(),
-            updated_at: now,
-            cwd: cwd.to_string(),
-            model: model.to_string(),
-            api_base: api_base.map(str::to_string),
-            active_turn_id: None,
-            owner,
-        })
+        insert_session_on(
+            &self.conn,
+            Uuid::new_v4().to_string(),
+            cwd,
+            model,
+            api_base,
+            SessionOwner::Daemon,
+        )
     }
 
     pub fn register_external_session(
@@ -248,26 +218,7 @@ impl AgentStore {
             .filter(|id| !id.trim().is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let now = now_string();
-        let owner = SessionOwner::External;
-        self.conn
-            .execute(
-                "INSERT INTO agent_sessions
-                 (id, created_at, updated_at, cwd, model, api_base, active_turn_id, owner)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
-                params![id, now, now, cwd, model, api_base, owner.as_str()],
-            )
-            .map_err(|e| format!("insert external agent session: {e}"))?;
-        Ok(SessionInfo {
-            id,
-            created_at: now.clone(),
-            updated_at: now,
-            cwd: cwd.to_string(),
-            model: model.to_string(),
-            api_base: api_base.map(str::to_string),
-            active_turn_id: None,
-            owner,
-        })
+        insert_session_on(&self.conn, id, cwd, model, api_base, SessionOwner::External)
     }
 
     pub fn delete_external_session(&mut self, session_id: &str) -> Result<bool, String> {
@@ -328,14 +279,6 @@ impl AgentStore {
             .map_err(|e| format!("query session: {e}"))
     }
 
-    pub fn set_active_turn(
-        &mut self,
-        session_id: &str,
-        turn_id: Option<&str>,
-    ) -> Result<(), String> {
-        set_active_turn_on(&self.conn, session_id, turn_id)
-    }
-
     pub fn append_event(
         &mut self,
         session_id: &str,
@@ -343,6 +286,37 @@ impl AgentStore {
         data: Value,
     ) -> Result<AgentEvent, String> {
         append_event_on(&self.conn, session_id, kind, data)
+    }
+
+    /// Append an external shell event and apply its turn-state transition in one
+    /// transaction.
+    pub fn publish_external_event(
+        &mut self,
+        session_id: &str,
+        kind: AgentEventKind,
+        data: Value,
+    ) -> Result<AgentEvent, String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("start external event transaction: {e}"))?;
+        let event = append_event_on(&tx, session_id, kind, data)?;
+        match kind {
+            AgentEventKind::TurnStarted => {
+                if let Some(turn_id) = event.data.get("turn_id").and_then(Value::as_str) {
+                    set_active_turn_on(&tx, session_id, Some(turn_id))?;
+                }
+            }
+            kind if kind.terminal_input_state().is_some() => {
+                let state = kind.terminal_input_state().unwrap_or(InputState::Failed);
+                finish_running_input_on(&tx, session_id, state)?;
+                set_active_turn_on(&tx, session_id, None)?;
+            }
+            _ => {}
+        }
+        tx.commit()
+            .map_err(|e| format!("commit external event: {e}"))?;
+        Ok(event)
     }
 
     pub fn last_seq(&self, session_id: &str) -> Result<i64, String> {
@@ -410,10 +384,6 @@ impl AgentStore {
             .map_err(|e| format!("query queued input: {e}"))
     }
 
-    pub fn insert_request(&mut self, request: &RequestInfo) -> Result<(), String> {
-        insert_request_on(&self.conn, request)
-    }
-
     pub fn pending_requests(&self, session_id: &str) -> Result<Vec<RequestInfo>, String> {
         let mut stmt = self
             .conn
@@ -441,16 +411,6 @@ impl AgentStore {
         get_request_on(&self.conn, request_id)
     }
 
-    pub fn resolve_request(
-        &mut self,
-        session_id: &str,
-        request_id: &str,
-        decision: ApprovalDecision,
-        resolved_by: &str,
-    ) -> Result<ResolveRequestOutcome, String> {
-        resolve_request_on(&self.conn, session_id, request_id, decision, resolved_by)
-    }
-
     pub fn admit_prompt_atomic(
         &mut self,
         session_id: &str,
@@ -462,19 +422,8 @@ impl AgentStore {
             .conn
             .unchecked_transaction()
             .map_err(|e| format!("start prompt admission transaction: {e}"))?;
-        let user_event = append_event_on(
-            &tx,
-            session_id,
-            AgentEventKind::UserMessage,
-            json!({"input_id": input_id, "text": text, "turn_id": turn_id}),
-        )?;
-        let turn_event = append_event_on(
-            &tx,
-            session_id,
-            AgentEventKind::TurnStarted,
-            json!({"turn_id": turn_id, "input_id": input_id}),
-        )?;
-        let history = history_before_on(&tx, session_id, user_event.seq)?;
+        let (user_event, turn_event, history) =
+            append_turn_start_on(&tx, session_id, input_id, text, turn_id)?;
         let input = insert_input_on(
             &tx,
             session_id,
@@ -485,7 +434,6 @@ impl AgentStore {
             user_event.seq,
             Some(turn_id),
         )?;
-        set_active_turn_on(&tx, session_id, Some(turn_id))?;
         tx.commit()
             .map_err(|e| format!("commit prompt admission: {e}"))?;
         Ok((user_event, turn_event, input, history))
@@ -533,24 +481,13 @@ impl AgentStore {
             .unchecked_transaction()
             .map_err(|e| format!("start prompt promotion transaction: {e}"))?;
         mark_input_running_on(&tx, queued.row_id, turn_id)?;
-        let user_event = append_event_on(
+        let (user_event, turn_event, history) = append_turn_start_on(
             &tx,
             session_id,
-            AgentEventKind::UserMessage,
-            json!({
-                "input_id": queued.client_input_id,
-                "text": queued.text,
-                "turn_id": turn_id,
-            }),
+            &queued.client_input_id,
+            &queued.text,
+            turn_id,
         )?;
-        let turn_event = append_event_on(
-            &tx,
-            session_id,
-            AgentEventKind::TurnStarted,
-            json!({"turn_id": turn_id, "input_id": queued.client_input_id}),
-        )?;
-        let history = history_before_on(&tx, session_id, user_event.seq)?;
-        set_active_turn_on(&tx, session_id, Some(turn_id))?;
         tx.commit()
             .map_err(|e| format!("commit prompt promotion: {e}"))?;
         Ok((user_event, turn_event, history))
@@ -571,21 +508,6 @@ impl AgentStore {
         if updated == 0 {
             return Err(format!("session not found: {session_id}"));
         }
-        Ok(())
-    }
-
-    pub fn finish_running_input(
-        &mut self,
-        session_id: &str,
-        state: InputState,
-    ) -> Result<(), String> {
-        self.conn
-            .execute(
-                "UPDATE agent_inputs SET state = ?1
-                 WHERE session_id = ?2 AND state = ?3",
-                params![state.as_str(), session_id, InputState::Running.as_str()],
-            )
-            .map_err(|e| format!("finish running input: {e}"))?;
         Ok(())
     }
 
@@ -611,20 +533,6 @@ impl AgentStore {
             .unchecked_transaction()
             .map_err(|e| format!("start external disconnect transaction: {e}"))?;
         let now = now_string();
-        for request in &pending {
-            tx.execute(
-                "UPDATE agent_requests
-                 SET state = ?1, decision = NULL, resolved_at = ?2
-                 WHERE id = ?3 AND state = ?4",
-                params![
-                    RequestState::Cancelled.as_str(),
-                    now,
-                    request.id,
-                    RequestState::Pending.as_str()
-                ],
-            )
-            .map_err(|e| format!("cancel request on disconnect: {e}"))?;
-        }
         tx.execute(
             "UPDATE agent_inputs SET state = ?1
              WHERE session_id = ?2 AND state IN (?3, ?4)",
@@ -638,12 +546,9 @@ impl AgentStore {
         .map_err(|e| format!("fail inputs on disconnect: {e}"))?;
         let mut events = Vec::new();
         for request in &pending {
-            events.push(append_event_on(
-                &tx,
-                session_id,
-                AgentEventKind::ApprovalResolved,
-                json!({"request_id": request.id, "decision": "cancelled"}),
-            )?);
+            if let Some(event) = cancel_pending_request_on(&tx, session_id, &request.id, &now)? {
+                events.push(event);
+            }
         }
         if let Some(turn_id) = session.active_turn_id.as_deref() {
             events.push(append_event_on(
@@ -705,33 +610,10 @@ impl AgentStore {
             .conn
             .unchecked_transaction()
             .map_err(|e| format!("start request cancellation transaction: {e}"))?;
-        let now = now_string();
-        let changed = tx
-            .execute(
-                "UPDATE agent_requests
-                 SET state = ?1, decision = NULL, resolved_at = ?2
-                 WHERE id = ?3 AND session_id = ?4 AND state = ?5",
-                params![
-                    RequestState::Cancelled.as_str(),
-                    now,
-                    request_id,
-                    session_id,
-                    RequestState::Pending.as_str()
-                ],
-            )
-            .map_err(|e| format!("cancel request: {e}"))?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        let event = append_event_on(
-            &tx,
-            session_id,
-            AgentEventKind::ApprovalResolved,
-            json!({"request_id": request_id, "decision": "cancelled"}),
-        )?;
+        let event = cancel_pending_request_on(&tx, session_id, request_id, &now_string())?;
         tx.commit()
             .map_err(|e| format!("commit request cancellation: {e}"))?;
-        Ok(Some(event))
+        Ok(event)
     }
 
     pub fn insert_request_with_event(
@@ -784,6 +666,35 @@ impl AgentStore {
         Ok((outcome, event))
     }
 
+    /// Resolve a request and append an external shell-supplied event payload
+    /// in the same transaction.
+    pub fn resolve_request_with_event_data(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+        decision: ApprovalDecision,
+        resolved_by: &str,
+        event_data: Value,
+    ) -> Result<(ResolveRequestOutcome, Option<AgentEvent>), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("start request resolution transaction: {e}"))?;
+        let outcome = resolve_request_on(&tx, session_id, request_id, decision, resolved_by)?;
+        let event = match &outcome {
+            ResolveRequestOutcome::Resolved(_) => Some(append_event_on(
+                &tx,
+                session_id,
+                AgentEventKind::ApprovalResolved,
+                event_data,
+            )?),
+            _ => None,
+        };
+        tx.commit()
+            .map_err(|e| format!("commit request resolution: {e}"))?;
+        Ok((outcome, event))
+    }
+
     pub fn prompt_result_from_input(input: &InputRecord) -> SessionPromptResult {
         let status = input.admission_status;
         SessionPromptResult {
@@ -796,6 +707,34 @@ impl AgentStore {
             status,
         }
     }
+}
+
+fn insert_session_on(
+    conn: &Connection,
+    id: String,
+    cwd: &str,
+    model: &str,
+    api_base: Option<&str>,
+    owner: SessionOwner,
+) -> Result<SessionInfo, String> {
+    let now = now_string();
+    conn.execute(
+        "INSERT INTO agent_sessions
+         (id, created_at, updated_at, cwd, model, api_base, active_turn_id, owner)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+        params![id, now, now, cwd, model, api_base, owner.as_str()],
+    )
+    .map_err(|e| format!("insert agent session: {e}"))?;
+    Ok(SessionInfo {
+        id,
+        created_at: now.clone(),
+        updated_at: now,
+        cwd: cwd.to_string(),
+        model: model.to_string(),
+        api_base: api_base.map(str::to_string),
+        active_turn_id: None,
+        owner,
+    })
 }
 
 fn history_before_on(
@@ -916,6 +855,30 @@ fn insert_input_on(
     })
 }
 
+fn append_turn_start_on(
+    conn: &Connection,
+    session_id: &str,
+    input_id: &str,
+    text: &str,
+    turn_id: &str,
+) -> Result<(AgentEvent, AgentEvent, Vec<AgentEvent>), String> {
+    let user_event = append_event_on(
+        conn,
+        session_id,
+        AgentEventKind::UserMessage,
+        json!({"input_id": input_id, "text": text, "turn_id": turn_id}),
+    )?;
+    let turn_event = append_event_on(
+        conn,
+        session_id,
+        AgentEventKind::TurnStarted,
+        json!({"turn_id": turn_id, "input_id": input_id}),
+    )?;
+    let history = history_before_on(conn, session_id, user_event.seq)?;
+    set_active_turn_on(conn, session_id, Some(turn_id))?;
+    Ok((user_event, turn_event, history))
+}
+
 fn set_active_turn_on(
     conn: &Connection,
     session_id: &str,
@@ -931,6 +894,19 @@ fn set_active_turn_on(
     if updated == 0 {
         return Err(format!("session not found: {session_id}"));
     }
+    Ok(())
+}
+
+fn finish_running_input_on(
+    conn: &Connection,
+    session_id: &str,
+    state: InputState,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE agent_inputs SET state = ?1 WHERE session_id = ?2 AND state = ?3",
+        params![state.as_str(), session_id, InputState::Running.as_str()],
+    )
+    .map_err(|e| format!("finish running input: {e}"))?;
     Ok(())
 }
 
@@ -1024,6 +1000,37 @@ fn resolve_request_on(
         }
         _ => Ok(ResolveRequestOutcome::NotFound),
     }
+}
+
+fn cancel_pending_request_on(
+    conn: &Connection,
+    session_id: &str,
+    request_id: &str,
+    now: &str,
+) -> Result<Option<AgentEvent>, String> {
+    let changed = conn
+        .execute(
+            "UPDATE agent_requests
+             SET state = ?1, decision = NULL, resolved_at = ?2
+             WHERE id = ?3 AND session_id = ?4 AND state = ?5",
+            params![
+                RequestState::Cancelled.as_str(),
+                now,
+                request_id,
+                session_id,
+                RequestState::Pending.as_str()
+            ],
+        )
+        .map_err(|e| format!("cancel request: {e}"))?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    Ok(Some(append_event_on(
+        conn,
+        session_id,
+        AgentEventKind::ApprovalResolved,
+        json!({"request_id": request_id, "decision": "cancelled"}),
+    )?))
 }
 
 fn now_string() -> String {

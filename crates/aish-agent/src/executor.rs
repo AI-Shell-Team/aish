@@ -88,14 +88,11 @@ impl TurnFailure {
 
 #[async_trait]
 pub trait TurnSink: Send + Sync {
-    async fn emit_delta(&self, delta: &str, accumulated: &str);
-    async fn emit_tool_started(&self, _tool: &str, _args_preview: &str) {}
-    async fn emit_tool_completed(&self, _tool: &str, _ok: bool, _output_preview: &str) {}
+    async fn emit_mapped_event(&self, event: MappedLlmEvent);
     async fn request_approval(
         &self,
         request: ApprovalRequest,
     ) -> Result<ApprovalDecision, TurnFailure>;
-    fn is_cancelled(&self) -> bool;
 }
 
 pub struct TurnContext {
@@ -150,22 +147,6 @@ impl LlmExecutor {
                 .or_insert_with(|| Arc::new(Mutex::new(aish_tools::fs::SnapshotStore::new()))),
         )
     }
-}
-
-enum TurnEvent {
-    Delta {
-        delta: String,
-        accumulated: String,
-    },
-    ToolStarted {
-        tool: String,
-        args_preview: String,
-    },
-    ToolCompleted {
-        tool: String,
-        ok: bool,
-        output_preview: String,
-    },
 }
 
 fn user_turn_message(user_text: &str, cwd: &std::path::Path) -> ChatMessage {
@@ -248,45 +229,19 @@ async fn run_turn(
     );
     session.set_opencode_session_id(format!("ses_{}", ctx.session_id));
 
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TurnEvent>();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<MappedLlmEvent>();
     let event_tx_cb = event_tx.clone();
     session.set_event_callback(Arc::new(move |event| {
-        let mapped = MappedLlmEvent::from_llm_event(&event)?;
-        let turn_event = match mapped {
-            MappedLlmEvent::Delta { delta, accumulated } => TurnEvent::Delta { delta, accumulated },
-            MappedLlmEvent::ToolStarted { tool, args_preview } => {
-                TurnEvent::ToolStarted { tool, args_preview }
-            }
-            MappedLlmEvent::ToolCompleted {
-                tool,
-                ok,
-                output_preview,
-            } => TurnEvent::ToolCompleted {
-                tool,
-                ok,
-                output_preview,
-            },
-        };
-        let _ = event_tx_cb.send(turn_event);
+        if let Some(mapped) = MappedLlmEvent::from_llm_event(&event) {
+            let _ = event_tx_cb.send(mapped);
+        }
         None
     }));
 
     let sink = Arc::clone(&ctx.sink);
     let forwarder = tokio::spawn(async move {
         while let Some(event) = event_rx.recv().await {
-            match event {
-                TurnEvent::Delta { delta, accumulated } => {
-                    sink.emit_delta(&delta, &accumulated).await
-                }
-                TurnEvent::ToolStarted { tool, args_preview } => {
-                    sink.emit_tool_started(&tool, &args_preview).await
-                }
-                TurnEvent::ToolCompleted {
-                    tool,
-                    ok,
-                    output_preview,
-                } => sink.emit_tool_completed(&tool, ok, &output_preview).await,
-            }
+            sink.emit_mapped_event(event).await;
         }
     });
 

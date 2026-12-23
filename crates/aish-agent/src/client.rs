@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -360,8 +360,4 @@ impl AgentClient {
             Err(_) => Err(RpcError::timeout("timed out waiting for event")),
         }
     }
-}
-
-pub fn configured_socket_path() -> Result<PathBuf, RpcError> {
-    crate::daemon::default_socket_path().map_err(|e| RpcError::new(ERR_INTERNAL, e))
 }

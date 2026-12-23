@@ -24,7 +24,6 @@ pub fn default_socket_path() -> Result<PathBuf, String> {
     let dir = std::env::var("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(format!("/tmp/aish-{}", unsafe { libc::getuid() })));
-    ensure_private_dir(&dir)?;
     Ok(dir.join("aish").join("agent.sock"))
 }
 
@@ -101,14 +100,6 @@ fn acquire_lock(socket_path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-struct RemoveOnDrop(PathBuf);
-
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 pub struct DaemonHandle {
     pub socket_path: PathBuf,
     shutdown: Option<oneshot::Sender<()>>,
@@ -152,11 +143,9 @@ pub async fn start_daemon(
     }
     let listener = UnixListener::bind(&options.socket_path)
         .map_err(|e| format!("bind agent socket {}: {e}", options.socket_path.display()))?;
-    let _socket_guard = RemoveOnDrop(options.socket_path.clone());
     let _ = std::fs::set_permissions(&options.socket_path, std::fs::Permissions::from_mode(0o600));
     let pid_file = pid_path(&options.socket_path);
     let _ = std::fs::write(&pid_file, std::process::id().to_string());
-    let _pid_guard = RemoveOnDrop(pid_file.clone());
     let _ = std::fs::set_permissions(&pid_file, std::fs::Permissions::from_mode(0o600));
 
     let service = Arc::new(AgentService::new(store, executor));
@@ -166,8 +155,6 @@ pub async fn start_daemon(
         // the socket/pid files have been removed; declaration order makes the
         // guards drop before the lock on every exit path.
         let _lock = lock;
-        let _socket_guard = _socket_guard;
-        let _pid_guard = _pid_guard;
         let mut connections = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
