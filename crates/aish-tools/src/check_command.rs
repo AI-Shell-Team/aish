@@ -8,13 +8,12 @@
 //! in an explicit working directory, and rejects shell operators so it cannot
 //! chain an edit onto a check.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aish_llm::{CancellationToken, LlmSession, Tool, ToolResult};
 
 use crate::bash::BashTool;
-use crate::working_dir::shell_quote;
 
 /// Tool that runs one test or read-only git command in a requested directory.
 pub struct CheckCommandTool {
@@ -113,13 +112,13 @@ impl Tool for CheckCommandTool {
             .and_then(|value| value.as_u64())
             .unwrap_or(300)
             .clamp(1, 1800);
-        let wrapped = format!("cd -- {} && {command}", shell_quote(cwd));
         let mut bash = BashTool::new();
+        bash.set_working_dir(Some(PathBuf::from(cwd)));
         if let Some(token) = &self.cancellation_token {
             bash.set_cancellation_token(Arc::clone(token));
         }
         let mut result = bash.execute(serde_json::json!({
-            "command": wrapped,
+            "command": command,
             "timeout": timeout,
         }));
         result.output = format!("cwd: {cwd}\n{}", result.output);

@@ -307,7 +307,12 @@ fn print_session(session: &SessionInfo) {
         .unwrap_or_else(|| " idle".to_string());
     println!(
         "{}  [{}]  {}{}  {}  {}",
-        session.id, session.owner, session.cwd, active, session.model, session.updated_at
+        session.id,
+        session.owner.as_str(),
+        session.cwd,
+        active,
+        session.model,
+        session.updated_at
     );
 }
 

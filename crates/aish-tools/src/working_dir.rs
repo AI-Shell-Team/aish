@@ -26,11 +26,6 @@ pub fn resolve_path_string(working_dir: Option<&Path>, raw: &str) -> String {
         .into_owned()
 }
 
-/// POSIX-safe shell quoting for a single argument.
-pub fn shell_quote(value: &str) -> String {
-    aish_pty::shell_quote_escape(value)
-}
-
 /// Session working directory, else the process directory, else `fallback`.
 pub fn base_dir(working_dir: Option<&Path>, fallback: &str) -> PathBuf {
     working_dir
@@ -50,7 +45,12 @@ pub fn resolve_root(root: Option<&str>, working_dir: Option<&Path>) -> PathBuf {
 
 /// Some(prefix) when commands should run under a session working directory.
 pub fn cd_prefix(working_dir: Option<&Path>) -> Option<String> {
-    working_dir.map(|dir| format!("cd -- {} && ", shell_quote(&dir.to_string_lossy())))
+    working_dir.map(|dir| {
+        format!(
+            "cd -- {} && ",
+            aish_pty::shell_quote_escape(&dir.to_string_lossy())
+        )
+    })
 }
 
 #[cfg(test)]
@@ -71,11 +71,5 @@ mod tests {
             resolve_path(None, "src/lib.rs"),
             PathBuf::from("src/lib.rs")
         );
-    }
-
-    #[test]
-    fn shell_quote_handles_single_quotes() {
-        assert_eq!(shell_quote("/tmp/a b"), "'/tmp/a b'");
-        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
     }
 }

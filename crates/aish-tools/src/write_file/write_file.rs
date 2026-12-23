@@ -49,10 +49,6 @@ impl WriteFileTool {
         self.working_dir = working_dir;
         self
     }
-
-    fn resolve_arg_path(&self, raw: &str) -> String {
-        resolve_path_string(self.working_dir.as_deref(), raw)
-    }
 }
 
 impl Tool for WriteFileTool {
@@ -84,7 +80,7 @@ impl Tool for WriteFileTool {
             Some(p) => p,
             None => return PreflightResult::Allow,
         };
-        let path = self.resolve_arg_path(raw_path);
+        let path = resolve_path_string(self.working_dir.as_deref(), raw_path);
         let path = path.as_str();
         if !Path::new(path).exists() {
             return PreflightResult::Allow;
@@ -115,7 +111,7 @@ impl Tool for WriteFileTool {
             Some(p) => p,
             None => return ToolResult::error(aish_i18n::t("tools.fs.write_file.missing_path")),
         };
-        let path = self.resolve_arg_path(raw_path);
+        let path = resolve_path_string(self.working_dir.as_deref(), raw_path);
         let path = path.as_str();
         let content = match args.get("content").and_then(|c| c.as_str()) {
             Some(c) => c,
