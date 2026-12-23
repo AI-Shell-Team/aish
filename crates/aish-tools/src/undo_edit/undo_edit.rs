@@ -1,8 +1,9 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aish_llm::{Tool, ToolResult};
 
 use crate::fs::{ApplyOutcome, SharedSnapshotStore, UndoResult};
+use crate::working_dir::resolve_path_string;
 
 use super::prompt;
 
@@ -11,11 +12,20 @@ use super::prompt;
 /// created by the undone mutation.
 pub struct UndoEditTool {
     store: SharedSnapshotStore,
+    working_dir: Option<PathBuf>,
 }
 
 impl UndoEditTool {
     pub fn new(store: SharedSnapshotStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            working_dir: None,
+        }
+    }
+
+    pub fn with_working_dir(mut self, working_dir: Option<PathBuf>) -> Self {
+        self.working_dir = working_dir;
+        self
     }
 }
 
@@ -37,7 +47,11 @@ impl Tool for UndoEditTool {
     }
 
     fn execute(&self, args: serde_json::Value) -> ToolResult {
-        let path = args.get("path").and_then(|p| p.as_str());
+        let resolved_path = args
+            .get("path")
+            .and_then(|p| p.as_str())
+            .map(|p| resolve_path_string(self.working_dir.as_deref(), p));
+        let path = resolved_path.as_deref();
         // Peek WITHOUT consuming — a failed disk restore must not lose the
         // snapshot, so we commit only after the IO succeeds.
         let peeked = {

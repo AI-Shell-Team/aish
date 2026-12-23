@@ -20,6 +20,7 @@
 //! - [`ToolProfile::Check`] is the verification turn. It may only look, plus
 //!   rerun recognized tests and read-only git checks through `run_check`.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use aish_config::ConfigModel;
@@ -73,6 +74,9 @@ pub struct ToolSlots {
     /// Workers receive [`crate::memory_tool::MemoryTool::wire`], which does the
     /// secret redaction inside the callbacks.
     pub memory: Option<crate::memory_tool::MemoryWiring>,
+    /// Per-session working directory for a shared-process executor. The
+    /// interactive shell leaves this `None` so tools keep using its process cwd.
+    pub working_dir: Option<PathBuf>,
 }
 
 impl ToolSlots {
@@ -96,6 +100,7 @@ impl ToolSlots {
             // The shell registers its memory tool directly from live shell
             // state; `build_tools` must not add a second one.
             memory: None,
+            working_dir: None,
         }
     }
 
@@ -120,17 +125,20 @@ pub fn build_tools(
         // Read-only filesystem tools plus a narrow test/git command runner: a
         // checker that could edit files would repair the gap it was sent to
         // find, but it must be able to re-run the reported test command.
+        let working_dir = slots.working_dir.clone();
         return vec![
-            Box::new(crate::fs::ReadFileTool::new()),
-            Box::new(crate::glob_tool::GlobTool::new()),
-            Box::new(crate::grep_tool::GrepTool::new()),
+            Box::new(crate::fs::ReadFileTool::new().with_working_dir(working_dir.clone())),
+            Box::new(crate::glob_tool::GlobTool::new().with_working_dir(working_dir.clone())),
+            Box::new(crate::grep_tool::GrepTool::new().with_working_dir(working_dir.clone())),
             Box::new(crate::check_command::CheckCommandTool::new()),
         ];
     }
 
     let mut tools: Vec<Box<dyn Tool>> = Vec::new();
+    let working_dir = slots.working_dir.clone();
 
     let mut bash = BashTool::new();
+    bash.set_working_dir(working_dir.clone());
     if let Some(cancel) = &slots.cancel {
         bash.set_cancellation_token(Arc::clone(cancel));
     }
@@ -146,27 +154,40 @@ pub fn build_tools(
     tools.push(Box::new(bash));
 
     let snapshots = slots.snapshots_or_default();
-    tools.push(Box::new(crate::fs::ReadFileTool::with_store(Arc::clone(
-        &snapshots,
-    ))));
-    tools.push(Box::new(crate::fs::WriteFileTool::with_store(Arc::clone(
-        &snapshots,
-    ))));
-    tools.push(Box::new(crate::fs::EditFileTool::with_store(Arc::clone(
-        &snapshots,
-    ))));
-    tools.push(Box::new(crate::fs::UndoEditTool::new(snapshots)));
+    tools.push(Box::new(
+        crate::fs::ReadFileTool::with_store(Arc::clone(&snapshots))
+            .with_working_dir(working_dir.clone()),
+    ));
+    tools.push(Box::new(
+        crate::fs::WriteFileTool::with_store(Arc::clone(&snapshots))
+            .with_working_dir(working_dir.clone()),
+    ));
+    tools.push(Box::new(
+        crate::fs::EditFileTool::with_store(Arc::clone(&snapshots))
+            .with_working_dir(working_dir.clone()),
+    ));
+    tools.push(Box::new(
+        crate::fs::UndoEditTool::new(snapshots).with_working_dir(working_dir.clone()),
+    ));
 
     // A worker has no terminal: the gated form turns every program into a
     // question the approval ladder can put in front of a person. The shell
     // keeps the un-gated tool, where the person typing is the confirmation.
     if profile == ToolProfile::Worker {
-        tools.push(Box::new(crate::python::PythonTool::gated()));
+        tools.push(Box::new(
+            crate::python::PythonTool::gated().with_working_dir(working_dir.clone()),
+        ));
     } else {
-        tools.push(Box::new(crate::python::PythonTool::new()));
+        tools.push(Box::new(
+            crate::python::PythonTool::new().with_working_dir(working_dir.clone()),
+        ));
     }
-    tools.push(Box::new(crate::glob_tool::GlobTool::new()));
-    tools.push(Box::new(crate::grep_tool::GrepTool::new()));
+    tools.push(Box::new(
+        crate::glob_tool::GlobTool::new().with_working_dir(working_dir.clone()),
+    ));
+    tools.push(Box::new(
+        crate::grep_tool::GrepTool::new().with_working_dir(working_dir.clone()),
+    ));
     tools.push(Box::new(crate::web_fetch::WebFetchTool::new(
         &config.api_base,
         &config.api_key,

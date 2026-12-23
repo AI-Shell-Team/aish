@@ -7,7 +7,9 @@ use crate::fs::{
     SourceFingerprint, SpliceError, SpliceOutput, StreamingTagHasher,
 };
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use crate::working_dir::resolve_path_string;
 
 /// Upper bound on file size for the full-file edit path. Larger files are
 /// rejected; `edit_file` with start_line/end_line can still edit them by
@@ -25,6 +27,7 @@ const PREFIX_HINT_MAX_CANDIDATES: usize = 32;
 /// Edit file tool (string replacement).
 pub struct EditFileTool {
     store: Option<SharedSnapshotStore>,
+    working_dir: Option<PathBuf>,
 }
 
 impl Default for EditFileTool {
@@ -35,11 +38,22 @@ impl Default for EditFileTool {
 
 impl EditFileTool {
     pub fn new() -> Self {
-        Self { store: None }
+        Self {
+            store: None,
+            working_dir: None,
+        }
     }
 
     pub fn with_store(store: SharedSnapshotStore) -> Self {
-        Self { store: Some(store) }
+        Self {
+            store: Some(store),
+            working_dir: None,
+        }
+    }
+
+    pub fn with_working_dir(mut self, working_dir: Option<PathBuf>) -> Self {
+        self.working_dir = working_dir;
+        self
     }
 }
 
@@ -71,10 +85,12 @@ impl Tool for EditFileTool {
         if self.store.is_none() {
             return Self::not_undoable_confirm(args);
         }
-        let path = match args.get("path").and_then(|p| p.as_str()) {
+        let raw_path = match args.get("path").and_then(|p| p.as_str()) {
             Some(p) => p,
             None => return PreflightResult::Allow,
         };
+        let path = resolve_path_string(self.working_dir.as_deref(), raw_path);
+        let path = path.as_str();
         if !Path::new(path).exists() {
             return PreflightResult::Allow;
         }
@@ -95,10 +111,12 @@ impl Tool for EditFileTool {
     }
 
     fn execute(&self, args: serde_json::Value) -> ToolResult {
-        let path = match args.get("path").and_then(|p| p.as_str()) {
+        let raw_path = match args.get("path").and_then(|p| p.as_str()) {
             Some(p) => p,
             None => return ToolResult::error(aish_i18n::t("tools.fs.edit_file.missing_path")),
         };
+        let path = resolve_path_string(self.working_dir.as_deref(), raw_path);
+        let path = path.as_str();
         let old = match args.get("old_string").and_then(|o| o.as_str()) {
             Some(o) => o,
             None => {
@@ -650,7 +668,7 @@ mod tests {
     use crate::fs::{SharedSnapshotStore, SnapshotStore};
     use aish_llm::Tool;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
     fn temp_dir() -> tempfile::TempDir {

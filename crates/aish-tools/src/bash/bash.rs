@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,6 +16,7 @@ use aish_security::{
 
 use super::prompt;
 use super::read_only::{self, preflight_enforce, ReadOnlyVerdict};
+use crate::working_dir::cd_prefix;
 
 /// Large keep_bytes for the silent PTY executor to capture full command output.
 /// The BashOutputOffload will handle threshold-based truncation and disk offload.
@@ -123,6 +124,8 @@ pub struct BashTool {
     secret_vault: VaultSlot,
     /// Live policy from the shell; falls back to `load_policy` when empty.
     policy_slot: PolicySlot,
+    /// Per-session working directory for shared-process executors.
+    working_dir: Option<PathBuf>,
 }
 
 fn timeout_secs(args: &serde_json::Value) -> Result<Option<u64>, ToolResult> {
@@ -213,7 +216,10 @@ fn bash_preflight(
         return result;
     }
 
-    let cwd = std::env::current_dir().ok();
+    let cwd = tool
+        .working_dir
+        .clone()
+        .or_else(|| std::env::current_dir().ok());
     if let Some(policy) = tool.live_policy() {
         security_preflight_with_policy(&command, cwd.as_deref(), policy, None)
     } else {
@@ -345,6 +351,7 @@ impl BashTool {
             pty_slot: Arc::new(Mutex::new(None)),
             secret_vault: Arc::new(Mutex::new(None)),
             policy_slot: Arc::new(Mutex::new(None)),
+            working_dir: None,
         }
     }
 
@@ -371,7 +378,13 @@ impl BashTool {
         bash.set_pty_slot(Arc::clone(&self.pty_slot));
         bash.set_secret_vault(Arc::clone(&self.secret_vault));
         bash.set_policy_slot(Arc::clone(&self.policy_slot));
+        bash.set_working_dir(self.working_dir.clone());
         bash
+    }
+
+    /// Run commands under a per-session working directory.
+    pub fn set_working_dir(&mut self, working_dir: Option<PathBuf>) {
+        self.working_dir = working_dir;
     }
 
     /// Test helper: shared cancel token currently wired into this tool, if any.
@@ -736,6 +749,10 @@ impl Tool for BashTool {
 
         // Restore secret placeholders before execution.
         let (command, _restore_count) = self.restore_secrets(raw_command);
+        let command = match cd_prefix(self.working_dir.as_deref()) {
+            Some(prefix) => format!("{prefix}{command}"),
+            None => command,
+        };
 
         // Try PersistentPty path first (supports Ctrl+Z/bg/fg).
         let pty_arc = {

@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -87,6 +88,8 @@ pub struct PythonTool {
     /// rather than in `preflight_with_context` because the profile is known
     /// when the set is built, not when the call arrives.
     gate: bool,
+    /// Per-session working directory for shared-process executors.
+    working_dir: Option<PathBuf>,
 }
 
 impl Default for PythonTool {
@@ -98,12 +101,23 @@ impl Default for PythonTool {
 impl PythonTool {
     /// The interactive shell's tool: no confirmation step.
     pub fn new() -> Self {
-        Self { gate: false }
+        Self {
+            gate: false,
+            working_dir: None,
+        }
     }
 
     /// The worker's tool: every call needs a decision.
     pub fn gated() -> Self {
-        Self { gate: true }
+        Self {
+            gate: true,
+            working_dir: None,
+        }
+    }
+
+    pub fn with_working_dir(mut self, working_dir: Option<PathBuf>) -> Self {
+        self.working_dir = working_dir;
+        self
     }
 }
 
@@ -180,7 +194,7 @@ impl Tool for PythonTool {
     }
 
     fn execute(&self, args: serde_json::Value) -> ToolResult {
-        run_python(&args, None)
+        run_python_in(&args, None, self.working_dir.as_deref())
     }
 
     /// Runs the blocking child wait on a dedicated thread so a stuck python
@@ -192,8 +206,12 @@ impl Tool for PythonTool {
         session: &'a LlmSession,
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
         let token = session.cancellation_token_arc();
+        let working_dir = self.working_dir.clone();
         async move {
-            let res = tokio::task::spawn_blocking(move || run_python(&args, Some(&token))).await;
+            let res = tokio::task::spawn_blocking(move || {
+                run_python_in(&args, Some(&token), working_dir.as_deref())
+            })
+            .await;
             match res {
                 Ok(r) => r,
                 Err(e) => ToolResult::error(format!("Error: python task failed: {e}")),
@@ -202,7 +220,16 @@ impl Tool for PythonTool {
         .boxed()
     }
 }
+#[cfg(test)]
 fn run_python(args: &serde_json::Value, cancel: Option<&CancellationToken>) -> ToolResult {
+    run_python_in(args, cancel, None)
+}
+
+fn run_python_in(
+    args: &serde_json::Value,
+    cancel: Option<&CancellationToken>,
+    working_dir: Option<&Path>,
+) -> ToolResult {
     let code = match args.get("code").and_then(|c| c.as_str()) {
         Some(c) => c,
         None => return ToolResult::error(aish_i18n::t("tools.python.missing_code")),
@@ -212,7 +239,10 @@ fn run_python(args: &serde_json::Value, cancel: Option<&CancellationToken>) -> T
         Err(err) => return err,
     };
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+    let cwd = working_dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::path::PathBuf::from("/"));
 
     // Spawn python3 with cwd set via Command::current_dir so non-UTF-8
     // paths are handled correctly (no lossy string conversion needed).

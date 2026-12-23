@@ -3,8 +3,9 @@ use aish_llm::{Tool, ToolResult};
 
 use super::prompt;
 use crate::fs::SharedSnapshotStore;
+use crate::working_dir::resolve_path_string;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Upper bound on total file bytes we are willing to read into memory and
 /// return inline. Files larger than this are read by range (offset/limit)
@@ -24,6 +25,7 @@ const MAX_LINE_BYTES: usize = 16 * 1024;
 /// Read file content tool.
 pub struct ReadFileTool {
     store: Option<SharedSnapshotStore>,
+    working_dir: Option<PathBuf>,
 }
 
 impl Default for ReadFileTool {
@@ -34,11 +36,22 @@ impl Default for ReadFileTool {
 
 impl ReadFileTool {
     pub fn new() -> Self {
-        Self { store: None }
+        Self {
+            store: None,
+            working_dir: None,
+        }
     }
 
     pub fn with_store(store: SharedSnapshotStore) -> Self {
-        Self { store: Some(store) }
+        Self {
+            store: Some(store),
+            working_dir: None,
+        }
+    }
+
+    pub fn with_working_dir(mut self, working_dir: Option<PathBuf>) -> Self {
+        self.working_dir = working_dir;
+        self
     }
 }
 
@@ -60,10 +73,12 @@ impl Tool for ReadFileTool {
     }
 
     fn execute(&self, args: serde_json::Value) -> ToolResult {
-        let path = match args.get("path").and_then(|p| p.as_str()) {
+        let raw_path = match args.get("path").and_then(|p| p.as_str()) {
             Some(p) => p,
             None => return ToolResult::error(aish_i18n::t("tools.fs.read_file.missing_path")),
         };
+        let path = resolve_path_string(self.working_dir.as_deref(), raw_path);
+        let path = path.as_str();
 
         // Open once and validate the opened descriptor. Opening with
         // O_NONBLOCK on Unix prevents a path swapped for a FIFO between the
