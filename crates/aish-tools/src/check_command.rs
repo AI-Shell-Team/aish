@@ -14,6 +14,7 @@ use std::sync::Arc;
 use aish_llm::{CancellationToken, LlmSession, Tool, ToolResult};
 
 use crate::bash::BashTool;
+use crate::working_dir::shell_quote;
 
 /// Tool that runs one test or read-only git command in a requested directory.
 pub struct CheckCommandTool {
@@ -124,10 +125,6 @@ impl Tool for CheckCommandTool {
         result.output = format!("cwd: {cwd}\n{}", result.output);
         result
     }
-}
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Whether `command` is one single test or read-only git command.

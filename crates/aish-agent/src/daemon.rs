@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,18 +24,8 @@ pub fn default_socket_path() -> Result<PathBuf, String> {
     let dir = std::env::var("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(format!("/tmp/aish-{}", unsafe { libc::getuid() })));
-    if !dir.exists() {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|e| format!("create runtime dir {}: {e}", dir.display()))?;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
-    let socket_dir = dir.join("aish");
-    validate_socket_dir(&dir)?;
-    Ok(socket_dir.join("agent.sock"))
+    ensure_private_dir(&dir)?;
+    Ok(dir.join("aish").join("agent.sock"))
 }
 
 pub fn default_db_path() -> PathBuf {
@@ -45,43 +35,45 @@ pub fn default_db_path() -> PathBuf {
         .join("agent.db")
 }
 
-fn validate_socket_dir(base: &Path) -> Result<(), String> {
-    if base.starts_with("/run/user") {
-        return Ok(());
+fn validate_private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta =
+        std::fs::metadata(dir).map_err(|e| format!("inspect socket dir {}: {e}", dir.display()))?;
+    let uid = unsafe { libc::getuid() };
+    if meta.uid() != uid {
+        return Err(format!(
+            "socket dir {:?} is not owned by uid {} (owned by {})",
+            dir,
+            uid,
+            meta.uid()
+        ));
     }
-    if let Ok(meta) = std::fs::metadata(base) {
-        use std::os::unix::fs::MetadataExt;
-        let uid = unsafe { libc::getuid() };
-        if meta.uid() != uid {
-            return Err(format!(
-                "socket dir {:?} is not owned by uid {} (owned by {})",
-                base,
-                uid,
-                meta.uid()
-            ));
-        }
-        if meta.mode() & 0o077 != 0 {
-            return Err(format!(
-                "socket dir {:?} is group/world accessible (mode {:o})",
-                base,
-                meta.mode()
-            ));
-        }
+    if meta.mode() & 0o077 != 0 {
+        return Err(format!(
+            "socket dir {:?} is group/world accessible (mode {:o})",
+            dir,
+            meta.mode()
+        ));
     }
     Ok(())
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    if !dir.exists() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("create socket dir {}: {e}", dir.display()))?;
+    }
+    validate_private_dir(dir)
 }
 
 fn prepare_socket_dir(socket_path: &Path) -> Result<(), String> {
     let Some(parent) = socket_path.parent() else {
         return Err("agent socket path has no parent".into());
     };
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("create agent socket directory {}: {e}", parent.display()))?;
-    #[cfg(unix)]
-    {
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-    }
-    Ok(())
+    ensure_private_dir(parent)
 }
 
 fn pid_path(socket_path: &Path) -> PathBuf {
@@ -109,17 +101,9 @@ fn acquire_lock(socket_path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-struct SocketFileGuard(PathBuf);
+struct RemoveOnDrop(PathBuf);
 
-impl Drop for SocketFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-struct PidFileGuard(PathBuf);
-
-impl Drop for PidFileGuard {
+impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
@@ -147,9 +131,12 @@ impl Drop for DaemonHandle {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
+        // Drop cannot await the shutdown task; remove the visible files now
+        // and detach the task so a live runtime can still cancel active turns
+        // and release its lock.
+        let _ = std::fs::remove_file(pid_path(&self.socket_path));
+        let _ = std::fs::remove_file(&self.socket_path);
+        let _ = self.task.take();
     }
 }
 
@@ -159,27 +146,28 @@ pub async fn start_daemon(
 ) -> Result<DaemonHandle, String> {
     prepare_socket_dir(&options.socket_path)?;
     let lock = acquire_lock(&options.socket_path)?;
+    let store = AgentStore::open(&options.db_path)?;
     if options.socket_path.exists() {
         let _ = std::fs::remove_file(&options.socket_path);
     }
     let listener = UnixListener::bind(&options.socket_path)
         .map_err(|e| format!("bind agent socket {}: {e}", options.socket_path.display()))?;
+    let _socket_guard = RemoveOnDrop(options.socket_path.clone());
     let _ = std::fs::set_permissions(&options.socket_path, std::fs::Permissions::from_mode(0o600));
     let pid_file = pid_path(&options.socket_path);
     let _ = std::fs::write(&pid_file, std::process::id().to_string());
+    let _pid_guard = RemoveOnDrop(pid_file.clone());
     let _ = std::fs::set_permissions(&pid_file, std::fs::Permissions::from_mode(0o600));
 
-    let store = AgentStore::open(&options.db_path)?;
     let service = Arc::new(AgentService::new(store, executor));
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-    let socket_path = options.socket_path.clone();
     let task = tokio::spawn(async move {
         // Hold the singleton lock until all connection tasks are stopped and
         // the socket/pid files have been removed; declaration order makes the
-        // guards drop before the lock on every exit path, including abort.
+        // guards drop before the lock on every exit path.
         let _lock = lock;
-        let _socket_guard = SocketFileGuard(socket_path);
-        let _pid_guard = PidFileGuard(pid_file);
+        let _socket_guard = _socket_guard;
+        let _pid_guard = _pid_guard;
         let mut connections = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -259,9 +247,7 @@ async fn run_connection(stream: UnixStream, service: Arc<AgentService>) {
                         continue;
                     }
                 };
-                if message.method.is_some() && message.id.is_some() {
-                    service.handle_message(conn_id, message).await;
-                }
+                service.handle_message(conn_id, message).await;
             }
             Ok(None) => break,
             Err(error) => {
@@ -273,4 +259,60 @@ async fn run_connection(stream: UnixStream, service: Arc<AgentService>) {
 
     service.unregister_connection(conn_id).await;
     let _ = writer_task.await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct NoopExecutor;
+
+    #[async_trait::async_trait]
+    impl TurnExecutor for NoopExecutor {
+        fn model_name(&self) -> String {
+            "test".into()
+        }
+
+        async fn run(
+            &self,
+            _ctx: crate::executor::TurnContext,
+        ) -> Result<crate::executor::TurnOutcome, crate::executor::TurnFailure> {
+            Ok(crate::executor::TurnOutcome {
+                text: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn ensure_private_dir_rejects_group_or_world_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = ensure_private_dir(tmp.path()).unwrap_err();
+        assert!(err.contains("group/world accessible"), "{err}");
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_private_dir(tmp.path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_handle_removes_socket_and_pid_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = tmp.path().join("agent.sock");
+        let pid_file = pid_path(&socket);
+        let handle = start_daemon(
+            DaemonOptions {
+                socket_path: socket.clone(),
+                db_path: tmp.path().join("agent.db"),
+            },
+            Arc::new(NoopExecutor),
+        )
+        .await
+        .unwrap();
+        assert!(socket.exists());
+        assert!(pid_file.exists());
+        drop(handle);
+        assert!(!socket.exists());
+        assert!(!pid_file.exists());
+    }
 }

@@ -8,7 +8,7 @@ use aish_llm::{CancellationToken, LlmSession, Tool, ToolResult};
 use futures::future::FutureExt;
 
 use super::prompt;
-use crate::working_dir::resolve_path;
+use crate::working_dir::resolve_root;
 
 /// Directories excluded by default (VCS and common large generated trees).
 /// Traversal PRUNES these directories instead of post-filtering results.
@@ -259,7 +259,7 @@ fn run_glob_in(
         _ => return ToolResult::error(aish_i18n::t("tools.glob.missing_pattern")),
     };
 
-    let root = normalize_root(args.get("root").and_then(|r| r.as_str()), working_dir);
+    let root = resolve_root(args.get("root").and_then(|r| r.as_str()), working_dir);
     if !root.exists() || !root.is_dir() {
         return ToolResult::error(format!(
             "Error: root directory not found: {}",
@@ -388,17 +388,6 @@ fn run_glob_in(
         text.push_str(&note);
     }
     ToolResult::success(text)
-}
-
-/// Resolve the root directory from the optional argument.
-fn normalize_root(root: Option<&str>, working_dir: Option<&Path>) -> PathBuf {
-    match root {
-        Some(r) if !r.trim().is_empty() => resolve_path(working_dir, r),
-        _ => working_dir
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from(".")),
-    }
 }
 
 impl Tool for GlobTool {

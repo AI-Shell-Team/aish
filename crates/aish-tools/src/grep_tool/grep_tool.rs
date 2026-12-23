@@ -10,7 +10,7 @@ use aish_llm::{CancellationToken, LlmSession, Tool, ToolResult};
 use futures::future::FutureExt;
 
 use super::prompt;
-use crate::working_dir::resolve_path;
+use crate::working_dir::resolve_root;
 
 /// Directories excluded by default (shared with GlobTool).
 const DEFAULT_EXCLUDE_DIRS: &[&str] = &[
@@ -195,7 +195,7 @@ fn run_grep_in(
         }
     };
 
-    let root = normalize_root(args.get("root").and_then(|r| r.as_str()), working_dir);
+    let root = resolve_root(args.get("root").and_then(|r| r.as_str()), working_dir);
     if !root.exists() || !root.is_dir() {
         return ToolResult::error(format!(
             "Error: root directory not found: {}",
@@ -506,16 +506,6 @@ fn is_excluded_dir_name(path: &std::path::Path) -> bool {
         .and_then(|n| n.to_str())
         .map(|s| DEFAULT_EXCLUDE_DIRS.contains(&s))
         .unwrap_or(false)
-}
-
-fn normalize_root(root: Option<&str>, working_dir: Option<&Path>) -> PathBuf {
-    match root {
-        Some(r) if !r.trim().is_empty() => resolve_path(working_dir, r),
-        _ => working_dir
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from(".")),
-    }
 }
 
 #[cfg(test)]

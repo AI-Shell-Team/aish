@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aish_agent::{
-    AgentClient, ApprovalDecision, ApprovalRequest, DaemonHandle, DaemonOptions, TurnContext,
-    TurnExecutor, TurnFailure, TurnOutcome,
+    AgentClient, AgentEventKind, ApprovalDecision, ApprovalRequest, DaemonHandle, DaemonOptions,
+    RequestState, SessionOwner, TurnContext, TurnExecutor, TurnFailure, TurnOutcome,
 };
 use async_trait::async_trait;
 use serde_json::json;
@@ -21,6 +21,11 @@ struct TestEnv {
 impl TestEnv {
     async fn start(executor: Arc<dyn TurnExecutor>) -> Self {
         let tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), PermissionsExt::from_mode(0o700)).unwrap();
+        }
         let socket = tmp.path().join("agent.sock");
         let db = tmp.path().join("agent.db");
         let options = DaemonOptions {
@@ -53,7 +58,10 @@ async fn create_session(client: &AgentClient, cwd: &str) -> String {
     client.create_session(cwd).await.unwrap().id
 }
 
-async fn collect_until_kind(client: &mut AgentClient, kind: &str) -> Vec<aish_agent::AgentEvent> {
+async fn collect_until_kind(
+    client: &mut AgentClient,
+    kind: AgentEventKind,
+) -> Vec<aish_agent::AgentEvent> {
     let mut events = Vec::new();
     let mut last_seq = 0;
     loop {
@@ -113,18 +121,18 @@ async fn two_clients_share_live_events_and_resume_does_not_run_model() {
 
     let result = a.prompt(&session_id, "u1", "hello", None).await.unwrap();
     assert_eq!(result.status.as_str(), "started");
-    let a_events = collect_until_kind(&mut a, "turn_completed").await;
-    let b_events = collect_until_kind(&mut b, "turn_completed").await;
+    let a_events = collect_until_kind(&mut a, AgentEventKind::TurnCompleted).await;
+    let b_events = collect_until_kind(&mut b, AgentEventKind::TurnCompleted).await;
     for events in [&a_events, &b_events] {
-        let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+        let kinds: Vec<AgentEventKind> = events.iter().map(|event| event.kind).collect();
         assert_eq!(
             kinds,
             vec![
-                "user_message",
-                "turn_started",
-                "assistant_delta",
-                "assistant_message",
-                "turn_completed"
+                AgentEventKind::UserMessage,
+                AgentEventKind::TurnStarted,
+                AgentEventKind::AssistantDelta,
+                AgentEventKind::AssistantMessage,
+                AgentEventKind::TurnCompleted
             ]
         );
     }
@@ -140,7 +148,10 @@ async fn two_clients_share_live_events_and_resume_does_not_run_model() {
         "read-only resume must not run model"
     );
     a_resume = a.resume_session(&session_id, None).await.unwrap();
-    assert_eq!(a_resume.events.last().unwrap().kind, "turn_completed");
+    assert_eq!(
+        a_resume.events.last().unwrap().kind,
+        AgentEventKind::TurnCompleted
+    );
     drop((a, b, c));
     env.shutdown().await;
 }
@@ -160,7 +171,7 @@ async fn duplicate_input_is_idempotent_and_conflicting_reuse_is_rejected() {
         .prompt(&session_id, "u1", "same text", None)
         .await
         .unwrap();
-    collect_until_kind(&mut client, "turn_completed").await;
+    collect_until_kind(&mut client, AgentEventKind::TurnCompleted).await;
     let retry = client
         .prompt(&session_id, "u1", "same text", None)
         .await
@@ -178,7 +189,7 @@ async fn duplicate_input_is_idempotent_and_conflicting_reuse_is_rejected() {
     let user_messages = resume
         .events
         .iter()
-        .filter(|event| event.kind == "user_message")
+        .filter(|event| event.kind == AgentEventKind::UserMessage)
         .count();
     assert_eq!(user_messages, 1);
     drop(client);
@@ -239,18 +250,19 @@ async fn concurrent_prompt_queues_and_starts_after_previous_turn() {
     assert_eq!(conflict.code, aish_agent::ERR_CONFLICT);
 
     release.notify_one();
-    let events = collect_until_kind(&mut client, "turn_completed").await;
-    let first_completed = events
-        .iter()
-        .any(|event| event.kind == "turn_completed" && event.data["turn_id"] == active_turn);
+    let events = collect_until_kind(&mut client, AgentEventKind::TurnCompleted).await;
+    let first_completed = events.iter().any(|event| {
+        event.kind == AgentEventKind::TurnCompleted && event.data["turn_id"] == active_turn
+    });
     assert!(first_completed);
     assert_eq!(started_rx.recv().await.unwrap(), "two");
 
     release.notify_one();
-    let events2 = collect_until_kind(&mut client, "turn_completed").await;
+    let events2 = collect_until_kind(&mut client, AgentEventKind::TurnCompleted).await;
     assert!(events2
         .iter()
-        .any(|event| event.kind == "assistant_message" && event.data["text"] == "done: two"));
+        .any(|event| event.kind == AgentEventKind::AssistantMessage
+            && event.data["text"] == "done: two"));
     assert_eq!(
         calls.lock().unwrap().as_slice(),
         &["one".to_string(), "two".to_string()]
@@ -303,7 +315,7 @@ async fn resume_mid_turn_replays_snapshot_then_live_events_without_gap() {
     let turn_id = started.turn_id.unwrap();
     assert_eq!(emitted_rx.recv().await.unwrap(), "stream");
 
-    let before = collect_until_kind(&mut first, "assistant_delta").await;
+    let before = collect_until_kind(&mut first, AgentEventKind::AssistantDelta).await;
     let last_before_seq = before.last().unwrap().seq;
 
     let mut late = env.client().await;
@@ -312,7 +324,7 @@ async fn resume_mid_turn_replays_snapshot_then_live_events_without_gap() {
     assert!(snapshot
         .events
         .iter()
-        .any(|event| event.kind == "assistant_delta"));
+        .any(|event| event.kind == AgentEventKind::AssistantDelta));
     let mut last_seq = snapshot.last_seq;
     let snapshot_seqs: Vec<i64> = snapshot.events.iter().map(|event| event.seq).collect();
     assert!(snapshot_seqs
@@ -321,8 +333,8 @@ async fn resume_mid_turn_replays_snapshot_then_live_events_without_gap() {
     assert!(last_seq >= last_before_seq);
 
     release.notify_one();
-    let first_rest = collect_until_kind(&mut first, "turn_completed").await;
-    let late_rest = collect_until_kind(&mut late, "turn_completed").await;
+    let first_rest = collect_until_kind(&mut first, AgentEventKind::TurnCompleted).await;
+    let late_rest = collect_until_kind(&mut late, AgentEventKind::TurnCompleted).await;
     let base_seq = last_seq;
     for events in [&first_rest, &late_rest] {
         let mut cursor = base_seq;
@@ -339,7 +351,8 @@ async fn resume_mid_turn_replays_snapshot_then_live_events_without_gap() {
     last_seq = base_seq + first_rest.len() as i64;
     assert!(first_rest
         .iter()
-        .any(|event| event.kind == "assistant_message" && event.data["text"] == "part1part2"));
+        .any(|event| event.kind == AgentEventKind::AssistantMessage
+            && event.data["text"] == "part1part2"));
 
     let replayed = env.client().await;
     let tail = replayed
@@ -399,8 +412,8 @@ async fn approval_is_broadcast_and_only_first_reply_wins() {
     b.resume_session(&session_id, None).await.unwrap();
 
     a.prompt(&session_id, "u1", "run tool", None).await.unwrap();
-    let a_events = collect_until_kind(&mut a, "approval_requested").await;
-    let b_events = collect_until_kind(&mut b, "approval_requested").await;
+    let a_events = collect_until_kind(&mut a, AgentEventKind::ApprovalRequested).await;
+    let b_events = collect_until_kind(&mut b, AgentEventKind::ApprovalRequested).await;
     let request_a = a_events.last().unwrap();
     let request_b = b_events.last().unwrap();
     assert_eq!(
@@ -422,25 +435,25 @@ async fn approval_is_broadcast_and_only_first_reply_wins() {
         .approval_reply(&session_id, &request_id, ApprovalDecision::Approve)
         .await
         .unwrap();
-    assert_eq!(reply.state, "resolved");
+    assert_eq!(reply.state, RequestState::Resolved);
     let second = b
         .approval_reply(&session_id, &request_id, ApprovalDecision::Deny)
         .await
         .unwrap_err();
     assert_eq!(second.code, aish_agent::ERR_CONFLICT);
 
-    let a_rest = collect_until_kind(&mut a, "turn_completed").await;
-    let b_rest = collect_until_kind(&mut b, "turn_completed").await;
+    let a_rest = collect_until_kind(&mut a, AgentEventKind::TurnCompleted).await;
+    let b_rest = collect_until_kind(&mut b, AgentEventKind::TurnCompleted).await;
     for events in [&a_rest, &b_rest] {
         let resolved = events
             .iter()
-            .find(|event| event.kind == "approval_resolved")
+            .find(|event| event.kind == AgentEventKind::ApprovalResolved)
             .unwrap();
         assert_eq!(resolved.data["request_id"], request_id);
         assert_eq!(resolved.data["decision"], "approve");
         assert!(events
             .iter()
-            .any(|event| event.kind == "assistant_message"
+            .any(|event| event.kind == AgentEventKind::AssistantMessage
                 && event.data["text"] == "approved:approve"));
     }
     assert_eq!(
@@ -471,7 +484,7 @@ async fn external_shell_session_accepts_forwarded_prompts_approvals_and_interrup
         .await
         .unwrap();
     assert_eq!(registered.id, "shell-session-1");
-    assert_eq!(registered.owner, "external");
+    assert_eq!(registered.owner, SessionOwner::External);
     let _ = viewer
         .resume_session("shell-session-1", None)
         .await
@@ -487,8 +500,8 @@ async fn external_shell_session_accepts_forwarded_prompts_approvals_and_interrup
     assert_eq!(prompt.session_id, "shell-session-1");
     assert_eq!(prompt.turn_id, turn_id);
     assert_eq!(prompt.text, "first");
-    let events = collect_until_kind(&mut viewer, "turn_started").await;
-    assert_eq!(events[0].kind, "user_message");
+    let events = collect_until_kind(&mut viewer, AgentEventKind::TurnStarted).await;
+    assert_eq!(events[0].kind, AgentEventKind::UserMessage);
     assert_eq!(events[0].data["text"], "first");
 
     let queued = viewer
@@ -500,7 +513,7 @@ async fn external_shell_session_accepts_forwarded_prompts_approvals_and_interrup
     shell
         .publish_event(
             "shell-session-1",
-            "assistant_message",
+            AgentEventKind::AssistantMessage,
             json!({"turn_id": turn_id, "text": "first answer"}),
         )
         .await
@@ -508,28 +521,29 @@ async fn external_shell_session_accepts_forwarded_prompts_approvals_and_interrup
     shell
         .publish_event(
             "shell-session-1",
-            "turn_completed",
+            AgentEventKind::TurnCompleted,
             json!({"turn_id": turn_id}),
         )
         .await
         .unwrap();
-    let events = collect_until_kind(&mut viewer, "turn_completed").await;
+    let events = collect_until_kind(&mut viewer, AgentEventKind::TurnCompleted).await;
     assert!(events
         .iter()
-        .any(|event| event.kind == "assistant_message" && event.data["text"] == "first answer"));
+        .any(|event| event.kind == AgentEventKind::AssistantMessage
+            && event.data["text"] == "first answer"));
 
     let second = next_owner_prompt(&mut shell).await;
     assert_eq!(second.input_id, "u2");
     assert_eq!(second.text, "second");
-    let events = collect_until_kind(&mut viewer, "turn_started").await;
+    let events = collect_until_kind(&mut viewer, AgentEventKind::TurnStarted).await;
     assert!(events
         .iter()
-        .any(|event| event.kind == "user_message" && event.data["text"] == "second"));
+        .any(|event| event.kind == AgentEventKind::UserMessage && event.data["text"] == "second"));
 
     shell
         .publish_event(
             "shell-session-1",
-            "approval_requested",
+            AgentEventKind::ApprovalRequested,
             json!({
                 "request_id": "req-1",
                 "turn_id": second.turn_id,
@@ -539,23 +553,24 @@ async fn external_shell_session_accepts_forwarded_prompts_approvals_and_interrup
         )
         .await
         .unwrap();
-    let events = collect_until_kind(&mut viewer, "approval_requested").await;
+    let events = collect_until_kind(&mut viewer, AgentEventKind::ApprovalRequested).await;
     assert!(events
         .iter()
-        .any(|event| event.kind == "approval_requested"));
+        .any(|event| event.kind == AgentEventKind::ApprovalRequested));
 
     let reply = viewer
         .approval_reply("shell-session-1", "req-1", ApprovalDecision::Approve)
         .await
         .unwrap();
-    assert_eq!(reply.decision, "approve");
+    assert_eq!(reply.decision, ApprovalDecision::Approve);
     let approval = next_owner_approval(&mut shell).await;
     assert_eq!(approval.request_id, "req-1");
-    assert_eq!(approval.decision, "approve");
-    let events = collect_until_kind(&mut viewer, "approval_resolved").await;
+    assert_eq!(approval.decision, ApprovalDecision::Approve);
+    let events = collect_until_kind(&mut viewer, AgentEventKind::ApprovalResolved).await;
     assert!(events
         .iter()
-        .any(|event| event.kind == "approval_resolved" && event.data["request_id"] == "req-1"));
+        .any(|event| event.kind == AgentEventKind::ApprovalResolved
+            && event.data["request_id"] == "req-1"));
 
     let interrupt = viewer
         .interrupt("shell-session-1", &second.turn_id)
@@ -568,16 +583,20 @@ async fn external_shell_session_accepts_forwarded_prompts_approvals_and_interrup
     shell
         .publish_event(
             "shell-session-1",
-            "turn_cancelled",
+            AgentEventKind::TurnCancelled,
             json!({"turn_id": second.turn_id}),
         )
         .await
         .unwrap();
-    let _ = collect_until_kind(&mut viewer, "turn_cancelled").await;
+    let _ = collect_until_kind(&mut viewer, AgentEventKind::TurnCancelled).await;
 
     let daemon_session = create_session(&shell, "/tmp").await;
     let publish = shell
-        .publish_event(&daemon_session, "user_message", json!({"text": "x"}))
+        .publish_event(
+            &daemon_session,
+            AgentEventKind::UserMessage,
+            json!({"text": "x"}),
+        )
         .await
         .unwrap_err();
     assert_eq!(publish.code, aish_agent::ERR_CONFLICT);
@@ -585,9 +604,13 @@ async fn external_shell_session_accepts_forwarded_prompts_approvals_and_interrup
         .register_external_session(Some(&daemon_session), "/tmp", "test-echo", None)
         .await
         .unwrap();
-    assert_eq!(claimed.owner, "external");
+    assert_eq!(claimed.owner, SessionOwner::External);
     shell
-        .publish_event(&daemon_session, "user_message", json!({"text": "claimed"}))
+        .publish_event(
+            &daemon_session,
+            AgentEventKind::UserMessage,
+            json!({"text": "claimed"}),
+        )
         .await
         .unwrap();
 
@@ -657,7 +680,7 @@ async fn external_session_promotes_to_daemon_when_shell_owner_is_offline() {
     shell
         .publish_event(
             "shell-session-2",
-            "user_message",
+            AgentEventKind::UserMessage,
             json!({"text": "old question", "turn_id": "old-turn"}),
         )
         .await
@@ -665,7 +688,7 @@ async fn external_session_promotes_to_daemon_when_shell_owner_is_offline() {
     shell
         .publish_event(
             "shell-session-2",
-            "assistant_message",
+            AgentEventKind::AssistantMessage,
             json!({"text": "old answer", "turn_id": "old-turn"}),
         )
         .await
@@ -673,7 +696,7 @@ async fn external_session_promotes_to_daemon_when_shell_owner_is_offline() {
     shell
         .publish_event(
             "shell-session-2",
-            "turn_completed",
+            AgentEventKind::TurnCompleted,
             json!({"turn_id": "old-turn"}),
         )
         .await
@@ -690,16 +713,16 @@ async fn external_session_promotes_to_daemon_when_shell_owner_is_offline() {
         .await
         .unwrap();
     assert_eq!(result.status.as_str(), "started");
-    let events = collect_until_kind(&mut viewer, "turn_completed").await;
+    let events = collect_until_kind(&mut viewer, AgentEventKind::TurnCompleted).await;
     assert!(events
         .iter()
-        .any(|event| event.kind == "assistant_message"
+        .any(|event| event.kind == AgentEventKind::AssistantMessage
             && event.data["text"] == "echo: continue offline"));
     let snapshot = viewer
         .resume_session("shell-session-2", None)
         .await
         .unwrap();
-    assert_eq!(snapshot.session.owner, "daemon");
+    assert_eq!(snapshot.session.owner, SessionOwner::Daemon);
     assert_eq!(
         calls.lock().unwrap().as_slice(),
         &["continue offline".to_string()]
@@ -774,6 +797,20 @@ async fn second_daemon_on_same_socket_is_rejected() {
     assert!(err.contains("already running"), "unexpected error: {err}");
     let client = env.client().await;
     assert!(client.list_sessions().await.unwrap().sessions.is_empty());
+    drop(client);
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn next_event_timeout_uses_structured_error_code() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let env = TestEnv::start(Arc::new(EchoExecutor { calls })).await;
+    let mut client = env.client().await;
+    let error = client
+        .next_event(Duration::from_millis(20))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, aish_agent::ERR_TIMEOUT);
     drop(client);
     env.shutdown().await;
 }

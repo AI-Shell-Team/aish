@@ -1175,11 +1175,17 @@ fn main() {
         std::process::exit(code);
     }
 
+    if matches!(
+        &cli.command,
+        None | Some(Commands::Run) | Some(Commands::Resume { .. })
+    ) {
+        agent_cmd::prepare_shell_agent(cli.agent_socket.clone(), cli.config.clone());
+    }
+
     match cli.command {
         // `aish` or `aish run`: start a fresh shell by default.
         // Use --continue/-c to attach to an existing live session.
         None | Some(Commands::Run) => {
-            agent_cmd::prepare_shell_agent(cli.agent_socket.clone(), cli.config.clone());
             if cli.continue_session {
                 run_shell_continue(config, &daemon_launch_config);
             } else {
@@ -1192,7 +1198,6 @@ fn main() {
             }
         }
         Some(Commands::Resume { session_id }) => {
-            agent_cmd::prepare_shell_agent(cli.agent_socket.clone(), cli.config.clone());
             // Resume may attach to a daemon session (run_pty_raw_attach);
             // the standalone-shell fallback inside it re-arms the watchdog.
             run_shell_resume(config, &session_id, &daemon_launch_config);

@@ -12,12 +12,12 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 use crate::protocol::{
-    parse_event_notification, ApprovalDecision, ApprovalReplyParams, ApprovalReplyResult,
-    InitializeParams, InitializeResult, RpcError, RpcMessage, SessionCreateParams,
-    SessionDeleteExternalParams, SessionEventNotification, SessionInfo, SessionInterruptParams,
-    SessionInterruptResult, SessionListResult, SessionPromptParams, SessionPromptResult,
-    SessionPublishEventParams, SessionRegisterParams, SessionResumeParams, SessionResumeResult,
-    ERR_INTERNAL,
+    parse_event_notification, AgentEventKind, ApprovalDecision, ApprovalReplyParams,
+    ApprovalReplyResult, InitializeParams, InitializeResult, RpcError, RpcMessage,
+    SessionCreateParams, SessionDeleteExternalParams, SessionEventNotification, SessionInfo,
+    SessionInterruptParams, SessionInterruptResult, SessionListResult, SessionPromptParams,
+    SessionPromptResult, SessionPublishEventParams, SessionRegisterParams, SessionResumeParams,
+    SessionResumeResult, ERR_INTERNAL,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -104,6 +104,17 @@ impl AgentClient {
         })
     }
 
+    /// Connect and perform the mandatory initialize handshake in one step.
+    pub async fn connect_initialized(
+        socket_path: &Path,
+        client_name: &str,
+        client_version: &str,
+    ) -> Result<Self, RpcError> {
+        let client = Self::connect(socket_path).await?;
+        client.initialize(client_name, client_version).await?;
+        Ok(client)
+    }
+
     pub async fn request<T: DeserializeOwned>(
         &self,
         method: &str,
@@ -162,16 +173,13 @@ impl AgentClient {
             }
             Err(_) => {
                 self.closed.store(true, Ordering::SeqCst);
-                return Err(RpcError::new(
-                    ERR_INTERNAL,
-                    format!("{method} write timed out"),
-                ));
+                return Err(RpcError::timeout(format!("{method} write timed out")));
             }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let response = tokio::time::timeout(remaining, rx)
             .await
-            .map_err(|_| RpcError::new(ERR_INTERNAL, format!("{method} timed out")))?;
+            .map_err(|_| RpcError::timeout(format!("{method} timed out")))?;
         let response = response.map_err(|_| RpcError::new(ERR_INTERNAL, "connection closed"))?;
         if let Some(error) = response.error {
             return Err(error);
@@ -230,14 +238,14 @@ impl AgentClient {
     pub async fn publish_event(
         &self,
         session_id: &str,
-        kind: &str,
+        kind: AgentEventKind,
         data: serde_json::Value,
     ) -> Result<crate::protocol::AgentEvent, RpcError> {
         self.request(
             "session/publish_event",
             SessionPublishEventParams {
                 session_id: session_id.to_string(),
-                kind: kind.to_string(),
+                kind,
                 data,
             },
         )
@@ -324,10 +332,6 @@ impl AgentClient {
         .await
     }
 
-    pub async fn recv_notification(&mut self) -> Option<RpcMessage> {
-        self.notifications.recv().await
-    }
-
     pub async fn next_event(
         &mut self,
         timeout: Duration,
@@ -335,7 +339,7 @@ impl AgentClient {
         loop {
             let message = tokio::time::timeout(timeout, self.notifications.recv())
                 .await
-                .map_err(|_| RpcError::new(ERR_INTERNAL, "timed out waiting for event"))?;
+                .map_err(|_| RpcError::timeout("timed out waiting for event"))?;
             let Some(message) = message else {
                 return Ok(None);
             };
@@ -353,7 +357,7 @@ impl AgentClient {
         match tokio::time::timeout(timeout, self.notifications.recv()).await {
             Ok(Some(message)) => Ok(Some(message)),
             Ok(None) => Ok(None),
-            Err(_) => Err(RpcError::new(ERR_INTERNAL, "timed out waiting for event")),
+            Err(_) => Err(RpcError::timeout("timed out waiting for event")),
         }
     }
 }

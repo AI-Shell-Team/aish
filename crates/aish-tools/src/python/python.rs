@@ -239,10 +239,7 @@ fn run_python_in(
         Err(err) => return err,
     };
 
-    let cwd = working_dir
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| std::path::PathBuf::from("/"));
+    let cwd = crate::working_dir::base_dir(working_dir, "/");
 
     // Spawn python3 with cwd set via Command::current_dir so non-UTF-8
     // paths are handled correctly (no lossy string conversion needed).

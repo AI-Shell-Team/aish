@@ -6,7 +6,10 @@
 `aish-agent` 后端，使 TUI、GUI、第三方前端可以从任意入口查看、续写、批准
 同一会话；普通 shell 命令仍由本地 shell/PTY 直接执行。
 
-本文同时定义 MVP 验证范围与后续完整迁移边界。MVP 代码位于 `crates/aish-agent`。
+本文同时定义 MVP 验证范围与后续完整迁移边界。MVP 代码分布在
+`crates/aish-agent`、`crates/aish-tools`（per-session working dir）、
+`crates/aish-shell`（AgentBridge / resume 导入）与 `crates/aish-cli`
+（`aish agent` 入口）。
 
 ---
 
@@ -44,8 +47,8 @@ aish TUI / CLI / GUI / 第三方前端
 aish-agent daemon（每用户唯一）
   ├─ AgentStore（SQLite，唯一写者）
   ├─ AgentService（订阅、turn 队列、审批）
-  ├─ TurnExecutor（MVP: LlmSession 无工具 chat；测试: scripted executor）
-  └─ 未来：完整 AiHandler / 工具执行 / 配置服务
+  ├─ TurnExecutor（LlmExecutor 执行 Worker 工具循环；测试: scripted executor）
+  └─ 未来：完整 AiHandler 交互链路 / 配置服务
 ```
 
 ### 2.1 socket 与单实例
@@ -75,13 +78,16 @@ MVP 方法：
 - `session/register { session_id?, cwd, model, api_base }`
   - 由交互式 aish shell 注册自己的会话（`owner=external`），沿用
     `sessions.db`/PTY session UUID，便于按同一 id 在终端与前端之间关联；
-  - 已存在且 `owner=daemon` 的 id 返回冲突，不劫持 daemon 会话。
+  - 已存在的 `owner=daemon` 会话若没有 active turn，可被 shell 认领为
+    `owner=external`；有 active turn 时返回冲突。
 - `session/publish_event { session_id, kind, data }`
   - 仅 `owner=external` 会话可用；shell 镜像 `user_message` / `turn_started` /
     `assistant_delta` / `assistant_message` / `tool_started` / `tool_completed` /
-    `turn_completed|failed|cancelled` 等事件；
-  - 仅 `owner=daemon` 会话允许 `session/prompt` 与 `approval/reply`，避免外部
-    客户端与正在运行的交互终端争抢同一轮执行。
+    `turn_completed|failed|cancelled` / `approval_requested|resolved` 等事件；
+    `kind` 使用协议枚举，未知值在反序列化阶段拒绝；
+  - 外部客户端对 `owner=external` 会话发送的 `session/prompt`、`approval/reply`
+    与 `session/interrupt` 会转发给当前 shell owner；owner 不在线时 prompt 可
+    使会话转为 `owner=daemon` 由 daemon 执行。
 - `session/delete_external { session_id }`：删除空的瞬时外部会话（standalone
   resume 切换前创建的临时 session）。
 - `session/resume` 返回的 `SessionInfo.owner` 区分 `daemon` 与 `external`。
@@ -120,6 +126,8 @@ MVP 方法：
 - `turn_started`
 - `assistant_delta`
 - `assistant_message`
+- `tool_started`
+- `tool_completed`
 - `turn_completed`
 - `turn_failed`
 - `turn_cancelled`
@@ -143,7 +151,8 @@ CREATE TABLE agent_sessions (
   cwd TEXT NOT NULL,
   model TEXT NOT NULL,
   api_base TEXT,
-  active_turn_id TEXT
+  active_turn_id TEXT,
+  owner TEXT NOT NULL DEFAULT 'daemon' -- daemon / external
 );
 
 CREATE TABLE agent_events (
@@ -192,7 +201,7 @@ CREATE TABLE agent_requests (
 - `agent_requests` 的 `state='pending'` 条件更新是审批单胜者依据；进程重启后
   pending 记录仍在，可由客户端读取。
 - MVP 的执行账本只覆盖 request 决议；副作用动作账本（`executing/executed/
-  unknown`、幂等 key、崩溃后先核实再续跑）在完整阶段加入，见第 6 节。
+  unknown`、幂等 key、崩溃后先核实再续跑）在完整阶段加入，见第 5 节阶段 3。
 
 ---
 
@@ -218,8 +227,8 @@ MVP 要验证的核心假设：**多个独立进程可以连接同一个 AI 后�
   - 所有 RPC 失败都被丢弃，不阻塞、不改变终端输出。
 - 现有交互终端仍是 external session 的 owner（执行 LLM、工具、审批面板）；
   其它客户端可以 `aish agent list` / `resume` / `watch` 实时查看真实 shell
-  会话，并读取持久历史。daemon 拒绝直接对 external session 发 prompt/审批，
-  避免与终端争抢或破坏现有体验。
+  会话，并读取持久历史。其它客户端对 external session 的 prompt/审批/中断由
+  daemon 转发给 shell owner；owner 不在线时 prompt 会转为 daemon 执行。
 
 ### 4.2 完整 MVP 组件
 
@@ -230,9 +239,13 @@ MVP 要验证的核心假设：**多个独立进程可以连接同一个 AI 后�
 - `service`：连接订阅表、turn 队列、运行 turn、审批等待与单胜者。
 - `daemon`：flock 单实例、Unix socket、连接读写循环。
 - `client`：连接、请求/响应关联、通知接收、`initialize` 与各 RPC 便捷方法。
+- `event_map`：shell/daemon 共用的 LLM 事件映射、截断、工具预览脱敏与审批
+  payload 构造。
 - `executor`：
-  - `LlmExecutor`：使用 `aish-llm::LlmSession` 做最小真实 chat turn（无工具，
-    静态 system prompt），把 `ContentDelta` 转成 `assistant_delta` 事件；
+  - `LlmExecutor`：使用 `aish-llm::LlmSession` 执行 `ToolProfile::Worker`
+    工具循环（bash / 文件读写编辑 / glob / grep / python 等），为每个 session
+    绑定独立 working directory 与 tool snapshots，并把 `ContentDelta`、
+    `ToolExecutionStart/End` 转成事件；工具审批通过 `TurnSink` 走 daemon 审批流。
   - `TurnExecutor` trait 允许测试注入 scripted executor，验证并发、审批、
     取消等确定性行为（不进入生产 CLI）。
 
@@ -247,8 +260,9 @@ CLI（最小手动验证入口）：
 - `aish agent approve <session> <request> <approve|deny>`
 - 子命令自动检测 socket；不存在时 detached 启动 daemon。
 
-MVP 不替换交互式 shell 的 AI 执行路径，仅以后台镜像接入全局 daemon；后续按第
-5 节分阶段迁移 `AishShell` / `AiHandler` 的执行面与交互转发。
+MVP 不替换交互式 shell 的 AI 执行路径（external session 仍由 shell 执行），
+同时支持 daemon-owned session 在 daemon 内运行 Worker 工具循环；后续按第 5 节
+分阶段迁移 `AishShell` / `AiHandler` 的执行面与交互转发。
 
 ### 4.3 验收测试
 
@@ -266,8 +280,9 @@ MVP 不替换交互式 shell 的 AI 执行路径，仅以后台镜像接入全�
    客户端都收到 `approval_resolved`；B 再回复返回冲突；executor 只收到一次
    决定并只执行一次。
 7. 单实例：同一 socket 第二个 daemon 启动失败/返回已运行，不替换 socket。
-8. 外部 shell 会话：注册后可被第二客户端 resume/订阅并看到镜像事件；daemon
-   拒绝外部客户端 prompt/审批；daemon 会话拒绝外部事件写入；瞬时外部会话可删除。
+8. 外部 shell 会话：注册后可被第二客户端 resume/订阅并看到镜像事件；外部客户端
+   prompt/审批/中断会转发给 shell owner；daemon 会话拒绝外部事件写入；瞬时外部
+   会话可删除；owner 离线后 prompt 转为 daemon 执行。
 
 ---
 
@@ -284,9 +299,10 @@ MVP 不替换交互式 shell 的 AI 执行路径，仅以后台镜像接入全�
 
 ### 阶段 2：AI 执行迁入 daemon
 
-- 新会话默认在 daemon 执行 AI turn；
-- shell 仍保留本地 PTY 执行普通命令；AI 工具执行改为 daemon 持有按 session
-  的 cwd/env/workspace/权限快照的执行器；
+- 新会话默认在 daemon 执行 AI turn（daemon-owned session 已使用 Worker 工具
+  循环与 per-session working directory）；外部 shell 仍保留本地执行路径；
+- shell 仍保留本地 PTY 执行普通命令；AI 工具执行继续完善按 session 的
+  cwd/env/workspace/权限快照与动态工作目录切换；
 - `/resume` 改为 `session/resume` + 订阅，不再直接切 `sessions.state`；
 - `AishShell` 的 `AiHandler` 拆出前端渲染与审批面板，通过 RPC 调用。
 
@@ -307,11 +323,12 @@ MVP 不替换交互式 shell 的 AI 执行路径，仅以后台镜像接入全�
 
 ## 6. 明确不在 MVP 内
 
-- 不迁移 `AishShell`、`AiHandler` 的工具执行、审批面板、plan/supervisor 到
-  daemon；它们仍属于交互 shell，跨入口接续 external session 的 prompt/审批转发
-  与 daemon 化执行是阶段 2 的工作。
+- 不迁移 `AishShell`、`AiHandler` 的前端渲染、plan/supervisor 到 daemon；
+  交互式 external session 仍由 shell 执行，跨入口接续通过转发实现，daemon
+  自有会话使用 Worker 工具循环执行。
 - 不实现远程 TCP/WebSocket/SSH 接入；MVP 只验证本机同用户 Unix socket。
-- 不实现工具执行与动作副作用账本；MVP 审批仅验证请求单胜者、广播与回放。
+- 不实现动作副作用账本；MVP 审批仅验证请求单胜者、广播与回放，tools 在 daemon
+  turn 中同步执行并返回真实结果。
 - 不实现崩溃后自动续跑/未知结果核实；MVP 只保证 pending 请求记录持久化。
 - 不修改现有 `sessions.db` 结构；MVP 使用独立 `agent.db`，阶段 1 再决定合并
   或迁移策略。

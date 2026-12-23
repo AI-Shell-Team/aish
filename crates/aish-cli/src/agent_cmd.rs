@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use aish_agent::{
-    default_db_path, default_socket_path, AgentClient, AgentEvent, ApprovalDecision, DaemonOptions,
-    LlmExecutor, SessionInfo,
+    default_db_path, default_socket_path, AgentClient, AgentEvent, AgentEventKind,
+    ApprovalDecision, DaemonOptions, LlmExecutor, SessionInfo,
 };
 use clap::Subcommand;
 
@@ -164,11 +164,7 @@ async fn run_action_async(
                 .resume_session(&session, after)
                 .await
                 .map_err(|error| error.message)?;
-            print_session(&snapshot.session);
-            let mut printer = EventPrinter::default();
-            for event in &snapshot.events {
-                printer.print(event);
-            }
+            let mut printer = print_snapshot(&snapshot.session, &snapshot.events);
             printer.finish();
             if !snapshot.pending_requests.is_empty() {
                 println!("pending approvals:");
@@ -182,18 +178,17 @@ async fn run_action_async(
                 .resume_session(&session, after)
                 .await
                 .map_err(|error| error.message)?;
-            print_session(&snapshot.session);
-            let mut printer = EventPrinter::default();
-            for event in &snapshot.events {
-                printer.print(event);
-            }
+            let mut printer = print_snapshot(&snapshot.session, &snapshot.events);
             let mut client = client;
             loop {
                 match client.next_event(Duration::from_secs(60)).await {
                     Ok(Some(event)) => printer.print(&event.event),
                     Ok(None) => break,
-                    Err(error) if error.message.contains("timed out") => continue,
-                    Err(_) => break,
+                    Err(error) if error.code == aish_agent::ERR_TIMEOUT => continue,
+                    Err(error) => {
+                        printer.finish();
+                        return Err(error.message);
+                    }
                 }
             }
             printer.finish();
@@ -238,34 +233,43 @@ async fn run_action_async(
 async fn ensure_client(socket: &Path, config_path: Option<&str>) -> Result<AgentClient, String> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let remaining = deadline.saturating_duration_since(Instant::now());
-    if let Ok(Ok(client)) = tokio::time::timeout(remaining, connect_initialized(socket)).await {
-        return Ok(client);
-    }
+    let mut last_error = match tokio::time::timeout(remaining, connect_initialized(socket)).await {
+        Ok(Ok(client)) => return Ok(client),
+        Ok(Err(error)) => error,
+        Err(_) => "connect timed out".to_string(),
+    };
     spawn_daemon(socket, config_path)?;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(format!(
-                "agent daemon did not become ready at {}",
-                socket.display()
+                "agent daemon did not become ready at {}: {}",
+                socket.display(),
+                last_error
             ));
         }
-        if let Ok(Ok(client)) = tokio::time::timeout(remaining, connect_initialized(socket)).await {
-            return Ok(client);
+        match tokio::time::timeout(remaining, connect_initialized(socket)).await {
+            Ok(Ok(client)) => return Ok(client),
+            Ok(Err(error)) => last_error = error,
+            Err(_) => last_error = "connect timed out".to_string(),
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
 async fn connect_initialized(socket: &Path) -> Result<AgentClient, String> {
-    let client = AgentClient::connect(socket)
+    AgentClient::connect_initialized(socket, "aish-cli", env!("CARGO_PKG_VERSION"))
         .await
-        .map_err(|error| error.message)?;
-    client
-        .initialize("aish-cli", env!("CARGO_PKG_VERSION"))
-        .await
-        .map_err(|error| error.message)?;
-    Ok(client)
+        .map_err(|error| error.message)
+}
+
+fn print_snapshot(session: &SessionInfo, events: &[AgentEvent]) -> EventPrinter {
+    print_session(session);
+    let mut printer = EventPrinter::default();
+    for event in events {
+        printer.print(event);
+    }
+    printer
 }
 
 fn spawn_daemon(socket: &Path, config_path: Option<&str>) -> Result<(), String> {
@@ -315,15 +319,15 @@ struct EventPrinter {
 
 impl EventPrinter {
     fn print(&mut self, event: &AgentEvent) {
-        match event.kind.as_str() {
-            "assistant_delta" => {
+        match event.kind {
+            AgentEventKind::AssistantDelta => {
                 let delta = event.data["delta"].as_str().unwrap_or_default();
                 print!("{delta}");
                 let _ = std::io::stdout().flush();
                 self.delta_text.push_str(delta);
                 self.delta_open = true;
             }
-            "assistant_message" => {
+            AgentEventKind::AssistantMessage => {
                 let text = event.data["text"].as_str().unwrap_or_default();
                 if self.delta_open {
                     if let Some(rest) = text.strip_prefix(&self.delta_text) {
@@ -341,32 +345,32 @@ impl EventPrinter {
                     println!("[assistant] {text}");
                 }
             }
-            "user_message" => {
+            AgentEventKind::UserMessage => {
                 self.break_delta();
                 println!("[user] {}", event.data["text"].as_str().unwrap_or_default());
             }
-            "input_queued" => {
+            AgentEventKind::InputQueued => {
                 self.break_delta();
                 println!(
                     "[queued] {}",
                     event.data["text"].as_str().unwrap_or_default()
                 );
             }
-            "turn_started" => {
+            AgentEventKind::TurnStarted => {
                 self.break_delta();
                 println!(
                     "[turn] started {}",
                     event.data["turn_id"].as_str().unwrap_or_default()
                 );
             }
-            "turn_completed" => {
+            AgentEventKind::TurnCompleted => {
                 self.break_delta();
                 println!(
                     "[turn] completed {}",
                     event.data["turn_id"].as_str().unwrap_or_default()
                 );
             }
-            "turn_failed" => {
+            AgentEventKind::TurnFailed => {
                 self.break_delta();
                 println!(
                     "[turn] failed {}: {}",
@@ -374,14 +378,31 @@ impl EventPrinter {
                     event.data["error"].as_str().unwrap_or_default()
                 );
             }
-            "turn_cancelled" => {
+            AgentEventKind::TurnCancelled => {
                 self.break_delta();
                 println!(
                     "[turn] cancelled {}",
                     event.data["turn_id"].as_str().unwrap_or_default()
                 );
             }
-            "approval_requested" => {
+            AgentEventKind::ToolStarted => {
+                self.break_delta();
+                println!(
+                    "[tool] started {} {}",
+                    event.data["tool"].as_str().unwrap_or_default(),
+                    event.data["args_preview"].as_str().unwrap_or_default()
+                );
+            }
+            AgentEventKind::ToolCompleted => {
+                self.break_delta();
+                println!(
+                    "[tool] completed {} ok={} {}",
+                    event.data["tool"].as_str().unwrap_or_default(),
+                    event.data["ok"].as_bool().unwrap_or(true),
+                    event.data["output_preview"].as_str().unwrap_or_default()
+                );
+            }
+            AgentEventKind::ApprovalRequested => {
                 self.break_delta();
                 let request = &event.data["request"];
                 println!(
@@ -391,17 +412,13 @@ impl EventPrinter {
                     request["payload"]
                 );
             }
-            "approval_resolved" => {
+            AgentEventKind::ApprovalResolved => {
                 self.break_delta();
                 println!(
                     "[approval] resolved {} {}",
                     event.data["request_id"].as_str().unwrap_or_default(),
                     event.data["decision"].as_str().unwrap_or_default()
                 );
-            }
-            other => {
-                self.break_delta();
-                println!("[{other}] seq={} {}", event.seq, event.data);
             }
         }
     }

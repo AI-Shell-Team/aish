@@ -5,7 +5,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::protocol::{AgentEvent, PromptStatus, RequestInfo, SessionInfo, SessionPromptResult};
+use crate::protocol::{
+    AgentEvent, AgentEventKind, ApprovalDecision, InputState, PromptStatus, RequestInfo,
+    RequestState, SessionInfo, SessionOwner, SessionPromptResult,
+};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS agent_sessions (
@@ -64,8 +67,8 @@ pub struct InputRecord {
     pub session_id: String,
     pub client_input_id: String,
     pub text: String,
-    pub state: String,
-    pub admission_status: String,
+    pub state: InputState,
+    pub admission_status: PromptStatus,
     pub admitted_seq: i64,
     pub turn_id: Option<String>,
     pub created_at: String,
@@ -124,15 +127,16 @@ impl AgentStore {
             .unchecked_transaction()
             .map_err(|e| format!("start stale turn recovery: {e}"))?;
         let now = now_string();
+        let daemon_owner = SessionOwner::Daemon.as_str();
         let stale_sessions: Vec<(String, String)> = {
             let mut stmt = tx
                 .prepare(
                     "SELECT id, active_turn_id FROM agent_sessions
-                     WHERE owner = 'daemon' AND active_turn_id IS NOT NULL",
+                     WHERE owner = ?1 AND active_turn_id IS NOT NULL",
                 )
                 .map_err(|e| format!("prepare stale session query: {e}"))?;
             let rows = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .query_map(params![daemon_owner], |row| Ok((row.get(0)?, row.get(1)?)))
                 .map_err(|e| format!("query stale sessions: {e}"))?;
             rows.filter_map(Result::ok).collect()
         };
@@ -145,7 +149,7 @@ impl AgentStore {
             append_event_on(
                 &tx,
                 session_id,
-                "turn_failed",
+                AgentEventKind::TurnFailed,
                 json!({
                     "turn_id": turn_id,
                     "error": "daemon restarted before turn completed",
@@ -153,37 +157,49 @@ impl AgentStore {
             )?;
         }
         tx.execute(
-            "UPDATE agent_inputs SET state = 'failed'
-             WHERE state = 'running'
-               AND session_id IN (SELECT id FROM agent_sessions WHERE owner = 'daemon')",
-            [],
+            "UPDATE agent_inputs SET state = ?1
+             WHERE state = ?2
+               AND session_id IN (SELECT id FROM agent_sessions WHERE owner = ?3)",
+            params![
+                InputState::Failed.as_str(),
+                InputState::Running.as_str(),
+                daemon_owner
+            ],
         )
         .map_err(|e| format!("fail stale running inputs: {e}"))?;
         let pending_requests: Vec<(String, String)> = {
             let mut stmt = tx
                 .prepare(
                     "SELECT id, session_id FROM agent_requests
-                     WHERE state = 'pending'
-                       AND session_id IN (SELECT id FROM agent_sessions WHERE owner = 'daemon')",
+                     WHERE state = ?1
+                       AND session_id IN (SELECT id FROM agent_sessions WHERE owner = ?2)",
                 )
                 .map_err(|e| format!("prepare stale request query: {e}"))?;
             let rows = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .query_map(
+                    params![RequestState::Pending.as_str(), daemon_owner],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
                 .map_err(|e| format!("query stale requests: {e}"))?;
             rows.filter_map(Result::ok).collect()
         };
         for (request_id, session_id) in &pending_requests {
             tx.execute(
                 "UPDATE agent_requests
-                 SET state = 'cancelled', decision = 'cancelled', resolved_at = ?1
-                 WHERE id = ?2 AND state = 'pending'",
-                params![now, request_id],
+                 SET state = ?1, decision = NULL, resolved_at = ?2
+                 WHERE id = ?3 AND state = ?4",
+                params![
+                    RequestState::Cancelled.as_str(),
+                    now,
+                    request_id,
+                    RequestState::Pending.as_str()
+                ],
             )
             .map_err(|e| format!("cancel stale request: {e}"))?;
             append_event_on(
                 &tx,
                 session_id,
-                "approval_resolved",
+                AgentEventKind::ApprovalResolved,
                 json!({"request_id": request_id, "decision": "cancelled"}),
             )?;
         }
@@ -200,12 +216,13 @@ impl AgentStore {
     ) -> Result<SessionInfo, String> {
         let id = Uuid::new_v4().to_string();
         let now = now_string();
+        let owner = SessionOwner::Daemon;
         self.conn
             .execute(
                 "INSERT INTO agent_sessions
                  (id, created_at, updated_at, cwd, model, api_base, active_turn_id, owner)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 'daemon')",
-                params![id, now, now, cwd, model, api_base],
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+                params![id, now, now, cwd, model, api_base, owner.as_str()],
             )
             .map_err(|e| format!("insert agent session: {e}"))?;
         Ok(SessionInfo {
@@ -216,7 +233,7 @@ impl AgentStore {
             model: model.to_string(),
             api_base: api_base.map(str::to_string),
             active_turn_id: None,
-            owner: "daemon".into(),
+            owner,
         })
     }
 
@@ -232,12 +249,13 @@ impl AgentStore {
             .map(str::to_string)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let now = now_string();
+        let owner = SessionOwner::External;
         self.conn
             .execute(
                 "INSERT INTO agent_sessions
                  (id, created_at, updated_at, cwd, model, api_base, active_turn_id, owner)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 'external')",
-                params![id, now, now, cwd, model, api_base],
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+                params![id, now, now, cwd, model, api_base, owner.as_str()],
             )
             .map_err(|e| format!("insert external agent session: {e}"))?;
         Ok(SessionInfo {
@@ -248,7 +266,7 @@ impl AgentStore {
             model: model.to_string(),
             api_base: api_base.map(str::to_string),
             active_turn_id: None,
-            owner: "external".into(),
+            owner,
         })
     }
 
@@ -256,28 +274,20 @@ impl AgentStore {
         let Some(session) = self.get_session(session_id)? else {
             return Ok(false);
         };
-        if session.owner != "external" {
+        if session.owner != SessionOwner::External {
             return Err(format!("session {session_id} is not externally owned"));
         }
         let tx = self
             .conn
             .unchecked_transaction()
             .map_err(|e| format!("start external delete transaction: {e}"))?;
-        tx.execute(
-            "DELETE FROM agent_events WHERE session_id = ?1",
-            params![session_id],
-        )
-        .map_err(|e| format!("delete external events: {e}"))?;
-        tx.execute(
-            "DELETE FROM agent_inputs WHERE session_id = ?1",
-            params![session_id],
-        )
-        .map_err(|e| format!("delete external inputs: {e}"))?;
-        tx.execute(
-            "DELETE FROM agent_requests WHERE session_id = ?1",
-            params![session_id],
-        )
-        .map_err(|e| format!("delete external requests: {e}"))?;
+        for table in ["agent_events", "agent_inputs", "agent_requests"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE session_id = ?1"),
+                params![session_id],
+            )
+            .map_err(|e| format!("delete external {table}: {e}"))?;
+        }
         tx.execute(
             "DELETE FROM agent_sessions WHERE id = ?1",
             params![session_id],
@@ -323,53 +333,16 @@ impl AgentStore {
         session_id: &str,
         turn_id: Option<&str>,
     ) -> Result<(), String> {
-        let now = now_string();
-        let updated = self
-            .conn
-            .execute(
-                "UPDATE agent_sessions SET active_turn_id = ?1, updated_at = ?2 WHERE id = ?3",
-                params![turn_id, now, session_id],
-            )
-            .map_err(|e| format!("update active turn: {e}"))?;
-        if updated == 0 {
-            return Err(format!("session not found: {session_id}"));
-        }
-        Ok(())
+        set_active_turn_on(&self.conn, session_id, turn_id)
     }
 
     pub fn append_event(
         &mut self,
         session_id: &str,
-        kind: &str,
+        kind: AgentEventKind,
         data: Value,
     ) -> Result<AgentEvent, String> {
-        let now = now_string();
-        let seq = self.last_seq(session_id)? + 1;
-        let data_str =
-            serde_json::to_string(&data).map_err(|e| format!("encode event data: {e}"))?;
-        let exists = self.get_session(session_id)?.is_some();
-        if !exists {
-            return Err(format!("session not found: {session_id}"));
-        }
-        self.conn
-            .execute(
-                "INSERT INTO agent_events (session_id, seq, kind, data, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![session_id, seq, kind, data_str, now],
-            )
-            .map_err(|e| format!("append event: {e}"))?;
-        self.conn
-            .execute(
-                "UPDATE agent_sessions SET updated_at = ?1 WHERE id = ?2",
-                params![now, session_id],
-            )
-            .map_err(|e| format!("update session timestamp: {e}"))?;
-        Ok(AgentEvent {
-            seq,
-            kind: kind.to_string(),
-            data,
-            created_at: now,
-        })
+        append_event_on(&self.conn, session_id, kind, data)
     }
 
     pub fn last_seq(&self, session_id: &str) -> Result<i64, String> {
@@ -405,30 +378,6 @@ impl AgentStore {
         Ok(events)
     }
 
-    pub fn messages_before(
-        &self,
-        session_id: &str,
-        before_seq: i64,
-    ) -> Result<Vec<AgentEvent>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT seq, kind, data, created_at FROM agent_events
-                 WHERE session_id = ?1 AND seq < ?2
-                   AND kind IN ('user_message', 'assistant_message')
-                 ORDER BY seq ASC",
-            )
-            .map_err(|e| format!("prepare history events: {e}"))?;
-        let rows = stmt
-            .query_map(params![session_id, before_seq], row_to_event)
-            .map_err(|e| format!("query history events: {e}"))?;
-        let mut events = Vec::new();
-        for row in rows {
-            events.push(row.map_err(|e| format!("read history event: {e}"))?);
-        }
-        Ok(events)
-    }
-
     pub fn find_input(
         &self,
         session_id: &str,
@@ -446,109 +395,23 @@ impl AgentStore {
             .map_err(|e| format!("query input: {e}"))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn insert_input(
-        &mut self,
-        session_id: &str,
-        client_input_id: &str,
-        text: &str,
-        state: &str,
-        admission_status: &str,
-        admitted_seq: i64,
-        turn_id: Option<&str>,
-    ) -> Result<InputRecord, String> {
-        let now = now_string();
-        self.conn
-            .execute(
-                "INSERT INTO agent_inputs
-                 (session_id, client_input_id, text, state, admission_status, admitted_seq,
-                  turn_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    session_id,
-                    client_input_id,
-                    text,
-                    state,
-                    admission_status,
-                    admitted_seq,
-                    turn_id,
-                    now
-                ],
-            )
-            .map_err(|e| format!("insert input: {e}"))?;
-        let row_id = self.conn.last_insert_rowid();
-        Ok(InputRecord {
-            row_id,
-            session_id: session_id.to_string(),
-            client_input_id: client_input_id.to_string(),
-            text: text.to_string(),
-            state: state.to_string(),
-            admission_status: admission_status.to_string(),
-            admitted_seq,
-            turn_id: turn_id.map(str::to_string),
-            created_at: now,
-        })
-    }
-
     pub fn next_queued_input(&self, session_id: &str) -> Result<Option<InputRecord>, String> {
         self.conn
             .query_row(
                 "SELECT id, session_id, client_input_id, text, state, admission_status,
                         admitted_seq, turn_id, created_at
                  FROM agent_inputs
-                 WHERE session_id = ?1 AND state = 'queued'
+                 WHERE session_id = ?1 AND state = ?2
                  ORDER BY admitted_seq ASC LIMIT 1",
-                params![session_id],
+                params![session_id, InputState::Queued.as_str()],
                 row_to_input,
             )
             .optional()
             .map_err(|e| format!("query queued input: {e}"))
     }
 
-    pub fn mark_input_running(&mut self, row_id: i64, turn_id: &str) -> Result<(), String> {
-        self.conn
-            .execute(
-                "UPDATE agent_inputs SET state = 'running', turn_id = ?1 WHERE id = ?2",
-                params![turn_id, row_id],
-            )
-            .map_err(|e| format!("mark input running: {e}"))?;
-        Ok(())
-    }
-
-    pub fn finish_input(&mut self, row_id: i64, state: &str) -> Result<(), String> {
-        self.conn
-            .execute(
-                "UPDATE agent_inputs SET state = ?1 WHERE id = ?2",
-                params![state, row_id],
-            )
-            .map_err(|e| format!("finish input: {e}"))?;
-        Ok(())
-    }
-
     pub fn insert_request(&mut self, request: &RequestInfo) -> Result<(), String> {
-        let payload =
-            serde_json::to_string(&request.payload).map_err(|e| format!("encode request: {e}"))?;
-        self.conn
-            .execute(
-                "INSERT INTO agent_requests
-                 (id, session_id, turn_id, kind, payload, state, decision, resolved_by,
-                  resolved_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    request.id,
-                    request.session_id,
-                    request.turn_id,
-                    request.kind,
-                    payload,
-                    request.state,
-                    request.decision,
-                    request.resolved_by,
-                    request.resolved_at,
-                    request.created_at
-                ],
-            )
-            .map_err(|e| format!("insert request: {e}"))?;
-        Ok(())
+        insert_request_on(&self.conn, request)
     }
 
     pub fn pending_requests(&self, session_id: &str) -> Result<Vec<RequestInfo>, String> {
@@ -558,11 +421,14 @@ impl AgentStore {
                 "SELECT id, session_id, turn_id, kind, payload, state, decision, resolved_by,
                         resolved_at, created_at
                  FROM agent_requests
-                 WHERE session_id = ?1 AND state = 'pending' ORDER BY created_at ASC, id ASC",
+                 WHERE session_id = ?1 AND state = ?2 ORDER BY created_at ASC, id ASC",
             )
             .map_err(|e| format!("prepare pending requests: {e}"))?;
         let rows = stmt
-            .query_map(params![session_id], row_to_request)
+            .query_map(
+                params![session_id, RequestState::Pending.as_str()],
+                row_to_request,
+            )
             .map_err(|e| format!("query pending requests: {e}"))?;
         let mut requests = Vec::new();
         for row in rows {
@@ -572,68 +438,17 @@ impl AgentStore {
     }
 
     pub fn get_request(&self, request_id: &str) -> Result<Option<RequestInfo>, String> {
-        self.conn
-            .query_row(
-                "SELECT id, session_id, turn_id, kind, payload, state, decision, resolved_by,
-                        resolved_at, created_at
-                 FROM agent_requests WHERE id = ?1",
-                params![request_id],
-                row_to_request,
-            )
-            .optional()
-            .map_err(|e| format!("query request: {e}"))
+        get_request_on(&self.conn, request_id)
     }
 
     pub fn resolve_request(
         &mut self,
         session_id: &str,
         request_id: &str,
-        decision: &str,
+        decision: ApprovalDecision,
         resolved_by: &str,
     ) -> Result<ResolveRequestOutcome, String> {
-        let now = now_string();
-        let changed = self
-            .conn
-            .execute(
-                "UPDATE agent_requests
-                 SET state = 'resolved', decision = ?1, resolved_by = ?2, resolved_at = ?3
-                 WHERE id = ?4 AND session_id = ?5 AND state = 'pending'",
-                params![decision, resolved_by, now, request_id, session_id],
-            )
-            .map_err(|e| format!("resolve request: {e}"))?;
-        if changed == 1 {
-            let request = self
-                .get_request(request_id)?
-                .ok_or_else(|| format!("resolved request disappeared: {request_id}"))?;
-            return Ok(ResolveRequestOutcome::Resolved(request));
-        }
-        match self.get_request(request_id)? {
-            Some(request) if request.session_id == session_id => {
-                Ok(ResolveRequestOutcome::AlreadyResolved(request))
-            }
-            _ => Ok(ResolveRequestOutcome::NotFound),
-        }
-    }
-
-    pub fn cancel_request(
-        &mut self,
-        session_id: &str,
-        request_id: &str,
-    ) -> Result<Option<RequestInfo>, String> {
-        let now = now_string();
-        let changed = self
-            .conn
-            .execute(
-                "UPDATE agent_requests
-                 SET state = 'cancelled', decision = 'cancelled', resolved_at = ?1
-                 WHERE id = ?2 AND session_id = ?3 AND state = 'pending'",
-                params![now, request_id, session_id],
-            )
-            .map_err(|e| format!("cancel request: {e}"))?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        self.get_request(request_id)
+        resolve_request_on(&self.conn, session_id, request_id, decision, resolved_by)
     }
 
     pub fn admit_prompt_atomic(
@@ -642,7 +457,7 @@ impl AgentStore {
         input_id: &str,
         text: &str,
         turn_id: &str,
-    ) -> Result<(AgentEvent, AgentEvent, InputRecord), String> {
+    ) -> Result<(AgentEvent, AgentEvent, InputRecord, Vec<AgentEvent>), String> {
         let tx = self
             .conn
             .unchecked_transaction()
@@ -650,29 +465,30 @@ impl AgentStore {
         let user_event = append_event_on(
             &tx,
             session_id,
-            "user_message",
+            AgentEventKind::UserMessage,
             json!({"input_id": input_id, "text": text, "turn_id": turn_id}),
         )?;
         let turn_event = append_event_on(
             &tx,
             session_id,
-            "turn_started",
+            AgentEventKind::TurnStarted,
             json!({"turn_id": turn_id, "input_id": input_id}),
         )?;
+        let history = history_before_on(&tx, session_id, user_event.seq)?;
         let input = insert_input_on(
             &tx,
             session_id,
             input_id,
             text,
-            "running",
-            PromptStatus::Started.as_str(),
+            InputState::Running,
+            PromptStatus::Started,
             user_event.seq,
             Some(turn_id),
         )?;
         set_active_turn_on(&tx, session_id, Some(turn_id))?;
         tx.commit()
             .map_err(|e| format!("commit prompt admission: {e}"))?;
-        Ok((user_event, turn_event, input))
+        Ok((user_event, turn_event, input, history))
     }
 
     pub fn queue_input_atomic(
@@ -688,7 +504,7 @@ impl AgentStore {
         let event = append_event_on(
             &tx,
             session_id,
-            "input_queued",
+            AgentEventKind::InputQueued,
             json!({"input_id": input_id, "text": text}),
         )?;
         let input = insert_input_on(
@@ -696,8 +512,8 @@ impl AgentStore {
             session_id,
             input_id,
             text,
-            "queued",
-            PromptStatus::Queued.as_str(),
+            InputState::Queued,
+            PromptStatus::Queued,
             event.seq,
             None,
         )?;
@@ -711,7 +527,7 @@ impl AgentStore {
         session_id: &str,
         queued: &InputRecord,
         turn_id: &str,
-    ) -> Result<(AgentEvent, AgentEvent), String> {
+    ) -> Result<(AgentEvent, AgentEvent, Vec<AgentEvent>), String> {
         let tx = self
             .conn
             .unchecked_transaction()
@@ -720,7 +536,7 @@ impl AgentStore {
         let user_event = append_event_on(
             &tx,
             session_id,
-            "user_message",
+            AgentEventKind::UserMessage,
             json!({
                 "input_id": queued.client_input_id,
                 "text": queued.text,
@@ -730,21 +546,26 @@ impl AgentStore {
         let turn_event = append_event_on(
             &tx,
             session_id,
-            "turn_started",
+            AgentEventKind::TurnStarted,
             json!({"turn_id": turn_id, "input_id": queued.client_input_id}),
         )?;
+        let history = history_before_on(&tx, session_id, user_event.seq)?;
         set_active_turn_on(&tx, session_id, Some(turn_id))?;
         tx.commit()
             .map_err(|e| format!("commit prompt promotion: {e}"))?;
-        Ok((user_event, turn_event))
+        Ok((user_event, turn_event, history))
     }
 
-    pub fn set_session_owner(&mut self, session_id: &str, owner: &str) -> Result<(), String> {
+    pub fn set_session_owner(
+        &mut self,
+        session_id: &str,
+        owner: SessionOwner,
+    ) -> Result<(), String> {
         let updated = self
             .conn
             .execute(
                 "UPDATE agent_sessions SET owner = ?1, updated_at = ?2 WHERE id = ?3",
-                params![owner, now_string(), session_id],
+                params![owner.as_str(), now_string(), session_id],
             )
             .map_err(|e| format!("update session owner: {e}"))?;
         if updated == 0 {
@@ -753,12 +574,16 @@ impl AgentStore {
         Ok(())
     }
 
-    pub fn finish_running_input(&mut self, session_id: &str, state: &str) -> Result<(), String> {
+    pub fn finish_running_input(
+        &mut self,
+        session_id: &str,
+        state: InputState,
+    ) -> Result<(), String> {
         self.conn
             .execute(
                 "UPDATE agent_inputs SET state = ?1
-                 WHERE session_id = ?2 AND state = 'running'",
-                params![state, session_id],
+                 WHERE session_id = ?2 AND state = ?3",
+                params![state.as_str(), session_id, InputState::Running.as_str()],
             )
             .map_err(|e| format!("finish running input: {e}"))?;
         Ok(())
@@ -777,7 +602,7 @@ impl AgentStore {
         let Some(session) = self.get_session(session_id)? else {
             return Ok(Vec::new());
         };
-        if session.owner != "external" {
+        if session.owner != SessionOwner::External {
             return Ok(Vec::new());
         }
         let pending = self.pending_requests(session_id)?;
@@ -789,16 +614,26 @@ impl AgentStore {
         for request in &pending {
             tx.execute(
                 "UPDATE agent_requests
-                 SET state = 'cancelled', decision = 'cancelled', resolved_at = ?1
-                 WHERE id = ?2 AND state = 'pending'",
-                params![now, request.id],
+                 SET state = ?1, decision = NULL, resolved_at = ?2
+                 WHERE id = ?3 AND state = ?4",
+                params![
+                    RequestState::Cancelled.as_str(),
+                    now,
+                    request.id,
+                    RequestState::Pending.as_str()
+                ],
             )
             .map_err(|e| format!("cancel request on disconnect: {e}"))?;
         }
         tx.execute(
-            "UPDATE agent_inputs SET state = 'failed'
-             WHERE session_id = ?1 AND state IN ('running', 'queued')",
-            params![session_id],
+            "UPDATE agent_inputs SET state = ?1
+             WHERE session_id = ?2 AND state IN (?3, ?4)",
+            params![
+                InputState::Failed.as_str(),
+                session_id,
+                InputState::Running.as_str(),
+                InputState::Queued.as_str()
+            ],
         )
         .map_err(|e| format!("fail inputs on disconnect: {e}"))?;
         let mut events = Vec::new();
@@ -806,7 +641,7 @@ impl AgentStore {
             events.push(append_event_on(
                 &tx,
                 session_id,
-                "approval_resolved",
+                AgentEventKind::ApprovalResolved,
                 json!({"request_id": request.id, "decision": "cancelled"}),
             )?);
         }
@@ -814,7 +649,7 @@ impl AgentStore {
             events.push(append_event_on(
                 &tx,
                 session_id,
-                "turn_failed",
+                AgentEventKind::TurnFailed,
                 json!({"turn_id": turn_id, "error": "shell owner disconnected"}),
             )?);
         }
@@ -830,9 +665,9 @@ impl AgentStore {
         session_id: &str,
         turn_id: &str,
         input_row_id: i64,
-        input_state: &str,
+        input_state: InputState,
         assistant_text: Option<&str>,
-        terminal_kind: &str,
+        terminal_kind: AgentEventKind,
         terminal_data: Value,
     ) -> Result<Vec<AgentEvent>, String> {
         let tx = self
@@ -845,7 +680,7 @@ impl AgentStore {
             events.push(append_event_on(
                 &tx,
                 session_id,
-                "assistant_message",
+                AgentEventKind::AssistantMessage,
                 json!({"turn_id": turn_id, "text": text}),
             )?);
         }
@@ -874,9 +709,15 @@ impl AgentStore {
         let changed = tx
             .execute(
                 "UPDATE agent_requests
-                 SET state = 'cancelled', decision = 'cancelled', resolved_at = ?1
-                 WHERE id = ?2 AND session_id = ?3 AND state = 'pending'",
-                params![now, request_id, session_id],
+                 SET state = ?1, decision = NULL, resolved_at = ?2
+                 WHERE id = ?3 AND session_id = ?4 AND state = ?5",
+                params![
+                    RequestState::Cancelled.as_str(),
+                    now,
+                    request_id,
+                    session_id,
+                    RequestState::Pending.as_str()
+                ],
             )
             .map_err(|e| format!("cancel request: {e}"))?;
         if changed == 0 {
@@ -885,7 +726,7 @@ impl AgentStore {
         let event = append_event_on(
             &tx,
             session_id,
-            "approval_resolved",
+            AgentEventKind::ApprovalResolved,
             json!({"request_id": request_id, "decision": "cancelled"}),
         )?;
         tx.commit()
@@ -905,7 +746,7 @@ impl AgentStore {
         let event = append_event_on(
             &tx,
             &request.session_id,
-            "approval_requested",
+            AgentEventKind::ApprovalRequested,
             json!({"request": request}),
         )?;
         tx.commit()
@@ -917,7 +758,7 @@ impl AgentStore {
         &mut self,
         session_id: &str,
         request_id: &str,
-        decision: &str,
+        decision: ApprovalDecision,
         resolved_by: &str,
     ) -> Result<(ResolveRequestOutcome, Option<AgentEvent>), String> {
         let tx = self
@@ -929,10 +770,10 @@ impl AgentStore {
             ResolveRequestOutcome::Resolved(request) => Some(append_event_on(
                 &tx,
                 session_id,
-                "approval_resolved",
+                AgentEventKind::ApprovalResolved,
                 json!({
                     "request_id": request.id,
-                    "decision": decision,
+                    "decision": decision.as_str(),
                     "resolved_by": resolved_by,
                 }),
             )?),
@@ -944,7 +785,7 @@ impl AgentStore {
     }
 
     pub fn prompt_result_from_input(input: &InputRecord) -> SessionPromptResult {
-        let status = PromptStatus::parse(&input.admission_status).unwrap_or(PromptStatus::Queued);
+        let status = input.admission_status;
         SessionPromptResult {
             input_id: input.client_input_id.clone(),
             admitted_seq: input.admitted_seq,
@@ -957,10 +798,40 @@ impl AgentStore {
     }
 }
 
+fn history_before_on(
+    conn: &Connection,
+    session_id: &str,
+    before_seq: i64,
+) -> Result<Vec<AgentEvent>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT seq, kind, data, created_at FROM agent_events
+             WHERE session_id = ?1 AND seq < ?2 AND kind IN (?3, ?4)
+             ORDER BY seq ASC",
+        )
+        .map_err(|e| format!("prepare history events: {e}"))?;
+    let rows = stmt
+        .query_map(
+            params![
+                session_id,
+                before_seq,
+                AgentEventKind::UserMessage.as_str(),
+                AgentEventKind::AssistantMessage.as_str()
+            ],
+            row_to_event,
+        )
+        .map_err(|e| format!("query history events: {e}"))?;
+    let mut events = Vec::new();
+    for row in rows {
+        events.push(row.map_err(|e| format!("read history event: {e}"))?);
+    }
+    Ok(events)
+}
+
 fn append_event_on(
     conn: &Connection,
     session_id: &str,
-    kind: &str,
+    kind: AgentEventKind,
     data: Value,
 ) -> Result<AgentEvent, String> {
     let exists: bool = conn
@@ -986,7 +857,7 @@ fn append_event_on(
     conn.execute(
         "INSERT INTO agent_events (session_id, seq, kind, data, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![session_id, seq, kind, data_str, now],
+        params![session_id, seq, kind.as_str(), data_str, now],
     )
     .map_err(|e| format!("append event: {e}"))?;
     conn.execute(
@@ -996,7 +867,7 @@ fn append_event_on(
     .map_err(|e| format!("update session timestamp: {e}"))?;
     Ok(AgentEvent {
         seq,
-        kind: kind.to_string(),
+        kind,
         data,
         created_at: now,
     })
@@ -1008,8 +879,8 @@ fn insert_input_on(
     session_id: &str,
     client_input_id: &str,
     text: &str,
-    state: &str,
-    admission_status: &str,
+    state: InputState,
+    admission_status: PromptStatus,
     admitted_seq: i64,
     turn_id: Option<&str>,
 ) -> Result<InputRecord, String> {
@@ -1023,8 +894,8 @@ fn insert_input_on(
             session_id,
             client_input_id,
             text,
-            state,
-            admission_status,
+            state.as_str(),
+            admission_status.as_str(),
             admitted_seq,
             turn_id,
             now
@@ -1037,8 +908,8 @@ fn insert_input_on(
         session_id: session_id.to_string(),
         client_input_id: client_input_id.to_string(),
         text: text.to_string(),
-        state: state.to_string(),
-        admission_status: admission_status.to_string(),
+        state,
+        admission_status,
         admitted_seq,
         turn_id: turn_id.map(str::to_string),
         created_at: now,
@@ -1065,17 +936,17 @@ fn set_active_turn_on(
 
 fn mark_input_running_on(conn: &Connection, row_id: i64, turn_id: &str) -> Result<(), String> {
     conn.execute(
-        "UPDATE agent_inputs SET state = 'running', turn_id = ?1 WHERE id = ?2",
-        params![turn_id, row_id],
+        "UPDATE agent_inputs SET state = ?1, turn_id = ?2 WHERE id = ?3",
+        params![InputState::Running.as_str(), turn_id, row_id],
     )
     .map_err(|e| format!("mark input running: {e}"))?;
     Ok(())
 }
 
-fn finish_input_on(conn: &Connection, row_id: i64, state: &str) -> Result<(), String> {
+fn finish_input_on(conn: &Connection, row_id: i64, state: InputState) -> Result<(), String> {
     conn.execute(
         "UPDATE agent_inputs SET state = ?1 WHERE id = ?2",
-        params![state, row_id],
+        params![state.as_str(), row_id],
     )
     .map_err(|e| format!("finish input: {e}"))?;
     Ok(())
@@ -1095,8 +966,8 @@ fn insert_request_on(conn: &Connection, request: &RequestInfo) -> Result<(), Str
             request.turn_id,
             request.kind,
             payload,
-            request.state,
-            request.decision,
+            request.state.as_str(),
+            request.decision.map(ApprovalDecision::as_str),
             request.resolved_by,
             request.resolved_at,
             request.created_at
@@ -1122,16 +993,24 @@ fn resolve_request_on(
     conn: &Connection,
     session_id: &str,
     request_id: &str,
-    decision: &str,
+    decision: ApprovalDecision,
     resolved_by: &str,
 ) -> Result<ResolveRequestOutcome, String> {
     let now = now_string();
     let changed = conn
         .execute(
             "UPDATE agent_requests
-             SET state = 'resolved', decision = ?1, resolved_by = ?2, resolved_at = ?3
-             WHERE id = ?4 AND session_id = ?5 AND state = 'pending'",
-            params![decision, resolved_by, now, request_id, session_id],
+             SET state = ?1, decision = ?2, resolved_by = ?3, resolved_at = ?4
+             WHERE id = ?5 AND session_id = ?6 AND state = ?7",
+            params![
+                RequestState::Resolved.as_str(),
+                decision.as_str(),
+                resolved_by,
+                now,
+                request_id,
+                session_id,
+                RequestState::Pending.as_str()
+            ],
         )
         .map_err(|e| format!("resolve request: {e}"))?;
     if changed == 1 {
@@ -1164,7 +1043,19 @@ fn restrict_db_permissions(path: &Path) {
     }
 }
 
+fn column_parse_error(index: usize, column: &str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        index,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid {column} value"),
+        )),
+    )
+}
+
 fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
+    let owner: String = row.get(7)?;
     Ok(SessionInfo {
         id: row.get(0)?,
         created_at: row.get(1)?,
@@ -1173,28 +1064,32 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
         model: row.get(4)?,
         api_base: row.get(5)?,
         active_turn_id: row.get(6)?,
-        owner: row.get(7)?,
+        owner: SessionOwner::parse(&owner).ok_or_else(|| column_parse_error(7, "owner"))?,
     })
 }
 
 fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentEvent> {
+    let kind: String = row.get(1)?;
     let data: String = row.get(2)?;
     Ok(AgentEvent {
         seq: row.get(0)?,
-        kind: row.get(1)?,
+        kind: AgentEventKind::parse(&kind).ok_or_else(|| column_parse_error(1, "kind"))?,
         data: serde_json::from_str(&data).unwrap_or(Value::Null),
         created_at: row.get(3)?,
     })
 }
 
 fn row_to_input(row: &rusqlite::Row<'_>) -> rusqlite::Result<InputRecord> {
+    let state: String = row.get(4)?;
+    let admission_status: String = row.get(5)?;
     Ok(InputRecord {
         row_id: row.get(0)?,
         session_id: row.get(1)?,
         client_input_id: row.get(2)?,
         text: row.get(3)?,
-        state: row.get(4)?,
-        admission_status: row.get(5)?,
+        state: InputState::parse(&state).ok_or_else(|| column_parse_error(4, "input state"))?,
+        admission_status: PromptStatus::parse(&admission_status)
+            .ok_or_else(|| column_parse_error(5, "admission status"))?,
         admitted_seq: row.get(6)?,
         turn_id: row.get(7)?,
         created_at: row.get(8)?,
@@ -1203,14 +1098,22 @@ fn row_to_input(row: &rusqlite::Row<'_>) -> rusqlite::Result<InputRecord> {
 
 fn row_to_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestInfo> {
     let payload: String = row.get(4)?;
+    let state: String = row.get(5)?;
+    let decision: Option<String> = row.get(6)?;
+    let decision = match decision.as_deref() {
+        None | Some("") | Some("cancelled") => None,
+        Some(value) => {
+            Some(ApprovalDecision::parse(value).ok_or_else(|| column_parse_error(6, "decision"))?)
+        }
+    };
     Ok(RequestInfo {
         id: row.get(0)?,
         session_id: row.get(1)?,
         turn_id: row.get(2)?,
         kind: row.get(3)?,
         payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
-        state: row.get(5)?,
-        decision: row.get(6)?,
+        state: RequestState::parse(&state).ok_or_else(|| column_parse_error(5, "request state"))?,
+        decision,
         resolved_by: row.get(7)?,
         resolved_at: row.get(8)?,
         created_at: row.get(9)?,

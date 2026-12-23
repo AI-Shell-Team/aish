@@ -28,7 +28,24 @@ pub fn resolve_path_string(working_dir: Option<&Path>, raw: &str) -> String {
 
 /// POSIX-safe shell quoting for a single argument.
 pub fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+    aish_pty::shell_quote_escape(value)
+}
+
+/// Session working directory, else the process directory, else `fallback`.
+pub fn base_dir(working_dir: Option<&Path>, fallback: &str) -> PathBuf {
+    working_dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from(fallback))
+}
+
+/// Resolve the optional `root` argument: non-empty roots go through
+/// [`resolve_path`], otherwise fall back to the session working directory.
+pub fn resolve_root(root: Option<&str>, working_dir: Option<&Path>) -> PathBuf {
+    match root {
+        Some(r) if !r.trim().is_empty() => resolve_path(working_dir, r),
+        _ => base_dir(working_dir, "."),
+    }
 }
 
 /// Some(prefix) when commands should run under a session working directory.

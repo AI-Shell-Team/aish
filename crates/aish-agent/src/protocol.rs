@@ -10,6 +10,152 @@ pub const ERR_INVALID_PARAMS: i32 = -32602;
 pub const ERR_INTERNAL: i32 = -32603;
 pub const ERR_CONFLICT: i32 = -32010;
 pub const ERR_UNAUTHORIZED: i32 = -32001;
+pub const ERR_TIMEOUT: i32 = -32002;
+
+macro_rules! string_enum {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($variant),+
+        }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text),+
+                }
+            }
+
+            pub fn parse(value: &str) -> Option<Self> {
+                match value {
+                    $($text => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = String;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                Self::parse(value).ok_or_else(|| {
+                    format!("unknown {}: {value}", stringify!($name))
+                })
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<Self, D::Error> {
+                struct Visitor;
+
+                impl<'de> serde::de::Visitor<'de> for Visitor {
+                    type Value = $name;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(f, "a valid {}", stringify!($name))
+                    }
+
+                    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                        $name::parse(value).ok_or_else(|| {
+                            E::custom(format!("unknown {}: {value}", stringify!($name)))
+                        })
+                    }
+                }
+
+                deserializer.deserialize_str(Visitor)
+            }
+        }
+    };
+}
+
+string_enum! {
+    /// Stable wire and storage identifier for one entry in the agent event log.
+    AgentEventKind {
+        UserMessage => "user_message",
+        InputQueued => "input_queued",
+        TurnStarted => "turn_started",
+        AssistantDelta => "assistant_delta",
+        AssistantMessage => "assistant_message",
+        TurnCompleted => "turn_completed",
+        TurnFailed => "turn_failed",
+        TurnCancelled => "turn_cancelled",
+        ToolStarted => "tool_started",
+        ToolCompleted => "tool_completed",
+        ApprovalRequested => "approval_requested",
+        ApprovalResolved => "approval_resolved",
+    }
+}
+
+string_enum! {
+    /// Who currently executes a session's turns.
+    SessionOwner {
+        Daemon => "daemon",
+        External => "external",
+    }
+}
+
+string_enum! {
+    /// Lifecycle state of one admitted client input.
+    InputState {
+        Queued => "queued",
+        Running => "running",
+        Done => "done",
+        Failed => "failed",
+        Cancelled => "cancelled",
+    }
+}
+
+string_enum! {
+    /// Lifecycle state of one approval request.
+    RequestState {
+        Pending => "pending",
+        Resolved => "resolved",
+        Cancelled => "cancelled",
+    }
+}
+
+string_enum! {
+    /// Client-visible status of an admitted prompt.
+    PromptStatus {
+        Started => "started",
+        Queued => "queued",
+    }
+}
+
+string_enum! {
+    /// Decision attached to a resolved approval request.
+    ApprovalDecision {
+        Approve => "approve",
+        Deny => "deny",
+    }
+}
+
+impl AgentEventKind {
+    /// State the turn's running input takes when this event closes the turn.
+    pub fn terminal_input_state(self) -> Option<InputState> {
+        match self {
+            AgentEventKind::TurnCompleted => Some(InputState::Done),
+            AgentEventKind::TurnFailed => Some(InputState::Failed),
+            AgentEventKind::TurnCancelled => Some(InputState::Cancelled),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RpcError {
@@ -36,7 +182,19 @@ impl RpcError {
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ERR_INTERNAL, message)
     }
+
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::new(ERR_TIMEOUT, message)
+    }
 }
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (code {})", self.message, self.code)
+    }
+}
+
+impl std::error::Error for RpcError {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcMessage {
@@ -53,26 +211,22 @@ pub struct RpcMessage {
 }
 
 impl RpcMessage {
-    pub fn request(
-        id: impl Into<String>,
-        method: impl Into<String>,
-        params: impl Serialize,
-    ) -> Self {
+    pub fn request(id: impl Into<String>, method: impl Into<String>, params: Value) -> Self {
         Self {
             id: Some(id.into()),
             method: Some(method.into()),
-            params: Some(serde_json::to_value(params).unwrap_or(Value::Null)),
+            params: Some(params),
             result: None,
             error: None,
         }
     }
 
-    pub fn response(id: impl Into<String>, result: impl Serialize) -> Self {
+    pub fn response(id: impl Into<String>, result: Value) -> Self {
         Self {
             id: Some(id.into()),
             method: None,
             params: None,
-            result: Some(serde_json::to_value(result).unwrap_or(Value::Null)),
+            result: Some(result),
             error: None,
         }
     }
@@ -130,9 +284,9 @@ pub struct SessionInfo {
     pub model: String,
     pub api_base: Option<String>,
     pub active_turn_id: Option<String>,
-    /// "daemon" for sessions executed by the agent backend, "external" for
-    /// sessions owned by an interactive aish shell that mirrors events here.
-    pub owner: String,
+    /// Daemon-owned sessions execute turns in the daemon; external sessions
+    /// are owned by an interactive aish shell that mirrors events here.
+    pub owner: SessionOwner,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -148,7 +302,7 @@ pub struct SessionRegisterParams {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionPublishEventParams {
     pub session_id: String,
-    pub kind: String,
+    pub kind: AgentEventKind,
     pub data: Value,
 }
 
@@ -160,7 +314,7 @@ pub struct SessionDeleteExternalParams {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AgentEvent {
     pub seq: i64,
-    pub kind: String,
+    pub kind: AgentEventKind,
     pub data: Value,
     pub created_at: String,
 }
@@ -172,8 +326,8 @@ pub struct RequestInfo {
     pub turn_id: String,
     pub kind: String,
     pub payload: Value,
-    pub state: String,
-    pub decision: Option<String>,
+    pub state: RequestState,
+    pub decision: Option<ApprovalDecision>,
     pub resolved_by: Option<String>,
     pub resolved_at: Option<String>,
     pub created_at: String,
@@ -209,30 +363,6 @@ pub struct SessionPromptParams {
     pub expected_turn_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PromptStatus {
-    Started,
-    Queued,
-}
-
-impl PromptStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PromptStatus::Started => "started",
-            PromptStatus::Queued => "queued",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "started" => Some(PromptStatus::Started),
-            "queued" => Some(PromptStatus::Queued),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionPromptResult {
     pub input_id: String,
@@ -254,30 +384,6 @@ pub struct SessionInterruptResult {
     pub turn_id: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalDecision {
-    Approve,
-    Deny,
-}
-
-impl ApprovalDecision {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ApprovalDecision::Approve => "approve",
-            ApprovalDecision::Deny => "deny",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "approve" => Some(ApprovalDecision::Approve),
-            "deny" => Some(ApprovalDecision::Deny),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApprovalReplyParams {
     pub session_id: String,
@@ -288,8 +394,8 @@ pub struct ApprovalReplyParams {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApprovalReplyResult {
     pub request_id: String,
-    pub state: String,
-    pub decision: String,
+    pub state: RequestState,
+    pub decision: ApprovalDecision,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,7 +419,7 @@ pub struct OwnerPromptNotification {
 pub struct OwnerApprovalNotification {
     pub session_id: String,
     pub request_id: String,
-    pub decision: String,
+    pub decision: ApprovalDecision,
 }
 
 /// Server-to-shell notification asking the owning shell to interrupt a turn.
@@ -349,5 +455,32 @@ pub fn parse_owner_notification(message: &RpcMessage) -> Option<OwnerNotificatio
             .ok()
             .map(OwnerNotification::Interrupt),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_enums_roundtrip_wire_names() {
+        assert_eq!(
+            serde_json::to_string(&AgentEventKind::TurnStarted).unwrap(),
+            "\"turn_started\""
+        );
+        assert_eq!(
+            AgentEventKind::parse("turn_started"),
+            Some(AgentEventKind::TurnStarted)
+        );
+        assert!(AgentEventKind::parse("unknown_kind").is_none());
+        assert_eq!(
+            serde_json::to_string(&SessionOwner::External).unwrap(),
+            "\"external\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ApprovalDecision>("\"approve\"").unwrap(),
+            ApprovalDecision::Approve
+        );
+        assert!(serde_json::from_str::<ApprovalDecision>("\"maybe\"").is_err());
     }
 }

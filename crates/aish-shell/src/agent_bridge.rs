@@ -15,17 +15,19 @@ use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use aish_core::{LlmEvent, LlmEventType};
-use aish_security::secret::{redact_secrets, SecretScanner};
+use aish_core::LlmEvent;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use aish_agent::{parse_owner_notification, AgentClient, OwnerNotification};
+use aish_agent::{
+    approval_request_payload, parse_owner_notification, AgentClient, AgentEventKind,
+    ApprovalDecision, MappedLlmEvent, OwnerNotification,
+};
 
 const BRIDGE_QUEUE_CAPACITY: usize = 1024;
 
 static PROMPT_IDLE: AtomicBool = AtomicBool::new(false);
-static EXTERNAL_APPROVAL: LazyLock<parking_lot::Mutex<Option<String>>> =
+static EXTERNAL_APPROVAL: LazyLock<parking_lot::Mutex<Option<ApprovalDecision>>> =
     LazyLock::new(|| parking_lot::Mutex::new(None));
 static EXTERNAL_APPROVAL_USED: AtomicBool = AtomicBool::new(false);
 
@@ -34,8 +36,19 @@ pub fn set_prompt_idle(idle: bool) {
     PROMPT_IDLE.store(idle, Ordering::SeqCst);
 }
 
+pub fn enabled_from_env() -> bool {
+    std::env::var("AISH_AGENT_ENABLED").as_deref() == Ok("1")
+}
+
+pub fn socket_from_env() -> Option<PathBuf> {
+    std::env::var("AISH_AGENT_SOCKET")
+        .map(PathBuf::from)
+        .ok()
+        .or_else(|| aish_agent::default_socket_path().ok())
+}
+
 /// Consume an approval decision resolved by another connected client.
-pub fn take_external_approval_decision() -> Option<String> {
+pub fn take_external_approval_decision() -> Option<ApprovalDecision> {
     let decision = EXTERNAL_APPROVAL.lock().take();
     if decision.is_some() {
         EXTERNAL_APPROVAL_USED.store(true, Ordering::SeqCst);
@@ -64,6 +77,11 @@ struct PendingPrompt {
     text: String,
 }
 
+enum TurnFinish<'a> {
+    Success(&'a str),
+    Failed { error: &'a str, cancelled: bool },
+}
+
 struct AdoptedTurn {
     session_id: String,
     turn_id: String,
@@ -80,9 +98,15 @@ enum BridgeCommand {
         session_id: String,
         ack: Option<SyncSender<()>>,
     },
+    AssistantDelta {
+        session_id: String,
+        turn_id: String,
+        delta: String,
+        accumulated: String,
+    },
     Publish {
         session_id: String,
-        kind: String,
+        kind: AgentEventKind,
         data: Value,
     },
 }
@@ -108,13 +132,10 @@ impl AgentBridge {
     /// invocations) construction is skipped and behavior is byte-for-byte the
     /// old shell.
     pub fn from_env() -> Option<std::sync::Arc<Self>> {
-        if std::env::var("AISH_AGENT_ENABLED").as_deref() != Ok("1") {
+        if !enabled_from_env() {
             return None;
         }
-        let socket = std::env::var("AISH_AGENT_SOCKET")
-            .map(PathBuf::from)
-            .ok()
-            .or_else(|| aish_agent::default_socket_path().ok())?;
+        let socket = socket_from_env()?;
         Some(Self::start(socket))
     }
 
@@ -192,20 +213,15 @@ impl AgentBridge {
 
     pub fn request_approval(&self, ctx: &aish_llm::PreflightSecurityContext) -> String {
         let request_id = Uuid::new_v4().to_string();
+        EXTERNAL_APPROVAL.lock().take();
+        EXTERNAL_APPROVAL_USED.store(false, Ordering::SeqCst);
         let session_id = self.current_session_id.lock().clone();
         if session_id.is_empty() {
             return request_id;
         }
-        EXTERNAL_APPROVAL.lock().take();
-        EXTERNAL_APPROVAL_USED.store(false, Ordering::SeqCst);
         *self.shared.current_approval_request.lock() = Some(request_id.clone());
         let turn_id = self.current_turn_id.lock().clone();
-        let payload = json!({
-            "tool": ctx.tool_name,
-            "target": ctx.target,
-            "message": ctx.message,
-            "mode": format!("{:?}", ctx.mode),
-        });
+        let payload = approval_request_payload(ctx);
         let mut data = json!({
             "request_id": request_id,
             "kind": "tool",
@@ -216,13 +232,13 @@ impl AgentBridge {
         }
         self.enqueue(BridgeCommand::Publish {
             session_id,
-            kind: "approval_requested".into(),
+            kind: AgentEventKind::ApprovalRequested,
             data,
         });
         request_id
     }
 
-    pub fn resolve_approval(&self, request_id: &str, decision: &str) {
+    pub fn resolve_approval(&self, request_id: &str, decision: ApprovalDecision) {
         {
             let mut current = self.shared.current_approval_request.lock();
             if current.as_deref() == Some(request_id) {
@@ -233,13 +249,13 @@ impl AgentBridge {
         if session_id.is_empty() {
             return;
         }
-        let mut data = json!({"request_id": request_id, "decision": decision});
+        let mut data = json!({"request_id": request_id, "decision": decision.as_str()});
         if let Some(turn_id) = self.current_turn_id.lock().clone() {
             data["turn_id"] = json!(turn_id);
         }
         self.enqueue(BridgeCommand::Publish {
             session_id,
-            kind: "approval_resolved".into(),
+            kind: AgentEventKind::ApprovalResolved,
             data,
         });
     }
@@ -257,12 +273,12 @@ impl AgentBridge {
         if !session_id.is_empty() {
             self.enqueue(BridgeCommand::Publish {
                 session_id: session_id.clone(),
-                kind: "user_message".into(),
+                kind: AgentEventKind::UserMessage,
                 data: json!({"text": text, "turn_id": turn_id}),
             });
             self.enqueue(BridgeCommand::Publish {
                 session_id,
-                kind: "turn_started".into(),
+                kind: AgentEventKind::TurnStarted,
                 data: json!({"turn_id": turn_id}),
             });
         }
@@ -270,14 +286,14 @@ impl AgentBridge {
     }
 
     pub fn finish_turn_success(&self, turn_id: &str, text: &str) {
-        self.finish_turn(turn_id, Some(text), None, false);
+        self.finish_turn(turn_id, TurnFinish::Success(text));
     }
 
     pub fn finish_turn_failed(&self, turn_id: &str, error: &str, cancelled: bool) {
-        self.finish_turn(turn_id, None, Some(error), cancelled);
+        self.finish_turn(turn_id, TurnFinish::Failed { error, cancelled });
     }
 
-    fn finish_turn(&self, turn_id: &str, text: Option<&str>, error: Option<&str>, cancelled: bool) {
+    fn finish_turn(&self, turn_id: &str, finish: TurnFinish<'_>) {
         let mut current = self.current_turn_id.lock();
         if current.as_deref() == Some(turn_id) {
             *current = None;
@@ -287,30 +303,39 @@ impl AgentBridge {
         if session_id.is_empty() {
             return;
         }
-        let send = |kind: &str, data: Value| {
+        let send = |kind: AgentEventKind, data: Value| {
             self.enqueue(BridgeCommand::Publish {
                 session_id: session_id.clone(),
-                kind: kind.to_string(),
+                kind,
                 data,
             });
         };
-        if let Some(text) = text {
-            send(
-                "assistant_message",
-                json!({"turn_id": turn_id, "text": text}),
-            );
-            send("turn_completed", json!({"turn_id": turn_id}));
-        } else if let Some(error) = error {
-            if cancelled {
+        match finish {
+            TurnFinish::Success(text) => {
                 send(
-                    "turn_cancelled",
+                    AgentEventKind::AssistantMessage,
+                    json!({"turn_id": turn_id, "text": text}),
+                );
+                send(AgentEventKind::TurnCompleted, json!({"turn_id": turn_id}));
+            }
+            TurnFinish::Failed {
+                error,
+                cancelled: true,
+            } => {
+                send(
+                    AgentEventKind::TurnCancelled,
                     json!({"turn_id": turn_id, "error": error}),
                 );
-            } else {
-                send("turn_failed", json!({"turn_id": turn_id, "error": error}));
             }
-        } else {
-            send("turn_cancelled", json!({"turn_id": turn_id}));
+            TurnFinish::Failed {
+                error,
+                cancelled: false,
+            } => {
+                send(
+                    AgentEventKind::TurnFailed,
+                    json!({"turn_id": turn_id, "error": error}),
+                );
+            }
         }
     }
 
@@ -325,98 +350,27 @@ impl AgentBridge {
         if session_id.is_empty() {
             return;
         }
-        let payload = match event.event_type {
-            LlmEventType::ContentDelta => {
-                let delta = event
-                    .data
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let accumulated = event
-                    .data
-                    .get("accumulated")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                Some((
-                    "assistant_delta",
-                    json!({
-                        "turn_id": turn_id,
-                        "delta": delta,
-                        "accumulated": accumulated,
-                    }),
-                ))
-            }
-            LlmEventType::ToolExecutionStart => {
-                let tool = event
-                    .data
-                    .get("tool_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let raw_args = event
-                    .data
-                    .get("tool_args")
-                    .map(|args| args.to_string())
-                    .unwrap_or_default();
-                let scanner = SecretScanner::new(&[]);
-                let args_preview = truncate(&redact_secrets(&raw_args, &scanner), 512);
-                Some((
-                    "tool_started",
-                    json!({
-                        "turn_id": turn_id,
-                        "tool": tool,
-                        "args_preview": args_preview,
-                    }),
-                ))
-            }
-            LlmEventType::ToolExecutionEnd => {
-                let tool = event
-                    .data
-                    .get("tool_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let ok = event
-                    .data
-                    .get("ok")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                let raw_output = event
-                    .data
-                    .get("output_preview")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let scanner = SecretScanner::new(&[]);
-                let output_preview = truncate(&redact_secrets(raw_output, &scanner), 1024);
-                Some((
-                    "tool_completed",
-                    json!({
-                        "turn_id": turn_id,
-                        "tool": tool,
-                        "ok": ok,
-                        "output_preview": output_preview,
-                    }),
-                ))
-            }
-            _ => None,
+        let Some(mapped) = MappedLlmEvent::from_llm_event(event) else {
+            return;
         };
-        if let Some((kind, data)) = payload {
-            self.enqueue(BridgeCommand::Publish {
+        let command = match mapped {
+            MappedLlmEvent::Delta { delta, accumulated } => BridgeCommand::AssistantDelta {
                 session_id,
-                kind: kind.to_string(),
-                data,
-            });
-        }
+                turn_id,
+                delta,
+                accumulated,
+            },
+            mapped => {
+                let (kind, data) = mapped.into_wire(&turn_id);
+                BridgeCommand::Publish {
+                    session_id,
+                    kind,
+                    data,
+                }
+            }
+        };
+        self.enqueue(command);
     }
-}
-
-fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max_chars).collect();
-    out.push_str("...(truncated)");
-    out
 }
 
 fn worker_loop(
@@ -447,7 +401,7 @@ fn worker_loop(
     // the current (session, turn) and flush it at most every 50ms (or
     // immediately before another event), so mirroring never becomes a token-
     // paced RPC/disk load in the shell.
-    let mut pending_delta: Option<(String, Value)> = None;
+    let mut pending_delta: Option<PendingDelta> = None;
     let mut pending_since: Option<Instant> = None;
 
     loop {
@@ -473,50 +427,44 @@ fn worker_loop(
         }
         if let Some(command) = command {
             match command {
+                BridgeCommand::Delete { session_id, ack } => {
+                    flush_delta(&mut worker, &mut pending_delta);
+                    pending_since = None;
+                    worker.delete(&session_id);
+                    if let Some(ack) = ack {
+                        let _ = ack.send(());
+                    }
+                }
                 BridgeCommand::Publish {
                     session_id,
                     kind,
                     data,
-                } if kind == "assistant_delta" => {
-                    let same_turn =
-                        pending_delta
-                            .as_ref()
-                            .is_some_and(|(pending_session, pending_data)| {
-                                pending_session == &session_id
-                                    && pending_data["turn_id"] == data["turn_id"]
-                            });
-                    if same_turn {
-                        let pending_payload = &mut pending_delta.as_mut().unwrap().1;
-                        let previous = pending_payload["delta"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_string();
-                        let delta = data["delta"].as_str().unwrap_or_default();
-                        pending_payload["delta"] = json!(format!("{previous}{delta}"));
-                        pending_payload["accumulated"] = data["accumulated"].clone();
+                } => {
+                    flush_delta(&mut worker, &mut pending_delta);
+                    pending_since = None;
+                    worker.publish(&session_id, kind, data);
+                }
+                BridgeCommand::AssistantDelta {
+                    session_id,
+                    turn_id,
+                    delta,
+                    accumulated,
+                } => {
+                    if pending_delta.as_ref().is_some_and(|pending| {
+                        pending.session_id == session_id && pending.turn_id == turn_id
+                    }) {
+                        let pending = pending_delta.as_mut().unwrap();
+                        pending.delta.push_str(&delta);
+                        pending.accumulated = accumulated;
                     } else {
                         flush_delta(&mut worker, &mut pending_delta);
                         pending_since = Some(Instant::now());
-                        pending_delta = Some((session_id, data));
-                    }
-                }
-                other => {
-                    flush_delta(&mut worker, &mut pending_delta);
-                    pending_since = None;
-                    match other {
-                        BridgeCommand::Delete { session_id, ack } => {
-                            worker.delete(&session_id);
-                            if let Some(ack) = ack {
-                                let _ = ack.send(());
-                            }
-                        }
-                        BridgeCommand::Publish {
+                        pending_delta = Some(PendingDelta {
                             session_id,
-                            kind,
-                            data,
-                        } => {
-                            worker.publish(&session_id, &kind, data);
-                        }
+                            turn_id,
+                            delta,
+                            accumulated,
+                        });
                     }
                 }
             }
@@ -533,9 +481,24 @@ fn worker_loop(
     flush_delta(&mut worker, &mut pending_delta);
 }
 
-fn flush_delta(worker: &mut Worker, pending_delta: &mut Option<(String, Value)>) {
-    if let Some((session_id, data)) = pending_delta.take() {
-        worker.publish(&session_id, "assistant_delta", data);
+struct PendingDelta {
+    session_id: String,
+    turn_id: String,
+    delta: String,
+    accumulated: String,
+}
+
+fn flush_delta(worker: &mut Worker, pending_delta: &mut Option<PendingDelta>) {
+    if let Some(pending) = pending_delta.take() {
+        worker.publish(
+            &pending.session_id,
+            AgentEventKind::AssistantDelta,
+            json!({
+                "turn_id": pending.turn_id,
+                "delta": pending.delta,
+                "accumulated": pending.accumulated,
+            }),
+        );
     }
 }
 
@@ -680,15 +643,12 @@ impl Worker {
             return true;
         }
         for _ in 0..20 {
-            let connected = self.rt.block_on(async {
-                let client = AgentClient::connect(&self.socket).await.ok()?;
-                client
-                    .initialize("aish-shell", env!("CARGO_PKG_VERSION"))
-                    .await
-                    .ok()?;
-                Some(client)
-            });
-            if let Some(client) = connected {
+            let connected = self.rt.block_on(AgentClient::connect_initialized(
+                &self.socket,
+                "aish-shell",
+                env!("CARGO_PKG_VERSION"),
+            ));
+            if let Ok(client) = connected {
                 self.client = Some(client);
                 return true;
             }
@@ -697,27 +657,41 @@ impl Worker {
         false
     }
 
-    fn register(&mut self, registration: Registration) {
-        self.registrations
-            .insert(registration.session_id.clone(), registration.clone());
+    fn ensure_registered(&mut self, session_id: &str) -> bool {
+        if self.registered_session.as_deref() == Some(session_id) {
+            return true;
+        }
         if !self.ensure_client() {
-            return;
+            return false;
         }
-        let Some(client) = self.client.as_ref() else {
-            return;
+        let Some(registration) = self.registrations.get(session_id).cloned() else {
+            return false;
         };
-        match self.rt.block_on(client.register_external_session(
-            Some(&registration.session_id),
-            &registration.cwd,
-            &registration.model,
-            Some(&registration.api_base),
-        )) {
-            Ok(_) => self.registered_session = Some(registration.session_id),
-            Err(_) => {
-                self.client = None;
-                self.registered_session = None;
-            }
+        let Some(client) = self.client.as_ref() else {
+            return false;
+        };
+        if self
+            .rt
+            .block_on(client.register_external_session(
+                Some(&registration.session_id),
+                &registration.cwd,
+                &registration.model,
+                Some(&registration.api_base),
+            ))
+            .is_err()
+        {
+            self.client = None;
+            self.registered_session = None;
+            return false;
         }
+        self.registered_session = Some(session_id.to_string());
+        true
+    }
+
+    fn register(&mut self, registration: Registration) {
+        let session_id = registration.session_id.clone();
+        self.registrations.insert(session_id.clone(), registration);
+        let _ = self.ensure_registered(&session_id);
     }
 
     fn delete(&mut self, session_id: &str) {
@@ -742,32 +716,9 @@ impl Worker {
         }
     }
 
-    fn publish(&mut self, session_id: &str, kind: &str, data: Value) {
-        if !self.ensure_client() {
+    fn publish(&mut self, session_id: &str, kind: AgentEventKind, data: Value) {
+        if !self.ensure_registered(session_id) {
             return;
-        }
-        if self.registered_session.as_deref() != Some(session_id) {
-            let Some(registration) = self.registrations.get(session_id).cloned() else {
-                return;
-            };
-            let Some(client) = self.client.as_ref() else {
-                return;
-            };
-            if self
-                .rt
-                .block_on(client.register_external_session(
-                    Some(&registration.session_id),
-                    &registration.cwd,
-                    &registration.model,
-                    Some(&registration.api_base),
-                ))
-                .is_err()
-            {
-                self.client = None;
-                self.registered_session = None;
-                return;
-            }
-            self.registered_session = Some(session_id.to_string());
         }
         let Some(client) = self.client.as_ref() else {
             return;
@@ -806,6 +757,11 @@ mod tests {
     #[tokio::test]
     async fn bridge_mirrors_session_turn_and_events() {
         let tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), PermissionsExt::from_mode(0o700)).unwrap();
+        }
         let socket = tmp.path().join("agent.sock");
         let db = tmp.path().join("agent.db");
         let handle = aish_agent::start_daemon(
@@ -821,7 +777,7 @@ mod tests {
         bridge.set_session("bridge-session", "/work", "test", "http://localhost");
         let turn_id = bridge.begin_turn("hello");
         bridge.on_llm_event(&LlmEvent {
-            event_type: LlmEventType::ContentDelta,
+            event_type: aish_core::LlmEventType::ContentDelta,
             data: json!({"delta": "hi", "accumulated": "hi"}),
             timestamp: 0.0,
             metadata: None,
@@ -838,12 +794,8 @@ mod tests {
             let _ = client.initialize("bridge-test", "0.1").await;
             match client.resume_session("bridge-session", None).await {
                 Ok(snapshot) => {
-                    seen = snapshot
-                        .events
-                        .iter()
-                        .map(|event| event.kind.clone())
-                        .collect();
-                    if seen.iter().any(|kind| kind == "turn_completed") {
+                    seen = snapshot.events.iter().map(|event| event.kind).collect();
+                    if seen.contains(&AgentEventKind::TurnCompleted) {
                         break;
                     }
                 }
@@ -852,12 +804,12 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(
-            seen.iter().any(|kind| kind == "user_message"),
+            seen.contains(&AgentEventKind::UserMessage),
             "seen={seen:?} last_resume={last_resume:?}"
         );
-        assert!(seen.iter().any(|kind| kind == "turn_started"));
-        assert!(seen.iter().any(|kind| kind == "assistant_message"));
-        assert!(seen.iter().any(|kind| kind == "turn_completed"));
+        assert!(seen.contains(&AgentEventKind::TurnStarted));
+        assert!(seen.contains(&AgentEventKind::AssistantMessage));
+        assert!(seen.contains(&AgentEventKind::TurnCompleted));
         drop(bridge);
         handle.shutdown().await;
     }
@@ -865,6 +817,11 @@ mod tests {
     #[tokio::test]
     async fn bridge_receives_owner_prompt_and_adopts_turn() {
         let tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), PermissionsExt::from_mode(0o700)).unwrap();
+        }
         let socket = tmp.path().join("agent.sock");
         let db = tmp.path().join("agent.db");
         let handle = aish_agent::start_daemon(

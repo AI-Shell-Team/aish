@@ -4,15 +4,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aish_config::ConfigModel;
-use aish_core::LlmEventType;
 use aish_llm::{
     run_tool_loop_until_done, ChatMessage, ContentBlock, LlmSession, LoopStatus, MessageContent,
     PromptContext, ToolLoopConfig,
 };
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
+use crate::event_map::{approval_request_payload, MappedLlmEvent};
 use crate::protocol::ApprovalDecision;
 
 /// Shared per-session snapshot stores so `undo_edit` can see edits recorded by
@@ -168,15 +168,6 @@ enum TurnEvent {
     },
 }
 
-fn truncate_preview(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max_chars).collect();
-    out.push_str("...(truncated)");
-    out
-}
-
 fn user_turn_message(user_text: &str, cwd: &std::path::Path) -> ChatMessage {
     let parts = vec![
         ContentBlock::Text {
@@ -260,62 +251,23 @@ async fn run_turn(
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TurnEvent>();
     let event_tx_cb = event_tx.clone();
     session.set_event_callback(Arc::new(move |event| {
-        match event.event_type {
-            LlmEventType::ContentDelta => {
-                let delta = event
-                    .data
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let accumulated = event
-                    .data
-                    .get("accumulated")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let _ = event_tx_cb.send(TurnEvent::Delta { delta, accumulated });
+        let mapped = MappedLlmEvent::from_llm_event(&event)?;
+        let turn_event = match mapped {
+            MappedLlmEvent::Delta { delta, accumulated } => TurnEvent::Delta { delta, accumulated },
+            MappedLlmEvent::ToolStarted { tool, args_preview } => {
+                TurnEvent::ToolStarted { tool, args_preview }
             }
-            LlmEventType::ToolExecutionStart => {
-                let tool = event
-                    .data
-                    .get("tool_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let args_preview = event
-                    .data
-                    .get("tool_args")
-                    .map(|args| truncate_preview(&args.to_string(), 512))
-                    .unwrap_or_default();
-                let _ = event_tx_cb.send(TurnEvent::ToolStarted { tool, args_preview });
-            }
-            LlmEventType::ToolExecutionEnd => {
-                let tool = event
-                    .data
-                    .get("tool_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let ok = event
-                    .data
-                    .get("ok")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                let output_preview = event
-                    .data
-                    .get("output_preview")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let _ = event_tx_cb.send(TurnEvent::ToolCompleted {
-                    tool,
-                    ok,
-                    output_preview: truncate_preview(&output_preview, 1024),
-                });
-            }
-            _ => {}
-        }
+            MappedLlmEvent::ToolCompleted {
+                tool,
+                ok,
+                output_preview,
+            } => TurnEvent::ToolCompleted {
+                tool,
+                ok,
+                output_preview,
+            },
+        };
+        let _ = event_tx_cb.send(turn_event);
         None
     }));
 
@@ -381,13 +333,8 @@ async fn run_turn(
     session.set_confirmation_callback(Arc::new(move |preflight| {
         use aish_llm::ApprovalChoice;
         let request = ApprovalRequest {
-            kind: "approval".to_string(),
-            payload: json!({
-                "tool": preflight.tool_name,
-                "target": preflight.target,
-                "message": preflight.message,
-                "mode": format!("{:?}", preflight.mode),
-            }),
+            kind: "tool".to_string(),
+            payload: approval_request_payload(preflight),
         };
         let sink = Arc::clone(&approval_sink);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -420,7 +367,7 @@ async fn run_turn(
     watcher.abort();
     let _ = forwarder.await;
 
-    if ctx.cancel.is_cancelled() || outcome.status == LoopStatus::Cancelled {
+    if ctx.cancel.is_cancelled() {
         return Err(TurnFailure::cancelled("cancelled"));
     }
     match outcome.status {

@@ -7648,9 +7648,11 @@ impl AishShell {
                 {
                     let decision = match &choice {
                         aish_llm::ApprovalChoice::Once
-                        | aish_llm::ApprovalChoice::RememberSession => "approve",
+                        | aish_llm::ApprovalChoice::RememberSession => {
+                            aish_agent::ApprovalDecision::Approve
+                        }
                         aish_llm::ApprovalChoice::ReplyToAi | aish_llm::ApprovalChoice::Deny => {
-                            "deny"
+                            aish_agent::ApprovalDecision::Deny
                         }
                     };
                     bridge.resolve_approval(request_id, decision);
@@ -8067,31 +8069,34 @@ impl AishShell {
     /// Seed a local shell session from a daemon-owned AI session so
     /// `aish resume <id>` can open conversations started by other clients.
     fn import_agent_session(&mut self, session_id: &str) -> Result<(), String> {
-        if std::env::var("AISH_AGENT_ENABLED").as_deref() != Ok("1") {
+        if !crate::agent_bridge::enabled_from_env() {
             return Err("agent bridge is disabled".into());
         }
-        let socket = std::env::var("AISH_AGENT_SOCKET")
-            .map(std::path::PathBuf::from)
-            .ok()
-            .or_else(|| aish_agent::default_socket_path().ok())
+        let socket = crate::agent_bridge::socket_from_env()
             .ok_or_else(|| "agent socket path is unavailable".to_string())?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| format!("agent runtime: {error}"))?;
         let snapshot = runtime.block_on(async {
-            let client = aish_agent::AgentClient::connect(&socket)
-                .await
-                .map_err(|error| error.message)?;
-            client
-                .initialize("aish-shell-resume", env!("CARGO_PKG_VERSION"))
-                .await
-                .map_err(|error| error.message)?;
+            let client = aish_agent::AgentClient::connect_initialized(
+                &socket,
+                "aish-shell-resume",
+                env!("CARGO_PKG_VERSION"),
+            )
+            .await
+            .map_err(|error| error.message)?;
             client
                 .resume_session(session_id, None)
                 .await
                 .map_err(|error| error.message)
         })?;
+        if snapshot.session.owner != aish_agent::SessionOwner::Daemon {
+            return Err("session is owned by an interactive shell".into());
+        }
+        if snapshot.active_turn_id.is_some() {
+            return Err("session has an active turn".into());
+        }
         let store = self
             .session_store
             .as_ref()
@@ -8104,8 +8109,8 @@ impl AishShell {
             store
                 .create_session_with_uuid(
                     session_id,
-                    &self.config.model,
-                    Some(&self.config.api_base),
+                    &snapshot.session.model,
+                    snapshot.session.api_base.as_deref(),
                 )
                 .map_err(|error| error.to_string())?;
         }
@@ -8113,9 +8118,9 @@ impl AishShell {
             .events
             .iter()
             .filter_map(|event| {
-                let role = match event.kind.as_str() {
-                    "user_message" => "user",
-                    "assistant_message" => "assistant",
+                let role = match event.kind {
+                    aish_agent::AgentEventKind::UserMessage => "user",
+                    aish_agent::AgentEventKind::AssistantMessage => "assistant",
                     _ => return None,
                 };
                 let text = event.data.get("text").and_then(|value| value.as_str())?;
@@ -21114,11 +21119,9 @@ fn read_approval_choice() -> (u8, aish_llm::ApprovalChoice) {
     let stdin_fd = libc::STDIN_FILENO;
     let (pressed, choice) = loop {
         if let Some(decision) = crate::agent_bridge::take_external_approval_decision() {
-            let approved = decision == "approve";
-            break if approved {
-                (b'y', aish_llm::ApprovalChoice::Once)
-            } else {
-                (b'n', aish_llm::ApprovalChoice::Deny)
+            break match decision {
+                aish_agent::ApprovalDecision::Approve => (b'y', aish_llm::ApprovalChoice::Once),
+                aish_agent::ApprovalDecision::Deny => (b'n', aish_llm::ApprovalChoice::Deny),
             };
         }
         let mut fds: libc::fd_set = unsafe { std::mem::zeroed() };
