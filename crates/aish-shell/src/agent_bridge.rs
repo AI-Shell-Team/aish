@@ -11,7 +11,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,16 +26,6 @@ use aish_agent::{
 
 const BRIDGE_QUEUE_CAPACITY: usize = 1024;
 
-static PROMPT_IDLE: AtomicBool = AtomicBool::new(false);
-static EXTERNAL_APPROVAL: LazyLock<parking_lot::Mutex<Option<ApprovalDecision>>> =
-    LazyLock::new(|| parking_lot::Mutex::new(None));
-static EXTERNAL_APPROVAL_USED: AtomicBool = AtomicBool::new(false);
-
-/// Tell the bridge whether the main REPL is currently blocked reading input.
-pub fn set_prompt_idle(idle: bool) {
-    PROMPT_IDLE.store(idle, Ordering::SeqCst);
-}
-
 pub fn enabled_from_env() -> bool {
     std::env::var("AISH_AGENT_ENABLED").as_deref() == Ok("1")
 }
@@ -45,20 +35,6 @@ pub fn socket_from_env() -> Option<PathBuf> {
         .map(PathBuf::from)
         .ok()
         .or_else(|| aish_agent::default_socket_path().ok())
-}
-
-/// Consume an approval decision resolved by another connected client.
-pub fn take_external_approval_decision() -> Option<ApprovalDecision> {
-    let decision = EXTERNAL_APPROVAL.lock().take();
-    if decision.is_some() {
-        EXTERNAL_APPROVAL_USED.store(true, Ordering::SeqCst);
-    }
-    decision
-}
-
-/// Whether the last confirmation panel choice came from a remote client.
-pub fn take_external_approval_used() -> bool {
-    EXTERNAL_APPROVAL_USED.swap(false, Ordering::SeqCst)
 }
 
 #[derive(Clone)]
@@ -88,9 +64,11 @@ struct AdoptedTurn {
 }
 
 struct BridgeShared {
+    prompt_idle: AtomicBool,
     pending_prompts: parking_lot::Mutex<VecDeque<PendingPrompt>>,
     adopted_next: parking_lot::Mutex<Option<AdoptedTurn>>,
     current_approval_request: parking_lot::Mutex<Option<String>>,
+    external_approval: parking_lot::Mutex<Option<ApprovalDecision>>,
 }
 
 enum BridgeCommand {
@@ -145,9 +123,11 @@ impl AgentBridge {
         let current_session_id = Arc::new(parking_lot::Mutex::new(String::new()));
         let current_turn_id = Arc::new(parking_lot::Mutex::new(None));
         let shared = Arc::new(BridgeShared {
+            prompt_idle: AtomicBool::new(false),
             pending_prompts: parking_lot::Mutex::new(VecDeque::new()),
             adopted_next: parking_lot::Mutex::new(None),
             current_approval_request: parking_lot::Mutex::new(None),
+            external_approval: parking_lot::Mutex::new(None),
         });
         let bridge = std::sync::Arc::new(Self {
             current_session_id: Arc::clone(&current_session_id),
@@ -169,6 +149,16 @@ impl AgentBridge {
                 )
             });
         bridge
+    }
+
+    /// Tell the bridge whether the main REPL is currently blocked reading input.
+    pub fn set_prompt_idle(&self, idle: bool) {
+        self.shared.prompt_idle.store(idle, Ordering::SeqCst);
+    }
+
+    /// Consume an approval decision resolved by another connected client.
+    pub fn take_external_approval_decision(&self) -> Option<ApprovalDecision> {
+        self.shared.external_approval.lock().take()
     }
 
     pub fn set_session(&self, session_id: &str, cwd: &str, model: &str, api_base: &str) {
@@ -213,8 +203,7 @@ impl AgentBridge {
 
     pub fn request_approval(&self, ctx: &aish_llm::PreflightSecurityContext) -> String {
         let request_id = Uuid::new_v4().to_string();
-        EXTERNAL_APPROVAL.lock().take();
-        EXTERNAL_APPROVAL_USED.store(false, Ordering::SeqCst);
+        *self.shared.external_approval.lock() = None;
         let session_id = self.current_session_id.lock().clone();
         if session_id.is_empty() {
             return request_id;
@@ -396,6 +385,7 @@ fn worker_loop(
         shared,
         current_session_id,
         current_turn_id,
+        inject_backoff_until: None,
     };
     // Streaming deltas can arrive per token. Coalesce unchanged stream text for
     // the current (session, turn) and flush it at most every 50ms (or
@@ -470,7 +460,7 @@ fn worker_loop(
             }
         }
         worker.poll_notifications();
-        deliver_pending_prompt(&worker);
+        deliver_pending_prompt(&mut worker);
         if pending_delta.is_some()
             && pending_since.is_some_and(|since| since.elapsed() >= Duration::from_millis(50))
         {
@@ -511,6 +501,7 @@ struct Worker {
     shared: Arc<BridgeShared>,
     current_session_id: Arc<parking_lot::Mutex<String>>,
     current_turn_id: Arc<parking_lot::Mutex<Option<String>>>,
+    inject_backoff_until: Option<Instant>,
 }
 
 impl Worker {
@@ -561,7 +552,7 @@ impl Worker {
                     }
                     let current_request = self.shared.current_approval_request.lock().clone();
                     if current_request.as_deref() == Some(approval.request_id.as_str()) {
-                        *EXTERNAL_APPROVAL.lock() = Some(approval.decision);
+                        *self.shared.external_approval.lock() = Some(approval.decision);
                     }
                 }
                 OwnerNotification::Interrupt(interrupt) => {
@@ -582,8 +573,14 @@ impl Worker {
     }
 }
 
-fn deliver_pending_prompt(worker: &Worker) {
-    if !PROMPT_IDLE.load(Ordering::SeqCst) {
+fn deliver_pending_prompt(worker: &mut Worker) {
+    if !worker.shared.prompt_idle.load(Ordering::SeqCst) {
+        return;
+    }
+    if worker
+        .inject_backoff_until
+        .is_some_and(|until| Instant::now() < until)
+    {
         return;
     }
     if worker.current_turn_id.lock().is_some() {
@@ -607,11 +604,13 @@ fn deliver_pending_prompt(worker: &Worker) {
     drop(queue);
     let line = prompt.text.replace(['\r', '\n'], " ");
     if inject_tty_line(&line) {
+        worker.inject_backoff_until = None;
         *worker.shared.adopted_next.lock() = Some(AdoptedTurn {
             session_id: prompt.session_id.clone(),
             turn_id: prompt.turn_id.clone(),
         });
     } else {
+        worker.inject_backoff_until = Some(Instant::now() + Duration::from_secs(1));
         worker.shared.pending_prompts.lock().push_front(prompt);
     }
 }

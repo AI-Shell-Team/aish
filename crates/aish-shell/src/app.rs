@@ -6972,8 +6972,15 @@ impl AishShell {
         let agent_bridge_cb = agent_bridge.clone();
         let event_callback: Arc<dyn Fn(LlmEvent) -> Option<LlmCallbackResult> + Send + Sync> =
             Arc::new(move |event: LlmEvent| {
+                // Reject events from a stale (older) operation whose token
+                // was reset by a newer operation.
+                let is_stale = || {
+                    op_gen.load(Ordering::SeqCst) != ai_op_generation_cb_ref.load(Ordering::SeqCst)
+                };
                 if let Some(bridge) = &agent_bridge_cb {
-                    bridge.on_llm_event(&event);
+                    if !is_stale() && !crate::llm_event_ui::sub_agent_llm_event(&event) {
+                        bridge.on_llm_event(&event);
+                    }
                 }
                 // This callback exists to draw: tool panels, streaming text,
                 // spinners. On a pipe or a file — `aish --exec`, a caller
@@ -6999,12 +7006,6 @@ impl AishShell {
                         let _ = io::stdout().flush();
                     }
                     reasoning_active_ref.store(false, Ordering::SeqCst);
-                };
-
-                // Reject events from a stale (older) operation whose token
-                // was reset by a newer operation.
-                let is_stale = || {
-                    op_gen.load(Ordering::SeqCst) != ai_op_generation_cb_ref.load(Ordering::SeqCst)
                 };
 
                 // Start `anim` with label only if the operation has not been
@@ -7640,8 +7641,8 @@ impl AishShell {
             let request_id = agent_bridge_confirm
                 .as_ref()
                 .map(|bridge| bridge.request_approval(ctx));
-            let choice = render_security_context_panel(ctx, true);
-            let from_external = crate::agent_bridge::take_external_approval_used();
+            let (choice, from_external) =
+                render_security_context_panel(ctx, true, agent_bridge_confirm.as_deref());
             if !from_external {
                 if let (Some(bridge), Some(request_id)) =
                     (agent_bridge_confirm.as_ref(), request_id.as_deref())
@@ -7664,7 +7665,7 @@ impl AishShell {
         let security_notice_callback: Arc<
             dyn Fn(&aish_llm::PreflightSecurityContext) + Send + Sync,
         > = Arc::new(|ctx: &aish_llm::PreflightSecurityContext| {
-            let _ = render_security_context_panel(ctx, false);
+            let _ = render_security_context_panel(ctx, false, None);
         });
 
         llm_session.set_confirmation_callback(confirmation_callback);
@@ -8094,7 +8095,7 @@ impl AishShell {
         if snapshot.session.owner != aish_agent::SessionOwner::Daemon {
             return Err("session is owned by an interactive shell".into());
         }
-        if snapshot.active_turn_id.is_some() {
+        if snapshot.session.active_turn_id.is_some() {
             return Err("session has an active turn".into());
         }
         let store = self
@@ -8579,9 +8580,13 @@ impl AishShell {
                     &format!("\r\x1b[2K{}", prompt_str),
                 );
             }
-            crate::agent_bridge::set_prompt_idle(true);
+            if let Some(bridge) = &self.agent_bridge {
+                bridge.set_prompt_idle(true);
+            }
             let read_result = rl.read_line(&prompt_str);
-            crate::agent_bridge::set_prompt_idle(false);
+            if let Some(bridge) = &self.agent_bridge {
+                bridge.set_prompt_idle(false);
+            }
             let input = match read_result {
                 Ok(Some(line)) => {
                     // Flush new readline entries to disk after every accepted
@@ -20205,7 +20210,8 @@ fn estimate_security_panel_lines(
 fn render_security_context_panel(
     ctx: &aish_llm::PreflightSecurityContext,
     interactive: bool,
-) -> aish_llm::ApprovalChoice {
+    remote_bridge: Option<&crate::agent_bridge::AgentBridge>,
+) -> (aish_llm::ApprovalChoice, bool) {
     let panel = build_security_panel(ctx);
     let rows = security_panel_rows(ctx);
     // Pause EscWatcher before CPR/ScrollUp so space reservation is reliable.
@@ -20289,7 +20295,7 @@ fn render_security_context_panel(
 
     if !interactive {
         println!("{}", paint_border(&format!("╰{}╯", border)));
-        return aish_llm::ApprovalChoice::Deny;
+        return (aish_llm::ApprovalChoice::Deny, false);
     }
 
     let options_text = t("shell.confirm_dialog_options");
@@ -20318,7 +20324,7 @@ fn render_security_context_panel(
         crossterm::cursor::MoveToColumn(col),
     );
     let _ = std::io::stdout().flush();
-    let (pressed, choice) = read_approval_choice();
+    let (pressed, choice, from_remote) = read_approval_choice(remote_bridge);
     let echo_ch = match pressed {
         b'\r' | b'\n' => '↵',
         0 => '?',
@@ -20348,7 +20354,7 @@ fn render_security_context_panel(
         crossterm::cursor::MoveToColumn(0),
     );
     println!("  {} {}", theme::accent("→"), theme::bold(&t(verdict_key)));
-    choice
+    (choice, from_remote)
 }
 
 fn ensure_security_panel_space(lines_needed: usize) {
@@ -21104,7 +21110,9 @@ fn read_raw_confirmation() -> bool {
 /// inside the confirmation panel. Reads exactly one byte, then drains any
 /// trailing bytes (e.g. \r after 'y') with a short timeout, like
 /// [`read_raw_confirmation`].
-fn read_approval_choice() -> (u8, aish_llm::ApprovalChoice) {
+fn read_approval_choice(
+    remote_bridge: Option<&crate::agent_bridge::AgentBridge>,
+) -> (u8, aish_llm::ApprovalChoice, bool) {
     let _ig = aish_tools::bash::acquire_interactive_input_guard();
     // Actually enter input-raw mode for the read. Without this the terminal
     // may be in cooked mode (echo on, line-buffered): it echoes the pressed
@@ -21117,11 +21125,15 @@ fn read_approval_choice() -> (u8, aish_llm::ApprovalChoice) {
 
     let mut byte = [0u8; 1];
     let stdin_fd = libc::STDIN_FILENO;
-    let (pressed, choice) = loop {
-        if let Some(decision) = crate::agent_bridge::take_external_approval_decision() {
+    let (pressed, choice, from_remote) = loop {
+        if let Some(decision) =
+            remote_bridge.and_then(|bridge| bridge.take_external_approval_decision())
+        {
             break match decision {
-                aish_agent::ApprovalDecision::Approve => (b'y', aish_llm::ApprovalChoice::Once),
-                aish_agent::ApprovalDecision::Deny => (b'n', aish_llm::ApprovalChoice::Deny),
+                aish_agent::ApprovalDecision::Approve => {
+                    (b'y', aish_llm::ApprovalChoice::Once, true)
+                }
+                aish_agent::ApprovalDecision::Deny => (b'n', aish_llm::ApprovalChoice::Deny, true),
             };
         }
         let mut fds: libc::fd_set = unsafe { std::mem::zeroed() };
@@ -21149,7 +21161,7 @@ fn read_approval_choice() -> (u8, aish_llm::ApprovalChoice) {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            break (0, aish_llm::ApprovalChoice::Deny);
+            break (0, aish_llm::ApprovalChoice::Deny, false);
         }
         break match io::stdin().read(&mut byte) {
             Ok(1) => {
@@ -21160,9 +21172,9 @@ fn read_approval_choice() -> (u8, aish_llm::ApprovalChoice) {
                     b'r' | b'R' => aish_llm::ApprovalChoice::ReplyToAi,
                     _ => aish_llm::ApprovalChoice::Deny,
                 };
-                (ch, choice)
+                (ch, choice, false)
             }
-            _ => (0, aish_llm::ApprovalChoice::Deny),
+            _ => (0, aish_llm::ApprovalChoice::Deny, false),
         };
     };
     // Drain trailing bytes with timeout (e.g. \r after 'y').
@@ -21194,7 +21206,7 @@ fn read_approval_choice() -> (u8, aish_llm::ApprovalChoice) {
             Ok(_) => continue,
         }
     }
-    (pressed, choice)
+    (pressed, choice, from_remote)
 }
 
 /// Render markdown-formatted text to the terminal using richrs.
