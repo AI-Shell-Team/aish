@@ -11,21 +11,32 @@ use uuid::Uuid;
 
 const MAX_STATE_WRITE_ATTEMPTS: u32 = 5;
 
+use crate::control;
 use crate::event_map::MappedLlmEvent;
 use crate::executor::{
-    ApprovalRequest, CancelFlag, TurnContext, TurnExecutor, TurnFailure, TurnOutcome, TurnSink,
+    ApprovalRequest, CancelFlag, InteractionRequest, TurnContext, TurnExecutor, TurnFailure,
+    TurnOutcome, TurnSink,
 };
+use crate::image::validate_images;
+use crate::message::{history_from_wire, wire_from_chat};
 use crate::protocol::{
     AgentEvent, AgentEventKind, ApprovalDecision, ApprovalReplyParams, ApprovalReplyResult,
-    InitializeParams, InitializeResult, InputState, OwnerApprovalNotification,
-    OwnerInterruptNotification, OwnerPromptNotification, PromptStatus, RequestInfo, RequestState,
-    RpcError, RpcMessage, SessionCreateParams, SessionDeleteExternalParams,
-    SessionEventNotification, SessionInfo, SessionInterruptParams, SessionInterruptResult,
-    SessionListResult, SessionOwner, SessionPromptParams, SessionPromptResult,
-    SessionPublishEventParams, SessionRegisterParams, SessionResumeParams, SessionResumeResult,
-    ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_UNAUTHORIZED, PROTOCOL_VERSION, SERVER_VERSION,
+    ConfigUpdateParams, InitializeParams, InitializeResult, InputState, InteractionReplyParams,
+    InteractionReplyResult, MemoryDeleteParams, OwnerApprovalNotification,
+    OwnerInteractionNotification, OwnerInterruptNotification, OwnerPromptNotification,
+    PromptStatus, RequestInfo, RequestState, RpcError, RpcMessage, SessionApprovalsClearResult,
+    SessionApprovalsParams, SessionApprovalsResult, SessionCancelInputParams,
+    SessionCancelInputResult, SessionCreateParams, SessionDeleteParams, SessionEventNotification,
+    SessionHistoryParams, SessionHistoryResult, SessionInfo, SessionInputInfo, SessionInputsParams,
+    SessionInputsResult, SessionInterruptParams, SessionInterruptResult, SessionListResult,
+    SessionOwner, SessionPromptParams, SessionPromptResult, SessionPublishEventParams,
+    SessionRegisterParams, SessionResumeParams, SessionResumeResult, SessionUndoParams,
+    SessionUndoResult, SessionUpdateParams, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND,
+    ERR_UNAUTHORIZED, PROTOCOL_VERSION, REQUEST_KIND_QUESTION, SERVER_VERSION,
 };
 use crate::store::{AgentStore, ResolveRequestOutcome};
+
+const WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct ActiveTurn {
     turn_id: String,
@@ -40,6 +51,7 @@ struct Inner {
     owner_connections: HashMap<String, u64>,
     active_turns: HashMap<String, ActiveTurn>,
     pending_waits: HashMap<String, oneshot::Sender<ApprovalDecision>>,
+    pending_interactions: HashMap<String, oneshot::Sender<Value>>,
     next_connection_id: u64,
     shutting_down: bool,
 }
@@ -50,7 +62,10 @@ struct TurnStart {
     input_row_id: i64,
     input_id: String,
     user_text: String,
+    images: Vec<String>,
     cwd: PathBuf,
+    model: String,
+    api_base: Option<String>,
     history: Vec<aish_llm::ChatMessage>,
     cancel: Arc<CancelFlag>,
 }
@@ -76,6 +91,7 @@ impl AgentService {
                 owner_connections: HashMap::new(),
                 active_turns: HashMap::new(),
                 pending_waits: HashMap::new(),
+                pending_interactions: HashMap::new(),
                 next_connection_id: 1,
                 shutting_down: false,
             }),
@@ -187,10 +203,22 @@ impl AgentService {
                 server_version: SERVER_VERSION.to_string(),
                 capabilities: vec![
                     "sessions".into(),
+                    "session_history".into(),
+                    "session_update".into(),
                     "events".into(),
+                    "reasoning_events".into(),
+                    "tool_call_ids".into(),
+                    "attachments".into(),
+                    "interactions".into(),
                     "approvals".into(),
                     "resume_after_seq".into(),
                     "idempotent_inputs".into(),
+                    "control".into(),
+                    "config".into(),
+                    "policy".into(),
+                    "skills".into(),
+                    "mcp".into(),
+                    "memory".into(),
                 ],
             };
             send_response(inner, conn_id, id, result);
@@ -200,22 +228,79 @@ impl AgentService {
             return Err(RpcError::new(ERR_UNAUTHORIZED, "initialize required"));
         }
         match method {
+            "config/get" => {
+                let config_path = self.executor.config_path();
+                let result = control::config_info(config_path.as_deref())?;
+                send_response(inner, conn_id, id, result);
+                Ok(None)
+            }
+            "config/update" => {
+                let params: ConfigUpdateParams = parse_params(params)?;
+                let config_path = self.executor.config_path();
+                let result = control::update_config(config_path.as_deref(), params)?;
+                send_response(inner, conn_id, id, result);
+                Ok(None)
+            }
+            "skills/list" => {
+                send_response(inner, conn_id, id, control::list_skills());
+                Ok(None)
+            }
+            "mcp/list" => {
+                let config_path = self.executor.config_path();
+                let result = control::list_mcp(config_path.as_deref())?;
+                send_response(inner, conn_id, id, result);
+                Ok(None)
+            }
+            "memory/list" => {
+                let result = control::list_memory()?;
+                send_response(inner, conn_id, id, result);
+                Ok(None)
+            }
+            "policy/get" => {
+                let result = control::policy_info()?;
+                send_response(inner, conn_id, id, result);
+                Ok(None)
+            }
+            "memory/delete" => {
+                let params: MemoryDeleteParams = parse_params(params)?;
+                let result = control::delete_memory(params.id)?;
+                send_response(inner, conn_id, id, result);
+                Ok(None)
+            }
+            "session/approvals/list" => {
+                let params: SessionApprovalsParams = parse_params(params)?;
+                require_session(inner, &params.session_id)?;
+                let approvals = self.executor.session_approvals(&params.session_id);
+                send_response(inner, conn_id, id, SessionApprovalsResult { approvals });
+                Ok(None)
+            }
+            "session/approvals/clear" => {
+                let params: SessionApprovalsParams = parse_params(params)?;
+                require_session(inner, &params.session_id)?;
+                let cleared = self.executor.clear_session_approvals(&params.session_id);
+                send_response(inner, conn_id, id, SessionApprovalsClearResult { cleared });
+                Ok(None)
+            }
             "session/create" => {
                 let params: SessionCreateParams = parse_params(params)?;
                 if params.cwd.trim().is_empty() {
                     return Err(RpcError::invalid_params("cwd must not be empty"));
                 }
-                let executor_model = self.executor.model_name();
-                if let Some(model) = params.model.as_deref() {
-                    if model != executor_model {
-                        return Err(RpcError::invalid_params(format!(
-                            "explicit model '{model}' is not supported; daemon uses configured model '{executor_model}'"
-                        )));
-                    }
-                }
+                let model = params
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.executor.model_name());
                 let session = inner
                     .store
-                    .create_session(&params.cwd, &executor_model, None)
+                    .create_session(
+                        &params.cwd,
+                        &model,
+                        params.api_base.as_deref(),
+                        params.title.as_deref(),
+                    )
                     .map_err(RpcError::internal)?;
                 send_response(inner, conn_id, id, session);
                 Ok(None)
@@ -242,6 +327,14 @@ impl AgentService {
                                 existing.id
                             )));
                         }
+                        if let Some(owner) = inner.owner_connections.get(&existing.id) {
+                            if *owner != conn_id && inner.connections.contains_key(owner) {
+                                return Err(RpcError::conflict(format!(
+                                    "session {} is already owned by another connection",
+                                    existing.id
+                                )));
+                            }
+                        }
                         inner
                             .store
                             .set_session_owner(&existing.id, SessionOwner::External)
@@ -250,6 +343,14 @@ impl AgentService {
                         claimed.owner = SessionOwner::External;
                         claimed
                     } else {
+                        if let Some(owner) = inner.owner_connections.get(&existing.id) {
+                            if *owner != conn_id && inner.connections.contains_key(owner) {
+                                return Err(RpcError::conflict(format!(
+                                    "session {} is already owned by another live connection",
+                                    existing.id
+                                )));
+                            }
+                        }
                         existing
                     }
                 } else {
@@ -276,10 +377,11 @@ impl AgentService {
                         session.id
                     )));
                 }
+                ensure_external_owner(inner, &session, conn_id, "publish events")?;
                 let mut normalized_request = None;
                 let mut prebuilt_event = None;
                 match params.kind {
-                    AgentEventKind::ApprovalRequested => {
+                    AgentEventKind::ApprovalRequested | AgentEventKind::InteractionRequested => {
                         if let Some(request_id) =
                             params.data.get("request_id").and_then(Value::as_str)
                         {
@@ -305,12 +407,17 @@ impl AgentService {
                                         .or(session.active_turn_id.as_deref())
                                         .unwrap_or_default()
                                         .to_string();
-                                    let kind = params
-                                        .data
-                                        .get("kind")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("tool")
-                                        .to_string();
+                                    let kind =
+                                        if params.kind == AgentEventKind::InteractionRequested {
+                                            REQUEST_KIND_QUESTION.to_string()
+                                        } else {
+                                            params
+                                                .data
+                                                .get("kind")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("tool")
+                                                .to_string()
+                                        };
                                     let payload = params
                                         .data
                                         .get("payload")
@@ -324,6 +431,7 @@ impl AgentService {
                                         payload,
                                         state: RequestState::Pending,
                                         decision: None,
+                                        response: None,
                                         resolved_by: None,
                                         resolved_at: None,
                                         created_at: Utc::now().to_rfc3339(),
@@ -389,6 +497,49 @@ impl AgentService {
                             }
                         }
                     }
+                    AgentEventKind::InteractionResolved => {
+                        if let Some(request_id) =
+                            params.data.get("request_id").and_then(Value::as_str)
+                        {
+                            let response = params
+                                .data
+                                .get("response")
+                                .cloned()
+                                .unwrap_or_else(|| json!({"cancelled": true}));
+                            let (outcome, event) = inner
+                                .store
+                                .resolve_interaction_with_event(
+                                    &params.session_id,
+                                    request_id,
+                                    response,
+                                    "external-shell",
+                                )
+                                .map_err(RpcError::internal)?;
+                            match outcome {
+                                ResolveRequestOutcome::Resolved(_) => {
+                                    prebuilt_event = event;
+                                }
+                                ResolveRequestOutcome::AlreadyResolved(_) => {
+                                    prebuilt_event = Some(
+                                        inner
+                                            .store
+                                            .append_event(
+                                                &params.session_id,
+                                                params.kind,
+                                                params.data.clone(),
+                                            )
+                                            .map_err(RpcError::internal)?,
+                                    );
+                                }
+                                ResolveRequestOutcome::NotFound => {
+                                    return Err(RpcError::new(
+                                        ERR_INVALID_PARAMS,
+                                        format!("request not found: {request_id}"),
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 let event_data = match normalized_request {
@@ -419,7 +570,7 @@ impl AgentService {
                 Ok(None)
             }
             "session/delete_external" => {
-                let params: SessionDeleteExternalParams = parse_params(params)?;
+                let params: SessionDeleteParams = parse_params(params)?;
                 let Some(session) = inner
                     .store
                     .get_session(&params.session_id)
@@ -434,14 +585,185 @@ impl AgentService {
                         session.id
                     )));
                 }
+                ensure_external_owner(inner, &session, conn_id, "delete session")?;
                 let removed = inner
                     .store
                     .delete_external_session(&params.session_id)
                     .map_err(RpcError::internal)?;
                 if removed {
-                    inner.subscriptions.remove(&params.session_id);
+                    self.forget_session_state(inner, &params.session_id);
                 }
                 send_response(inner, conn_id, id, removed);
+                Ok(None)
+            }
+            "session/update" => {
+                let params: SessionUpdateParams = parse_params(params)?;
+                let session = require_session(inner, &params.session_id)?;
+                ensure_external_owner(inner, &session, conn_id, "update session")?;
+                if params
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|cwd| cwd.trim().is_empty())
+                {
+                    return Err(RpcError::invalid_params("cwd must not be empty"));
+                }
+                let changing_execution =
+                    params.cwd.is_some() || params.model.is_some() || params.api_base.is_some();
+                if changing_execution
+                    && (session.active_turn_id.is_some()
+                        || inner.active_turns.contains_key(&params.session_id))
+                {
+                    return Err(RpcError::conflict(
+                        "cannot change cwd/model/api_base while a turn is active",
+                    ));
+                }
+                if params
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| model.trim().is_empty())
+                {
+                    return Err(RpcError::invalid_params("model must not be empty"));
+                }
+                let updated = inner
+                    .store
+                    .update_session(
+                        &params.session_id,
+                        params.title.as_deref(),
+                        params.summary.as_deref(),
+                        params.cwd.as_deref(),
+                        params.model.as_deref(),
+                        params.api_base.as_deref(),
+                    )
+                    .map_err(RpcError::internal)?;
+                send_response(inner, conn_id, id, updated);
+                Ok(None)
+            }
+            "session/delete" => {
+                let params: SessionDeleteParams = parse_params(params)?;
+                let session = require_session(inner, &params.session_id)?;
+                if session.active_turn_id.is_some()
+                    || inner.active_turns.contains_key(&params.session_id)
+                {
+                    return Err(RpcError::conflict(
+                        "cannot delete a session with an active turn",
+                    ));
+                }
+                ensure_external_owner(inner, &session, conn_id, "delete session")?;
+                let removed = inner
+                    .store
+                    .delete_session(&params.session_id)
+                    .map_err(RpcError::internal)?;
+                if removed {
+                    self.forget_session_state(inner, &params.session_id);
+                }
+                send_response(inner, conn_id, id, removed);
+                Ok(None)
+            }
+            "session/history" => {
+                let params: SessionHistoryParams = parse_params(params)?;
+                require_session(inner, &params.session_id)?;
+                let limit = params.limit.unwrap_or(40);
+                let (messages, has_more, total) = inner
+                    .store
+                    .messages_page(&params.session_id, params.before_seq, limit)
+                    .map_err(RpcError::internal)?;
+                let last_seq = inner
+                    .store
+                    .last_seq(&params.session_id)
+                    .map_err(RpcError::internal)?;
+                send_response(
+                    inner,
+                    conn_id,
+                    id,
+                    SessionHistoryResult {
+                        session_id: params.session_id,
+                        messages,
+                        has_more,
+                        total,
+                        last_seq,
+                    },
+                );
+                Ok(None)
+            }
+            "session/inputs" => {
+                let params: SessionInputsParams = parse_params(params)?;
+                require_session(inner, &params.session_id)?;
+                let inputs = inner
+                    .store
+                    .list_inputs(&params.session_id)
+                    .map_err(RpcError::internal)?
+                    .into_iter()
+                    .map(|input| SessionInputInfo {
+                        input_id: input.client_input_id,
+                        text: input.text,
+                        state: input.state,
+                        admission_status: input.admission_status,
+                        admitted_seq: input.admitted_seq,
+                        turn_id: input.turn_id,
+                        created_at: input.created_at,
+                    })
+                    .collect();
+                send_response(inner, conn_id, id, SessionInputsResult { inputs });
+                Ok(None)
+            }
+            "session/cancel_input" => {
+                let params: SessionCancelInputParams = parse_params(params)?;
+                let session = require_session(inner, &params.session_id)?;
+                ensure_external_owner(inner, &session, conn_id, "cancel input")?;
+                let event = inner
+                    .store
+                    .cancel_queued_input(&params.session_id, &params.input_id)
+                    .map_err(RpcError::internal)?;
+                let cancelled = event.is_some();
+                if let Some(event) = &event {
+                    broadcast_event(inner, &params.session_id, event);
+                }
+                send_response(inner, conn_id, id, SessionCancelInputResult { cancelled });
+                Ok(None)
+            }
+            "session/undo" => {
+                let params: SessionUndoParams = parse_params(params)?;
+                let session = require_session(inner, &params.session_id)?;
+                ensure_external_owner(inner, &session, conn_id, "undo session")?;
+                if session.active_turn_id.is_some()
+                    || inner.active_turns.contains_key(&params.session_id)
+                {
+                    return Err(RpcError::conflict(
+                        "cannot undo a session with an active turn",
+                    ));
+                }
+                if u64::from(params.keep_messages) > session.message_count {
+                    return Err(RpcError::invalid_params(format!(
+                        "cannot keep {} messages; session has {}",
+                        params.keep_messages, session.message_count
+                    )));
+                }
+                let before = session.message_count;
+                inner
+                    .store
+                    .undo_to_message(&params.session_id, params.keep_messages)
+                    .map_err(RpcError::invalid_params)?;
+                let removed = before.saturating_sub(params.keep_messages as u64);
+                let event = inner
+                    .store
+                    .append_event(
+                        &params.session_id,
+                        AgentEventKind::SessionRewound,
+                        json!({"keep_messages": params.keep_messages}),
+                    )
+                    .map_err(RpcError::internal)?;
+                let last_seq = event.seq;
+                broadcast_event(inner, &params.session_id, &event);
+                send_response(
+                    inner,
+                    conn_id,
+                    id,
+                    SessionUndoResult {
+                        session_id: params.session_id,
+                        removed_messages: removed,
+                        last_seq,
+                    },
+                );
                 Ok(None)
             }
             "session/list" => {
@@ -529,6 +851,17 @@ impl AgentService {
             "approval/reply" => {
                 let params: ApprovalReplyParams = parse_params(params)?;
                 let session = require_session(inner, &params.session_id)?;
+                if let Some(request) = inner
+                    .store
+                    .get_request(&params.request_id)
+                    .map_err(RpcError::internal)?
+                {
+                    if request.kind == REQUEST_KIND_QUESTION {
+                        return Err(RpcError::invalid_params(
+                            "approval/reply cannot answer an interaction request",
+                        ));
+                    }
+                }
                 let resolved_by = format!("connection-{conn_id}");
                 let (outcome, event) = inner
                     .store
@@ -585,6 +918,76 @@ impl AgentService {
                 }
                 Ok(None)
             }
+            "interaction/reply" => {
+                let params: InteractionReplyParams = parse_params(params)?;
+                let session = require_session(inner, &params.session_id)?;
+                if let Some(request) = inner
+                    .store
+                    .get_request(&params.request_id)
+                    .map_err(RpcError::internal)?
+                {
+                    if request.kind != REQUEST_KIND_QUESTION {
+                        return Err(RpcError::invalid_params(
+                            "interaction/reply can only answer an interaction request",
+                        ));
+                    }
+                }
+                let resolved_by = format!("connection-{conn_id}");
+                let (outcome, event) = inner
+                    .store
+                    .resolve_interaction_with_event(
+                        &params.session_id,
+                        &params.request_id,
+                        params.response.clone(),
+                        &resolved_by,
+                    )
+                    .map_err(RpcError::internal)?;
+                let (request, event) = match outcome {
+                    ResolveRequestOutcome::Resolved(request) => (
+                        request,
+                        event.ok_or_else(|| {
+                            RpcError::internal("resolved interaction is missing its event")
+                        })?,
+                    ),
+                    ResolveRequestOutcome::AlreadyResolved(_) => {
+                        return Err(RpcError::conflict(format!(
+                            "interaction already resolved: {}",
+                            params.request_id
+                        )));
+                    }
+                    ResolveRequestOutcome::NotFound => {
+                        return Err(RpcError::new(
+                            ERR_INVALID_PARAMS,
+                            format!("interaction not found: {}", params.request_id),
+                        ));
+                    }
+                };
+                let response = InteractionReplyResult {
+                    request_id: request.id.clone(),
+                    state: RequestState::Resolved,
+                    response: params.response.clone(),
+                };
+                send_response(inner, conn_id, id, response);
+                broadcast_event(inner, &params.session_id, &event);
+                if session.owner == SessionOwner::External {
+                    let _ = send_owner_notification(
+                        inner,
+                        &params.session_id,
+                        RpcMessage::notification(
+                            "session/owner_interaction",
+                            OwnerInteractionNotification {
+                                session_id: params.session_id.clone(),
+                                request_id: params.request_id.clone(),
+                                response: params.response.clone(),
+                            },
+                        ),
+                    );
+                }
+                if let Some(waiter) = inner.pending_interactions.remove(&request.id) {
+                    let _ = waiter.send(params.response);
+                }
+                Ok(None)
+            }
             _ => Err(RpcError::new(
                 ERR_METHOD_NOT_FOUND,
                 format!("unknown method: {method}"),
@@ -603,8 +1006,11 @@ impl AgentService {
         if params.input_id.trim().is_empty() {
             return Err(RpcError::invalid_params("input_id must not be empty"));
         }
-        if params.text.trim().is_empty() {
-            return Err(RpcError::invalid_params("text must not be empty"));
+        let images = validate_images(&params.images).map_err(RpcError::invalid_params)?;
+        if params.text.trim().is_empty() && images.is_empty() {
+            return Err(RpcError::invalid_params(
+                "prompt must include text or at least one image",
+            ));
         }
         let session = require_session(inner, &params.session_id)?;
 
@@ -613,9 +1019,9 @@ impl AgentService {
             .find_input(&params.session_id, &params.input_id)
             .map_err(RpcError::internal)?
         {
-            if existing.text != params.text {
+            if existing.text != params.text || existing.images != images {
                 return Err(RpcError::conflict(format!(
-                    "input_id {} already admitted with different text",
+                    "input_id {} already admitted with different content",
                     params.input_id
                 )));
             }
@@ -645,12 +1051,17 @@ impl AgentService {
             }
         }
 
+        let owner_attempt = session.owner == SessionOwner::External
+            && inner
+                .owner_connections
+                .get(&params.session_id)
+                .is_some_and(|owner| inner.connections.contains_key(owner));
+        if owner_attempt && !images.is_empty() {
+            return Err(RpcError::invalid_params(
+                "image prompts cannot be forwarded to an interactive shell owner",
+            ));
+        }
         if active_turn_id.is_none() {
-            let owner_attempt = session.owner == SessionOwner::External
-                && inner
-                    .owner_connections
-                    .get(&params.session_id)
-                    .is_some_and(|owner| inner.connections.contains_key(owner));
             if session.owner == SessionOwner::External && !owner_attempt {
                 // The interactive shell is gone: the daemon takes the session
                 // over so another client can keep the conversation going.
@@ -664,12 +1075,12 @@ impl AgentService {
             let cancel = Arc::new(CancelFlag::new());
             let (start, response, user_event, turn_event) = admit_started_turn(
                 inner,
-                &params.session_id,
+                &session,
                 &params.input_id,
                 &params.text,
+                &images,
                 turn_id.clone(),
                 cancel,
-                PathBuf::from(&session.cwd),
             )?;
             send_response(inner, conn_id, id, response);
             broadcast_event(inner, &params.session_id, &user_event);
@@ -681,13 +1092,14 @@ impl AgentService {
                     &turn_id,
                     &params.input_id,
                     &params.text,
+                    &images,
                 );
             return Ok((!delivered).then_some(start));
         }
 
         let (queue_event, _input) = inner
             .store
-            .queue_input_atomic(&params.session_id, &params.input_id, &params.text)
+            .queue_input_atomic(&params.session_id, &params.input_id, &params.text, &images)
             .map_err(RpcError::internal)?;
         let response = SessionPromptResult {
             input_id: params.input_id,
@@ -699,6 +1111,25 @@ impl AgentService {
         send_response(inner, conn_id, id, response);
         broadcast_event(inner, &params.session_id, &queue_event);
         Ok(None)
+    }
+
+    async fn cancel_pending_request(&self, session_id: &str, request_id: &str) {
+        let mut inner = self.inner.lock().await;
+        inner.pending_waits.remove(request_id);
+        inner.pending_interactions.remove(request_id);
+        if let Ok(Some(event)) = inner
+            .store
+            .cancel_request_with_event(session_id, request_id)
+        {
+            broadcast_event(&inner, session_id, &event);
+        }
+    }
+
+    fn forget_session_state(&self, inner: &mut Inner, session_id: &str) {
+        inner.subscriptions.remove(session_id);
+        inner.owner_connections.remove(session_id);
+        inner.active_turns.remove(session_id);
+        self.executor.cleanup_session(session_id);
     }
 
     fn spawn_turn(self: &Arc<Self>, start: TurnStart) {
@@ -715,7 +1146,10 @@ impl AgentService {
                 turn_id: start.turn_id.clone(),
                 input_id: start.input_id.clone(),
                 user_text: start.user_text,
+                images: start.images,
                 cwd: start.cwd,
+                model: start.model,
+                api_base: start.api_base,
                 history: start.history,
                 sink,
                 cancel: Arc::clone(&start.cancel),
@@ -739,26 +1173,75 @@ impl AgentService {
         input_row_id: i64,
         result: Result<TurnOutcome, TurnFailure>,
     ) {
-        let (input_state, assistant_text, terminal_kind, terminal_data) = match result {
-            Ok(outcome) => (
-                InputState::Done,
-                Some(outcome.text),
-                AgentEventKind::TurnCompleted,
-                json!({"turn_id": turn_id}),
-            ),
-            Err(failure) if failure.cancelled => (
-                InputState::Cancelled,
-                None,
-                AgentEventKind::TurnCancelled,
-                json!({"turn_id": turn_id}),
-            ),
-            Err(failure) => (
-                InputState::Failed,
-                None,
-                AgentEventKind::TurnFailed,
-                json!({"turn_id": turn_id, "error": failure.message}),
-            ),
-        };
+        let (input_state, assistant_text, extra_messages, terminal_kind, terminal_data) =
+            match result {
+                Ok(outcome) => {
+                    let text = outcome.text;
+                    let mut messages = outcome
+                        .messages
+                        .iter()
+                        .map(|message| {
+                            wire_from_chat(
+                                message,
+                                Some(turn_id.to_string()),
+                                Utc::now().to_rfc3339(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if !text.is_empty() {
+                        messages.push(wire_from_chat(
+                            &aish_llm::ChatMessage::assistant(&text),
+                            Some(turn_id.to_string()),
+                            Utc::now().to_rfc3339(),
+                        ));
+                    }
+                    (
+                        InputState::Done,
+                        Some(text),
+                        messages,
+                        AgentEventKind::TurnCompleted,
+                        json!({"turn_id": turn_id, "usage": outcome.usage}),
+                    )
+                }
+                Err(failure) if failure.cancelled => (
+                    InputState::Cancelled,
+                    None,
+                    failure
+                        .messages
+                        .iter()
+                        .map(|message| {
+                            wire_from_chat(
+                                message,
+                                Some(turn_id.to_string()),
+                                Utc::now().to_rfc3339(),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    AgentEventKind::TurnCancelled,
+                    json!({"turn_id": turn_id, "usage": failure.usage}),
+                ),
+                Err(failure) => (
+                    InputState::Failed,
+                    None,
+                    failure
+                        .messages
+                        .iter()
+                        .map(|message| {
+                            wire_from_chat(
+                                message,
+                                Some(turn_id.to_string()),
+                                Utc::now().to_rfc3339(),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    AgentEventKind::TurnFailed,
+                    json!({
+                        "turn_id": turn_id,
+                        "error": failure.message,
+                        "usage": failure.usage,
+                    }),
+                ),
+            };
         let mut attempt = 0u32;
         let events = loop {
             attempt += 1;
@@ -777,6 +1260,7 @@ impl AgentService {
                     input_row_id,
                     input_state,
                     assistant_text.as_deref(),
+                    extra_messages.clone(),
                     terminal_kind,
                     terminal_data.clone(),
                 ) {
@@ -939,6 +1423,7 @@ impl AgentService {
                 payload: request.payload,
                 state: RequestState::Pending,
                 decision: None,
+                response: None,
                 resolved_by: None,
                 resolved_at: None,
                 created_at: Utc::now().to_rfc3339(),
@@ -953,6 +1438,8 @@ impl AgentService {
             (request_id, rx)
         };
 
+        let timeout = tokio::time::sleep(WAIT_TIMEOUT);
+        tokio::pin!(timeout);
         tokio::select! {
             decision = &mut rx => {
                 if cancel.is_cancelled() {
@@ -962,15 +1449,77 @@ impl AgentService {
                 }
             }
             _ = cancel.cancelled() => {
-                let mut inner = self.inner.lock().await;
-                inner.pending_waits.remove(&request_id);
-                if let Ok(Some(event)) = inner
-                    .store
-                    .cancel_request_with_event(session_id, &request_id)
-                {
-                    broadcast_event(&inner, session_id, &event);
-                }
+                self.cancel_pending_request(session_id, &request_id).await;
                 Err(TurnFailure::cancelled("turn cancelled while waiting for approval"))
+            }
+            _ = &mut timeout => {
+                self.cancel_pending_request(session_id, &request_id).await;
+                Err(TurnFailure::failed("approval timed out"))
+            }
+        }
+    }
+
+    async fn request_interaction(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        request: InteractionRequest,
+        cancel: Arc<CancelFlag>,
+    ) -> Result<Value, TurnFailure> {
+        let (request_id, mut rx) = {
+            let mut inner = self.inner.lock().await;
+            let active_matches = inner
+                .active_turns
+                .get(session_id)
+                .is_some_and(|turn| turn.turn_id == turn_id);
+            if !active_matches {
+                return Err(TurnFailure::failed("turn is no longer active"));
+            }
+            let request_id = Uuid::new_v4().to_string();
+            let mut payload = request.payload;
+            if let Some(object) = payload.as_object_mut() {
+                object.insert("request_id".to_string(), json!(request_id));
+            }
+            let info = RequestInfo {
+                id: request_id.clone(),
+                session_id: session_id.to_string(),
+                turn_id: turn_id.to_string(),
+                kind: REQUEST_KIND_QUESTION.to_string(),
+                payload: payload.clone(),
+                state: RequestState::Pending,
+                decision: None,
+                response: None,
+                resolved_by: None,
+                resolved_at: None,
+                created_at: Utc::now().to_rfc3339(),
+            };
+            let event = inner
+                .store
+                .insert_request_with_event(&info)
+                .map_err(TurnFailure::failed)?;
+            let (tx, rx) = oneshot::channel();
+            inner.pending_interactions.insert(request_id.clone(), tx);
+            broadcast_event(&inner, session_id, &event);
+            (request_id, rx)
+        };
+
+        let timeout = tokio::time::sleep(WAIT_TIMEOUT);
+        tokio::pin!(timeout);
+        tokio::select! {
+            response = &mut rx => {
+                if cancel.is_cancelled() {
+                    Err(TurnFailure::cancelled("turn cancelled while waiting for interaction"))
+                } else {
+                    response.map_err(|_| TurnFailure::failed("interaction waiter closed"))
+                }
+            }
+            _ = cancel.cancelled() => {
+                self.cancel_pending_request(session_id, &request_id).await;
+                Err(TurnFailure::cancelled("turn cancelled while waiting for interaction"))
+            }
+            _ = &mut timeout => {
+                self.cancel_pending_request(session_id, &request_id).await;
+                Err(TurnFailure::failed("interaction timed out"))
             }
         }
     }
@@ -1004,6 +1553,17 @@ impl TurnSink for ServiceTurnSink {
             )
             .await
     }
+
+    async fn request_interaction(&self, request: InteractionRequest) -> Result<Value, TurnFailure> {
+        self.service
+            .request_interaction(
+                &self.session_id,
+                &self.turn_id,
+                request,
+                Arc::clone(&self.cancel),
+            )
+            .await
+    }
 }
 
 fn retry_delay_ms(attempt: u32, max_shift: u32, cap: u64) -> u64 {
@@ -1014,18 +1574,22 @@ fn retry_delay_ms(attempt: u32, max_shift: u32, cap: u64) -> u64 {
 #[allow(clippy::too_many_arguments)]
 fn admit_started_turn(
     inner: &mut Inner,
-    session_id: &str,
+    session: &SessionInfo,
     input_id: &str,
     text: &str,
+    images: &[String],
     turn_id: String,
     cancel: Arc<CancelFlag>,
-    cwd: PathBuf,
 ) -> Result<(TurnStart, SessionPromptResult, AgentEvent, AgentEvent), RpcError> {
-    let (user_event, turn_event, input, history_events) = inner
+    let history_messages = inner
         .store
-        .admit_prompt_atomic(session_id, input_id, text, &turn_id)
+        .load_history_messages(&session.id)
         .map_err(RpcError::internal)?;
-    let history = build_history(history_events);
+    let history = history_from_wire(&history_messages).map_err(RpcError::invalid_params)?;
+    let (user_event, turn_event, input) = inner
+        .store
+        .admit_prompt_atomic(&session.id, input_id, text, images, &turn_id)
+        .map_err(RpcError::internal)?;
     let response = SessionPromptResult {
         input_id: input_id.to_string(),
         admitted_seq: user_event.seq,
@@ -1034,19 +1598,22 @@ fn admit_started_turn(
         status: PromptStatus::Started,
     };
     inner.active_turns.insert(
-        session_id.to_string(),
+        session.id.clone(),
         ActiveTurn {
             turn_id: turn_id.clone(),
             cancel: Arc::clone(&cancel),
         },
     );
     let start = TurnStart {
-        session_id: session_id.to_string(),
+        session_id: session.id.clone(),
         turn_id,
         input_row_id: input.row_id,
         input_id: input_id.to_string(),
         user_text: text.to_string(),
-        cwd,
+        images: images.to_vec(),
+        cwd: PathBuf::from(&session.cwd),
+        model: session.model.clone(),
+        api_base: session.api_base.clone(),
         history,
         cancel,
     };
@@ -1074,13 +1641,17 @@ fn promote_next_queued_turn(
     else {
         return Ok(None);
     };
+    let history_messages = inner
+        .store
+        .load_history_messages(session_id)
+        .map_err(RpcError::internal)?;
+    let history = history_from_wire(&history_messages).map_err(RpcError::invalid_params)?;
     let turn_id = Uuid::new_v4().to_string();
     let cancel = Arc::new(CancelFlag::new());
-    let (user_event, turn_event, history_events) = inner
+    let (user_event, turn_event) = inner
         .store
         .promote_input_atomic(session_id, &queued, &turn_id)
         .map_err(RpcError::internal)?;
-    let history = build_history(history_events);
     inner.active_turns.insert(
         session_id.to_string(),
         ActiveTurn {
@@ -1097,6 +1668,7 @@ fn promote_next_queued_turn(
             &turn_id,
             &queued.client_input_id,
             &queued.text,
+            &queued.images,
         );
     let start = (!delivered).then(|| TurnStart {
         session_id: session_id.to_string(),
@@ -1104,7 +1676,10 @@ fn promote_next_queued_turn(
         input_row_id: queued.row_id,
         input_id: queued.client_input_id,
         user_text: queued.text,
+        images: queued.images,
         cwd: PathBuf::from(session.cwd),
+        model: session.model,
+        api_base: session.api_base,
         history,
         cancel,
     });
@@ -1136,12 +1711,14 @@ fn send_owner_notification(inner: &Inner, session_id: &str, message: RpcMessage)
 
 /// Forward a prompt to the live shell owner, or take the session over for the
 /// daemon when that owner connection has gone away.
+#[allow(clippy::too_many_arguments)]
 fn deliver_owner_prompt_or_takeover(
     inner: &mut Inner,
     session_id: &str,
     turn_id: &str,
     input_id: &str,
     text: &str,
+    images: &[String],
 ) -> bool {
     let delivered = send_owner_notification(
         inner,
@@ -1153,6 +1730,7 @@ fn deliver_owner_prompt_or_takeover(
                 turn_id: turn_id.to_string(),
                 input_id: input_id.to_string(),
                 text: text.to_string(),
+                images: images.to_vec(),
             },
         ),
     );
@@ -1173,18 +1751,24 @@ fn deliver_owner_prompt_or_takeover(
     false
 }
 
-fn build_history(events: Vec<AgentEvent>) -> Vec<aish_llm::ChatMessage> {
-    events
-        .into_iter()
-        .filter_map(|event| {
-            let text = event.data.get("text").and_then(Value::as_str)?;
-            match event.kind {
-                AgentEventKind::UserMessage => Some(aish_llm::ChatMessage::user(text)),
-                AgentEventKind::AssistantMessage => Some(aish_llm::ChatMessage::assistant(text)),
-                _ => None,
-            }
-        })
-        .collect()
+fn ensure_external_owner(
+    inner: &Inner,
+    session: &SessionInfo,
+    conn_id: u64,
+    action: &str,
+) -> Result<(), RpcError> {
+    if session.owner != SessionOwner::External
+        || inner.owner_connections.get(&session.id) == Some(&conn_id)
+    {
+        return Ok(());
+    }
+    Err(RpcError::new(
+        ERR_UNAUTHORIZED,
+        format!(
+            "connection is not the owner of external session {} ({action})",
+            session.id
+        ),
+    ))
 }
 
 fn broadcast_event(inner: &Inner, session_id: &str, event: &AgentEvent) {

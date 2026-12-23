@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aish_agent::{
-    AgentClient, AgentEventKind, ApprovalDecision, ApprovalRequest, DaemonHandle, DaemonOptions,
-    MappedLlmEvent, RequestState, SessionOwner, TurnContext, TurnExecutor, TurnFailure,
-    TurnOutcome,
+    AgentClient, AgentEventKind, ApprovalDecision, ApprovalRequest, ConfigUpdateParams,
+    DaemonHandle, DaemonOptions, InteractionRequest, MappedLlmEvent, RequestState, SessionOwner,
+    TurnContext, TurnExecutor, TurnFailure, TurnOutcome, TurnUsage,
 };
+use aish_llm::{ChatMessage, ToolCall};
 use async_trait::async_trait;
 use serde_json::json;
 use tokio::sync::{mpsc, Notify};
@@ -105,7 +106,11 @@ impl TurnExecutor for EchoExecutor {
                 accumulated: text.clone(),
             })
             .await;
-        Ok(TurnOutcome { text })
+        Ok(TurnOutcome {
+            text,
+            messages: Vec::new(),
+            usage: Default::default(),
+        })
     }
 }
 
@@ -223,6 +228,8 @@ impl TurnExecutor for GateExecutor {
         }
         Ok(TurnOutcome {
             text: format!("done: {}", ctx.user_text),
+            messages: Vec::new(),
+            usage: Default::default(),
         })
     }
 }
@@ -308,6 +315,8 @@ impl TurnExecutor for StreamingGateExecutor {
             .await;
         Ok(TurnOutcome {
             text: "part1part2".into(),
+            messages: Vec::new(),
+            usage: Default::default(),
         })
     }
 }
@@ -416,6 +425,8 @@ impl TurnExecutor for ApprovalExecutor {
         }
         Ok(TurnOutcome {
             text: format!("approved:{}", decision.as_str()),
+            messages: Vec::new(),
+            usage: Default::default(),
         })
     }
 }
@@ -819,5 +830,630 @@ async fn next_event_timeout_uses_structured_error_code() {
         .unwrap_err();
     assert_eq!(error.code, aish_agent::ERR_TIMEOUT);
     drop(client);
+    env.shutdown().await;
+}
+
+struct TrajectoryExecutor {
+    histories: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+#[async_trait]
+impl TurnExecutor for TrajectoryExecutor {
+    fn model_name(&self) -> String {
+        "test-trajectory".into()
+    }
+
+    async fn run(&self, ctx: TurnContext) -> Result<TurnOutcome, TurnFailure> {
+        self.histories.lock().unwrap().push(
+            ctx.history
+                .iter()
+                .map(|message| message.role.clone())
+                .collect(),
+        );
+        ctx.sink
+            .emit_mapped_event(MappedLlmEvent::ReasoningStart)
+            .await;
+        ctx.sink
+            .emit_mapped_event(MappedLlmEvent::ReasoningDelta {
+                delta: "thinking".into(),
+            })
+            .await;
+        ctx.sink
+            .emit_mapped_event(MappedLlmEvent::ReasoningEnd)
+            .await;
+        ctx.sink
+            .emit_mapped_event(MappedLlmEvent::ToolStarted {
+                tool_call_id: Some("call-1".into()),
+                tool: "bash".into(),
+                args_preview: "{\"command\":\"pwd\"}".into(),
+                args: json!({"command": "pwd"}),
+            })
+            .await;
+        ctx.sink
+            .emit_mapped_event(MappedLlmEvent::ToolCompleted {
+                tool_call_id: Some("call-1".into()),
+                tool: "bash".into(),
+                ok: true,
+                args: json!({"command": "pwd"}),
+                output_preview: "/work".into(),
+                output_full: Some("/work\n".into()),
+                output_total_lines: Some(1),
+                output_preview_truncated: false,
+                output_offload_paths: Vec::new(),
+                duration_ms: Some(12),
+            })
+            .await;
+        let assistant_tool_call = ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "call-1".into(),
+                name: "bash".into(),
+                arguments: "{\"command\":\"pwd\"}".into(),
+                provider_metadata: None,
+            }]),
+            tool_call_id: None,
+            name: None,
+            reasoning_content: Some("thinking".into()),
+            cache_control: None,
+        };
+        Ok(TurnOutcome {
+            text: format!("final: {}", ctx.user_text),
+            messages: vec![
+                assistant_tool_call,
+                ChatMessage::tool_result("call-1", "/work\n"),
+            ],
+            usage: TurnUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cached_tokens: 1,
+                requests: 1,
+            },
+        })
+    }
+}
+
+#[tokio::test]
+async fn session_control_history_and_full_trajectory_persist() {
+    let histories = Arc::new(Mutex::new(Vec::new()));
+    let env = TestEnv::start(Arc::new(TrajectoryExecutor {
+        histories: Arc::clone(&histories),
+    }))
+    .await;
+    let mut client = env.client().await;
+    let session = client
+        .create_session_with(
+            "/work",
+            Some("alt-model"),
+            Some("http://alt"),
+            Some("Draft"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session.title.as_deref(), Some("Draft"));
+    assert_eq!(session.model, "alt-model");
+    client.resume_session(&session.id, None).await.unwrap();
+
+    let started = client
+        .prompt(&session.id, "u1", "first", None)
+        .await
+        .unwrap();
+    assert_eq!(started.status.as_str(), "started");
+    let events = collect_until_kind(&mut client, AgentEventKind::TurnCompleted).await;
+    assert!(events
+        .iter()
+        .any(|event| event.kind == AgentEventKind::ReasoningStart));
+    assert!(events
+        .iter()
+        .any(|event| event.kind == AgentEventKind::ReasoningDelta));
+    assert!(events
+        .iter()
+        .any(|event| event.kind == AgentEventKind::ReasoningEnd));
+    let tool_completed = events
+        .iter()
+        .find(|event| event.kind == AgentEventKind::ToolCompleted)
+        .expect("tool completed event");
+    assert_eq!(tool_completed.data["tool_call_id"], "call-1");
+    assert_eq!(tool_completed.data["output_full"], "/work\n");
+    assert_eq!(tool_completed.data["duration_ms"], 12);
+    let completed = events.last().expect("terminal event");
+    assert_eq!(completed.data["usage"]["input_tokens"], 10);
+    assert_eq!(completed.data["usage"]["output_tokens"], 5);
+
+    let started = client
+        .prompt(&session.id, "u2", "second", None)
+        .await
+        .unwrap();
+    assert_eq!(started.status.as_str(), "started");
+    let _ = collect_until_kind(&mut client, AgentEventKind::TurnCompleted).await;
+    {
+        let captured = histories.lock().unwrap();
+        assert!(captured[0].is_empty());
+        assert_eq!(captured[1], vec!["user", "assistant", "tool", "assistant"]);
+    }
+
+    let history = client.history(&session.id, None, Some(50)).await.unwrap();
+    let before_undo_seq = history.last_seq;
+    assert_eq!(history.messages.len(), 8);
+    assert_eq!(history.messages[0].role, "user");
+    assert_eq!(history.messages[1].role, "assistant");
+    assert_eq!(history.messages[1].tool_calls[0].id, "call-1");
+    assert_eq!(history.messages[2].role, "tool");
+    assert_eq!(history.messages[2].tool_call_id.as_deref(), Some("call-1"));
+    assert_eq!(history.messages[3].role, "assistant");
+
+    let updated = client
+        .update_session(
+            &session.id,
+            Some("Renamed"),
+            Some("summary"),
+            Some("/other"),
+            Some("new-model"),
+            Some("http://new"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.title.as_deref(), Some("Renamed"));
+    assert_eq!(updated.summary.as_deref(), Some("summary"));
+    assert_eq!(updated.cwd, "/other");
+    assert_eq!(updated.model, "new-model");
+    assert_eq!(updated.api_base.as_deref(), Some("http://new"));
+
+    let undo = client.undo(&session.id, 4).await.unwrap();
+    assert_eq!(undo.removed_messages, 4);
+    assert!(undo.last_seq > before_undo_seq);
+    let replayed = client
+        .resume_session(&session.id, Some(before_undo_seq))
+        .await
+        .unwrap();
+    assert!(replayed
+        .events
+        .iter()
+        .any(|event| event.kind == AgentEventKind::SessionRewound));
+    let history = client.history(&session.id, None, Some(50)).await.unwrap();
+    assert_eq!(history.messages.len(), 4);
+    assert_eq!(history.total, 4);
+    assert!(
+        client
+            .history(&session.id, Some(2), Some(1))
+            .await
+            .unwrap()
+            .messages[0]
+            .seq
+            == 1
+    );
+
+    assert!(client.delete_session(&session.id).await.unwrap());
+    assert!(client.list_sessions().await.unwrap().sessions.is_empty());
+    drop(client);
+    env.shutdown().await;
+}
+
+struct ImageExecutor {
+    images: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+#[async_trait]
+impl TurnExecutor for ImageExecutor {
+    fn model_name(&self) -> String {
+        "test-image".into()
+    }
+
+    async fn run(&self, ctx: TurnContext) -> Result<TurnOutcome, TurnFailure> {
+        self.images.lock().unwrap().push(ctx.images.clone());
+        Ok(TurnOutcome {
+            text: "seen".into(),
+            messages: Vec::new(),
+            usage: Default::default(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn prompt_images_are_validated_stored_and_replayed() {
+    let images = Arc::new(Mutex::new(Vec::new()));
+    let env = TestEnv::start(Arc::new(ImageExecutor {
+        images: Arc::clone(&images),
+    }))
+    .await;
+    let mut client = env.client().await;
+    let session = create_session(&client, "/work").await;
+    client.resume_session(&session, None).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let image = tmp.path().join("shot.png");
+    std::fs::write(&image, b"png-bytes").unwrap();
+    let image_path = image.to_string_lossy().into_owned();
+
+    let result = client
+        .prompt_with_images(&session, "u1", "look", None, vec![image_path.clone()])
+        .await
+        .unwrap();
+    assert_eq!(result.status.as_str(), "started");
+    let events = collect_until_kind(&mut client, AgentEventKind::TurnCompleted).await;
+    let user_event = events
+        .iter()
+        .find(|event| event.kind == AgentEventKind::UserMessage)
+        .expect("user message");
+    assert_eq!(user_event.data["images"][0], image_path);
+    assert_eq!(
+        images.lock().unwrap().as_slice(),
+        &[vec![image_path.clone()]]
+    );
+
+    let history = client.history(&session, None, Some(20)).await.unwrap();
+    let user_message = &history.messages[0];
+    assert!(user_message.content.iter().any(
+        |part| matches!(part, aish_agent::MessagePart::Image { path } if path == &image_path)
+    ));
+    let bad = client
+        .prompt_with_images(&session, "u2", "bad", None, vec!["/missing.png".into()])
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code, aish_agent::ERR_INVALID_PARAMS);
+    drop(client);
+    env.shutdown().await;
+}
+
+struct InteractionExecutor;
+
+#[async_trait]
+impl TurnExecutor for InteractionExecutor {
+    fn model_name(&self) -> String {
+        "test-interaction".into()
+    }
+
+    async fn run(&self, ctx: TurnContext) -> Result<TurnOutcome, TurnFailure> {
+        let response = ctx
+            .sink
+            .request_interaction(InteractionRequest {
+                kind: "ask_user".into(),
+                payload: json!({
+                    "kind": "ask_user",
+                    "prompt": "pick one",
+                    "options": [{"value": "a", "label": "A"}],
+                }),
+            })
+            .await?;
+        Ok(TurnOutcome {
+            text: response["selected"]["value"]
+                .as_str()
+                .unwrap_or("cancelled")
+                .to_string(),
+            messages: Vec::new(),
+            usage: Default::default(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn interaction_reply_is_broadcast_and_single_winner() {
+    let env = TestEnv::start(Arc::new(InteractionExecutor)).await;
+    let mut client = env.client().await;
+    let session = create_session(&client, "/work").await;
+    client.resume_session(&session, None).await.unwrap();
+    let _ = client.prompt(&session, "u1", "ask me", None).await.unwrap();
+    let events = collect_until_kind(&mut client, AgentEventKind::InteractionRequested).await;
+    let request = events
+        .iter()
+        .find(|event| event.kind == AgentEventKind::InteractionRequested)
+        .unwrap()
+        .data["request"]
+        .clone();
+    let request_id = request["id"].as_str().unwrap().to_string();
+    assert_eq!(request["kind"], "question");
+    let pending = client.resume_session(&session, None).await.unwrap();
+    assert!(pending
+        .pending_requests
+        .iter()
+        .any(|request| request.id == request_id));
+
+    let wrong = client
+        .approval_reply(&session, &request_id, ApprovalDecision::Approve)
+        .await
+        .unwrap_err();
+    assert_eq!(wrong.code, aish_agent::ERR_INVALID_PARAMS);
+
+    let reply = client
+        .interaction_reply(
+            &session,
+            &request_id,
+            json!({"selected": {"value": "a", "label": "A"}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.state, RequestState::Resolved);
+    assert_eq!(reply.response["selected"]["value"], "a");
+    let conflict = client
+        .interaction_reply(&session, &request_id, json!({"text": "late"}))
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, aish_agent::ERR_CONFLICT);
+    let events = collect_until_kind(&mut client, AgentEventKind::TurnCompleted).await;
+    assert!(events.iter().any(|event| {
+        event.kind == AgentEventKind::AssistantMessage && event.data["text"] == "a"
+    }));
+    assert!(events
+        .iter()
+        .any(|event| event.kind == AgentEventKind::InteractionResolved));
+    drop(client);
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn external_session_owner_is_connection_bound_and_queue_is_manageable() {
+    let env = TestEnv::start(Arc::new(EchoExecutor {
+        calls: Arc::new(Mutex::new(Vec::new())),
+    }))
+    .await;
+    let owner = env.client().await;
+    let other = env.client().await;
+    owner
+        .register_external_session(Some("owned"), "/work", "test-echo", None)
+        .await
+        .unwrap();
+    let conflict = other
+        .register_external_session(Some("owned"), "/work", "test-echo", None)
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, aish_agent::ERR_CONFLICT);
+    let unauthorized = other
+        .publish_event(
+            "owned",
+            AgentEventKind::UserMessage,
+            json!({"text": "hijack"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unauthorized.code, aish_agent::ERR_UNAUTHORIZED);
+    let unauthorized = other.delete_session("owned").await.unwrap_err();
+    assert_eq!(unauthorized.code, aish_agent::ERR_UNAUTHORIZED);
+    let unauthorized = other
+        .update_session("owned", Some("hijack"), None, None, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(unauthorized.code, aish_agent::ERR_UNAUTHORIZED);
+    let unauthorized = other.cancel_input("owned", "queued").await.unwrap_err();
+    assert_eq!(unauthorized.code, aish_agent::ERR_UNAUTHORIZED);
+    let tmp = tempfile::tempdir().unwrap();
+    let image = tmp.path().join("shot.png");
+    std::fs::write(&image, b"png").unwrap();
+    let invalid = owner
+        .prompt_with_images(
+            "owned",
+            "img",
+            "look",
+            None,
+            vec![image.to_string_lossy().into_owned()],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code, aish_agent::ERR_INVALID_PARAMS);
+    assert!(owner.delete_session("owned").await.unwrap());
+    drop((owner, other));
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn queued_inputs_can_be_listed_cancelled_and_promoted_in_order() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let env = TestEnv::start(Arc::new(GateExecutor {
+        started: started_tx,
+        release: Arc::clone(&release),
+        calls: Arc::clone(&calls),
+    }))
+    .await;
+    let mut client = env.client().await;
+    let session = create_session(&client, "/work").await;
+    client.resume_session(&session, None).await.unwrap();
+    let first = client.prompt(&session, "u1", "first", None).await.unwrap();
+    assert_eq!(first.status.as_str(), "started");
+    assert_eq!(started_rx.recv().await.unwrap(), "first");
+
+    let second = client
+        .prompt(&session, "u2", "cancelled", None)
+        .await
+        .unwrap();
+    assert_eq!(second.status.as_str(), "queued");
+    let third = client.prompt(&session, "u3", "third", None).await.unwrap();
+    assert_eq!(third.status.as_str(), "queued");
+    let inputs = client.inputs(&session).await.unwrap().inputs;
+    assert_eq!(inputs.len(), 3);
+    assert!(inputs
+        .iter()
+        .any(|input| input.input_id == "u1" && input.state == aish_agent::InputState::Running));
+    assert!(inputs
+        .iter()
+        .any(|input| input.input_id == "u2" && input.state == aish_agent::InputState::Queued));
+
+    assert!(client.cancel_input(&session, "u2").await.unwrap().cancelled);
+    assert!(!client.cancel_input(&session, "u2").await.unwrap().cancelled);
+    let inputs = client.inputs(&session).await.unwrap().inputs;
+    assert!(inputs
+        .iter()
+        .any(|input| input.input_id == "u2" && input.state == aish_agent::InputState::Cancelled));
+
+    release.notify_one();
+    let events = collect_until_kind(&mut client, AgentEventKind::TurnCompleted).await;
+    assert!(events
+        .iter()
+        .any(|event| event.kind == AgentEventKind::InputCancelled));
+    assert_eq!(started_rx.recv().await.unwrap(), "third");
+    release.notify_one();
+    let _ = collect_until_kind(&mut client, AgentEventKind::TurnCompleted).await;
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &["first".to_string(), "third".to_string()]
+    );
+    drop(client);
+    env.shutdown().await;
+}
+
+struct ConfigPathExecutor {
+    config_path: PathBuf,
+}
+
+#[async_trait]
+impl TurnExecutor for ConfigPathExecutor {
+    fn model_name(&self) -> String {
+        "configured-model".into()
+    }
+
+    fn config_path(&self) -> Option<PathBuf> {
+        Some(self.config_path.clone())
+    }
+
+    async fn run(&self, ctx: TurnContext) -> Result<TurnOutcome, TurnFailure> {
+        Ok(TurnOutcome {
+            text: format!("echo: {}", ctx.user_text),
+            messages: Vec::new(),
+            usage: Default::default(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn control_apis_read_update_and_sanitize_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config_path = tmp.path().join("config.yaml");
+    std::fs::write(
+        &config_path,
+        "model: old-model\napi_base: http://old.example\ntemperature: 0.7\n",
+    )
+    .unwrap();
+    let env = TestEnv::start(Arc::new(ConfigPathExecutor {
+        config_path: config_path.clone(),
+    }))
+    .await;
+    let client = env.client().await;
+
+    let info = client.config_get().await.unwrap();
+    assert_eq!(info.model, "old-model");
+    assert_eq!(info.api_base, "http://old.example");
+    assert!(!info.api_key_set);
+    assert_eq!(info.api, "auto");
+
+    let updated = client
+        .config_update(ConfigUpdateParams {
+            model: Some("new-model".into()),
+            api_base: Some("http://new.example".into()),
+            api_key: Some("secret-key".into()),
+            api: Some("openai-completions".into()),
+            temperature: Some(0.2),
+            max_tokens: Some(32768),
+            max_tokens_clear: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated.model, "new-model");
+    assert_eq!(updated.api_base, "http://new.example");
+    assert!(updated.api_key_set);
+    assert_eq!(updated.api, "openai-completions");
+    assert_eq!(updated.temperature, 0.2);
+    assert_eq!(updated.max_tokens, Some(32768));
+    let raw = std::fs::read_to_string(&config_path).unwrap();
+    assert!(raw.contains("new-model"));
+    assert!(raw.contains("secret-key"));
+
+    let cleared = client
+        .config_update(ConfigUpdateParams {
+            max_tokens_clear: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(cleared.max_tokens, None);
+    let invalid = client
+        .config_update(ConfigUpdateParams {
+            api: Some("not-a-protocol".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code, aish_agent::ERR_INVALID_PARAMS);
+
+    let skills = client.list_skills().await.unwrap();
+    for skill in skills.skills {
+        assert!(!skill.name.is_empty());
+    }
+    let mcp = client.list_mcp().await.unwrap();
+    assert!(mcp.enabled);
+    assert!(mcp.servers.is_empty());
+    let policy = client.policy_get().await.unwrap();
+    assert!(policy.get("rules").is_some_and(|rules| rules.is_array()));
+
+    drop(client);
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn external_tool_events_persist_canonical_history() {
+    let env = TestEnv::start(Arc::new(EchoExecutor {
+        calls: Arc::new(Mutex::new(Vec::new())),
+    }))
+    .await;
+    let owner = env.client().await;
+    let session = owner
+        .register_external_session(None, "/work", "test-echo", None)
+        .await
+        .unwrap();
+    owner
+        .publish_event(
+            &session.id,
+            AgentEventKind::UserMessage,
+            json!({"text": "run pwd"}),
+        )
+        .await
+        .unwrap();
+    owner
+        .publish_event(
+            &session.id,
+            AgentEventKind::ToolStarted,
+            json!({
+                "turn_id": "t1",
+                "tool_call_id": "call-1",
+                "tool": "bash",
+                "args": {"command": "pwd"},
+            }),
+        )
+        .await
+        .unwrap();
+    owner
+        .publish_event(
+            &session.id,
+            AgentEventKind::ToolCompleted,
+            json!({
+                "turn_id": "t1",
+                "tool_call_id": "call-1",
+                "tool": "bash",
+                "ok": true,
+                "output_full": "/work",
+            }),
+        )
+        .await
+        .unwrap();
+    owner
+        .publish_event(
+            &session.id,
+            AgentEventKind::AssistantMessage,
+            json!({"turn_id": "t1", "text": "done"}),
+        )
+        .await
+        .unwrap();
+    let history = owner.history(&session.id, None, Some(20)).await.unwrap();
+    let roles: Vec<_> = history.messages.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);
+    assert_eq!(history.messages[1].tool_calls[0].id, "call-1");
+    assert_eq!(
+        history.messages[1].tool_calls[0].arguments,
+        "{\"command\":\"pwd\"}"
+    );
+    assert_eq!(history.messages[2].tool_call_id.as_deref(), Some("call-1"));
+    assert!(matches!(
+        history.messages[2].content.first(),
+        Some(aish_agent::MessagePart::Text { text }) if text == "/work"
+    ));
+    drop(owner);
     env.shutdown().await;
 }

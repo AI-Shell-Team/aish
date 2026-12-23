@@ -159,7 +159,7 @@ pub fn llm_session_from_config(config: &ConfigModel) -> LlmSession {
     // measured against. Leaving the default in place made both read a worker's
     // real usage against a placeholder window, so a session at 90% of its real
     // budget showed a small percentage and never handed off.
-    session.set_context_budget_policy(context_budget_policy_from_config(config));
+    session.set_context_budget_policy(aish_llm::context_budget_policy_from_config(config));
 
     // Multi-account quota rotation + model fallback. The top-level api_key is
     // account #0 (the primary); configured api_accounts extend the pool.
@@ -180,54 +180,6 @@ pub fn llm_session_from_config(config: &ConfigModel) -> LlmSession {
         }
     }
     session
-}
-
-/// The context budget policy a worker runs under, from the same config the
-/// shell uses.
-///
-/// A duplicate of the shell's builder would be the second convention this
-/// project forbids — but the shell's lives in a `bin`-only crate path that this
-/// crate cannot import (`aish-shell` does not export it), and a worker in the
-/// daemon has no `AishShell` to borrow one from. So the rule is stated once
-/// here, in the crate both sides already depend on, and the fields are copied
-/// from `ContextAutoCompactConfig` exactly.
-pub fn context_budget_policy_from_config(
-    config: &ConfigModel,
-) -> aish_context::ContextBudgetPolicy {
-    use aish_context::resolve_context_window_tokens;
-
-    let compact = &config.context_auto_compact;
-    let model_config_tokens = compact.model_context_windows.get(&config.model).copied();
-    let window = resolve_context_window_tokens(
-        compact.context_window_tokens,
-        model_config_tokens,
-        config.context_token_budget,
-    );
-    let mut policy = aish_context::ContextBudgetPolicy::from_optional_budget(
-        None,
-        config.enable_token_estimation,
-    );
-    policy.enabled = compact.enabled;
-    policy.full_compact_enabled = compact.full_compact_enabled;
-    policy.context_window_tokens = window.tokens;
-    policy.context_window_source = window.source;
-    if let Some(value) = compact.reserved_output_tokens {
-        policy.reserved_output_tokens = value;
-    }
-    if let Some(value) = compact.auto_compact_buffer_tokens {
-        policy.auto_compact_buffer_tokens = value;
-    }
-    if let Some(value) = compact.warning_buffer_tokens {
-        policy.warning_buffer_tokens = value;
-    }
-    if let Some(value) = compact.blocking_buffer_tokens {
-        policy.blocking_buffer_tokens = value;
-    }
-    policy.micro_keep_recent_messages = compact.micro_keep_recent_messages.max(1);
-    policy.shell_keep_recent_commands = compact.shell_keep_recent_commands.max(1);
-    policy.max_consecutive_failures = compact.max_consecutive_failures.max(1);
-    policy.summary_max_tokens = compact.summary_max_tokens.max(256);
-    policy
 }
 
 /// Build the stream context from config (api base, key, model, codex auth).

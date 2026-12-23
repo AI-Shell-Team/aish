@@ -13,11 +13,16 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 
 use crate::protocol::{
     parse_event_notification, AgentEventKind, ApprovalDecision, ApprovalReplyParams,
-    ApprovalReplyResult, InitializeParams, InitializeResult, RpcError, RpcMessage,
-    SessionCreateParams, SessionDeleteExternalParams, SessionEventNotification, SessionInfo,
-    SessionInterruptParams, SessionInterruptResult, SessionListResult, SessionPromptParams,
-    SessionPromptResult, SessionPublishEventParams, SessionRegisterParams, SessionResumeParams,
-    SessionResumeResult, ERR_INTERNAL,
+    ApprovalReplyResult, ConfigInfo, ConfigUpdateParams, InitializeParams, InitializeResult,
+    InteractionReplyParams, InteractionReplyResult, McpListResult, MemoryDeleteParams,
+    MemoryDeleteResult, MemoryListResult, RpcError, RpcMessage, SessionApprovalsClearResult,
+    SessionApprovalsParams, SessionApprovalsResult, SessionCancelInputParams,
+    SessionCancelInputResult, SessionCreateParams, SessionDeleteParams, SessionEventNotification,
+    SessionHistoryParams, SessionHistoryResult, SessionInfo, SessionInputsParams,
+    SessionInputsResult, SessionInterruptParams, SessionInterruptResult, SessionListResult,
+    SessionPromptParams, SessionPromptResult, SessionPublishEventParams, SessionRegisterParams,
+    SessionResumeParams, SessionResumeResult, SessionUndoParams, SessionUndoResult,
+    SessionUpdateParams, SkillsListResult, ERR_INTERNAL,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -206,11 +211,73 @@ impl AgentClient {
     }
 
     pub async fn create_session(&self, cwd: &str) -> Result<SessionInfo, RpcError> {
+        self.create_session_with(cwd, None, None, None).await
+    }
+
+    pub async fn create_session_with(
+        &self,
+        cwd: &str,
+        model: Option<&str>,
+        api_base: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<SessionInfo, RpcError> {
         self.request(
             "session/create",
             SessionCreateParams {
                 cwd: cwd.to_string(),
-                model: None,
+                model: model.map(str::to_string),
+                api_base: api_base.map(str::to_string),
+                title: title.map(str::to_string),
+            },
+        )
+        .await
+    }
+
+    pub async fn update_session(
+        &self,
+        session_id: &str,
+        title: Option<&str>,
+        summary: Option<&str>,
+        cwd: Option<&str>,
+        model: Option<&str>,
+        api_base: Option<&str>,
+    ) -> Result<SessionInfo, RpcError> {
+        self.request(
+            "session/update",
+            SessionUpdateParams {
+                session_id: session_id.to_string(),
+                title: title.map(str::to_string),
+                summary: summary.map(str::to_string),
+                cwd: cwd.map(str::to_string),
+                model: model.map(str::to_string),
+                api_base: api_base.map(str::to_string),
+            },
+        )
+        .await
+    }
+
+    pub async fn delete_session(&self, session_id: &str) -> Result<bool, RpcError> {
+        self.request(
+            "session/delete",
+            SessionDeleteParams {
+                session_id: session_id.to_string(),
+            },
+        )
+        .await
+    }
+
+    pub async fn history(
+        &self,
+        session_id: &str,
+        before_seq: Option<i64>,
+        limit: Option<u32>,
+    ) -> Result<SessionHistoryResult, RpcError> {
+        self.request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: session_id.to_string(),
+                before_seq,
+                limit,
             },
         )
         .await
@@ -255,7 +322,7 @@ impl AgentClient {
     pub async fn delete_external_session(&self, session_id: &str) -> Result<bool, RpcError> {
         self.request(
             "session/delete_external",
-            SessionDeleteExternalParams {
+            SessionDeleteParams {
                 session_id: session_id.to_string(),
             },
         )
@@ -288,6 +355,18 @@ impl AgentClient {
         text: &str,
         expected_turn_id: Option<&str>,
     ) -> Result<SessionPromptResult, RpcError> {
+        self.prompt_with_images(session_id, input_id, text, expected_turn_id, Vec::new())
+            .await
+    }
+
+    pub async fn prompt_with_images(
+        &self,
+        session_id: &str,
+        input_id: &str,
+        text: &str,
+        expected_turn_id: Option<&str>,
+        images: Vec<String>,
+    ) -> Result<SessionPromptResult, RpcError> {
         self.request(
             "session/prompt",
             SessionPromptParams {
@@ -295,6 +374,47 @@ impl AgentClient {
                 input_id: input_id.to_string(),
                 text: text.to_string(),
                 expected_turn_id: expected_turn_id.map(str::to_string),
+                images,
+            },
+        )
+        .await
+    }
+
+    pub async fn undo(
+        &self,
+        session_id: &str,
+        keep_messages: u32,
+    ) -> Result<SessionUndoResult, RpcError> {
+        self.request(
+            "session/undo",
+            SessionUndoParams {
+                session_id: session_id.to_string(),
+                keep_messages,
+            },
+        )
+        .await
+    }
+
+    pub async fn inputs(&self, session_id: &str) -> Result<SessionInputsResult, RpcError> {
+        self.request(
+            "session/inputs",
+            SessionInputsParams {
+                session_id: session_id.to_string(),
+            },
+        )
+        .await
+    }
+
+    pub async fn cancel_input(
+        &self,
+        session_id: &str,
+        input_id: &str,
+    ) -> Result<SessionCancelInputResult, RpcError> {
+        self.request(
+            "session/cancel_input",
+            SessionCancelInputParams {
+                session_id: session_id.to_string(),
+                input_id: input_id.to_string(),
             },
         )
         .await
@@ -327,6 +447,78 @@ impl AgentClient {
                 session_id: session_id.to_string(),
                 request_id: request_id.to_string(),
                 decision,
+            },
+        )
+        .await
+    }
+
+    pub async fn interaction_reply(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        response: serde_json::Value,
+    ) -> Result<InteractionReplyResult, RpcError> {
+        self.request(
+            "interaction/reply",
+            InteractionReplyParams {
+                session_id: session_id.to_string(),
+                request_id: request_id.to_string(),
+                response,
+            },
+        )
+        .await
+    }
+
+    pub async fn config_get(&self) -> Result<ConfigInfo, RpcError> {
+        self.request("config/get", serde_json::json!({})).await
+    }
+
+    pub async fn config_update(&self, params: ConfigUpdateParams) -> Result<ConfigInfo, RpcError> {
+        self.request("config/update", params).await
+    }
+
+    pub async fn policy_get(&self) -> Result<serde_json::Value, RpcError> {
+        self.request("policy/get", serde_json::json!({})).await
+    }
+
+    pub async fn list_skills(&self) -> Result<SkillsListResult, RpcError> {
+        self.request("skills/list", serde_json::json!({})).await
+    }
+
+    pub async fn list_mcp(&self) -> Result<McpListResult, RpcError> {
+        self.request("mcp/list", serde_json::json!({})).await
+    }
+
+    pub async fn list_memory(&self) -> Result<MemoryListResult, RpcError> {
+        self.request("memory/list", serde_json::json!({})).await
+    }
+
+    pub async fn delete_memory(&self, id: i64) -> Result<MemoryDeleteResult, RpcError> {
+        self.request("memory/delete", MemoryDeleteParams { id })
+            .await
+    }
+
+    pub async fn session_approvals(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionApprovalsResult, RpcError> {
+        self.request(
+            "session/approvals/list",
+            SessionApprovalsParams {
+                session_id: session_id.to_string(),
+            },
+        )
+        .await
+    }
+
+    pub async fn clear_session_approvals(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionApprovalsClearResult, RpcError> {
+        self.request(
+            "session/approvals/clear",
+            SessionApprovalsParams {
+                session_id: session_id.to_string(),
             },
         )
         .await

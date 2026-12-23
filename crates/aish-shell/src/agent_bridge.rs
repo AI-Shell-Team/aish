@@ -210,7 +210,8 @@ impl AgentBridge {
         }
         *self.shared.current_approval_request.lock() = Some(request_id.clone());
         let turn_id = self.current_turn_id.lock().clone();
-        let payload = approval_request_payload(ctx);
+        let cwd = std::env::current_dir().ok();
+        let payload = approval_request_payload(ctx, cwd.as_deref());
         let mut data = json!({
             "request_id": request_id,
             "kind": "tool",
@@ -555,6 +556,7 @@ impl Worker {
                         *self.shared.external_approval.lock() = Some(approval.decision);
                     }
                 }
+                OwnerNotification::Interaction(_) => {}
                 OwnerNotification::Interrupt(interrupt) => {
                     let current_session = self.current_session_id.lock().clone();
                     let current_turn = self.current_turn_id.lock().clone();
@@ -749,6 +751,8 @@ mod tests {
         async fn run(&self, _ctx: TurnContext) -> Result<TurnOutcome, TurnFailure> {
             Ok(TurnOutcome {
                 text: String::new(),
+                messages: Vec::new(),
+                usage: Default::default(),
             })
         }
     }

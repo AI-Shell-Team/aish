@@ -110,6 +110,28 @@ impl ApprovalMemory {
     pub fn is_empty(&self) -> bool {
         self.allowed.is_empty() && self.allowed_targets.is_empty()
     }
+
+    /// Return remembered command approvals as `(host, command)` pairs.
+    pub fn command_entries(&self) -> Vec<(String, String)> {
+        let mut entries: Vec<(String, String)> = self
+            .allowed
+            .iter()
+            .map(|(host, command)| (host.clone(), command.clone()))
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// Return remembered target approvals as `(tool, target)` pairs.
+    pub fn target_entries(&self) -> Vec<(String, String)> {
+        let mut entries: Vec<(String, String)> = self
+            .allowed_targets
+            .iter()
+            .map(|(tool, target)| (tool.clone(), target.clone()))
+            .collect();
+        entries.sort();
+        entries
+    }
 }
 
 /// Identify the host a command targets.

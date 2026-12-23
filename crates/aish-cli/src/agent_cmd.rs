@@ -320,6 +320,7 @@ fn print_session(session: &SessionInfo) {
 struct EventPrinter {
     delta_open: bool,
     delta_text: String,
+    reasoning_open: bool,
 }
 
 impl EventPrinter {
@@ -354,11 +355,34 @@ impl EventPrinter {
                 self.break_delta();
                 println!("[user] {}", event.data["text"].as_str().unwrap_or_default());
             }
+            AgentEventKind::ReasoningStart => {
+                self.break_delta();
+                print!("[reasoning] ");
+                let _ = std::io::stdout().flush();
+                self.reasoning_open = true;
+            }
+            AgentEventKind::ReasoningDelta => {
+                print!("{}", event.data["delta"].as_str().unwrap_or_default());
+                let _ = std::io::stdout().flush();
+            }
+            AgentEventKind::ReasoningEnd => {
+                if self.reasoning_open {
+                    println!();
+                    self.reasoning_open = false;
+                }
+            }
             AgentEventKind::InputQueued => {
                 self.break_delta();
                 println!(
                     "[queued] {}",
                     event.data["text"].as_str().unwrap_or_default()
+                );
+            }
+            AgentEventKind::InputCancelled => {
+                self.break_delta();
+                println!(
+                    "[queued] cancelled {}",
+                    event.data["input_id"].as_str().unwrap_or_default()
                 );
             }
             AgentEventKind::TurnStarted => {
@@ -423,6 +447,31 @@ impl EventPrinter {
                     "[approval] resolved {} {}",
                     event.data["request_id"].as_str().unwrap_or_default(),
                     event.data["decision"].as_str().unwrap_or_default()
+                );
+            }
+            AgentEventKind::InteractionRequested => {
+                self.break_delta();
+                let request = &event.data["request"];
+                println!(
+                    "[interaction] {} {} {}",
+                    request["id"].as_str().unwrap_or_default(),
+                    request["kind"].as_str().unwrap_or_default(),
+                    request["payload"]
+                );
+            }
+            AgentEventKind::InteractionResolved => {
+                self.break_delta();
+                println!(
+                    "[interaction] resolved {} {}",
+                    event.data["request_id"].as_str().unwrap_or_default(),
+                    event.data["response"]
+                );
+            }
+            AgentEventKind::SessionRewound => {
+                self.break_delta();
+                println!(
+                    "[session] rewound keep_messages={}",
+                    event.data["keep_messages"].as_u64().unwrap_or_default()
                 );
             }
         }

@@ -11,6 +11,8 @@ pub const ERR_INTERNAL: i32 = -32603;
 pub const ERR_CONFLICT: i32 = -32010;
 pub const ERR_UNAUTHORIZED: i32 = -32001;
 pub const ERR_TIMEOUT: i32 = -32002;
+/// `RequestInfo.kind` used for `ask_user`-style interaction requests.
+pub const REQUEST_KIND_QUESTION: &str = "question";
 
 macro_rules! string_enum {
     ($(#[$meta:meta])* $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
@@ -43,8 +45,12 @@ string_enum! {
     AgentEventKind {
         UserMessage => "user_message",
         InputQueued => "input_queued",
+        InputCancelled => "input_cancelled",
         TurnStarted => "turn_started",
         AssistantDelta => "assistant_delta",
+        ReasoningStart => "reasoning_start",
+        ReasoningDelta => "reasoning_delta",
+        ReasoningEnd => "reasoning_end",
         AssistantMessage => "assistant_message",
         TurnCompleted => "turn_completed",
         TurnFailed => "turn_failed",
@@ -53,6 +59,9 @@ string_enum! {
         ToolCompleted => "tool_completed",
         ApprovalRequested => "approval_requested",
         ApprovalResolved => "approval_resolved",
+        InteractionRequested => "interaction_requested",
+        InteractionResolved => "interaction_resolved",
+        SessionRewound => "session_rewound",
     }
 }
 
@@ -96,7 +105,17 @@ string_enum! {
     /// Decision attached to a resolved approval request.
     ApprovalDecision {
         Approve => "approve",
+        RememberSession => "remember_session",
+        ReplyToAi => "reply_to_ai",
         Deny => "deny",
+    }
+}
+
+string_enum! {
+    /// Kind of remembered approval entry for one session.
+    SessionApprovalKind {
+        Command => "command",
+        Target => "target",
     }
 }
 
@@ -228,6 +247,10 @@ pub struct SessionCreateParams {
     pub cwd: String,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub api_base: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -242,6 +265,12 @@ pub struct SessionInfo {
     /// Daemon-owned sessions execute turns in the daemon; external sessions
     /// are owned by an interactive aish shell that mirrors events here.
     pub owner: SessionOwner,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub message_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -262,8 +291,121 @@ pub struct SessionPublishEventParams {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SessionDeleteExternalParams {
+pub struct SessionUpdateParams {
     pub session_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub api_base: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionDeleteParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionHistoryParams {
+    pub session_id: String,
+    /// Return messages with `seq < before_seq`; omit for the newest page.
+    #[serde(default)]
+    pub before_seq: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionHistoryResult {
+    pub session_id: String,
+    pub messages: Vec<SessionMessage>,
+    pub has_more: bool,
+    pub total: u64,
+    pub last_seq: i64,
+}
+
+/// One persisted conversation message in provider-neutral parts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionMessage {
+    pub seq: i64,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    pub role: String,
+    #[serde(default)]
+    pub content: Vec<MessagePart>,
+    #[serde(default)]
+    pub tool_calls: Vec<SessionToolCall>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MessagePart {
+    Text { text: String },
+    Image { path: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionInputsParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionInputInfo {
+    pub input_id: String,
+    pub text: String,
+    pub state: InputState,
+    pub admission_status: PromptStatus,
+    pub admitted_seq: i64,
+    pub turn_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionInputsResult {
+    pub inputs: Vec<SessionInputInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionCancelInputParams {
+    pub session_id: String,
+    pub input_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionCancelInputResult {
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionUndoParams {
+    pub session_id: String,
+    pub keep_messages: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionUndoResult {
+    pub session_id: String,
+    pub removed_messages: u64,
+    pub last_seq: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -283,6 +425,8 @@ pub struct RequestInfo {
     pub payload: Value,
     pub state: RequestState,
     pub decision: Option<ApprovalDecision>,
+    #[serde(default)]
+    pub response: Option<Value>,
     pub resolved_by: Option<String>,
     pub resolved_at: Option<String>,
     pub created_at: String,
@@ -315,6 +459,8 @@ pub struct SessionPromptParams {
     pub text: String,
     #[serde(default)]
     pub expected_turn_id: Option<String>,
+    #[serde(default)]
+    pub images: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -352,6 +498,33 @@ pub struct ApprovalReplyResult {
     pub decision: ApprovalDecision,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InteractionReplyParams {
+    pub session_id: String,
+    pub request_id: String,
+    pub response: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InteractionReplyResult {
+    pub request_id: String,
+    pub state: RequestState,
+    pub response: Value,
+}
+
+/// Token usage delta for one completed daemon turn.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct TurnUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub requests: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionEventNotification {
     pub session_id: String,
@@ -366,6 +539,8 @@ pub struct OwnerPromptNotification {
     pub turn_id: String,
     pub input_id: String,
     pub text: String,
+    #[serde(default)]
+    pub images: Vec<String>,
 }
 
 /// Server-to-shell notification carrying a decision resolved by any client.
@@ -383,10 +558,135 @@ pub struct OwnerInterruptNotification {
     pub turn_id: String,
 }
 
+/// Server-to-shell notification carrying an interaction response resolved by
+/// another client for an externally owned session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OwnerInteractionNotification {
+    pub session_id: String,
+    pub request_id: String,
+    pub response: Value,
+}
+
+/// Sanitized daemon configuration exposed to control clients. Secrets are
+/// never returned; only whether a key is configured.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConfigInfo {
+    pub model: String,
+    pub api_base: String,
+    pub api_key_set: bool,
+    pub api: String,
+    pub temperature: f64,
+    pub max_tokens: Option<u32>,
+    pub reasoning_effort: String,
+    pub context_token_budget: Option<usize>,
+    pub auto_compact_enabled: bool,
+    pub memory_recall: bool,
+    pub memory_retain: bool,
+    pub session_db_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ConfigUpdateParams {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub api_base: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub api: Option<String>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub max_tokens_clear: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SkillInfo {
+    pub name: String,
+    pub description: String,
+    pub path: String,
+    pub quarantined: bool,
+    pub context: Option<String>,
+    pub allowed_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SkillsListResult {
+    pub skills: Vec<SkillInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpServerInfo {
+    pub name: String,
+    pub transport: String,
+    pub enabled: bool,
+    pub trust: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpListResult {
+    pub enabled: bool,
+    pub servers: Vec<McpServerInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MemoryEntryInfo {
+    pub id: i64,
+    pub content: String,
+    pub category: String,
+    pub scope: String,
+    pub source: String,
+    pub importance: f64,
+    pub created_at: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MemoryListResult {
+    pub entries: Vec<MemoryEntryInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryDeleteParams {
+    pub id: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryDeleteResult {
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionApprovalInfo {
+    pub kind: SessionApprovalKind,
+    pub tool: Option<String>,
+    pub host: Option<String>,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionApprovalsParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionApprovalsResult {
+    pub approvals: Vec<SessionApprovalInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionApprovalsClearResult {
+    pub cleared: usize,
+}
+
 pub enum OwnerNotification {
     Prompt(OwnerPromptNotification),
     Approval(OwnerApprovalNotification),
     Interrupt(OwnerInterruptNotification),
+    Interaction(OwnerInteractionNotification),
 }
 
 pub fn parse_event_notification(message: &RpcMessage) -> Option<SessionEventNotification> {
@@ -408,6 +708,9 @@ pub fn parse_owner_notification(message: &RpcMessage) -> Option<OwnerNotificatio
         "session/owner_interrupt" => serde_json::from_value(params)
             .ok()
             .map(OwnerNotification::Interrupt),
+        "session/owner_interaction" => serde_json::from_value(params)
+            .ok()
+            .map(OwnerNotification::Interaction),
         _ => None,
     }
 }

@@ -208,6 +208,10 @@ pub fn build_tools(
         }
         tools.push(Box::new(crate::plan_tool::EnterPlanModeTool::new()));
         tools.push(Box::new(crate::plan_tool::ExitPlanModeTool::new()));
+    } else if let Some(runtime) = &slots.ask_user {
+        tools.push(Box::new(crate::ask_user::AskUserTool::with_runtime(
+            Arc::clone(runtime),
+        )));
     }
 
     // Workers share the shell's `MEMORY.md` (both resolve it through

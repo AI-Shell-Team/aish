@@ -5,9 +5,11 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::message::user_message_parts;
 use crate::protocol::{
-    AgentEvent, AgentEventKind, ApprovalDecision, InputState, PromptStatus, RequestInfo,
-    RequestState, SessionInfo, SessionOwner, SessionPromptResult,
+    AgentEvent, AgentEventKind, ApprovalDecision, InputState, MessagePart, PromptStatus,
+    RequestInfo, RequestState, SessionInfo, SessionMessage, SessionOwner, SessionPromptResult,
+    SessionToolCall, REQUEST_KIND_QUESTION,
 };
 
 const SCHEMA: &str = r#"
@@ -19,7 +21,9 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
     model                TEXT NOT NULL,
     api_base             TEXT,
     active_turn_id       TEXT,
-    owner                TEXT NOT NULL DEFAULT 'daemon'
+    owner                TEXT NOT NULL DEFAULT 'daemon',
+    title                TEXT,
+    summary              TEXT
 );
 
 CREATE TABLE IF NOT EXISTS agent_events (
@@ -31,11 +35,23 @@ CREATE TABLE IF NOT EXISTS agent_events (
     PRIMARY KEY (session_id, seq)
 );
 
+CREATE TABLE IF NOT EXISTS agent_messages (
+    session_id  TEXT NOT NULL,
+    seq         INTEGER NOT NULL,
+    turn_id     TEXT,
+    role        TEXT NOT NULL,
+    payload     TEXT NOT NULL,
+    event_seq   INTEGER NOT NULL,
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (session_id, seq)
+);
+
 CREATE TABLE IF NOT EXISTS agent_inputs (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id        TEXT NOT NULL,
     client_input_id   TEXT NOT NULL,
     text              TEXT NOT NULL,
+    images            TEXT NOT NULL DEFAULT '[]',
     state             TEXT NOT NULL,
     admission_status  TEXT NOT NULL,
     admitted_seq      INTEGER NOT NULL,
@@ -52,6 +68,7 @@ CREATE TABLE IF NOT EXISTS agent_requests (
     payload      TEXT NOT NULL,
     state        TEXT NOT NULL,
     decision     TEXT,
+    response     TEXT,
     resolved_by  TEXT,
     resolved_at  TEXT,
     created_at   TEXT NOT NULL
@@ -59,6 +76,8 @@ CREATE TABLE IF NOT EXISTS agent_requests (
 
 CREATE INDEX IF NOT EXISTS idx_agent_requests_session_state
     ON agent_requests(session_id, state);
+CREATE INDEX IF NOT EXISTS idx_agent_messages_session_seq
+    ON agent_messages(session_id, seq);
 "#;
 
 #[derive(Debug, Clone)]
@@ -67,6 +86,7 @@ pub struct InputRecord {
     pub session_id: String,
     pub client_input_id: String,
     pub text: String,
+    pub images: Vec<String>,
     pub state: InputState,
     pub admission_status: PromptStatus,
     pub admitted_seq: i64,
@@ -97,25 +117,81 @@ impl AgentStore {
             .map_err(|e| format!("configure agent db: {e}"))?;
         conn.execute_batch(SCHEMA)
             .map_err(|e| format!("create agent schema: {e}"))?;
-        // Older MVP databases predate external shell sessions; add the owner
-        // column in place without rewriting existing rows.
-        let has_owner = conn
-            .prepare("PRAGMA table_info(agent_sessions)")
-            .map_err(|e| format!("inspect agent schema: {e}"))?
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(|e| format!("inspect agent schema rows: {e}"))?
-            .filter_map(Result::ok)
-            .any(|name| name == "owner");
-        if !has_owner {
-            conn.execute(
-                "ALTER TABLE agent_sessions ADD COLUMN owner TEXT NOT NULL DEFAULT 'daemon'",
-                [],
-            )
-            .map_err(|e| format!("migrate agent schema owner column: {e}"))?;
-        }
         let mut store = Self { conn };
+        store.migrate_schema()?;
+        store.backfill_messages_from_events()?;
         store.recover_stale_turns()?;
         Ok(store)
+    }
+
+    fn migrate_schema(&mut self) -> Result<(), String> {
+        let migrations = [
+            ("agent_sessions", "owner", "TEXT NOT NULL DEFAULT 'daemon'"),
+            ("agent_sessions", "title", "TEXT"),
+            ("agent_sessions", "summary", "TEXT"),
+            ("agent_inputs", "images", "TEXT NOT NULL DEFAULT '[]'"),
+            ("agent_requests", "response", "TEXT"),
+        ];
+        for (table, column, definition) in migrations {
+            let exists = self
+                .conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .map_err(|e| format!("inspect {table} schema: {e}"))?
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| format!("inspect {table} schema rows: {e}"))?
+                .filter_map(Result::ok)
+                .any(|name| name == column);
+            if !exists {
+                self.conn
+                    .execute(
+                        &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                        [],
+                    )
+                    .map_err(|e| format!("migrate {table}.{column}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Persist legacy user/assistant events into `agent_messages` for databases
+    /// created before the canonical message table existed.
+    fn backfill_messages_from_events(&mut self) -> Result<(), String> {
+        let sessions: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT s.id FROM agent_sessions s
+                     WHERE NOT EXISTS (SELECT 1 FROM agent_messages m WHERE m.session_id = s.id)
+                       AND EXISTS (SELECT 1 FROM agent_events e WHERE e.session_id = s.id
+                                   AND e.kind IN (?1, ?2))",
+                )
+                .map_err(|e| format!("prepare message backfill: {e}"))?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        AgentEventKind::UserMessage.as_str(),
+                        AgentEventKind::AssistantMessage.as_str()
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|e| format!("query message backfill: {e}"))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        for session_id in sessions {
+            let events = self.events_after(&session_id, None)?;
+            let tx = self
+                .conn
+                .unchecked_transaction()
+                .map_err(|e| format!("start message backfill transaction: {e}"))?;
+            for event in events {
+                if let Some(message) = message_from_event(&event) {
+                    insert_message_on(&tx, &session_id, message, event.seq)?;
+                }
+            }
+            tx.commit()
+                .map_err(|e| format!("commit message backfill: {e}"))?;
+        }
+        Ok(())
     }
 
     /// Clean up rows left active by an unclean daemon exit: no executor is
@@ -191,11 +267,13 @@ impl AgentStore {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_session(
         &mut self,
         cwd: &str,
         model: &str,
         api_base: Option<&str>,
+        title: Option<&str>,
     ) -> Result<SessionInfo, String> {
         insert_session_on(
             &self.conn,
@@ -203,6 +281,7 @@ impl AgentStore {
             cwd,
             model,
             api_base,
+            title,
             SessionOwner::Daemon,
         )
     }
@@ -218,7 +297,96 @@ impl AgentStore {
             .filter(|id| !id.trim().is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        insert_session_on(&self.conn, id, cwd, model, api_base, SessionOwner::External)
+        insert_session_on(
+            &self.conn,
+            id,
+            cwd,
+            model,
+            api_base,
+            None,
+            SessionOwner::External,
+        )
+    }
+
+    pub fn update_session(
+        &mut self,
+        session_id: &str,
+        title: Option<&str>,
+        summary: Option<&str>,
+        cwd: Option<&str>,
+        model: Option<&str>,
+        api_base: Option<&str>,
+    ) -> Result<SessionInfo, String> {
+        let mut session = self
+            .get_session(session_id)?
+            .ok_or_else(|| format!("session not found: {session_id}"))?;
+        if let Some(value) = title {
+            session.title = (!value.trim().is_empty()).then(|| value.to_string());
+        }
+        if let Some(value) = summary {
+            session.summary = (!value.trim().is_empty()).then(|| value.to_string());
+        }
+        if let Some(value) = cwd {
+            session.cwd = value.to_string();
+        }
+        if let Some(value) = model {
+            session.model = value.to_string();
+        }
+        if let Some(value) = api_base {
+            session.api_base = (!value.trim().is_empty()).then(|| value.to_string());
+        }
+        let updated_at = now_string();
+        self.conn
+            .execute(
+                "UPDATE agent_sessions
+                 SET title = ?1, summary = ?2, cwd = ?3, model = ?4, api_base = ?5, updated_at = ?6
+                 WHERE id = ?7",
+                params![
+                    session.title,
+                    session.summary,
+                    session.cwd,
+                    session.model,
+                    session.api_base,
+                    updated_at,
+                    session_id
+                ],
+            )
+            .map_err(|e| format!("update session: {e}"))?;
+        session.updated_at = updated_at;
+        Ok(session)
+    }
+
+    pub fn delete_session(&mut self, session_id: &str) -> Result<bool, String> {
+        let Some(session) = self.get_session(session_id)? else {
+            return Ok(false);
+        };
+        if session.active_turn_id.is_some() {
+            return Err(format!("session {session_id} has an active turn"));
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("start session delete transaction: {e}"))?;
+        for table in [
+            "agent_events",
+            "agent_messages",
+            "agent_inputs",
+            "agent_requests",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE session_id = ?1"),
+                params![session_id],
+            )
+            .map_err(|e| format!("delete session {table}: {e}"))?;
+        }
+        tx.execute(
+            "DELETE FROM agent_sessions WHERE id = ?1",
+            params![session_id],
+        )
+        .map_err(|e| format!("delete session: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit session delete: {e}"))?;
+        Ok(true)
     }
 
     pub fn delete_external_session(&mut self, session_id: &str) -> Result<bool, String> {
@@ -228,33 +396,17 @@ impl AgentStore {
         if session.owner != SessionOwner::External {
             return Err(format!("session {session_id} is not externally owned"));
         }
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|e| format!("start external delete transaction: {e}"))?;
-        for table in ["agent_events", "agent_inputs", "agent_requests"] {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE session_id = ?1"),
-                params![session_id],
-            )
-            .map_err(|e| format!("delete external {table}: {e}"))?;
-        }
-        tx.execute(
-            "DELETE FROM agent_sessions WHERE id = ?1",
-            params![session_id],
-        )
-        .map_err(|e| format!("delete external session: {e}"))?;
-        tx.commit()
-            .map_err(|e| format!("commit external delete: {e}"))?;
-        Ok(true)
+        self.delete_session(session_id)
     }
 
     pub fn list_sessions(&self) -> Result<Vec<SessionInfo>, String> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, created_at, updated_at, cwd, model, api_base, active_turn_id, owner
-                 FROM agent_sessions ORDER BY updated_at DESC, id ASC",
+                "SELECT s.id, s.created_at, s.updated_at, s.cwd, s.model, s.api_base,
+                        s.active_turn_id, s.owner, s.title, s.summary,
+                        (SELECT COUNT(*) FROM agent_messages m WHERE m.session_id = s.id)
+                 FROM agent_sessions s ORDER BY s.updated_at DESC, s.id ASC",
             )
             .map_err(|e| format!("prepare list sessions: {e}"))?;
         let rows = stmt
@@ -270,8 +422,10 @@ impl AgentStore {
     pub fn get_session(&self, session_id: &str) -> Result<Option<SessionInfo>, String> {
         self.conn
             .query_row(
-                "SELECT id, created_at, updated_at, cwd, model, api_base, active_turn_id, owner
-                 FROM agent_sessions WHERE id = ?1",
+                "SELECT s.id, s.created_at, s.updated_at, s.cwd, s.model, s.api_base,
+                        s.active_turn_id, s.owner, s.title, s.summary,
+                        (SELECT COUNT(*) FROM agent_messages m WHERE m.session_id = s.id)
+                 FROM agent_sessions s WHERE s.id = ?1",
                 params![session_id],
                 row_to_session,
             )
@@ -301,6 +455,9 @@ impl AgentStore {
             .unchecked_transaction()
             .map_err(|e| format!("start external event transaction: {e}"))?;
         let event = append_event_on(&tx, session_id, kind, data)?;
+        if let Some(message) = message_from_event(&event) {
+            insert_message_on(&tx, session_id, message, event.seq)?;
+        }
         match kind {
             AgentEventKind::TurnStarted => {
                 if let Some(turn_id) = event.data.get("turn_id").and_then(Value::as_str) {
@@ -317,6 +474,134 @@ impl AgentStore {
         tx.commit()
             .map_err(|e| format!("commit external event: {e}"))?;
         Ok(event)
+    }
+
+    pub fn load_history_messages(&self, session_id: &str) -> Result<Vec<SessionMessage>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT payload FROM agent_messages
+                 WHERE session_id = ?1 ORDER BY seq ASC",
+            )
+            .map_err(|e| format!("prepare history messages: {e}"))?;
+        let rows = stmt
+            .query_map(params![session_id], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("query history messages: {e}"))?;
+        let mut messages = Vec::new();
+        for row in rows {
+            let payload = row.map_err(|e| format!("read history message: {e}"))?;
+            let message: SessionMessage = serde_json::from_str(&payload)
+                .map_err(|e| format!("decode history message: {e}"))?;
+            messages.push(message);
+        }
+        Ok(messages)
+    }
+
+    pub fn messages_page(
+        &self,
+        session_id: &str,
+        before_seq: Option<i64>,
+        limit: u32,
+    ) -> Result<(Vec<SessionMessage>, bool, u64), String> {
+        let total: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_messages WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("count messages: {e}"))?;
+        let before = before_seq.unwrap_or(i64::MAX);
+        let available: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_messages WHERE session_id = ?1 AND seq < ?2",
+                params![session_id, before],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("count available messages: {e}"))?;
+        let limit = limit.clamp(1, 500);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT payload FROM agent_messages
+                 WHERE session_id = ?1 AND seq < ?2
+                 ORDER BY seq DESC LIMIT ?3",
+            )
+            .map_err(|e| format!("prepare message page: {e}"))?;
+        let rows = stmt
+            .query_map(params![session_id, before, limit], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|e| format!("query message page: {e}"))?;
+        let mut messages = Vec::new();
+        for row in rows {
+            let payload = row.map_err(|e| format!("read message page: {e}"))?;
+            let message: SessionMessage =
+                serde_json::from_str(&payload).map_err(|e| format!("decode message page: {e}"))?;
+            messages.push(message);
+        }
+        messages.reverse();
+        let has_more = available > messages.len() as i64;
+        Ok((messages, has_more, total as u64))
+    }
+
+    /// Remove messages after `keep_messages`. Events and input ledger rows stay
+    /// append-only; the service appends a `session_rewound` event for clients.
+    pub fn undo_to_message(&mut self, session_id: &str, keep_messages: u32) -> Result<(), String> {
+        let Some(session) = self.get_session(session_id)? else {
+            return Err(format!("session not found: {session_id}"));
+        };
+        if session.active_turn_id.is_some() {
+            return Err(format!("session {session_id} has an active turn"));
+        }
+        let total: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_messages WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("count messages: {e}"))?;
+        let keep = keep_messages as i64;
+        if keep > total {
+            return Err(format!(
+                "cannot keep {keep_messages} messages; session has {total}"
+            ));
+        }
+        if keep > 0 && keep < total {
+            let next_role: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT json_extract(payload, '$.role') FROM agent_messages
+                     WHERE session_id = ?1 AND seq = ?2",
+                    params![session_id, keep + 1],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("query next message role: {e}"))?;
+            if next_role.as_deref() == Some("tool") {
+                return Err(format!(
+                    "cannot undo to message {keep_messages}: it would keep a tool call without its result"
+                ));
+            }
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("start undo transaction: {e}"))?;
+        tx.execute(
+            "DELETE FROM agent_messages WHERE session_id = ?1 AND seq > ?2",
+            params![session_id, keep],
+        )
+        .map_err(|e| format!("delete undone messages: {e}"))?;
+        tx.execute(
+            "UPDATE agent_sessions SET updated_at = ?1 WHERE id = ?2",
+            params![now_string(), session_id],
+        )
+        .map_err(|e| format!("update session timestamp: {e}"))?;
+        tx.commit().map_err(|e| format!("commit undo: {e}"))?;
+        Ok(())
     }
 
     pub fn last_seq(&self, session_id: &str) -> Result<i64, String> {
@@ -359,7 +644,7 @@ impl AgentStore {
     ) -> Result<Option<InputRecord>, String> {
         self.conn
             .query_row(
-                "SELECT id, session_id, client_input_id, text, state, admission_status,
+                "SELECT id, session_id, client_input_id, text, images, state, admission_status,
                         admitted_seq, turn_id, created_at
                  FROM agent_inputs WHERE session_id = ?1 AND client_input_id = ?2",
                 params![session_id, client_input_id],
@@ -372,7 +657,7 @@ impl AgentStore {
     pub fn next_queued_input(&self, session_id: &str) -> Result<Option<InputRecord>, String> {
         self.conn
             .query_row(
-                "SELECT id, session_id, client_input_id, text, state, admission_status,
+                "SELECT id, session_id, client_input_id, text, images, state, admission_status,
                         admitted_seq, turn_id, created_at
                  FROM agent_inputs
                  WHERE session_id = ?1 AND state = ?2
@@ -384,12 +669,31 @@ impl AgentStore {
             .map_err(|e| format!("query queued input: {e}"))
     }
 
+    pub fn list_inputs(&self, session_id: &str) -> Result<Vec<InputRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, session_id, client_input_id, text, images, state, admission_status,
+                        admitted_seq, turn_id, created_at
+                 FROM agent_inputs WHERE session_id = ?1 ORDER BY admitted_seq ASC, id ASC",
+            )
+            .map_err(|e| format!("prepare list inputs: {e}"))?;
+        let rows = stmt
+            .query_map(params![session_id], row_to_input)
+            .map_err(|e| format!("query inputs: {e}"))?;
+        let mut inputs = Vec::new();
+        for row in rows {
+            inputs.push(row.map_err(|e| format!("read input: {e}"))?);
+        }
+        Ok(inputs)
+    }
+
     pub fn pending_requests(&self, session_id: &str) -> Result<Vec<RequestInfo>, String> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, session_id, turn_id, kind, payload, state, decision, resolved_by,
-                        resolved_at, created_at
+                "SELECT id, session_id, turn_id, kind, payload, state, decision, response,
+                        resolved_by, resolved_at, created_at
                  FROM agent_requests
                  WHERE session_id = ?1 AND state = ?2 ORDER BY created_at ASC, id ASC",
             )
@@ -416,19 +720,21 @@ impl AgentStore {
         session_id: &str,
         input_id: &str,
         text: &str,
+        images: &[String],
         turn_id: &str,
-    ) -> Result<(AgentEvent, AgentEvent, InputRecord, Vec<AgentEvent>), String> {
+    ) -> Result<(AgentEvent, AgentEvent, InputRecord), String> {
         let tx = self
             .conn
             .unchecked_transaction()
             .map_err(|e| format!("start prompt admission transaction: {e}"))?;
-        let (user_event, turn_event, history) =
-            append_turn_start_on(&tx, session_id, input_id, text, turn_id)?;
+        let (user_event, turn_event) =
+            append_turn_start_on(&tx, session_id, input_id, text, images, turn_id)?;
         let input = insert_input_on(
             &tx,
             session_id,
             input_id,
             text,
+            images,
             InputState::Running,
             PromptStatus::Started,
             user_event.seq,
@@ -436,7 +742,7 @@ impl AgentStore {
         )?;
         tx.commit()
             .map_err(|e| format!("commit prompt admission: {e}"))?;
-        Ok((user_event, turn_event, input, history))
+        Ok((user_event, turn_event, input))
     }
 
     pub fn queue_input_atomic(
@@ -444,6 +750,7 @@ impl AgentStore {
         session_id: &str,
         input_id: &str,
         text: &str,
+        images: &[String],
     ) -> Result<(AgentEvent, InputRecord), String> {
         let tx = self
             .conn
@@ -453,13 +760,14 @@ impl AgentStore {
             &tx,
             session_id,
             AgentEventKind::InputQueued,
-            json!({"input_id": input_id, "text": text}),
+            json!({"input_id": input_id, "text": text, "images": images}),
         )?;
         let input = insert_input_on(
             &tx,
             session_id,
             input_id,
             text,
+            images,
             InputState::Queued,
             PromptStatus::Queued,
             event.seq,
@@ -475,22 +783,60 @@ impl AgentStore {
         session_id: &str,
         queued: &InputRecord,
         turn_id: &str,
-    ) -> Result<(AgentEvent, AgentEvent, Vec<AgentEvent>), String> {
+    ) -> Result<(AgentEvent, AgentEvent), String> {
         let tx = self
             .conn
             .unchecked_transaction()
             .map_err(|e| format!("start prompt promotion transaction: {e}"))?;
         mark_input_running_on(&tx, queued.row_id, turn_id)?;
-        let (user_event, turn_event, history) = append_turn_start_on(
+        let (user_event, turn_event) = append_turn_start_on(
             &tx,
             session_id,
             &queued.client_input_id,
             &queued.text,
+            &queued.images,
             turn_id,
         )?;
         tx.commit()
             .map_err(|e| format!("commit prompt promotion: {e}"))?;
-        Ok((user_event, turn_event, history))
+        Ok((user_event, turn_event))
+    }
+
+    pub fn cancel_queued_input(
+        &mut self,
+        session_id: &str,
+        input_id: &str,
+    ) -> Result<Option<AgentEvent>, String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("start input cancellation transaction: {e}"))?;
+        let row: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, text FROM agent_inputs
+                 WHERE session_id = ?1 AND client_input_id = ?2 AND state = ?3",
+                params![session_id, input_id, InputState::Queued.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("query queued input: {e}"))?;
+        let Some((row_id, text)) = row else {
+            return Ok(None);
+        };
+        tx.execute(
+            "UPDATE agent_inputs SET state = ?1 WHERE id = ?2",
+            params![InputState::Cancelled.as_str(), row_id],
+        )
+        .map_err(|e| format!("cancel queued input: {e}"))?;
+        let event = append_event_on(
+            &tx,
+            session_id,
+            AgentEventKind::InputCancelled,
+            json!({"input_id": input_id, "text": text}),
+        )?;
+        tx.commit()
+            .map_err(|e| format!("commit input cancellation: {e}"))?;
+        Ok(Some(event))
     }
 
     pub fn set_session_owner(
@@ -572,6 +918,7 @@ impl AgentStore {
         input_row_id: i64,
         input_state: InputState,
         assistant_text: Option<&str>,
+        extra_messages: Vec<SessionMessage>,
         terminal_kind: AgentEventKind,
         terminal_data: Value,
     ) -> Result<Vec<AgentEvent>, String> {
@@ -595,6 +942,10 @@ impl AgentStore {
             terminal_kind,
             terminal_data,
         )?);
+        let event_seq = events.last().map(|event| event.seq).unwrap_or(0);
+        for message in extra_messages {
+            insert_message_on(&tx, session_id, message, event_seq)?;
+        }
         set_active_turn_on(&tx, session_id, None)?;
         tx.commit()
             .map_err(|e| format!("commit turn completion: {e}"))?;
@@ -625,15 +976,76 @@ impl AgentStore {
             .unchecked_transaction()
             .map_err(|e| format!("start request creation transaction: {e}"))?;
         insert_request_on(&tx, request)?;
-        let event = append_event_on(
-            &tx,
-            &request.session_id,
-            AgentEventKind::ApprovalRequested,
-            json!({"request": request}),
-        )?;
+        let kind = if request.kind == REQUEST_KIND_QUESTION {
+            AgentEventKind::InteractionRequested
+        } else {
+            AgentEventKind::ApprovalRequested
+        };
+        let event = append_event_on(&tx, &request.session_id, kind, json!({"request": request}))?;
         tx.commit()
             .map_err(|e| format!("commit request creation: {e}"))?;
         Ok(event)
+    }
+
+    pub fn resolve_interaction_with_event(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+        response: Value,
+        resolved_by: &str,
+    ) -> Result<(ResolveRequestOutcome, Option<AgentEvent>), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("start interaction resolution transaction: {e}"))?;
+        let now = now_string();
+        let response_json =
+            serde_json::to_string(&response).map_err(|e| format!("encode response: {e}"))?;
+        let changed = tx
+            .execute(
+                "UPDATE agent_requests
+                 SET state = ?1, response = ?2, resolved_by = ?3, resolved_at = ?4
+                 WHERE id = ?5 AND session_id = ?6 AND state = ?7 AND kind = ?8",
+                params![
+                    RequestState::Resolved.as_str(),
+                    response_json,
+                    resolved_by,
+                    now,
+                    request_id,
+                    session_id,
+                    RequestState::Pending.as_str(),
+                    REQUEST_KIND_QUESTION
+                ],
+            )
+            .map_err(|e| format!("resolve interaction: {e}"))?;
+        let outcome = if changed == 1 {
+            let request = get_request_on(&tx, request_id)?
+                .ok_or_else(|| format!("resolved interaction disappeared: {request_id}"))?;
+            ResolveRequestOutcome::Resolved(request)
+        } else {
+            match get_request_on(&tx, request_id)? {
+                Some(request) if request.session_id == session_id => {
+                    ResolveRequestOutcome::AlreadyResolved(request)
+                }
+                _ => ResolveRequestOutcome::NotFound,
+            }
+        };
+        let event = match &outcome {
+            ResolveRequestOutcome::Resolved(_) => Some(append_event_on(
+                &tx,
+                session_id,
+                AgentEventKind::InteractionResolved,
+                json!({
+                    "request_id": request_id,
+                    "response": response,
+                    "resolved_by": resolved_by,
+                }),
+            )?),
+            _ => None,
+        };
+        tx.commit()
+            .map_err(|e| format!("commit interaction resolution: {e}"))?;
+        Ok((outcome, event))
     }
 
     pub fn resolve_request_with_event(
@@ -715,14 +1127,15 @@ fn insert_session_on(
     cwd: &str,
     model: &str,
     api_base: Option<&str>,
+    title: Option<&str>,
     owner: SessionOwner,
 ) -> Result<SessionInfo, String> {
     let now = now_string();
     conn.execute(
         "INSERT INTO agent_sessions
-         (id, created_at, updated_at, cwd, model, api_base, active_turn_id, owner)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
-        params![id, now, now, cwd, model, api_base, owner.as_str()],
+         (id, created_at, updated_at, cwd, model, api_base, active_turn_id, owner, title, summary)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, NULL)",
+        params![id, now, now, cwd, model, api_base, owner.as_str(), title],
     )
     .map_err(|e| format!("insert agent session: {e}"))?;
     Ok(SessionInfo {
@@ -734,37 +1147,10 @@ fn insert_session_on(
         api_base: api_base.map(str::to_string),
         active_turn_id: None,
         owner,
+        title: title.map(str::to_string),
+        summary: None,
+        message_count: 0,
     })
-}
-
-fn history_before_on(
-    conn: &Connection,
-    session_id: &str,
-    before_seq: i64,
-) -> Result<Vec<AgentEvent>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT seq, kind, data, created_at FROM agent_events
-             WHERE session_id = ?1 AND seq < ?2 AND kind IN (?3, ?4)
-             ORDER BY seq ASC",
-        )
-        .map_err(|e| format!("prepare history events: {e}"))?;
-    let rows = stmt
-        .query_map(
-            params![
-                session_id,
-                before_seq,
-                AgentEventKind::UserMessage.as_str(),
-                AgentEventKind::AssistantMessage.as_str()
-            ],
-            row_to_event,
-        )
-        .map_err(|e| format!("query history events: {e}"))?;
-    let mut events = Vec::new();
-    for row in rows {
-        events.push(row.map_err(|e| format!("read history event: {e}"))?);
-    }
-    Ok(events)
 }
 
 fn append_event_on(
@@ -818,21 +1204,25 @@ fn insert_input_on(
     session_id: &str,
     client_input_id: &str,
     text: &str,
+    images: &[String],
     state: InputState,
     admission_status: PromptStatus,
     admitted_seq: i64,
     turn_id: Option<&str>,
 ) -> Result<InputRecord, String> {
     let now = now_string();
+    let images_json =
+        serde_json::to_string(images).map_err(|e| format!("encode input images: {e}"))?;
     conn.execute(
         "INSERT INTO agent_inputs
-         (session_id, client_input_id, text, state, admission_status, admitted_seq,
+         (session_id, client_input_id, text, images, state, admission_status, admitted_seq,
           turn_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             session_id,
             client_input_id,
             text,
+            images_json,
             state.as_str(),
             admission_status.as_str(),
             admitted_seq,
@@ -847,6 +1237,7 @@ fn insert_input_on(
         session_id: session_id.to_string(),
         client_input_id: client_input_id.to_string(),
         text: text.to_string(),
+        images: images.to_vec(),
         state,
         admission_status,
         admitted_seq,
@@ -860,13 +1251,19 @@ fn append_turn_start_on(
     session_id: &str,
     input_id: &str,
     text: &str,
+    images: &[String],
     turn_id: &str,
-) -> Result<(AgentEvent, AgentEvent, Vec<AgentEvent>), String> {
+) -> Result<(AgentEvent, AgentEvent), String> {
     let user_event = append_event_on(
         conn,
         session_id,
         AgentEventKind::UserMessage,
-        json!({"input_id": input_id, "text": text, "turn_id": turn_id}),
+        json!({
+            "input_id": input_id,
+            "text": text,
+            "images": images,
+            "turn_id": turn_id,
+        }),
     )?;
     let turn_event = append_event_on(
         conn,
@@ -874,9 +1271,168 @@ fn append_turn_start_on(
         AgentEventKind::TurnStarted,
         json!({"turn_id": turn_id, "input_id": input_id}),
     )?;
-    let history = history_before_on(conn, session_id, user_event.seq)?;
+    if let Some(message) = message_from_event(&user_event) {
+        insert_message_on(conn, session_id, message, user_event.seq)?;
+    }
     set_active_turn_on(conn, session_id, Some(turn_id))?;
-    Ok((user_event, turn_event, history))
+    Ok((user_event, turn_event))
+}
+
+fn message_from_event(event: &AgentEvent) -> Option<SessionMessage> {
+    let turn_id = event
+        .data
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let (role, content, tool_calls, tool_call_id, name, reasoning_content) = match event.kind {
+        AgentEventKind::UserMessage => {
+            let text = event
+                .data
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let images = event
+                .data
+                .get("images")
+                .and_then(Value::as_array)
+                .map(|paths| {
+                    paths
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            (
+                "user",
+                user_message_parts(text, &images),
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+        }
+        AgentEventKind::AssistantMessage => {
+            let text = event
+                .data
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let reasoning = event
+                .data
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            (
+                "assistant",
+                user_message_parts(text, &[]),
+                Vec::new(),
+                None,
+                None,
+                reasoning,
+            )
+        }
+        AgentEventKind::ToolStarted => {
+            let tool_call_id = event.data.get("tool_call_id").and_then(Value::as_str)?;
+            let tool = event
+                .data
+                .get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let arguments = event
+                .data
+                .get("args")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| value.to_string())
+                })
+                .unwrap_or_else(|| "{}".to_string());
+            (
+                "assistant",
+                Vec::new(),
+                vec![SessionToolCall {
+                    id: tool_call_id.to_string(),
+                    name: tool,
+                    arguments,
+                }],
+                None,
+                None,
+                None,
+            )
+        }
+        AgentEventKind::ToolCompleted => {
+            let tool_call_id = event.data.get("tool_call_id").and_then(Value::as_str)?;
+            let output = event
+                .data
+                .get("output_full")
+                .and_then(Value::as_str)
+                .or_else(|| event.data.get("output_preview").and_then(Value::as_str))
+                .unwrap_or_default()
+                .to_string();
+            let name = event
+                .data
+                .get("tool")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            (
+                "tool",
+                vec![MessagePart::Text { text: output }],
+                Vec::new(),
+                Some(tool_call_id.to_string()),
+                name,
+                None,
+            )
+        }
+        _ => return None,
+    };
+    Some(SessionMessage {
+        seq: 0,
+        turn_id,
+        role: role.to_string(),
+        content,
+        tool_calls,
+        tool_call_id,
+        name,
+        reasoning_content,
+        created_at: event.created_at.clone(),
+    })
+}
+
+fn insert_message_on(
+    conn: &Connection,
+    session_id: &str,
+    mut message: SessionMessage,
+    event_seq: i64,
+) -> Result<SessionMessage, String> {
+    let seq: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM agent_messages WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(|e| format!("query last message seq: {e}"))?
+        + 1;
+    message.seq = seq;
+    let payload = serde_json::to_string(&message).map_err(|e| format!("encode message: {e}"))?;
+    conn.execute(
+        "INSERT INTO agent_messages
+         (session_id, seq, turn_id, role, payload, event_seq, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            session_id,
+            seq,
+            message.turn_id,
+            message.role,
+            payload,
+            event_seq,
+            message.created_at
+        ],
+    )
+    .map_err(|e| format!("insert message: {e}"))?;
+    Ok(message)
 }
 
 fn set_active_turn_on(
@@ -931,11 +1487,17 @@ fn finish_input_on(conn: &Connection, row_id: i64, state: InputState) -> Result<
 fn insert_request_on(conn: &Connection, request: &RequestInfo) -> Result<(), String> {
     let payload =
         serde_json::to_string(&request.payload).map_err(|e| format!("encode request: {e}"))?;
+    let response = request
+        .response
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| format!("encode response: {e}"))?;
     conn.execute(
         "INSERT INTO agent_requests
-         (id, session_id, turn_id, kind, payload, state, decision, resolved_by,
+         (id, session_id, turn_id, kind, payload, state, decision, response, resolved_by,
           resolved_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             request.id,
             request.session_id,
@@ -944,6 +1506,7 @@ fn insert_request_on(conn: &Connection, request: &RequestInfo) -> Result<(), Str
             payload,
             request.state.as_str(),
             request.decision.map(ApprovalDecision::as_str),
+            response,
             request.resolved_by,
             request.resolved_at,
             request.created_at
@@ -955,7 +1518,7 @@ fn insert_request_on(conn: &Connection, request: &RequestInfo) -> Result<(), Str
 
 fn get_request_on(conn: &Connection, request_id: &str) -> Result<Option<RequestInfo>, String> {
     conn.query_row(
-        "SELECT id, session_id, turn_id, kind, payload, state, decision, resolved_by,
+        "SELECT id, session_id, turn_id, kind, payload, state, decision, response, resolved_by,
                 resolved_at, created_at
          FROM agent_requests WHERE id = ?1",
         params![request_id],
@@ -1008,6 +1571,15 @@ fn cancel_pending_request_on(
     request_id: &str,
     now: &str,
 ) -> Result<Option<AgentEvent>, String> {
+    let kind: Option<String> = conn
+        .query_row(
+            "SELECT kind FROM agent_requests
+             WHERE id = ?1 AND session_id = ?2 AND state = ?3",
+            params![request_id, session_id, RequestState::Pending.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("query pending request kind: {e}"))?;
     let changed = conn
         .execute(
             "UPDATE agent_requests
@@ -1025,12 +1597,21 @@ fn cancel_pending_request_on(
     if changed == 0 {
         return Ok(None);
     }
-    Ok(Some(append_event_on(
-        conn,
-        session_id,
-        AgentEventKind::ApprovalResolved,
-        json!({"request_id": request_id, "decision": "cancelled"}),
-    )?))
+    if kind.as_deref() == Some(REQUEST_KIND_QUESTION) {
+        Ok(Some(append_event_on(
+            conn,
+            session_id,
+            AgentEventKind::InteractionResolved,
+            json!({"request_id": request_id, "response": {"cancelled": true}}),
+        )?))
+    } else {
+        Ok(Some(append_event_on(
+            conn,
+            session_id,
+            AgentEventKind::ApprovalResolved,
+            json!({"request_id": request_id, "decision": "cancelled"}),
+        )?))
+    }
 }
 
 fn now_string() -> String {
@@ -1072,6 +1653,9 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
         api_base: row.get(5)?,
         active_turn_id: row.get(6)?,
         owner: SessionOwner::parse(&owner).ok_or_else(|| column_parse_error(7, "owner"))?,
+        title: row.get(8)?,
+        summary: row.get(9)?,
+        message_count: row.get::<_, i64>(10)?.max(0) as u64,
     })
 }
 
@@ -1087,19 +1671,22 @@ fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentEvent> {
 }
 
 fn row_to_input(row: &rusqlite::Row<'_>) -> rusqlite::Result<InputRecord> {
-    let state: String = row.get(4)?;
-    let admission_status: String = row.get(5)?;
+    let images_json: String = row.get(4)?;
+    let images: Vec<String> = serde_json::from_str(&images_json).unwrap_or_default();
+    let state: String = row.get(5)?;
+    let admission_status: String = row.get(6)?;
     Ok(InputRecord {
         row_id: row.get(0)?,
         session_id: row.get(1)?,
         client_input_id: row.get(2)?,
         text: row.get(3)?,
-        state: InputState::parse(&state).ok_or_else(|| column_parse_error(4, "input state"))?,
+        images,
+        state: InputState::parse(&state).ok_or_else(|| column_parse_error(5, "input state"))?,
         admission_status: PromptStatus::parse(&admission_status)
-            .ok_or_else(|| column_parse_error(5, "admission status"))?,
-        admitted_seq: row.get(6)?,
-        turn_id: row.get(7)?,
-        created_at: row.get(8)?,
+            .ok_or_else(|| column_parse_error(6, "admission status"))?,
+        admitted_seq: row.get(7)?,
+        turn_id: row.get(8)?,
+        created_at: row.get(9)?,
     })
 }
 
@@ -1113,6 +1700,12 @@ fn row_to_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestInfo> {
             Some(ApprovalDecision::parse(value).ok_or_else(|| column_parse_error(6, "decision"))?)
         }
     };
+    let response: Option<String> = row.get(7)?;
+    let response = response
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| column_parse_error(7, &format!("response ({e})")))?;
     Ok(RequestInfo {
         id: row.get(0)?,
         session_id: row.get(1)?,
@@ -1121,8 +1714,9 @@ fn row_to_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestInfo> {
         payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
         state: RequestState::parse(&state).ok_or_else(|| column_parse_error(5, "request state"))?,
         decision,
-        resolved_by: row.get(7)?,
-        resolved_at: row.get(8)?,
-        created_at: row.get(9)?,
+        response,
+        resolved_by: row.get(8)?,
+        resolved_at: row.get(9)?,
+        created_at: row.get(10)?,
     })
 }

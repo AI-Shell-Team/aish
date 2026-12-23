@@ -267,6 +267,8 @@ mod tests {
         ) -> Result<crate::executor::TurnOutcome, crate::executor::TurnFailure> {
             Ok(crate::executor::TurnOutcome {
                 text: String::new(),
+                messages: Vec::new(),
+                usage: Default::default(),
             })
         }
     }
