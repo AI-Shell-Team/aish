@@ -961,6 +961,62 @@ impl AgentService {
     }
 
     async fn emit_delta(&self, session_id: &str, turn_id: &str, delta: &str, accumulated: &str) {
+        self.emit_turn_event(
+            session_id,
+            turn_id,
+            "assistant_delta",
+            json!({
+                "turn_id": turn_id,
+                "delta": delta,
+                "accumulated": accumulated,
+            }),
+        )
+        .await;
+    }
+
+    async fn emit_tool_started(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        tool: &str,
+        args_preview: &str,
+    ) {
+        self.emit_turn_event(
+            session_id,
+            turn_id,
+            "tool_started",
+            json!({
+                "turn_id": turn_id,
+                "tool": tool,
+                "args_preview": args_preview,
+            }),
+        )
+        .await;
+    }
+
+    async fn emit_tool_completed(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        tool: &str,
+        ok: bool,
+        output_preview: &str,
+    ) {
+        self.emit_turn_event(
+            session_id,
+            turn_id,
+            "tool_completed",
+            json!({
+                "turn_id": turn_id,
+                "tool": tool,
+                "ok": ok,
+                "output_preview": output_preview,
+            }),
+        )
+        .await;
+    }
+
+    async fn emit_turn_event(&self, session_id: &str, turn_id: &str, kind: &str, data: Value) {
         let mut inner = self.inner.lock().await;
         let active_matches = inner
             .active_turns
@@ -969,15 +1025,7 @@ impl AgentService {
         if !active_matches {
             return;
         }
-        if let Ok(event) = inner.store.append_event(
-            session_id,
-            "assistant_delta",
-            json!({
-                "turn_id": turn_id,
-                "delta": delta,
-                "accumulated": accumulated,
-            }),
-        ) {
+        if let Ok(event) = inner.store.append_event(session_id, kind, data) {
             broadcast_event(&inner, session_id, &event);
         }
     }
@@ -1056,6 +1104,18 @@ impl TurnSink for ServiceTurnSink {
     async fn emit_delta(&self, delta: &str, accumulated: &str) {
         self.service
             .emit_delta(&self.session_id, &self.turn_id, delta, accumulated)
+            .await;
+    }
+
+    async fn emit_tool_started(&self, tool: &str, args_preview: &str) {
+        self.service
+            .emit_tool_started(&self.session_id, &self.turn_id, tool, args_preview)
+            .await;
+    }
+
+    async fn emit_tool_completed(&self, tool: &str, ok: bool, output_preview: &str) {
+        self.service
+            .emit_tool_completed(&self.session_id, &self.turn_id, tool, ok, output_preview)
             .await;
     }
 
