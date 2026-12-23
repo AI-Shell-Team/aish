@@ -932,19 +932,20 @@ mod tests {
     use super::*;
 
     fn test_config() -> ConfigModel {
-        let mut config = ConfigModel::default();
-        config.model = "primary-model".into();
-        config.api_base = "https://primary.example/v1".into();
-        config.api_key = "primary-key".into();
-        config.api_accounts = vec![aish_config::ApiAccountConfig {
-            name: "Alt".into(),
-            api_key: "alt-key".into(),
-            api_base: Some("https://alt.example/v1".into()),
-            model: Some("alt-model".into()),
-            weight: 1,
-            disabled: false,
-        }];
-        config
+        ConfigModel {
+            model: "primary-model".into(),
+            api_base: "https://primary.example/v1".into(),
+            api_key: "primary-key".into(),
+            api_accounts: vec![aish_config::ApiAccountConfig {
+                name: "Alt".into(),
+                api_key: "alt-key".into(),
+                api_base: Some("https://alt.example/v1".into()),
+                model: Some("alt-model".into()),
+                weight: 1,
+                disabled: false,
+            }],
+            ..ConfigModel::default()
+        }
     }
 
     #[test]

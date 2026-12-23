@@ -135,11 +135,11 @@ fn content_to_parts(content: &MessageContent) -> Vec<MessagePart> {
         }
         MessageContent::Blocks(blocks) => blocks
             .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(MessagePart::Text { text: text.clone() }),
-                ContentBlock::ImageUrl { image_url } => Some(MessagePart::Image {
+            .map(|block| match block {
+                ContentBlock::Text { text } => MessagePart::Text { text: text.clone() },
+                ContentBlock::ImageUrl { image_url } => MessagePart::Image {
                     path: image_url.url.clone(),
-                }),
+                },
             })
             .collect(),
     }
