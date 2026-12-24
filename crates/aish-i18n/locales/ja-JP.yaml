@@ -911,6 +911,9 @@ shell:
       auto_suggest:
         label: "自動サジェスト"
         desc: "入力中に履歴に基づくサジェストヒントを表示"
+      auto_detect_nl:
+        label: "自然言語の自動認識"
+        desc: "PATH にないコマンドで、自然言語のように見える入力は先頭の ';' なしで AI に直接送信"
       inline_completion:
         label: "インライン補完"
         desc: "入力中に AI インライン補完を提供"

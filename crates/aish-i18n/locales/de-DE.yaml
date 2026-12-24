@@ -911,6 +911,9 @@ shell:
       auto_suggest:
         label: "Auto-Suggest"
         desc: "Verlaufsbasierte Auto-Suggest-Hinweise beim Tippen anzeigen"
+      auto_detect_nl:
+        label: "Natürlichsprachliche Eingaben erkennen"
+        desc: "Eingaben, die kein Befehl im PATH sind und wie natürliche Sprache aussehen, direkt ohne führendes ';' an die KI leiten"
       inline_completion:
         label: "Inline-Completion"
         desc: "KI-Inline-Completion beim Tippen"

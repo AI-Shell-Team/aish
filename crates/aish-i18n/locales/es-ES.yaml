@@ -911,6 +911,9 @@ shell:
       auto_suggest:
         label: "Autosugerir"
         desc: "Mostrar sugerencias basadas en el historial mientras escribes"
+      auto_detect_nl:
+        label: "Detectar lenguaje natural automáticamente"
+        desc: "Enviar a la IA directamente, sin ';' inicial, las entradas que no sean un comando en PATH y parezcan lenguaje natural"
       inline_completion:
         label: "Completado en línea"
         desc: "Completado de IA en línea mientras escribes"

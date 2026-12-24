@@ -1475,6 +1475,9 @@ shell:
       auto_suggest:
         label: "Auto-Suggest"
         desc: "Show shell command suggestions while you type"
+      auto_detect_nl:
+        label: "Auto-detect Natural Language"
+        desc: "Route input that is not a command in PATH and looks like natural language directly to AI without a leading ';'"
       inline_completion:
         label: "Inline AI Completion"
         desc: "Gray ghost-text AI suggestions while typing an AI prompt"

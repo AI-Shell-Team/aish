@@ -1475,6 +1475,9 @@ shell:
       auto_suggest:
         label: "自动建议"
         desc: "输入时显示 shell 命令建议"
+      auto_detect_nl:
+        label: "自然语言自动识别"
+        desc: "命令不在 PATH 中且看起来像自然语言时，直接交给 AI 回答，无需以 ; 开头"
       inline_completion:
         label: "行内 AI 补全"
         desc: "输入 AI 提示时显示灰色幽灵文本建议"

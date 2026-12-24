@@ -6512,6 +6512,25 @@ impl AishShell {
         )
     }
 
+    /// Whether this input may be auto-routed to AI without a leading `;`.
+    /// Requires `auto_detect_nl`, a local session (the local PATH does not
+    /// describe remote hosts), and a natural-language verdict from the shared
+    /// detector (PATH check + shell-syntax guard + NL scoring).
+    fn should_auto_route_nl(&self, input: &str) -> bool {
+        if !self.config.auto_detect_nl {
+            return false;
+        }
+        if self
+            .current_remote_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return false;
+        }
+        crate::nl_detect::detect(input).is_natural_language
+    }
+
     /// Pre-screen a shell command. Records history with exit code 1 when
     /// the user declines so the failed attempt shows up in `history`.
     fn screen_shell_command(&self, input: &str) -> bool {
@@ -8812,8 +8831,18 @@ impl AishShell {
             // Reset streamed-content flag before each AI call
             self.streamed_content.store(false, Ordering::SeqCst);
 
-            // Classify and route
-            match input::classify_input(input) {
+            // Classify and route. When `auto_detect_nl` is enabled, a line that
+            // looks like natural language (and is not a shell command) takes
+            // the AI branch without the leading ';'.
+            let intent = match input::classify_input(input) {
+                crate::types::InputIntent::Command | crate::types::InputIntent::OperatorCommand
+                    if self.should_auto_route_nl(input) =>
+                {
+                    crate::types::InputIntent::Ai
+                }
+                intent => intent,
+            };
+            match intent {
                 crate::types::InputIntent::Empty => {}
                 crate::types::InputIntent::Ai => {
                     let mut question = input::extract_ai_question(input);
@@ -9019,17 +9048,16 @@ impl AishShell {
                     }
 
                     // Record sanitized user input after security check passes.
-                    // Use the original prefix (; or ；) so the cast replay shows
-                    // the AI trigger character.
-                    let ai_prefix = if input.starts_with('\u{ff1b}') {
-                        "\u{ff1b}"
+                    // Keep the explicit trigger prefix (; or ；) when present;
+                    // auto-routed NL input is recorded exactly as typed.
+                    let recorded = if input.starts_with('\u{ff1b}') {
+                        format!("\u{ff1b}{}\n", question)
+                    } else if input.starts_with(';') {
+                        format!(";{}\n", question)
                     } else {
-                        ";"
+                        format!("{}\n", input.trim())
                     };
-                    crate::recorder::shared_record_input(
-                        &self.shared_recorder,
-                        &format!("{}{}\n", ai_prefix, question),
-                    );
+                    crate::recorder::shared_record_input(&self.shared_recorder, &recorded);
 
                     let old_sigint = self.install_ai_sigint_handler();
                     let mut esc_watcher =
@@ -9582,7 +9610,15 @@ impl AishShell {
             prompt::commit_last_changelog_version(&v);
         }
         self.state.history.push(input.to_string());
-        match input::classify_input(input) {
+        let intent = match input::classify_input(input) {
+            crate::types::InputIntent::Command | crate::types::InputIntent::OperatorCommand
+                if self.should_auto_route_nl(input) =>
+            {
+                crate::types::InputIntent::Ai
+            }
+            intent => intent,
+        };
+        match intent {
             crate::types::InputIntent::SpecialCommand => {
                 if self.handle_special_command(input) {
                     self.record_history(input, 0);
@@ -9640,15 +9676,14 @@ impl AishShell {
                 if !self.check_security_gate(&mut question) {
                     return false;
                 }
-                let ai_prefix = if input.starts_with('\u{ff1b}') {
-                    "\u{ff1b}"
+                let recorded = if input.starts_with('\u{ff1b}') {
+                    format!("\u{ff1b}{}\n", question)
+                } else if input.starts_with(';') {
+                    format!(";{}\n", question)
                 } else {
-                    ";"
+                    format!("{}\n", input.trim())
                 };
-                crate::recorder::shared_record_input(
-                    &self.shared_recorder,
-                    &format!("{}{}\n", ai_prefix, question),
-                );
+                crate::recorder::shared_record_input(&self.shared_recorder, &recorded);
                 let old_sigint = self.install_ai_sigint_handler();
                 let mut esc_watcher =
                     CrosstermEscWatcher::start(self.ai_handler.cancellation_token_arc());

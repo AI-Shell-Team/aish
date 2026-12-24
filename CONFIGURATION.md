@@ -106,6 +106,7 @@ setup wizard 选择 **Custom** 时会额外询问协议，默认是 **OpenAI Cha
 | `prompt_style` | string | `"🚀"` | 提示符样式 | 任意字符串 |
 | `theme` | string | `"dark"` | 终端主题 | dark/light |
 | `auto_suggest` | boolean | `true` | 启用自动建议 | true/false |
+| `auto_detect_nl` | boolean | `false` | 开启后，首词不在 PATH 且像自然语言的输入自动交给 AI（无需 `;`，跳过 Y/n 确认）；关闭时保留 `;` 触发和现有 Y/n 确认 | true/false |
 | `history_size` | integer | `1000` | 历史记录大小 | 值 > 0 |
 | `output_language` | string/null | `null` | AI 响应的输出语言 | 如：Chinese, English，为空则自动检测 |
 | `terminal_resize_mode` | string | `"full"` | 终端窗口变化时的跟随策略 | `full`/`pty_only`/`off` |

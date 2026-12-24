@@ -1308,6 +1308,11 @@ pub struct ConfigModel {
     #[serde(default)]
     pub auto_suggest: bool,
 
+    /// Auto-route natural-language input to AI without a leading `;`.
+    /// Default: false (keep the explicit trigger and existing Y/n confirm).
+    #[serde(default)]
+    pub auto_detect_nl: bool,
+
     /// Preferred output language for AI responses
     #[serde(default)]
     pub output_language: Option<String>,
@@ -1461,6 +1466,7 @@ impl Default for ConfigModel {
             prompt_style: None,
             theme: default_theme(),
             auto_suggest: false,
+            auto_detect_nl: false,
             output_language: None,
             codex_auth_path: None,
             is_free_key: false,
@@ -1575,6 +1581,7 @@ temperature: 0.7
 prompt_style: "🚀"
 theme: light
 auto_suggest: true
+auto_detect_nl: true
 output_language: zh-CN
 tool_arg_preview:
   enabled: false
@@ -1587,6 +1594,7 @@ tool_arg_preview:
         assert_eq!(config.prompt_style.as_deref(), Some("🚀"));
         assert_eq!(config.theme, "light");
         assert!(config.auto_suggest);
+        assert!(config.auto_detect_nl);
         assert_eq!(config.output_language.as_deref(), Some("zh-CN"));
         assert!(!config.tool_arg_preview.enabled);
         assert_eq!(config.tool_arg_preview.max_lines, 3);
@@ -1650,6 +1658,7 @@ api_key: sk-test
         let config: ConfigModel = serde_yaml::from_str(yaml).expect("failed to parse YAML");
         assert_eq!(config.theme, "dark");
         assert!(!config.auto_suggest);
+        assert!(!config.auto_detect_nl);
         assert!(config.prompt_style.is_none());
         assert!(config.output_language.is_none());
         assert!(config.tool_arg_preview.enabled);
