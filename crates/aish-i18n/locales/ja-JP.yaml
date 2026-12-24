@@ -843,6 +843,7 @@ shell:
     applied: "保存しました {label} = {value}"
     applied_clear: "クリアしました {label}"
     applied_session_only: "{label} をこのセッションだけに適用しました（設定を保存できませんでした）"
+    save_failed_needs_restart: "{label} を保存できませんでした。この変更は再起動が必要で、永続化されていません"
     invalid: "無効な値: {error}"
     restart_hint: "（再起動後に反映されます）"
     restart_supervisor_daemon_hint: "（supervisor デーモンを再起動すると反映されます。シェルのみの再起動では読み込まれません）"
@@ -914,7 +915,7 @@ shell:
         desc: "入力中に履歴に基づくサジェストヒントを表示"
       auto_detect_nl:
         label: "自然言語の自動認識"
-        desc: "ローカルセッションで、PATH にないコマンドで、自然言語のように見える入力は先頭の ';' なしで AI に直接送信"
+        desc: "ローカルセッションで、シェルコマンドではない入力が自然言語に見える場合は先頭の ';' なしで AI に直接送信"
       inline_completion:
         label: "インライン補完"
         desc: "入力中に AI インライン補完を提供"

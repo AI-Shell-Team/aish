@@ -843,6 +843,7 @@ shell:
     applied: "Guardado {label} = {value}"
     applied_clear: "Borrado {label}"
     applied_session_only: "{label} aplicado solo en esta sesión (no se pudo guardar la configuración)"
+    save_failed_needs_restart: "No se pudo guardar {label}; el cambio requiere reinicio y no se ha persistido"
     invalid: "Valor no válido: {error}"
     restart_hint: "(se aplica tras reiniciar)"
     restart_supervisor_daemon_hint: "(reinicia el daemon supervisor para aplicar; reiniciar solo la shell no lo recarga)"
@@ -914,7 +915,7 @@ shell:
         desc: "Mostrar sugerencias basadas en el historial mientras escribes"
       auto_detect_nl:
         label: "Detectar lenguaje natural automáticamente"
-        desc: "En sesiones locales, enviar a la IA directamente, sin ';' inicial, las entradas que no sean un comando en PATH y parezcan lenguaje natural"
+        desc: "En sesiones locales, enviar a la IA directamente, sin ';' inicial, las entradas que no sean un comando de shell y parezcan lenguaje natural"
       inline_completion:
         label: "Completado en línea"
         desc: "Completado de IA en línea mientras escribes"
