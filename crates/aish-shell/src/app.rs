@@ -1517,6 +1517,21 @@ fn ssh_compact_tool_round(h: &mut Vec<ChatMessage>, assistant_idx: usize) {
     h.splice(tool_start..tool_end, kept_results);
 }
 
+fn truncate_ssh_text_bytes(text: &str, max_bytes: usize) -> String {
+    const MARKER: &str = "...(truncated)";
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes <= MARKER.len() {
+        return MARKER[..max_bytes].to_string();
+    }
+    let mut end = (max_bytes - MARKER.len()).min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &text[..end], MARKER)
+}
+
 fn ssh_truncate_tool_texts(h: &mut [ChatMessage], start: usize) {
     let total: usize = h.iter().map(msg_text_len).sum();
     if total <= SSH_CONTEXT_CHAR_BUDGET {
@@ -1538,8 +1553,12 @@ fn ssh_truncate_tool_texts(h: &mut [ChatMessage], start: usize) {
             continue;
         }
         if let Some(aish_llm::MessageContent::Text(text)) = h[index].content.take() {
-            let truncated: String = text.chars().take(per).collect();
-            h[index].content = Some(aish_llm::MessageContent::Text(truncated));
+            let truncated = truncate_ssh_text_bytes(&text, per);
+            if truncated.len() < text.len() {
+                h[index].content = Some(aish_llm::MessageContent::Text(truncated));
+            } else {
+                h[index].content = Some(aish_llm::MessageContent::Text(text));
+            }
         }
     }
 }
@@ -17344,6 +17363,7 @@ impl AishShell {
                 if let Some(prompt) = caps.get(1) {
                     let prompt_str = prompt.as_str();
                     let rt = tokio::runtime::Runtime::new().unwrap();
+                    self.ai_handler.cancellation_token().reset();
                     match rt.block_on(self.ai_handler.handle_question(prompt_str)) {
                         Ok(response) => {
                             self.sync_state_from_pty_cwd();

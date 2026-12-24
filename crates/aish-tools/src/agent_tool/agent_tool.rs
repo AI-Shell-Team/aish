@@ -122,7 +122,7 @@ impl AgentTool {
                 message.role == "tool"
                     && !message
                         .text_content()
-                        .is_some_and(|text| text.starts_with(aish_llm::SKIPPED_TOOL_RESULT_PREFIX))
+                        .is_some_and(aish_llm::is_skipped_tool_result)
             })
             .collect();
         let header_prefix = format!("\n\n{header}");

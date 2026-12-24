@@ -859,9 +859,10 @@ impl AiHandler {
 
     /// Handle an AI question: send to LLM and return the response text.
     pub async fn handle_question(&mut self, question: &str) -> aish_core::Result<String> {
-        // Reset cancellation and hints before pre-send work (compaction) so a
-        // Ctrl+C arriving during compaction stays effective (issue #779).
-        self.llm_session.cancellation_token().reset();
+        // Reset hints from the previous turn before any await; a cancelled
+        // turn that is dropped before process_input must not report stale
+        // saved-step counts. The caller resets cancellation before arming the
+        // SIGINT handler so a Ctrl+C accepted during pre-send work is kept.
         self.reset_partial_turn_hint();
 
         // Step 1: Process @skill references in the question
@@ -1015,9 +1016,9 @@ impl AiHandler {
                         .iter()
                         .filter(|message| {
                             message.role == "tool"
-                                && !message.text_content().is_some_and(|text| {
-                                    text.starts_with(aish_llm::SKIPPED_TOOL_RESULT_PREFIX)
-                                })
+                                && !message
+                                    .text_content()
+                                    .is_some_and(aish_llm::is_skipped_tool_result)
                         })
                         .count();
                     if steps > 0 {
@@ -1191,7 +1192,7 @@ impl AiHandler {
                 message.role == "tool"
                     && !message
                         .text_content()
-                        .is_some_and(|text| text.starts_with(aish_llm::SKIPPED_TOOL_RESULT_PREFIX))
+                        .is_some_and(aish_llm::is_skipped_tool_result)
             })
             .count();
         self.last_partial_turn_limit = stop == PartialTurnStop::IterationLimit;

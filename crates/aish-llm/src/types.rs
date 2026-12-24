@@ -732,9 +732,16 @@ impl Default for CancellationToken {
     }
 }
 
-/// Prefix of synthetic tool-result placeholders used to keep cancelled or
-/// truncated tool batches paired.
-pub const SKIPPED_TOOL_RESULT_PREFIX: &str = "[skipped:";
+/// Whether a tool result is one of the synthetic skipped-call placeholders.
+pub fn is_skipped_tool_result(text: &str) -> bool {
+    matches!(
+        text,
+        SKIPPED_CANCELLED_TOOL_RESULT
+            | SKIPPED_BLOCKED_TOOL_RESULT
+            | SKIPPED_TURN_ENDED_TOOL_RESULT
+    )
+}
+
 /// Tool result placeholder for a call skipped after cancellation.
 pub const SKIPPED_CANCELLED_TOOL_RESULT: &str = "[skipped: turn interrupted by cancellation]";
 /// Tool result placeholder for a call skipped after a blocking result.
