@@ -842,6 +842,7 @@ shell:
     current_tag: "aktuell"
     applied: "Gespeichert {label} = {value}"
     applied_clear: "Gelöscht {label}"
+    applied_session_only: "{label} nur für diese Sitzung angewendet (Konfiguration konnte nicht gespeichert werden)"
     invalid: "Ungültiger Wert: {error}"
     restart_hint: "(wirksam nach Neustart)"
     restart_supervisor_daemon_hint: "(Supervisor-Daemon neu starten, damit die Änderung wirksam wird; ein Shell-Neustart allein lädt sie nicht neu)"
@@ -913,7 +914,7 @@ shell:
         desc: "Verlaufsbasierte Auto-Suggest-Hinweise beim Tippen anzeigen"
       auto_detect_nl:
         label: "Natürlichsprachliche Eingaben erkennen"
-        desc: "Eingaben, die kein Befehl im PATH sind und wie natürliche Sprache aussehen, direkt ohne führendes ';' an die KI leiten"
+        desc: "In lokalen Sitzungen Eingaben, die kein Befehl im PATH sind und wie natürliche Sprache aussehen, direkt ohne führendes ';' an die KI leiten"
       inline_completion:
         label: "Inline-Completion"
         desc: "KI-Inline-Completion beim Tippen"

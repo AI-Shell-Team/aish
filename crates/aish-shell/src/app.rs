@@ -6528,7 +6528,21 @@ impl AishShell {
         {
             return false;
         }
-        crate::nl_detect::detect(input).is_natural_language
+        crate::nl_detect::is_auto_route_candidate(input)
+    }
+
+    /// Record AI-bound input for cast replay. Explicit `;`/`；` prefixes are
+    /// preserved; auto-routed prefixless input records the post-gate question
+    /// (which may have been redacted).
+    fn record_ai_input(&self, input: &str, question: &str) {
+        let recorded = if input.starts_with('\u{ff1b}') {
+            format!("\u{ff1b}{}\n", question)
+        } else if input.starts_with(';') {
+            format!(";{}\n", question)
+        } else {
+            format!("{}\n", question)
+        };
+        crate::recorder::shared_record_input(&self.shared_recorder, &recorded);
     }
 
     /// Pre-screen a shell command. Records history with exit code 1 when
@@ -9048,16 +9062,10 @@ impl AishShell {
                     }
 
                     // Record sanitized user input after security check passes.
-                    // Keep the explicit trigger prefix (; or ；) when present;
-                    // auto-routed NL input is recorded exactly as typed.
-                    let recorded = if input.starts_with('\u{ff1b}') {
-                        format!("\u{ff1b}{}\n", question)
-                    } else if input.starts_with(';') {
-                        format!(";{}\n", question)
-                    } else {
-                        format!("{}\n", input.trim())
-                    };
-                    crate::recorder::shared_record_input(&self.shared_recorder, &recorded);
+                    // The helper preserves explicit trigger prefixes and
+                    // records the (possibly redacted) question for auto-routed
+                    // input.
+                    self.record_ai_input(input, &question);
 
                     let old_sigint = self.install_ai_sigint_handler();
                     let mut esc_watcher =
@@ -9223,12 +9231,6 @@ impl AishShell {
                                 // Route to AI
                                 let mut question = input.trim().to_string();
 
-                                // Record user input for cast file
-                                crate::recorder::shared_record_input(
-                                    &self.shared_recorder,
-                                    &format!("{}\n", question),
-                                );
-
                                 // InputGuard pre-check for NL-routed AI input
                                 if !self.screen_ai_prompt(input) {
                                     continue;
@@ -9238,6 +9240,9 @@ impl AishShell {
                                 if !self.check_security_gate(&mut question) {
                                     continue;
                                 }
+
+                                // Record the approved (possibly redacted) prompt.
+                                self.record_ai_input(input, &question);
 
                                 let old_sigint = self.install_ai_sigint_handler();
                                 let mut esc_watcher = CrosstermEscWatcher::start(
@@ -9676,14 +9681,7 @@ impl AishShell {
                 if !self.check_security_gate(&mut question) {
                     return false;
                 }
-                let recorded = if input.starts_with('\u{ff1b}') {
-                    format!("\u{ff1b}{}\n", question)
-                } else if input.starts_with(';') {
-                    format!(";{}\n", question)
-                } else {
-                    format!("{}\n", input.trim())
-                };
-                crate::recorder::shared_record_input(&self.shared_recorder, &recorded);
+                self.record_ai_input(input, &question);
                 let old_sigint = self.install_ai_sigint_handler();
                 let mut esc_watcher =
                     CrosstermEscWatcher::start(self.ai_handler.cancellation_token_arc());
@@ -9723,6 +9721,7 @@ impl AishShell {
                             }
                             self.persist_session_snapshot();
                             self.review_pending_plan();
+                            self.record_history(input, 0);
                         }
                     }
                     Err(aish_core::AishError::Cancelled) => {
@@ -9744,9 +9743,9 @@ impl AishShell {
                             eprintln!("{}", theme::error(&msg));
                         }
                         self.report_partial_turn_saved();
+                        self.record_history(input, 1);
                     }
                 }
-                self.record_history(input, 0);
                 false
             }
             _ => {
@@ -16351,6 +16350,7 @@ impl AishShell {
     ) -> Result<(), String> {
         use crate::settings_panel::{self, LiveEffect, SettingKind};
 
+        let mut persist_error: Option<String> = None;
         if settings_panel::is_security_setting(key) {
             // Security SSOT is security_policy.yaml — never write these to
             // config.yaml. Validate on a policy clone, then commit live.
@@ -16386,7 +16386,9 @@ impl AishShell {
             // *other* keys (e.g. editing temperature) swaps the baseline
             // model back in for the write — the temporary values must never
             // leak into the config file (issue #592).
-            let _ = self.persist_config_and_rebuild_rotation();
+            if let Err(e) = self.persist_config_and_rebuild_rotation() {
+                persist_error = Some(e);
+            }
 
             // Live side-effects so the change is felt without restart.
             match settings_panel::live_effect(key) {
@@ -16425,6 +16427,20 @@ impl AishShell {
         // Confirmation line below the panel.
         let def = settings_panel::find(key);
         let label = setting_label(def);
+        if persist_error.is_some() {
+            // A save failure is already reported by persist_config_*; never
+            // claim the change was saved or print a restart hint that would
+            // silently discard it.
+            println!(
+                "{}",
+                theme::warning(&t_with_args("shell.setting.applied_session_only", &{
+                    let mut a = std::collections::HashMap::new();
+                    a.insert("label".to_string(), label);
+                    a
+                }))
+            );
+            return Ok(());
+        }
         if new_val.is_empty() {
             println!(
                 "{}",
