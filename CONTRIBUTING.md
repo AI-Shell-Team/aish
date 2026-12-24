@@ -13,7 +13,7 @@ Welcome to make Shell smarter!
 ## Maintainers
 
 - **AISH TEAM** - Project Lead
-  - GitHub: [@AI-Shell-Team](https://github.com/AI-Shell-Team) · Email: team@aishell.ai 
+  - GitHub: [@AI-Shell-Team](https://github.com/AI-Shell-Team) · Email: org@aishell.ai 
 
 <!-- TODO: Add more maintainers with their areas of responsibility
 - **Name** - Area of responsibility
@@ -96,7 +96,7 @@ If you're an experienced contributor who wants to help shape AISH's direction �
 
 Being a maintainer is a responsibility, not an honorary title. We expect active, consistent involvement — triaging issues, reviewing PRs, and helping move the project forward.
 
-Still interested? Email yinshuiboy@gmail.com with:
+Still interested? Email org@aishell.ai with:
 
 - Links to your PRs on AISH (if you don't have any, start there first)
 - Links to open source projects you maintain or actively contribute to
@@ -117,7 +117,7 @@ We take security reports seriously. Report vulnerabilities directly to the repos
 - **Sandbox subsystem** — [AI-Shell-Team/aish](https://github.com/AI-Shell-Team/aish) (src/aish/security/sandbox)
 - **Skills system** — [AI-Shell-Team/aish](https://github.com/AI-Shell-Team/aish) (src/aish/skills)
 
-For security issues, email **team@aishell.ai** and we'll route it.
+For security issues, email **org@aishell.ai** and we'll route it.
 
 ### Required in Reports
 
