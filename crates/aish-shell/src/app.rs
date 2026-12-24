@@ -6536,7 +6536,7 @@ impl AishShell {
     /// Ask the live shell whether the input's first word resolves to a
     /// command. `None` means the probe could not run.
     fn shell_resolves_command_word(&self, input: &str) -> Option<bool> {
-        let word = input.split_whitespace().next()?;
+        let word = crate::nl_detect::first_bash_word(input)?;
         let mut pty = self.lock_pty();
         if !pty.is_running() {
             return None;

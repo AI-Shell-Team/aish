@@ -5,6 +5,19 @@
 pub use aish_pty::nl_detect::NlLanguage;
 pub use aish_pty::nl_detect::NlVerdict;
 
+/// Bash's default IFS whitespace. Rust's `char::is_whitespace` is broader
+/// (e.g. U+00A0) and must not be used to split shell words.
+fn is_bash_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n')
+}
+
+/// First Bash-delimited word of a line.
+pub fn first_bash_word(input: &str) -> Option<&str> {
+    input
+        .split(is_bash_whitespace)
+        .find(|word| !word.is_empty())
+}
+
 /// Positive allowlist for plain-prose input.
 ///
 /// Automatic routing must not depend on enumerating shell syntax: any
@@ -13,14 +26,33 @@ pub use aish_pty::nl_detect::NlVerdict;
 /// whitespace, safe prose punctuation and non-ASCII text remain; command-word
 /// resolution is then delegated to the live shell session.
 pub fn is_plain_prose(input: &str) -> bool {
-    let trimmed = input.trim();
+    let trimmed = input.trim_matches(is_bash_whitespace);
     if trimmed.is_empty() {
         return false;
     }
     // A single non-ASCII token ending in `?` is ambiguous: it may be a shell
     // glob (`文件?`) rather than sentence punctuation. Keep it on the shell
     // path; multi-word sentences and full-width `？` remain auto-routable.
-    let single_non_ascii_token = !trimmed.is_ascii() && trimmed.split_whitespace().count() == 1;
+    let single_non_ascii_token = !trimmed.is_ascii()
+        && trimmed
+            .split(is_bash_whitespace)
+            .filter(|word| !word.is_empty())
+            .count()
+            == 1;
+    // Trailing `!!` / `??` are shell history expansion / double globs, not
+    // prose punctuation. A lone terminal `!` or `?` is safe.
+    let mut trailing_bangs = 0usize;
+    let mut trailing_questions = 0usize;
+    for c in trimmed.chars().rev().take_while(|c| matches!(c, '?' | '!')) {
+        if c == '!' {
+            trailing_bangs += 1;
+        } else {
+            trailing_questions += 1;
+        }
+    }
+    if trailing_bangs > 1 || trailing_questions > 1 {
+        return false;
+    }
     // A trailing run of sentence punctuation is prose. `?` elsewhere is a
     // shell glob and `!` elsewhere triggers history expansion.
     let sentence_end = trimmed
@@ -44,13 +76,15 @@ pub fn is_plain_prose(input: &str) -> bool {
         }
         match c {
             '.' | ',' | ':' | '-' => {}
-            '?' | '!' if idx >= sentence_end && !single_non_ascii_token => {}
+            '?' if idx >= sentence_end && !single_non_ascii_token => {}
+            '!' if idx >= sentence_end => {}
             _ => return false,
         }
     }
     // Leading dash/dot tokens are options, paths or command names.
     !trimmed
-        .split_whitespace()
+        .split(is_bash_whitespace)
+        .filter(|word| !word.is_empty())
         .any(|token| token.starts_with('-') || token.starts_with('.'))
 }
 
@@ -157,9 +191,14 @@ mod tests {
         assert!(is_plain_prose("list all files"));
         assert!(is_plain_prose("what time is it?"));
         assert!(is_plain_prose("really?!"));
+        assert!(is_plain_prose("show all files!"));
+        assert!(is_plain_prose("你好!"));
+        assert!(is_plain_prose("你好？"));
         assert!(is_plain_prose("列出所有文件"));
         assert!(is_plain_prose("帮我看一下磁盘使用情况，谢谢。"));
         assert!(is_plain_prose("how to check well-known disk usage"));
+        assert_eq!(first_bash_word("  show all"), Some("show"));
+        assert_eq!(first_bash_word("文件\u{a0}?"), Some("文件\u{a0}?"));
     }
 
     #[test]
@@ -186,8 +225,10 @@ mod tests {
             "show all `date`",
             "show all files\nls",
             "what? why",
+            "what??",
+            "show all files !!",
             "文件?",
-            "你好!",
+            "文件\u{a0}?",
         ] {
             assert!(!is_plain_prose(input), "must reject shell form: {input:?}");
         }
