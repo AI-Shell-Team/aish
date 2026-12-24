@@ -17,6 +17,10 @@ pub fn is_plain_prose(input: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
+    // A single non-ASCII token ending in `?` is ambiguous: it may be a shell
+    // glob (`文件?`) rather than sentence punctuation. Keep it on the shell
+    // path; multi-word sentences and full-width `？` remain auto-routable.
+    let single_non_ascii_token = !trimmed.is_ascii() && trimmed.split_whitespace().count() == 1;
     // A trailing run of sentence punctuation is prose. `?` elsewhere is a
     // shell glob and `!` elsewhere triggers history expansion.
     let sentence_end = trimmed
@@ -40,7 +44,7 @@ pub fn is_plain_prose(input: &str) -> bool {
         }
         match c {
             '.' | ',' | ':' | '-' => {}
-            '?' | '!' if idx >= sentence_end => {}
+            '?' | '!' if idx >= sentence_end && !single_non_ascii_token => {}
             _ => return false,
         }
     }
@@ -182,6 +186,8 @@ mod tests {
             "show all `date`",
             "show all files\nls",
             "what? why",
+            "文件?",
+            "你好!",
         ] {
             assert!(!is_plain_prose(input), "must reject shell form: {input:?}");
         }
