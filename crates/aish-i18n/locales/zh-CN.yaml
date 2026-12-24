@@ -1404,6 +1404,8 @@ shell:
     current_tag: "当前"
     applied: "已保存 {label} = {value}"
     applied_clear: "已清除 {label}"
+    applied_session_only: "已仅在当前会话应用 {label}（无法保存配置）"
+    save_failed_needs_restart: "无法保存 {label}；该项需要重启生效，本次修改未持久化"
     invalid: "无效的值：{error}"
     restart_hint: "（重启后生效）"
     restart_supervisor_daemon_hint: "（需重启 supervisor 守护进程后生效；仅重启 shell 不会重新加载）"
@@ -1475,6 +1477,9 @@ shell:
       auto_suggest:
         label: "自动建议"
         desc: "输入时显示 shell 命令建议"
+      auto_detect_nl:
+        label: "自然语言自动识别"
+        desc: "本地会话中，输入不是 shell 命令且看起来像自然语言时，直接交给 AI 回答，无需以 ; 开头"
       inline_completion:
         label: "行内 AI 补全"
         desc: "输入 AI 提示时显示灰色幽灵文本建议"

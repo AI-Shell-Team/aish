@@ -2485,6 +2485,17 @@ pub enum InterruptionState {
     ExitPending,
 }
 
+/// Result of automatic natural-language routing for a command-intent line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutoNlRoute {
+    /// Keep the pre-existing path (Y/n confirmation when NL-looking).
+    Legacy,
+    /// Send the line directly to AI.
+    Ai,
+    /// Input is shell-shaped or resolves to a shell command; skip confirmation.
+    Shell,
+}
+
 /// Main shell application that ties together the REPL loop, command routing,
 /// AI handler, security manager, session store, skill manager, and memory manager.
 pub struct AishShell {
@@ -6512,6 +6523,65 @@ impl AishShell {
         )
     }
 
+    /// True when automatic NL routing is enabled for this local session.
+    fn auto_nl_mode_active(&self) -> bool {
+        self.config.auto_detect_nl
+            && self
+                .current_remote_host
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+    }
+
+    /// Ask the live shell whether the input's first word resolves to a
+    /// command. `None` means the probe could not run.
+    fn shell_resolves_command_word(&self, input: &str) -> Option<bool> {
+        let word = crate::nl_detect::first_bash_word(input)?;
+        let mut pty = self.lock_pty();
+        if !pty.is_running() {
+            return None;
+        }
+        crate::shell_session::resolve_command_word(&mut pty, word)
+    }
+
+    /// Decide automatic natural-language routing for a command-intent line.
+    /// `nl_verdict` is evaluated once by the caller so the expensive shell
+    /// probe runs at most once per submission.
+    fn auto_nl_route(&self, input: &str, nl_verdict: bool) -> AutoNlRoute {
+        if !nl_verdict || !self.auto_nl_mode_active() {
+            return AutoNlRoute::Legacy;
+        }
+        if !crate::nl_detect::is_plain_prose(input) {
+            return AutoNlRoute::Shell;
+        }
+        match self.shell_resolves_command_word(input) {
+            Some(true) => AutoNlRoute::Shell,
+            Some(false) => AutoNlRoute::Ai,
+            None => AutoNlRoute::Legacy,
+        }
+    }
+
+    /// History/recorder text for an AI submission: preserve an explicit
+    /// `;`/`；` trigger prefix, otherwise store the screened (possibly
+    /// redacted) question without inventing a prefix.
+    fn ai_history_text(input: &str, question: &str) -> String {
+        if input.starts_with('\u{ff1b}') {
+            format!("\u{ff1b}{}", question)
+        } else if input.starts_with(';') {
+            format!(";{}", question)
+        } else {
+            question.to_string()
+        }
+    }
+
+    /// Record AI-bound input for cast replay.
+    fn record_ai_input(&self, input: &str, question: &str) {
+        crate::recorder::shared_record_input(
+            &self.shared_recorder,
+            &format!("{}\n", Self::ai_history_text(input, question)),
+        );
+    }
+
     /// Pre-screen a shell command. Records history with exit code 1 when
     /// the user declines so the failed attempt shows up in `history`.
     fn screen_shell_command(&self, input: &str) -> bool {
@@ -8812,8 +8882,19 @@ impl AishShell {
             // Reset streamed-content flag before each AI call
             self.streamed_content.store(false, Ordering::SeqCst);
 
-            // Classify and route
-            match input::classify_input(input) {
+            // Classify and route. In auto mode a natural-language line that
+            // is not a shell command takes the AI branch without a leading ';'.
+            let classified = input::classify_input(input);
+            let nl_verdict = matches!(
+                classified,
+                crate::types::InputIntent::Command | crate::types::InputIntent::OperatorCommand
+            ) && crate::nl_detect::detect(input).is_natural_language;
+            let nl_route = self.auto_nl_route(input, nl_verdict);
+            let intent = match nl_route {
+                AutoNlRoute::Ai => crate::types::InputIntent::Ai,
+                _ => classified,
+            };
+            match intent {
                 crate::types::InputIntent::Empty => {}
                 crate::types::InputIntent::Ai => {
                     let mut question = input::extract_ai_question(input);
@@ -9019,17 +9100,10 @@ impl AishShell {
                     }
 
                     // Record sanitized user input after security check passes.
-                    // Use the original prefix (; or ；) so the cast replay shows
-                    // the AI trigger character.
-                    let ai_prefix = if input.starts_with('\u{ff1b}') {
-                        "\u{ff1b}"
-                    } else {
-                        ";"
-                    };
-                    crate::recorder::shared_record_input(
-                        &self.shared_recorder,
-                        &format!("{}{}\n", ai_prefix, question),
-                    );
+                    // The helper preserves explicit trigger prefixes and
+                    // records the (possibly redacted) question for auto-routed
+                    // input.
+                    self.record_ai_input(input, &question);
 
                     let old_sigint = self.install_ai_sigint_handler();
                     let mut esc_watcher =
@@ -9121,7 +9195,8 @@ impl AishShell {
 
                                 self.review_pending_plan();
 
-                                self.record_history(input, 0);
+                                let history = Self::ai_history_text(input, &question);
+                                self.record_history(&history, 0);
                             }
                         }
                         Err(aish_core::AishError::Cancelled) => {
@@ -9148,7 +9223,8 @@ impl AishShell {
                             // committed to the context — tell the user it
                             // survived and persist the snapshot to disk.
                             self.report_partial_turn_saved();
-                            self.record_history(input, 1);
+                            let history = Self::ai_history_text(input, &question);
+                            self.record_history(&history, 1);
                         }
                     }
                 }
@@ -9181,8 +9257,13 @@ impl AishShell {
                     // hit shell Confirm rules (kill) before the user gets a
                     // chance to route it to AI, where Confirm rules are
                     // intentionally skipped.
-                    let nl_verdict = crate::nl_detect::detect(input);
-                    if nl_verdict.is_natural_language {
+                    //
+                    // In auto mode, shell-shaped input (or plain text whose
+                    // first word resolves in the live shell) goes straight to
+                    // the shell; only genuinely ambiguous prose keeps the Y/n
+                    // confirmation prompt. With auto_detect_nl=false this is
+                    // false and the legacy behaviour is unchanged.
+                    if nl_verdict && nl_route != AutoNlRoute::Shell {
                         let prompt_msg = t("shell.nl_detection.confirm_ask_ai");
                         print!("{} ", prompt_msg);
                         let _ = std::io::stdout().flush();
@@ -9195,12 +9276,6 @@ impl AishShell {
                                 // Route to AI
                                 let mut question = input.trim().to_string();
 
-                                // Record user input for cast file
-                                crate::recorder::shared_record_input(
-                                    &self.shared_recorder,
-                                    &format!("{}\n", question),
-                                );
-
                                 // InputGuard pre-check for NL-routed AI input
                                 if !self.screen_ai_prompt(input) {
                                     continue;
@@ -9210,6 +9285,9 @@ impl AishShell {
                                 if !self.check_security_gate(&mut question) {
                                     continue;
                                 }
+
+                                // Record the approved (possibly redacted) prompt.
+                                self.record_ai_input(input, &question);
 
                                 let old_sigint = self.install_ai_sigint_handler();
                                 let mut esc_watcher = CrosstermEscWatcher::start(
@@ -9252,7 +9330,8 @@ impl AishShell {
                                             // Plan review first: the approval
                                             // prompt needs the finished turn.
                                             self.review_pending_plan();
-                                            self.record_history(input, 0);
+                                            let history = Self::ai_history_text(input, &question);
+                                            self.record_history(&history, 0);
                                         }
                                     }
                                     Err(aish_core::AishError::Cancelled) => {
@@ -9582,7 +9661,19 @@ impl AishShell {
             prompt::commit_last_changelog_version(&v);
         }
         self.state.history.push(input.to_string());
-        match input::classify_input(input) {
+        let classified = input::classify_input(input);
+        let nl_verdict = self.auto_nl_mode_active()
+            && matches!(
+                classified,
+                crate::types::InputIntent::Command | crate::types::InputIntent::OperatorCommand
+            )
+            && crate::nl_detect::detect(input).is_natural_language;
+        let intent = if self.auto_nl_route(input, nl_verdict) == AutoNlRoute::Ai {
+            crate::types::InputIntent::Ai
+        } else {
+            classified
+        };
+        match intent {
             crate::types::InputIntent::SpecialCommand => {
                 if self.handle_special_command(input) {
                     self.record_history(input, 0);
@@ -9640,15 +9731,7 @@ impl AishShell {
                 if !self.check_security_gate(&mut question) {
                     return false;
                 }
-                let ai_prefix = if input.starts_with('\u{ff1b}') {
-                    "\u{ff1b}"
-                } else {
-                    ";"
-                };
-                crate::recorder::shared_record_input(
-                    &self.shared_recorder,
-                    &format!("{}{}\n", ai_prefix, question),
-                );
+                self.record_ai_input(input, &question);
                 let old_sigint = self.install_ai_sigint_handler();
                 let mut esc_watcher =
                     CrosstermEscWatcher::start(self.ai_handler.cancellation_token_arc());
@@ -9688,6 +9771,8 @@ impl AishShell {
                             }
                             self.persist_session_snapshot();
                             self.review_pending_plan();
+                            let history = Self::ai_history_text(input, &question);
+                            self.record_history(&history, 0);
                         }
                     }
                     Err(aish_core::AishError::Cancelled) => {
@@ -9709,9 +9794,10 @@ impl AishShell {
                             eprintln!("{}", theme::error(&msg));
                         }
                         self.report_partial_turn_saved();
+                        let history = Self::ai_history_text(input, &question);
+                        self.record_history(&history, 1);
                     }
                 }
-                self.record_history(input, 0);
                 false
             }
             _ => {
@@ -16316,6 +16402,7 @@ impl AishShell {
     ) -> Result<(), String> {
         use crate::settings_panel::{self, LiveEffect, SettingKind};
 
+        let mut persist_failed = false;
         if settings_panel::is_security_setting(key) {
             // Security SSOT is security_policy.yaml — never write these to
             // config.yaml. Validate on a policy clone, then commit live.
@@ -16351,7 +16438,9 @@ impl AishShell {
             // *other* keys (e.g. editing temperature) swaps the baseline
             // model back in for the write — the temporary values must never
             // leak into the config file (issue #592).
-            let _ = self.persist_config_and_rebuild_rotation();
+            if self.persist_config_and_rebuild_rotation().is_err() {
+                persist_failed = true;
+            }
 
             // Live side-effects so the change is felt without restart.
             match settings_panel::live_effect(key) {
@@ -16390,6 +16479,26 @@ impl AishShell {
         // Confirmation line below the panel.
         let def = settings_panel::find(key);
         let label = setting_label(def);
+        if persist_failed {
+            // A save failure is already reported by persist_config_*; never
+            // claim the change was saved or print a restart hint that would
+            // silently discard it. Restart-required keys are not live in this
+            // session, so do not claim they were applied for the session.
+            let key_name = if settings_panel::requires_restart(key) {
+                "shell.setting.save_failed_needs_restart"
+            } else {
+                "shell.setting.applied_session_only"
+            };
+            println!(
+                "{}",
+                theme::warning(&t_with_args(key_name, &{
+                    let mut a = std::collections::HashMap::new();
+                    a.insert("label".to_string(), label);
+                    a
+                }))
+            );
+            return Ok(());
+        }
         if new_val.is_empty() {
             println!(
                 "{}",

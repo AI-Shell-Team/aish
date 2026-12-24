@@ -1404,6 +1404,8 @@ shell:
     current_tag: "current"
     applied: "Saved {label} = {value}"
     applied_clear: "Cleared {label}"
+    applied_session_only: "Applied {label} for this session only (could not save config)"
+    save_failed_needs_restart: "Could not save {label}; the change requires a restart and was not persisted"
     invalid: "Invalid value: {error}"
     restart_hint: "(takes effect after restart)"
     restart_supervisor_daemon_hint: "(restart the supervisor daemon to apply; restarting the shell alone does not reload it)"
@@ -1475,6 +1477,9 @@ shell:
       auto_suggest:
         label: "Auto-Suggest"
         desc: "Show shell command suggestions while you type"
+      auto_detect_nl:
+        label: "Auto-detect Natural Language"
+        desc: "In local sessions, route input that is not a shell command and looks like natural language directly to AI without a leading ';'"
       inline_completion:
         label: "Inline AI Completion"
         desc: "Gray ghost-text AI suggestions while typing an AI prompt"

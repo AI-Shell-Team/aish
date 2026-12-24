@@ -143,6 +143,30 @@ pub fn probe(pty: &mut PersistentPty) -> Option<ProbedShellState> {
     parsed
 }
 
+/// Ask the live interactive shell whether `word` resolves to a command
+/// (builtin, keyword, alias, function, or executable in the shell's PATH).
+///
+/// Returns `None` when the probe cannot run; callers must fail closed and
+/// keep the input on the shell path. The shell's saved `$?` is restored.
+pub fn resolve_command_word(pty: &mut PersistentPty, word: &str) -> Option<bool> {
+    if word.is_empty() || word.contains('\'') || word.contains('\n') || word.contains('\r') {
+        return None;
+    }
+    if pty.run_unwrapped_line(" __AISH_SAVED_EC=$?").is_err() {
+        return None;
+    }
+    let script = format!("type -t -- '{word}' >/dev/null 2>&1");
+    let result = pty.execute_command(&script, Duration::from_millis(2000), None, false);
+    // Restore the user-visible status; the leading space keeps HISTCONTROL
+    // (ignorespace) from recording these probe lines.
+    let _ = pty.run_unwrapped_line(r#" eval "unset -v __AISH_SAVED_EC; (exit $__AISH_SAVED_EC)""#);
+    match result {
+        Ok((_, 0, _)) => Some(true),
+        Ok((_, 1, _)) => Some(false),
+        _ => None,
+    }
+}
+
 pub fn adopt(state: &mut ShellState, probed: ProbedShellState) {
     apply_cwd(state, &probed.cwd);
     state.dir_stack = probed.dir_stack;
@@ -673,6 +697,32 @@ mod tests {
         assert_eq!(std::env::var("AISH_RUST_CHANGED").unwrap(), "changed");
         assert!(!state.env_vars.contains_key("AISH_SESSION_UNSET"));
         assert!(!state.env_vars.contains_key("AISH_RUST_CHANGED"));
+    }
+
+    #[test]
+    fn resolve_command_word_checks_live_shell_tables() {
+        let mut pty = start_pty("/tmp");
+        assert_eq!(resolve_command_word(&mut pty, "cd"), Some(true));
+        assert_eq!(resolve_command_word(&mut pty, "ls"), Some(true));
+        assert_eq!(
+            resolve_command_word(&mut pty, "aish_no_such_command_xyz"),
+            Some(false)
+        );
+        let _ = pty.execute_command(
+            "alias aish_nl_probe_alias='echo hi'; aish_nl_probe_fn() { :; }",
+            Duration::from_secs(8),
+            None,
+            false,
+        );
+        assert_eq!(
+            resolve_command_word(&mut pty, "aish_nl_probe_alias"),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_command_word(&mut pty, "aish_nl_probe_fn"),
+            Some(true)
+        );
+        assert_eq!(resolve_command_word(&mut pty, "bad'word"), None);
     }
 
     fn start_pty(cwd: &str) -> PersistentPty {

@@ -134,6 +134,7 @@ pub enum SettingKey {
     PromptStyle,
     OutputLanguage,
     AutoSuggest,
+    AutoDetectNl,
     // AI Behavior
     InlineCompletion,
     InlineDebounceMs,
@@ -203,6 +204,7 @@ impl SettingKey {
             SettingKey::PromptStyle => "prompt_style",
             SettingKey::OutputLanguage => "output_language",
             SettingKey::AutoSuggest => "auto_suggest",
+            SettingKey::AutoDetectNl => "auto_detect_nl",
             SettingKey::InlineCompletion => "inline_completion",
             SettingKey::InlineDebounceMs => "inline_debounce_ms",
             SettingKey::InlineContextLines => "inline_context_lines",
@@ -359,6 +361,11 @@ pub const SETTINGS: &[SettingDef] = &[
     },
     SettingDef {
         key: SettingKey::AutoSuggest,
+        category: SettingCategory::Ai,
+        kind: SettingKind::Bool,
+    },
+    SettingDef {
+        key: SettingKey::AutoDetectNl,
         category: SettingCategory::Ai,
         kind: SettingKind::Bool,
     },
@@ -737,6 +744,7 @@ pub fn current_raw(cfg: &ConfigModel, key: SettingKey) -> String {
         SettingKey::PromptStyle => cfg.prompt_style.clone().unwrap_or_default(),
         SettingKey::OutputLanguage => cfg.output_language.clone().unwrap_or_default(),
         SettingKey::AutoSuggest => bool_str(cfg.auto_suggest),
+        SettingKey::AutoDetectNl => bool_str(cfg.auto_detect_nl),
         SettingKey::InlineCompletion => bool_str(cfg.inline_completion.enabled),
         SettingKey::InlineDebounceMs => cfg.inline_completion.debounce_ms.to_string(),
         SettingKey::InlineContextLines => cfg.inline_completion.context_lines.to_string(),
@@ -909,6 +917,7 @@ pub fn apply(cfg: &mut ConfigModel, key: SettingKey, value: &str) -> Result<(), 
         SettingKey::PromptStyle => cfg.prompt_style = opt_string(value),
         SettingKey::OutputLanguage => cfg.output_language = opt_string(value),
         SettingKey::AutoSuggest => cfg.auto_suggest = parse_bool(value)?,
+        SettingKey::AutoDetectNl => cfg.auto_detect_nl = parse_bool(value)?,
         SettingKey::InlineCompletion => cfg.inline_completion.enabled = parse_bool(value)?,
         SettingKey::InlineDebounceMs => {
             cfg.inline_completion.debounce_ms = parse_usize(value)? as u64;
@@ -1061,7 +1070,8 @@ pub fn requires_restart(key: SettingKey) -> bool {
         | SettingKey::Temperature
         | SettingKey::MaxTokens
         | SettingKey::ReasoningEffort
-        | SettingKey::PromptStyle => false,
+        | SettingKey::PromptStyle
+        | SettingKey::AutoDetectNl => false,
         // SkillAutoSearch is read once at AiHandler construction, so a change
         // only takes effect after restart (live toggling silently failed
         // before). SkillRegistries likewise (AI tools capture a config
@@ -1307,6 +1317,7 @@ mod tests {
             SettingKey::PromptStyle,
             SettingKey::OutputLanguage,
             SettingKey::AutoSuggest,
+            SettingKey::AutoDetectNl,
             SettingKey::InlineCompletion,
             SettingKey::InlineDebounceMs,
             SettingKey::InlineContextLines,
