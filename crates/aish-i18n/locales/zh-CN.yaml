@@ -1010,6 +1010,7 @@ shell:
     not_found: "未找到会话: {session_id}"
     cwd_missing: "保存的工作目录已不存在，将停留在当前目录: {cwd}"
     resumed: "已恢复会话: {session_id}"
+    resumed_empty: "已恢复会话: {session_id}（无对话上下文）"
     selector_title: "恢复会话"
     search_placeholder: "搜索..."
     no_matches: "没有匹配的会话。"

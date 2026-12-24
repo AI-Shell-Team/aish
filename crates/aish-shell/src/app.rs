@@ -14384,9 +14384,14 @@ impl AishShell {
         self.restart_pty_with_notice(false)?;
         self.persist_session_snapshot();
         if print_success {
+            let message = if restored_context.is_empty() {
+                "shell.resume.resumed_empty"
+            } else {
+                "shell.resume.resumed"
+            };
             println!(
                 "{}",
-                t_with_args("shell.resume.resumed", &{
+                t_with_args(message, &{
                     let mut args = std::collections::HashMap::new();
                     args.insert("session_id".to_string(), self.session_uuid.clone());
                     args

@@ -1076,6 +1076,7 @@ shell:
     not_found: "セッションが見つかりません: {session_id}"
     cwd_missing: "保存された作業ディレクトリは存在しません。現在のディレクトリに留まります: {cwd}"
     resumed: "セッションを復元しました: {session_id}"
+    resumed_empty: "セッションを復元しました: {session_id}（会話のコンテキストなし）"
     selector_title: "セッションを復元"
     search_placeholder: "検索..."
     no_matches: "一致するセッションはありません。"

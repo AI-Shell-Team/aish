@@ -1076,6 +1076,7 @@ shell:
     not_found: "Session introuvable : {session_id}"
     cwd_missing: "Le repertoire de travail enregistre n'existe plus ; conservation du repertoire courant : {cwd}"
     resumed: "Session reprise : {session_id}"
+    resumed_empty: "Session reprise : {session_id} (aucun contexte de conversation)"
     selector_title: "Reprendre une session"
     search_placeholder: "Rechercher..."
     no_matches: "Aucune session correspondante."
