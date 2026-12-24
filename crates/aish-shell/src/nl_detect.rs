@@ -44,14 +44,10 @@ pub fn is_plain_prose(input: &str) -> bool {
             _ => return false,
         }
     }
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    if tokens.is_empty() {
-        return false;
-    }
-    // Leading dash/dot/tilde tokens are options, paths or command names.
-    !tokens
-        .iter()
-        .any(|token| token.starts_with('-') || token.starts_with('.') || token.starts_with('~'))
+    // Leading dash/dot tokens are options, paths or command names.
+    !trimmed
+        .split_whitespace()
+        .any(|token| token.starts_with('-') || token.starts_with('.'))
 }
 
 /// Check whether input looks like natural language rather than a shell command.

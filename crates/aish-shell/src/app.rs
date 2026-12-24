@@ -2485,6 +2485,17 @@ pub enum InterruptionState {
     ExitPending,
 }
 
+/// Result of automatic natural-language routing for a command-intent line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutoNlRoute {
+    /// Keep the pre-existing path (Y/n confirmation when NL-looking).
+    Legacy,
+    /// Send the line directly to AI.
+    Ai,
+    /// Input is shell-shaped or resolves to a shell command; skip confirmation.
+    Shell,
+}
+
 /// Main shell application that ties together the REPL loop, command routing,
 /// AI handler, security manager, session store, skill manager, and memory manager.
 pub struct AishShell {
@@ -6533,21 +6544,21 @@ impl AishShell {
         crate::shell_session::resolve_command_word(&mut pty, word)
     }
 
-    /// Whether this input may be auto-routed to AI without a leading `;`.
-    /// Requires `auto_detect_nl`, a local session, plain-prose input (positive
-    /// allowlist), a natural-language verdict, and a live-shell lookup that
-    /// finds no builtin/alias/function/executable for the first word. Any
-    /// probe failure fails closed (input stays on the shell path).
-    fn should_auto_route_nl(&self, input: &str) -> bool {
-        if !self.auto_nl_mode_active() {
-            return false;
+    /// Decide automatic natural-language routing for a command-intent line.
+    /// `nl_verdict` is evaluated once by the caller so the expensive shell
+    /// probe runs at most once per submission.
+    fn auto_nl_route(&self, input: &str, nl_verdict: bool) -> AutoNlRoute {
+        if !nl_verdict || !self.auto_nl_mode_active() {
+            return AutoNlRoute::Legacy;
         }
-        if !crate::nl_detect::is_plain_prose(input)
-            || !crate::nl_detect::detect(input).is_natural_language
-        {
-            return false;
+        if !crate::nl_detect::is_plain_prose(input) {
+            return AutoNlRoute::Shell;
         }
-        self.shell_resolves_command_word(input) == Some(false)
+        match self.shell_resolves_command_word(input) {
+            Some(true) => AutoNlRoute::Shell,
+            Some(false) => AutoNlRoute::Ai,
+            None => AutoNlRoute::Legacy,
+        }
     }
 
     /// History/recorder text for an AI submission: preserve an explicit
@@ -8871,16 +8882,17 @@ impl AishShell {
             // Reset streamed-content flag before each AI call
             self.streamed_content.store(false, Ordering::SeqCst);
 
-            // Classify and route. When `auto_detect_nl` is enabled, a line that
-            // looks like natural language (and is not a shell command) takes
-            // the AI branch without the leading ';'.
-            let intent = match input::classify_input(input) {
+            // Classify and route. In auto mode a natural-language line that
+            // is not a shell command takes the AI branch without a leading ';'.
+            let classified = input::classify_input(input);
+            let nl_verdict = matches!(
+                classified,
                 crate::types::InputIntent::Command | crate::types::InputIntent::OperatorCommand
-                    if self.should_auto_route_nl(input) =>
-                {
-                    crate::types::InputIntent::Ai
-                }
-                intent => intent,
+            ) && crate::nl_detect::detect(input).is_natural_language;
+            let nl_route = self.auto_nl_route(input, nl_verdict);
+            let intent = match nl_route {
+                AutoNlRoute::Ai => crate::types::InputIntent::Ai,
+                _ => classified,
             };
             match intent {
                 crate::types::InputIntent::Empty => {}
@@ -9245,17 +9257,13 @@ impl AishShell {
                     // hit shell Confirm rules (kill) before the user gets a
                     // chance to route it to AI, where Confirm rules are
                     // intentionally skipped.
-                    let nl_verdict = crate::nl_detect::detect(input);
+                    //
                     // In auto mode, shell-shaped input (or plain text whose
                     // first word resolves in the live shell) goes straight to
                     // the shell; only genuinely ambiguous prose keeps the Y/n
                     // confirmation prompt. With auto_detect_nl=false this is
                     // false and the legacy behaviour is unchanged.
-                    let auto_shell_form = nl_verdict.is_natural_language
-                        && self.auto_nl_mode_active()
-                        && (!crate::nl_detect::is_plain_prose(input)
-                            || self.shell_resolves_command_word(input) == Some(true));
-                    if nl_verdict.is_natural_language && !auto_shell_form {
+                    if nl_verdict && nl_route != AutoNlRoute::Shell {
                         let prompt_msg = t("shell.nl_detection.confirm_ask_ai");
                         print!("{} ", prompt_msg);
                         let _ = std::io::stdout().flush();
@@ -9653,13 +9661,17 @@ impl AishShell {
             prompt::commit_last_changelog_version(&v);
         }
         self.state.history.push(input.to_string());
-        let intent = match input::classify_input(input) {
-            crate::types::InputIntent::Command | crate::types::InputIntent::OperatorCommand
-                if self.should_auto_route_nl(input) =>
-            {
-                crate::types::InputIntent::Ai
-            }
-            intent => intent,
+        let classified = input::classify_input(input);
+        let nl_verdict = self.auto_nl_mode_active()
+            && matches!(
+                classified,
+                crate::types::InputIntent::Command | crate::types::InputIntent::OperatorCommand
+            )
+            && crate::nl_detect::detect(input).is_natural_language;
+        let intent = if self.auto_nl_route(input, nl_verdict) == AutoNlRoute::Ai {
+            crate::types::InputIntent::Ai
+        } else {
+            classified
         };
         match intent {
             crate::types::InputIntent::SpecialCommand => {
@@ -16390,7 +16402,7 @@ impl AishShell {
     ) -> Result<(), String> {
         use crate::settings_panel::{self, LiveEffect, SettingKind};
 
-        let mut persist_error: Option<String> = None;
+        let mut persist_failed = false;
         if settings_panel::is_security_setting(key) {
             // Security SSOT is security_policy.yaml — never write these to
             // config.yaml. Validate on a policy clone, then commit live.
@@ -16426,8 +16438,8 @@ impl AishShell {
             // *other* keys (e.g. editing temperature) swaps the baseline
             // model back in for the write — the temporary values must never
             // leak into the config file (issue #592).
-            if let Err(e) = self.persist_config_and_rebuild_rotation() {
-                persist_error = Some(e);
+            if self.persist_config_and_rebuild_rotation().is_err() {
+                persist_failed = true;
             }
 
             // Live side-effects so the change is felt without restart.
@@ -16467,7 +16479,7 @@ impl AishShell {
         // Confirmation line below the panel.
         let def = settings_panel::find(key);
         let label = setting_label(def);
-        if persist_error.is_some() {
+        if persist_failed {
             // A save failure is already reported by persist_config_*; never
             // claim the change was saved or print a restart hint that would
             // silently discard it. Restart-required keys are not live in this
