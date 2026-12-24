@@ -546,6 +546,13 @@ impl LlmSession {
         std::mem::take(&mut self.last_partial_turn.lock())
     }
 
+    /// Replace the partial-turn snapshot. Used by the sub-agent tool loop so
+    /// a parent cancellation can retrieve the completed tool rounds even when
+    /// the loop future is dropped mid-await (issue #779).
+    pub(crate) fn replace_partial_turn(&self, messages: Vec<ChatMessage>) {
+        *self.last_partial_turn.lock() = messages;
+    }
+
     pub fn tool_execution_policy(&self) -> crate::tool_context::ToolExecutionPolicy {
         self.tool_execution_policy
     }
@@ -1144,14 +1151,61 @@ impl LlmSession {
         messages: &[ChatMessage],
         initial_len: usize,
     ) {
+        self.preserve_partial_tool_messages_with_skipped(user_msg, messages, initial_len, &[]);
+    }
+
+    /// Preserve the completed tail and append skipped tool results for any
+    /// remaining calls in the same batch, keeping every tool_call_id paired
+    /// when the outer future is dropped mid-batch (issue #779).
+    fn preserve_partial_tool_messages_with_skipped(
+        &self,
+        user_msg: &ChatMessage,
+        messages: &[ChatMessage],
+        initial_len: usize,
+        remaining: &[ToolCall],
+    ) {
         let tail = slice_from_initial_len(messages, initial_len);
-        if tail.is_empty() {
+        if tail.is_empty() && remaining.is_empty() {
             return;
         }
-        let mut partial = Vec::with_capacity(tail.len() + 1);
+        let mut partial = Vec::with_capacity(tail.len() + remaining.len() + 1);
         partial.push(user_msg.clone());
         partial.extend_from_slice(tail);
+        for rest in remaining {
+            partial.push(ChatMessage::tool_result(
+                &rest.id,
+                SKIPPED_CANCELLED_TOOL_RESULT,
+            ));
+        }
         *self.last_partial_turn.lock() = partial;
+    }
+
+    /// Emit the cancellation events, preserve completed evidence, and return
+    /// the error every cancelled provider/tool wait must surface.
+    fn finish_cancelled_turn(
+        &self,
+        user_msg: &ChatMessage,
+        messages: &[ChatMessage],
+        initial_len: usize,
+    ) -> AishError {
+        self.preserve_partial_tool_messages(user_msg, messages, initial_len);
+        self.emit_event(LlmEvent {
+            event_type: LlmEventType::Cancelled,
+            data: serde_json::json!({}),
+            timestamp: now_timestamp(),
+            metadata: None,
+        });
+        self.emit_event(LlmEvent {
+            event_type: LlmEventType::OpEnd,
+            data: serde_json::json!({"reason": "cancelled"}),
+            timestamp: now_timestamp(),
+            metadata: None,
+        });
+        AishError::Cancelled
+    }
+
+    fn clear_partial_turn(&self) {
+        self.last_partial_turn.lock().clear();
     }
 
     /// Process user input: send to LLM, handle tool calls in a loop, return final response.
@@ -1162,8 +1216,9 @@ impl LlmSession {
         system_message: Option<&str>,
         stream: bool,
     ) -> Result<crate::types::ProcessResult, AishError> {
-        self.cancellation_token.reset();
         self.last_turn_compaction.lock().unwrap().take();
+        // No partial evidence from an earlier turn may leak into this one.
+        self.clear_partial_turn();
         let turn_seq = self
             .turn_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1227,6 +1282,7 @@ impl LlmSession {
 
         let tool_specs = prompt_bundle.tool_specs;
         let has_tools = !tool_specs.is_empty();
+        let cancel_token = self.cancellation_token_arc();
 
         // Tool calling loop (max iterations to prevent infinite loops)
         let mut iterations = 0u32;
@@ -1235,19 +1291,7 @@ impl LlmSession {
 
         loop {
             if self.cancellation_token.is_cancelled() {
-                self.emit_event(LlmEvent {
-                    event_type: LlmEventType::Cancelled,
-                    data: serde_json::json!({}),
-                    timestamp: now_timestamp(),
-                    metadata: None,
-                });
-                self.emit_event(LlmEvent {
-                    event_type: LlmEventType::OpEnd,
-                    data: serde_json::json!({"reason": "cancelled"}),
-                    timestamp: now_timestamp(),
-                    metadata: None,
-                });
-                return Err(AishError::Cancelled);
+                return Err(self.finish_cancelled_turn(&user_msg, &messages, initial_len));
             }
             if iterations >= max_iterations {
                 // Ask user whether to continue instead of hard-erroring
@@ -1289,6 +1333,11 @@ impl LlmSession {
 
             messages = self.prepare_messages_for_send(messages).await;
             initial_len = rebase_initial_len(&messages, initial_len);
+            // Snapshot every completed tool round before awaiting the provider
+            // (issue #779). The shell's Ctrl+C select drops this future at its
+            // next await point, so an error-branch-only save is never reached;
+            // this snapshot is the evidence the shell commits on cancellation.
+            self.preserve_partial_tool_messages(&user_msg, &messages, initial_len);
 
             // Estimate prompt tokens locally for the context bar.
             // This works even when the streaming API doesn't report prompt_tokens.
@@ -1310,17 +1359,21 @@ impl LlmSession {
                 metadata: None,
             });
 
-            let response = match self
-                .chat_completion(
+            let response_result = tokio::select! {
+                biased;
+                _ = wait_for_cancellation(&cancel_token) => {
+                    return Err(self.finish_cancelled_turn(&user_msg, &messages, initial_len));
+                }
+                r = self.chat_completion(
                     &messages,
                     if has_tools { Some(&tool_specs) } else { None },
                     stream,
                     self.temperature,
                     self.max_tokens,
                     self.reasoning_effort,
-                )
-                .await
-            {
+                ) => r,
+            };
+            let response = match response_result {
                 Ok(r) => r,
                 Err(e) => {
                     // Preserve the tool-loop messages (assistant tool_calls
@@ -1424,10 +1477,25 @@ impl LlmSession {
                             metadata: None,
                         });
                         let new_messages = slice_from_initial_len(&messages, initial_len).to_vec();
+                        self.clear_partial_turn();
                         return Ok(crate::types::ProcessResult {
                             text: content.unwrap_or_default(),
                             new_messages,
                         });
+                    }
+
+                    // The provider generation is complete even when it carries
+                    // tool calls. Close the generation span before executing
+                    // tools so streaming UI spinners/reasoning overlays stop
+                    // instead of overwriting confirmation prompts and output.
+                    self.emit_event(LlmEvent {
+                        event_type: LlmEventType::GenerationEnd,
+                        data: serde_json::json!({}),
+                        timestamp: now_timestamp(),
+                        metadata: None,
+                    });
+                    if self.cancellation_token.is_cancelled() {
+                        return Err(self.finish_cancelled_turn(&user_msg, &messages, initial_len));
                     }
 
                     // Add assistant message with tool calls
@@ -1448,6 +1516,7 @@ impl LlmSession {
 
                     if let Some(pr) = self
                         .run_tool_calls(
+                            &user_msg,
                             &tool_calls,
                             &mut messages,
                             &mut consecutive_failures,
@@ -1456,6 +1525,7 @@ impl LlmSession {
                         )
                         .await
                     {
+                        self.clear_partial_turn();
                         return Ok(pr);
                     }
 
@@ -1490,10 +1560,25 @@ impl LlmSession {
 
                     while !stream_done {
                         if self.cancellation_token.is_cancelled() {
-                            return Err(AishError::Cancelled);
+                            return Err(self.finish_cancelled_turn(
+                                &user_msg,
+                                &messages,
+                                initial_len,
+                            ));
                         }
 
-                        match stream.chunk().await {
+                        let chunk_result = tokio::select! {
+                            biased;
+                            _ = wait_for_cancellation(&cancel_token) => {
+                                return Err(self.finish_cancelled_turn(
+                                    &user_msg,
+                                    &messages,
+                                    initial_len,
+                                ));
+                            }
+                            r = stream.chunk() => r,
+                        };
+                        match chunk_result {
                             Ok(Some(chunk)) => {
                                 text_buffer.push_str(&String::from_utf8_lossy(&chunk));
                             }
@@ -1745,10 +1830,24 @@ impl LlmSession {
                             metadata: None,
                         });
                         let new_messages = slice_from_initial_len(&messages, initial_len).to_vec();
+                        self.clear_partial_turn();
                         return Ok(crate::types::ProcessResult {
                             text: accumulated,
                             new_messages,
                         });
+                    }
+
+                    // Close the generation span before executing tools so UI
+                    // spinners and reasoning overlays stop before the command
+                    // confirmation prompt and command output are printed.
+                    self.emit_event(LlmEvent {
+                        event_type: LlmEventType::GenerationEnd,
+                        data: serde_json::json!({}),
+                        timestamp: now_timestamp(),
+                        metadata: None,
+                    });
+                    if self.cancellation_token.is_cancelled() {
+                        return Err(self.finish_cancelled_turn(&user_msg, &messages, initial_len));
                     }
 
                     // Build sorted tool calls from accumulated deltas.
@@ -1841,6 +1940,7 @@ impl LlmSession {
 
                     if let Some(pr) = self
                         .run_tool_calls(
+                            &user_msg,
                             &tool_calls,
                             &mut messages,
                             &mut consecutive_failures,
@@ -1849,6 +1949,7 @@ impl LlmSession {
                         )
                         .await
                     {
+                        self.clear_partial_turn();
                         return Ok(pr);
                     }
 
@@ -1866,6 +1967,7 @@ impl LlmSession {
         system_message: Option<&str>,
         stream: bool,
     ) -> Result<String, AishError> {
+        self.cancellation_token.reset();
         let mut messages = Vec::new();
         if let Some(sys) = system_message {
             messages.push(ChatMessage::system(sys));
@@ -2221,6 +2323,7 @@ impl LlmSession {
     /// original "stop on first short-circuit" semantics.
     async fn run_tool_calls(
         &self,
+        user_msg: &ChatMessage,
         tool_calls: &[ToolCall],
         messages: &mut Vec<ChatMessage>,
         consecutive_failures: &mut usize,
@@ -2263,6 +2366,16 @@ impl LlmSession {
                 timestamp: now_timestamp(),
                 metadata: None,
             });
+        }
+
+        if self.cancellation_token.is_cancelled() {
+            for rest in &tool_calls {
+                messages.push(ChatMessage::tool_result(
+                    &rest.id,
+                    SKIPPED_CANCELLED_TOOL_RESULT,
+                ));
+            }
+            return None;
         }
 
         let parallel = tool_calls.len() > 1 && tool_calls.iter().all(|tc| tc.name == "Agent");
@@ -2316,10 +2429,25 @@ impl LlmSession {
                         new_messages: slice_from_initial_len(messages, initial_len).to_vec(),
                     });
                 }
+                self.preserve_partial_tool_messages_with_skipped(
+                    user_msg,
+                    messages,
+                    initial_len,
+                    &tool_calls[idx + 1..],
+                );
             }
         } else {
             for idx in 0..tool_calls.len() {
                 let tool_call = &tool_calls[idx];
+                if self.cancellation_token.is_cancelled() {
+                    for rest in &tool_calls[idx..] {
+                        messages.push(ChatMessage::tool_result(
+                            &rest.id,
+                            SKIPPED_CANCELLED_TOOL_RESULT,
+                        ));
+                    }
+                    return None;
+                }
                 let result = if conflicting_ids.contains(&tool_call.id) {
                     ToolResult::error(format!(
                         "conflicting duplicate tool call ID rejected: {}; no call was dispatched",
@@ -2345,7 +2473,7 @@ impl LlmSession {
                     for rest_tc in &tool_calls[idx + 1..] {
                         messages.push(ChatMessage::tool_result(
                             &rest_tc.id,
-                            "[skipped: tool execution stopped after a blocking result]",
+                            SKIPPED_BLOCKED_TOOL_RESULT,
                         ));
                     }
                     return Some(crate::types::ProcessResult {
@@ -2353,6 +2481,12 @@ impl LlmSession {
                         new_messages: slice_from_initial_len(messages, initial_len).to_vec(),
                     });
                 }
+                self.preserve_partial_tool_messages_with_skipped(
+                    user_msg,
+                    messages,
+                    initial_len,
+                    &tool_calls[idx + 1..],
+                );
             }
         }
         None
@@ -5381,6 +5515,234 @@ mod tests {
         let roles: Vec<&str> = partial.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, vec!["user", "assistant", "tool"]);
         assert_eq!(*log.lock().unwrap(), vec!["grep".to_string()]);
+    }
+
+    /// Issue #779 regression: the shell's Ctrl+C select drops the
+    /// `process_input` future while it awaits the provider stream. The
+    /// completed tool round must already be snapshotted before that await so
+    /// the shell can commit it and the next turn sees the evidence.
+    #[tokio::test]
+    async fn partial_turn_survives_shell_drop_while_waiting_on_stream() {
+        use crate::agents::mock_tool_call_response;
+
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered_stream = entered.clone();
+        let stall = futures::stream::once(async move {
+            entered_stream.notify_one();
+            std::future::pending::<Result<bytes::Bytes, AishError>>().await
+        });
+        let session = partial_turn_session(
+            vec![
+                Ok(mock_tool_call_response(&[("c1", "grep", "{}")])),
+                Ok(LlmResponse::Stream(
+                    crate::llm_stream::LlmStream::from_translated(Box::pin(stall)),
+                )),
+            ],
+            log.clone(),
+        );
+        let token = session.cancellation_token_arc();
+        let user = ChatMessage::user("do the task");
+
+        {
+            let future = session.process_input(&user, &[], Some("core"), true);
+            tokio::pin!(future);
+            tokio::select! {
+                _ = &mut future => panic!("stalled stream must not complete"),
+                _ = async {
+                    entered.notified().await;
+                    token.cancel();
+                } => {}
+            }
+        }
+
+        let partial = session.take_last_partial_turn();
+        let roles: Vec<&str> = partial.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool"]);
+        assert_eq!(
+            partial[2].tool_call_id.as_deref(),
+            Some("c1"),
+            "the snapshotted round keeps its tool call/result pairing"
+        );
+        assert_eq!(*log.lock().unwrap(), vec!["grep".to_string()]);
+    }
+
+    /// Issue #779: cancelling the token must unblock a stalled provider
+    /// stream (not just an outer select drop) and still preserve the
+    /// completed tool snapshot.
+    #[tokio::test]
+    async fn cancellation_unblocks_stalled_stream_and_preserves_evidence() {
+        use crate::agents::mock_tool_call_response;
+
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered_stream = entered.clone();
+        let stall = futures::stream::once(async move {
+            entered_stream.notify_one();
+            std::future::pending::<Result<bytes::Bytes, AishError>>().await
+        });
+        let session = partial_turn_session(
+            vec![
+                Ok(mock_tool_call_response(&[("c1", "grep", "{}")])),
+                Ok(LlmResponse::Stream(
+                    crate::llm_stream::LlmStream::from_translated(Box::pin(stall)),
+                )),
+            ],
+            log,
+        );
+        let token = session.cancellation_token_arc();
+        let user = ChatMessage::user("do the task");
+        let (result, ()) = tokio::join!(
+            session.process_input(&user, &[], Some("core"), true),
+            async {
+                entered.notified().await;
+                token.cancel();
+            }
+        );
+        assert!(
+            matches!(result, Err(AishError::Cancelled)),
+            "cancelled stream must return Cancelled, got {:?}",
+            result.err()
+        );
+        let partial = session.take_last_partial_turn();
+        let roles: Vec<&str> = partial.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool"]);
+    }
+
+    #[tokio::test]
+    async fn tool_call_response_closes_generation_before_tool_execution() {
+        use crate::agents::{mock_text_response, mock_tool_call_response};
+        use aish_core::LlmEventType;
+
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut session = partial_turn_session(
+            vec![
+                Ok(mock_tool_call_response(&[("c1", "grep", "{}")])),
+                Ok(mock_text_response("done")),
+            ],
+            log,
+        );
+        let sink = events.clone();
+        session.set_event_callback(std::sync::Arc::new(move |event| {
+            sink.lock().unwrap().push(event.event_type);
+            None
+        }));
+
+        session
+            .process_input(&ChatMessage::user("hi"), &[], Some("core"), false)
+            .await
+            .expect("turn succeeds");
+
+        let events = events.lock().unwrap();
+        let generation_end = events
+            .iter()
+            .position(|event| *event == LlmEventType::GenerationEnd)
+            .expect("tool-call response emits GenerationEnd");
+        let tool_start = events
+            .iter()
+            .position(|event| *event == LlmEventType::ToolExecutionStart)
+            .expect("tool execution starts");
+        assert!(
+            generation_end < tool_start,
+            "GenerationEnd must precede tool execution, got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_multi_call_batch_snapshots_first_result_and_skips_rest() {
+        use crate::agents::mock_tool_call_response;
+
+        struct CancelAfterRun {
+            token: std::sync::Arc<CancellationToken>,
+            executions: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        impl Tool for CancelAfterRun {
+            fn name(&self) -> &str {
+                "grep"
+            }
+            fn description(&self) -> &str {
+                "cancel after first result"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            fn execute(&self, _args: serde_json::Value) -> crate::types::ToolResult {
+                self.executions.lock().unwrap().push("grep".into());
+                self.token.cancel();
+                crate::types::ToolResult::success("FIRST_RESULT")
+            }
+        }
+
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut session = partial_turn_session(
+            vec![Ok(mock_tool_call_response(&[
+                ("c1", "grep", "{}"),
+                ("c2", "grep", "{}"),
+            ]))],
+            log,
+        );
+        let executions = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        session.register_tool(Box::new(CancelAfterRun {
+            token: session.cancellation_token_arc(),
+            executions: executions.clone(),
+        }));
+
+        let result = session
+            .process_input(&ChatMessage::user("do two"), &[], Some("core"), false)
+            .await;
+        assert!(matches!(result, Err(AishError::Cancelled)));
+        assert_eq!(executions.lock().unwrap().len(), 1);
+
+        let partial = session.take_last_partial_turn();
+        let roles: Vec<&str> = partial.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool", "tool"]);
+        assert_eq!(
+            partial[2].text_content(),
+            Some("FIRST_RESULT"),
+            "the completed first result must survive"
+        );
+        assert!(
+            partial[3]
+                .text_content()
+                .is_some_and(|text| text.starts_with("[skipped:")),
+            "the undispatched second call must be paired as skipped"
+        );
+        assert_eq!(partial[2].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(partial[3].tool_call_id.as_deref(), Some("c2"));
+    }
+
+    #[tokio::test]
+    async fn process_input_does_not_reset_preexisting_cancellation() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = partial_turn_session(vec![], log);
+        session.cancellation_token().cancel();
+        let result = session
+            .process_input(&ChatMessage::user("hi"), &[], Some("core"), false)
+            .await;
+        assert!(
+            matches!(result, Err(AishError::Cancelled)),
+            "cancellation arriving before process_input must not be erased"
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_tool_turn_clears_incremental_partial_snapshot() {
+        use crate::agents::{mock_text_response, mock_tool_call_response};
+
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = partial_turn_session(
+            vec![
+                Ok(mock_tool_call_response(&[("c1", "grep", "{}")])),
+                Ok(mock_text_response("done")),
+            ],
+            log,
+        );
+        session
+            .process_input(&ChatMessage::user("hi"), &[], Some("core"), false)
+            .await
+            .expect("successful tool turn");
+        assert!(session.take_last_partial_turn().is_empty());
     }
 
     #[tokio::test]

@@ -85,15 +85,133 @@ impl AgentTool {
         match result.status {
             LoopStatus::Complete => ToolResult::success(result.text),
             LoopStatus::Incomplete => Self::incomplete_tool_result(result.text, partial_messages),
-            LoopStatus::Cancelled => {
-                // User-facing copy matches shell Ctrl+C (`shell.interrupted`);
-                // meta.reason stays machine-readable for short-circuit handling.
-                Self::short_circuit_error(aish_i18n::t("shell.interrupted"), "sub_agent_cancelled")
-            }
+            LoopStatus::Cancelled => Self::cancelled_tool_result(partial_messages),
             LoopStatus::Fatal => {
                 let category = error_category.unwrap_or_else(|| "unknown".to_string());
                 Self::fatal_tool_result(result.text, category, partial_messages)
             }
+        }
+    }
+
+    /// Format the completed tool-call/tool-result pairs from a sub-agent's
+    /// partial messages. Returns the rendered section, the completed tool
+    /// names, and the structured per-result summaries.
+    ///
+    /// Protocol placeholders (`[skipped: ...]`) are excluded from the
+    /// "completed" list, and output budget is allocated across results so a
+    /// large early output cannot hide later completed tools.
+    fn completed_tool_evidence(
+        partial_messages: &[ChatMessage],
+        header: &str,
+    ) -> (String, Vec<String>, Vec<serde_json::Value>) {
+        let mut names_by_id: HashMap<String, VecDeque<String>> = HashMap::new();
+        for message in partial_messages {
+            if let Some(calls) = &message.tool_calls {
+                for call in calls {
+                    names_by_id
+                        .entry(call.id.clone())
+                        .or_default()
+                        .push_back(call.name.clone());
+                }
+            }
+        }
+
+        let tool_messages: Vec<&ChatMessage> = partial_messages
+            .iter()
+            .filter(|message| {
+                message.role == "tool"
+                    && !message
+                        .text_content()
+                        .is_some_and(aish_llm::is_skipped_tool_result)
+            })
+            .collect();
+        let header_prefix = format!("\n\n{header}");
+        let budget = MAX_INCOMPLETE_OUTPUT_BYTES
+            .saturating_sub(header_prefix.len())
+            .saturating_sub(256);
+        let per_call_budget = if tool_messages.is_empty() {
+            0
+        } else {
+            budget / tool_messages.len()
+        };
+
+        let mut completed_tools = Vec::new();
+        let mut partial_summaries = Vec::new();
+        let mut lines = String::new();
+        let mut omitted = 0usize;
+        for (index, message) in tool_messages.iter().enumerate() {
+            let id = message.tool_call_id.clone().unwrap_or_default();
+            let name = names_by_id
+                .get_mut(&id)
+                .and_then(|queue| queue.pop_front())
+                .or_else(|| message.name.clone())
+                .unwrap_or_else(|| "tool".to_string());
+            let raw = message.text_content().unwrap_or_default();
+            completed_tools.push(name.clone());
+            partial_summaries.push(serde_json::json!({
+                "tool_call_id": id.clone(),
+                "name": name.clone(),
+                "output": raw,
+            }));
+            let prefix = format!("\n  {}. {} [{}]: ", index + 1, name, id);
+            if prefix.len() >= per_call_budget {
+                omitted += 1;
+                continue;
+            }
+            let summary = truncate_with_marker(
+                raw,
+                (per_call_budget - prefix.len()).min(MAX_INCOMPLETE_TOOL_OUTPUT_BYTES),
+                "...(truncated)",
+            );
+            lines.push_str(&prefix);
+            lines.push_str(&summary);
+        }
+        if omitted > 0 {
+            lines.push_str(&format!(
+                "\n...({omitted} completed tool summaries omitted)"
+            ));
+        }
+        let evidence = if lines.is_empty() {
+            String::new()
+        } else {
+            format!("{header_prefix}{lines}")
+        };
+        (evidence, completed_tools, partial_summaries)
+    }
+
+    /// Build a short-circuit result for a cancelled sub-agent that still
+    /// carries the completed tool-call evidence to the parent model. The
+    /// parent suppresses the result body as the streamed answer, but the
+    /// tool message itself stays in the replayable context so the next turn
+    /// can answer from what already ran (issue #779).
+    fn cancelled_tool_result(partial_messages: Vec<ChatMessage>) -> ToolResult {
+        if partial_messages.is_empty() {
+            // User-facing copy matches shell Ctrl+C (`shell.interrupted`);
+            // meta.reason stays machine-readable for short-circuit handling.
+            return Self::short_circuit_error(
+                aish_i18n::t("shell.interrupted"),
+                "sub_agent_cancelled",
+            );
+        }
+
+        let (evidence, completed_tools, partial_summaries) =
+            Self::completed_tool_evidence(&partial_messages, "Completed before cancellation:");
+        let output = format!("{}{}", aish_i18n::t("shell.interrupted"), evidence);
+        let output = truncate_with_marker(
+            &output,
+            MAX_INCOMPLETE_OUTPUT_BYTES,
+            "\n...(completed tool summaries truncated)",
+        );
+        ToolResult {
+            ok: false,
+            output,
+            meta: Some(serde_json::json!({
+                "dispatch_status": "short_circuit",
+                "reason": "sub_agent_cancelled",
+                "completed_tool_count": completed_tools.len(),
+                "completed_tools": completed_tools,
+                "partial_messages": partial_summaries,
+            })),
         }
     }
 
@@ -207,27 +325,8 @@ impl AgentTool {
         category: String,
         partial_messages: Vec<ChatMessage>,
     ) -> ToolResult {
-        let completed_tool_names: Vec<&str> = partial_messages
-            .iter()
-            .filter(|m| m.role == "assistant")
-            .filter_map(|m| m.tool_calls.as_ref())
-            .flatten()
-            .map(|tc| tc.name.as_str())
-            .collect();
-        let tool_result_msgs: Vec<&ChatMessage> = partial_messages
-            .iter()
-            .filter(|m| m.role == "tool")
-            .collect();
-        let partial_summaries: Vec<serde_json::Value> = tool_result_msgs
-            .iter()
-            .map(|m| {
-                serde_json::json!({
-                    "tool_call_id": m.tool_call_id,
-                    "name": m.name,
-                    "output": m.text_content(),
-                })
-            })
-            .collect();
+        let (evidence, completed_tools, partial_summaries) =
+            Self::completed_tool_evidence(&partial_messages, "Completed before failure:");
         // Build a human/LLM-readable summary of completed work so the parent
         // agent can see which tools already ran and their results — not just
         // a bare "Sub-agent failed". This prevents the parent from blindly
@@ -237,16 +336,7 @@ impl AgentTool {
         if !final_text.is_empty() {
             output.push_str(&format!(": {final_text}"));
         }
-        if !completed_tool_names.is_empty() {
-            output.push_str("\n\nCompleted before failure:");
-            for (i, tool_name) in completed_tool_names.iter().enumerate() {
-                let result_text = tool_result_msgs
-                    .get(i)
-                    .and_then(|m| m.text_content())
-                    .unwrap_or("(no result)");
-                output.push_str(&format!("\n  {i}. {tool_name}: {result_text}"));
-            }
-        }
+        output.push_str(&evidence);
         ToolResult {
             ok: false,
             output,
@@ -254,7 +344,7 @@ impl AgentTool {
                 "dispatch_status": "short_circuit",
                 "reason": "sub_agent_fatal",
                 "error_category": category,
-                "completed_tools": completed_tool_names,
+                "completed_tools": completed_tools,
                 "partial_messages": partial_summaries,
             })),
         }
@@ -429,6 +519,56 @@ mod tests {
         assert!(names.contains(&"troubleshoot"));
         assert!(!names.contains(&"command-diagnose"));
         assert!(!names.contains(&"diagnose"));
+    }
+
+    #[test]
+    fn cancelled_tool_result_keeps_completed_evidence() {
+        let partial_messages = vec![
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: None,
+                tool_calls: Some(vec![
+                    aish_llm::ToolCall {
+                        id: "call-host".to_string(),
+                        name: "bash".to_string(),
+                        arguments: r#"{"command":"hostname"}"#.to_string(),
+                        provider_metadata: None,
+                    },
+                    aish_llm::ToolCall {
+                        id: "call-skipped".to_string(),
+                        name: "bash".to_string(),
+                        arguments: r#"{"command":"uptime"}"#.to_string(),
+                        provider_metadata: None,
+                    },
+                ]),
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+                cache_control: None,
+            },
+            ChatMessage::tool_result("call-host", "xzxserver"),
+            ChatMessage::tool_result("call-skipped", aish_llm::SKIPPED_CANCELLED_TOOL_RESULT),
+        ];
+
+        let result = AgentTool::spawn_result_to_tool_result(SpawnResult {
+            text: String::new(),
+            status: LoopStatus::Cancelled,
+            partial_messages,
+            ..Default::default()
+        });
+
+        assert!(!result.ok);
+        assert!(result
+            .output
+            .starts_with(&aish_i18n::t("shell.interrupted")));
+        assert!(result.output.contains("Completed before cancellation:"));
+        assert!(result.output.contains("bash [call-host]: xzxserver"));
+        assert!(!result.output.contains("call-skipped"));
+        let meta = result.meta.as_ref().expect("meta");
+        assert_eq!(meta["dispatch_status"], "short_circuit");
+        assert_eq!(meta["reason"], "sub_agent_cancelled");
+        assert_eq!(meta["completed_tool_count"], 1);
+        assert_eq!(meta["partial_messages"][0]["output"], "xzxserver");
     }
 
     #[test]

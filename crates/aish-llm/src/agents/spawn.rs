@@ -117,12 +117,30 @@ where
         ..ToolLoopConfig::default()
     };
     let user_msg = ChatMessage::user(prompt);
-    let run = run_tool_loop_until_done(&sub, &user_msg, &config.context_messages, &loop_config);
+    let mut run = Box::pin(run_tool_loop_until_done(
+        &sub,
+        &user_msg,
+        &config.context_messages,
+        &loop_config,
+    ));
 
     let outcome = tokio::select! {
-        outcome = run => outcome,
+        outcome = run.as_mut() => outcome,
         () = forward_cancellation(parent_cancel, sub_cancel) => {
-            super::tool_loop::LoopOutcome::cancelled()
+            // The forwarded cancel has reached the sub-session. Give the loop
+            // a bounded window to return its accumulated loop_messages, then
+            // fall back to the snapshot maintained after every completed tool
+            // result so cancellation never drops collected evidence.
+            let fallback = tokio::time::sleep(std::time::Duration::from_secs(2));
+            tokio::pin!(fallback);
+            tokio::select! {
+                outcome = run.as_mut() => outcome,
+                _ = &mut fallback => {
+                    super::tool_loop::LoopOutcome::cancelled_with_messages(
+                        sub.take_last_partial_turn(),
+                    )
+                }
+            }
         }
     };
     // Propagate the sub-session's cumulative usage into the parent so the
@@ -744,6 +762,86 @@ mod tests {
         let result = run.await;
         assert_eq!(result.status, LoopStatus::Cancelled);
         assert_eq!(result.error_category, None);
+    }
+
+    /// Issue #779: cancelling a sub-agent after one completed tool round
+    /// must return that round in `partial_messages` so the parent can show
+    /// the already-collected evidence.
+    #[tokio::test]
+    async fn test_spawn_cancelled_after_tool_round_keeps_partial_messages() {
+        let parent = LlmSession::new("http://localhost", "key", "model", None, None);
+        let parent_cancel = parent.cancellation_token_arc();
+        let first_done = std::sync::Arc::new(tokio::sync::Notify::new());
+        let first_done_tool = first_done.clone();
+
+        struct NotifyTool {
+            done: std::sync::Arc<tokio::sync::Notify>,
+        }
+        impl Tool for NotifyTool {
+            fn name(&self) -> &str {
+                "grep"
+            }
+            fn description(&self) -> &str {
+                "notify tool"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            fn execute(&self, _args: serde_json::Value) -> crate::types::ToolResult {
+                self.done.notify_one();
+                crate::types::ToolResult::success("FIRST_EVIDENCE")
+            }
+        }
+
+        let run = spawn(
+            &parent,
+            "diagnose host",
+            SpawnConfig {
+                max_turns: 10,
+                ..Default::default()
+            },
+            |sub| {
+                disable_context_budget(sub);
+                sub.set_test_chat_responses(vec![
+                    Ok(mock_tool_call_response(&[("c1", "grep", "{}")])),
+                    Ok(mock_tool_call_response(&[("c2", "bash", "{}")])),
+                    Ok(mock_text_response("must not be requested")),
+                ]);
+                sub.register_tool(Box::new(NotifyTool {
+                    done: first_done_tool,
+                }));
+                sub.register_tool(Box::new(SlowMockTool {
+                    name: "bash".to_string(),
+                }));
+            },
+        );
+        tokio::spawn(async move {
+            first_done.notified().await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            parent_cancel.cancel();
+        });
+
+        let result = run.await;
+        assert_eq!(result.status, LoopStatus::Cancelled);
+        let tool_outputs: Vec<&str> = result
+            .partial_messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .filter_map(|m| m.text_content())
+            .collect();
+        assert!(
+            tool_outputs
+                .iter()
+                .any(|out| out.contains("FIRST_EVIDENCE")),
+            "completed first tool result must survive cancellation: {tool_outputs:?}"
+        );
+        assert!(
+            result
+                .partial_messages
+                .iter()
+                .all(|m| m.role == "assistant" || m.role == "tool"),
+            "partial slice only carries tool-loop messages"
+        );
     }
 
     #[tokio::test]

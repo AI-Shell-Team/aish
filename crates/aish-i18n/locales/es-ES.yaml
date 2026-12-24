@@ -699,6 +699,7 @@ shell:
     incomplete_response: "El proveedor terminó la respuesta antes de completarla. Comprueba el límite de salida o prueba otro modelo."
     partial_turn_saved: "Se guardaron los pasos de herramienta completados de este turno ({steps} pasos). El trabajo previo al error no se pierde; escriba una nueva tarea o ;retry para continuar desde el punto guardado."
     partial_turn_saved_limit: "Se guardaron los pasos de herramienta completados de este turno ({steps} pasos) antes de detenerse en el límite de iteraciones. El trabajo se conserva; escriba una nueva tarea o ;retry para continuar desde el punto guardado."
+    partial_turn_saved_cancelled: "Se guardaron los pasos de herramienta completados de este turno ({steps} pasos) antes de cancelar el turno. El trabajo se conserva; escriba una nueva tarea o ;retry para continuar desde el punto guardado."
     llm_error_details_title: "Detalles de depuración"
     tool_args_json_invalid_hint: "❌ La solicitud falló; inténtalo de nuevo."
   prompt:
