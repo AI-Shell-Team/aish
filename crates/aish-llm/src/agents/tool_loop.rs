@@ -10,7 +10,10 @@ use crate::notice::{NoticeSource, StepNotice, LAST_STEP_NOTICE, LOOP_NOTICE_AT};
 use crate::prompt::{PromptAssembly, PromptContext};
 use crate::session::LlmSession;
 use crate::streaming::{SseEvent, StreamParser};
-use crate::types::{wait_for_cancellation, ChatMessage, MessageContent, ToolCall, ToolSpec};
+use crate::types::{
+    wait_for_cancellation, ChatMessage, MessageContent, ToolCall, ToolSpec,
+    SKIPPED_CANCELLED_TOOL_RESULT, SKIPPED_TURN_ENDED_TOOL_RESULT,
+};
 use crate::usage::TokenUsage;
 use aish_core::AishError;
 
@@ -352,7 +355,7 @@ pub async fn run_tool_loop_until_done(
                 for rest in &normalized.calls[index..] {
                     loop_messages.push(ChatMessage::tool_result(
                         &rest.id,
-                        "[skipped: turn interrupted by cancellation]",
+                        SKIPPED_CANCELLED_TOOL_RESULT,
                     ));
                 }
                 return LoopOutcome::cancelled_with_messages(loop_messages);
@@ -388,7 +391,7 @@ pub async fn run_tool_loop_until_done(
             for rest in &normalized.calls[index + 1..] {
                 snapshot.push(ChatMessage::tool_result(
                     &rest.id,
-                    "[skipped: turn interrupted by cancellation]",
+                    SKIPPED_CANCELLED_TOOL_RESULT,
                 ));
             }
             session.replace_partial_turn(snapshot.clone());
@@ -409,10 +412,8 @@ pub async fn run_tool_loop_until_done(
                 // this turn's evidence, and a call with neither a result nor a
                 // skip notice reads as work that silently vanished.
                 for rest in &normalized.calls[index + 1..] {
-                    let skipped = ChatMessage::tool_result(
-                        &rest.id,
-                        "[skipped: the turn ended on a tool call]",
-                    );
+                    let skipped =
+                        ChatMessage::tool_result(&rest.id, SKIPPED_TURN_ENDED_TOOL_RESULT);
                     loop_messages.push(skipped);
                 }
                 let outcome = extract_spawn_outcome(

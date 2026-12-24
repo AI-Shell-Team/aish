@@ -732,6 +732,17 @@ impl Default for CancellationToken {
     }
 }
 
+/// Prefix of synthetic tool-result placeholders used to keep cancelled or
+/// truncated tool batches paired.
+pub const SKIPPED_TOOL_RESULT_PREFIX: &str = "[skipped:";
+/// Tool result placeholder for a call skipped after cancellation.
+pub const SKIPPED_CANCELLED_TOOL_RESULT: &str = "[skipped: turn interrupted by cancellation]";
+/// Tool result placeholder for a call skipped after a blocking result.
+pub const SKIPPED_BLOCKED_TOOL_RESULT: &str =
+    "[skipped: tool execution stopped after a blocking result]";
+/// Tool result placeholder for calls skipped because another ended the turn.
+pub const SKIPPED_TURN_ENDED_TOOL_RESULT: &str = "[skipped: the turn ended on a tool call]";
+
 /// Resolve once the cancellation token fires. Races in-flight provider awaits
 /// so a cancelled turn returns (and preserves partial evidence) even when the
 /// transport stalls without sending another chunk.

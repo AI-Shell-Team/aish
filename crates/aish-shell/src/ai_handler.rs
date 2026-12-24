@@ -859,9 +859,9 @@ impl AiHandler {
 
     /// Handle an AI question: send to LLM and return the response text.
     pub async fn handle_question(&mut self, question: &str) -> aish_core::Result<String> {
-        // Reset hints from the previous turn before any await; a cancelled
-        // turn that is dropped before process_input must not report stale
-        // saved-step counts.
+        // Reset cancellation and hints before pre-send work (compaction) so a
+        // Ctrl+C arriving during compaction stays effective (issue #779).
+        self.llm_session.cancellation_token().reset();
         self.reset_partial_turn_hint();
 
         // Step 1: Process @skill references in the question
@@ -888,6 +888,17 @@ impl AiHandler {
         // Step 4: Compact persistent context before building messages.
         let plan_state = self.plan_state();
         let compact_report = self.compact_context_before_send(&plan_state).await;
+        if self.llm_session.cancellation_token().is_cancelled() {
+            if let Some(guard) = bridge_turn.as_mut() {
+                guard.disarm();
+                guard.bridge.finish_turn_failed(
+                    &guard.turn_id,
+                    &aish_core::AishError::Cancelled.to_string(),
+                    true,
+                );
+            }
+            return Err(aish_core::AishError::Cancelled);
+        }
         if compact_report.microcompact.changed_messages > 0 || compact_report.full_compact.is_some()
         {
             tracing::info!(
@@ -998,6 +1009,22 @@ impl AiHandler {
                 // Clear the stale partial-turn count so a later error path
                 // never reports evidence from an already-completed turn.
                 self.reset_partial_turn_hint();
+                if self.llm_session.cancellation_token().is_cancelled() {
+                    let steps = result
+                        .new_messages
+                        .iter()
+                        .filter(|message| {
+                            message.role == "tool"
+                                && !message.text_content().is_some_and(|text| {
+                                    text.starts_with(aish_llm::SKIPPED_TOOL_RESULT_PREFIX)
+                                })
+                        })
+                        .count();
+                    if steps > 0 {
+                        self.last_partial_turn_steps = steps;
+                        self.last_partial_turn_cancelled = true;
+                    }
+                }
                 result
             }
             Err(err) => {
@@ -1160,7 +1187,12 @@ impl AiHandler {
         };
         self.last_partial_turn_steps = tool_messages
             .iter()
-            .filter(|message| message.role == "tool")
+            .filter(|message| {
+                message.role == "tool"
+                    && !message
+                        .text_content()
+                        .is_some_and(|text| text.starts_with(aish_llm::SKIPPED_TOOL_RESULT_PREFIX))
+            })
             .count();
         self.last_partial_turn_limit = stop == PartialTurnStop::IterationLimit;
         self.last_partial_turn_cancelled = stop == PartialTurnStop::Cancelled;

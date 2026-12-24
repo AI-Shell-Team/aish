@@ -1174,7 +1174,7 @@ impl LlmSession {
         for rest in remaining {
             partial.push(ChatMessage::tool_result(
                 &rest.id,
-                "[skipped: turn interrupted by cancellation]",
+                SKIPPED_CANCELLED_TOOL_RESULT,
             ));
         }
         *self.last_partial_turn.lock() = partial;
@@ -1216,7 +1216,6 @@ impl LlmSession {
         system_message: Option<&str>,
         stream: bool,
     ) -> Result<crate::types::ProcessResult, AishError> {
-        self.cancellation_token.reset();
         self.last_turn_compaction.lock().unwrap().take();
         // No partial evidence from an earlier turn may leak into this one.
         self.clear_partial_turn();
@@ -1968,6 +1967,7 @@ impl LlmSession {
         system_message: Option<&str>,
         stream: bool,
     ) -> Result<String, AishError> {
+        self.cancellation_token.reset();
         let mut messages = Vec::new();
         if let Some(sys) = system_message {
             messages.push(ChatMessage::system(sys));
@@ -2372,7 +2372,7 @@ impl LlmSession {
             for rest in &tool_calls {
                 messages.push(ChatMessage::tool_result(
                     &rest.id,
-                    "[skipped: turn interrupted by cancellation]",
+                    SKIPPED_CANCELLED_TOOL_RESULT,
                 ));
             }
             return None;
@@ -2443,7 +2443,7 @@ impl LlmSession {
                     for rest in &tool_calls[idx..] {
                         messages.push(ChatMessage::tool_result(
                             &rest.id,
-                            "[skipped: turn interrupted by cancellation]",
+                            SKIPPED_CANCELLED_TOOL_RESULT,
                         ));
                     }
                     return None;
@@ -2473,7 +2473,7 @@ impl LlmSession {
                     for rest_tc in &tool_calls[idx + 1..] {
                         messages.push(ChatMessage::tool_result(
                             &rest_tc.id,
-                            "[skipped: tool execution stopped after a blocking result]",
+                            SKIPPED_BLOCKED_TOOL_RESULT,
                         ));
                     }
                     return Some(crate::types::ProcessResult {
@@ -5710,6 +5710,20 @@ mod tests {
         );
         assert_eq!(partial[2].tool_call_id.as_deref(), Some("c1"));
         assert_eq!(partial[3].tool_call_id.as_deref(), Some("c2"));
+    }
+
+    #[tokio::test]
+    async fn process_input_does_not_reset_preexisting_cancellation() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = partial_turn_session(vec![], log);
+        session.cancellation_token().cancel();
+        let result = session
+            .process_input(&ChatMessage::user("hi"), &[], Some("core"), false)
+            .await;
+        assert!(
+            matches!(result, Err(AishError::Cancelled)),
+            "cancellation arriving before process_input must not be erased"
+        );
     }
 
     #[tokio::test]

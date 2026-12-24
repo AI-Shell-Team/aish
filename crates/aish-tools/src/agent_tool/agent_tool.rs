@@ -122,7 +122,7 @@ impl AgentTool {
                 message.role == "tool"
                     && !message
                         .text_content()
-                        .is_some_and(|text| text.trim_start().starts_with("[skipped:"))
+                        .is_some_and(|text| text.starts_with(aish_llm::SKIPPED_TOOL_RESULT_PREFIX))
             })
             .collect();
         let header_prefix = format!("\n\n{header}");
@@ -547,10 +547,7 @@ mod tests {
                 cache_control: None,
             },
             ChatMessage::tool_result("call-host", "xzxserver"),
-            ChatMessage::tool_result(
-                "call-skipped",
-                "[skipped: turn interrupted by cancellation]",
-            ),
+            ChatMessage::tool_result("call-skipped", aish_llm::SKIPPED_CANCELLED_TOOL_RESULT),
         ];
 
         let result = AgentTool::spawn_result_to_tool_result(SpawnResult {
