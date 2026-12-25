@@ -6720,14 +6720,19 @@ impl AishShell {
         // AgentTool is registered after skill loading so the parent session already
         // has SkillTool when general-purpose / troubleshoot inherit the tool pool.
 
+        // Resolve the configured session database path once (including
+        // leading `~`) so the primary store, transcript recorder, and turn
+        // checkpointer all open the same file.
+        let session_db_path: Option<std::path::PathBuf> = config
+            .session_db_path
+            .as_ref()
+            .map(|path| std::path::PathBuf::from(shellexpand::tilde(path).into_owned()));
+
         // Open session store (best-effort) — moved before memory tool
         // registration so the session UUID and host are available to the
         // memory store callback as provenance metadata.
-        let session_store = match &config.session_db_path {
-            Some(path) => SessionStore::open(Some(std::path::Path::new(
-                &shellexpand::tilde(path).into_owned(),
-            )))
-            .ok(),
+        let session_store = match &session_db_path {
+            Some(path) => SessionStore::open(Some(path)).ok(),
             None => SessionStore::open(None).ok(),
         };
         let session_uuid = if let Some(ref store) = session_store {
@@ -7932,12 +7937,11 @@ impl AishShell {
 
         // Redact secrets from tool outputs before they enter persistent
         // LLM context (same scanner as the audit path).
-        {
+        let secret_redactor: crate::turn_checkpoint::SecretRedactor = {
             let scanner = security_manager.secret_scanner().clone();
-            ai_handler.set_secret_redactor(Arc::new(move |text: &str| {
-                aish_security::secret::redact_secrets(text, &scanner)
-            }));
-        }
+            Arc::new(move |text: &str| aish_security::secret::redact_secrets(text, &scanner))
+        };
+        ai_handler.set_secret_redactor(Arc::clone(&secret_redactor));
 
         // Issue #530: record every context append into the append-only AI
         // transcript so `/export` survives compaction. Shares the session
@@ -7945,13 +7949,19 @@ impl AishShell {
         let transcript_session =
             crate::session_transcript::TranscriptSessionHandle::new(session_uuid.clone());
         crate::session_transcript::SessionTranscriptRecorder::open(
-            config
-                .session_db_path
-                .as_ref()
-                .map(|s| std::path::Path::new(s)),
+            session_db_path.as_deref(),
             transcript_session.clone(),
         )
         .install(&mut ai_handler);
+
+        // Issue #748: durably checkpoint every completed tool round before
+        // the next provider await so SIGHUP/SIGKILL cannot lose evidence.
+        let turn_checkpoint = Arc::new(crate::turn_checkpoint::DurableTurnCheckpoint::new(
+            session_db_path.as_deref(),
+            transcript_session.clone(),
+            Some(secret_redactor),
+        ));
+        ai_handler.set_turn_checkpoint(turn_checkpoint);
 
         // Note: event_callback is already set on the LlmSession before AiHandler takes ownership
         // A non-interactive caller wants the answer and nothing else: the
@@ -14624,6 +14634,10 @@ impl AishShell {
                     .seed_transcript_from_snapshot(&snapshot_messages);
             }
         }
+        // Issue #748: a snapshot ending on a completed tool round means the
+        // previous process terminated mid-turn; annotate the restored evidence
+        // before the next model call.
+        self.ai_handler.recover_interrupted_turn();
         if target_cwd != self.state.cwd {
             self.state.prev_cwd = Some(self.state.cwd.clone());
             self.state.cwd = target_cwd.clone();

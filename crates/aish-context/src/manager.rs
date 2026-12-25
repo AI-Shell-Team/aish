@@ -147,6 +147,19 @@ impl ContextManager {
         self.messages.push(msg);
     }
 
+    /// Append a message that the caller already persisted through a durable
+    /// turn checkpoint (issue #748). The context snapshot keeps the message,
+    /// while the append-only transcript recorder is intentionally skipped so
+    /// the same turn is never recorded twice at final commit.
+    pub fn add_memory_persisted(&mut self, msg: ContextMessage) {
+        debug!(
+            role = %msg.role,
+            len = msg.content.len(),
+            "adding already-persisted context message"
+        );
+        self.messages.push(msg);
+    }
+
     /// Install the append-only transcript observer (issue #530).
     pub fn set_transcript_recorder(&mut self, recorder: std::sync::Arc<dyn TranscriptRecorder>) {
         self.recorder = Some(recorder);

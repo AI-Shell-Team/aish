@@ -385,8 +385,6 @@ pub fn collect_evidence(
     messages: &[aish_session::SessionContextMessage],
     scanner: &aish_security::secret::SecretScanner,
 ) -> Vec<EvidenceRow> {
-    use std::collections::HashMap;
-
     let redact = |text: &str| aish_security::secret::redact_secrets(text, scanner);
 
     let turn_start = messages
@@ -395,11 +393,12 @@ pub fn collect_evidence(
         .unwrap_or(0);
     let turn = &messages[turn_start..];
 
-    let results: HashMap<&str, &str> = turn
+    let results: Vec<(&str, &str)> = turn
         .iter()
         .filter(|m| m.role == "tool")
         .filter_map(|m| m.tool_call_id.as_deref().map(|id| (id, m.content.as_str())))
         .collect();
+    let mut used = vec![false; results.len()];
 
     let mut rows = Vec::new();
     for message in turn.iter().filter(|m| m.role == "assistant") {
@@ -407,8 +406,18 @@ pub fn collect_evidence(
             continue;
         };
         for call in calls {
-            // Classify the borrowed body, then take the one owned copy.
-            let body = results.get(call.id.as_str()).copied();
+            // Consume the first unused result with this ID in call order:
+            // ID-less streaming providers can reuse a synthetic call ID in a
+            // later round, and each occurrence must keep its own result body.
+            let found = results
+                .iter()
+                .enumerate()
+                .find(|(index, (id, _))| !used[*index] && *id == call.id)
+                .map(|(index, (_, content))| (index, *content));
+            if let Some((index, _)) = found {
+                used[index] = true;
+            }
+            let body = found.map(|(_, content)| content);
             rows.push(EvidenceRow {
                 tool: call.name.clone(),
                 arguments: redact(&call.arguments),
@@ -899,6 +908,31 @@ mod tests {
         assert_eq!(rows[1].tool, "read_file");
         assert_eq!(rows[1].output.as_deref(), Some("rootfs 20G"));
         assert!(rows.iter().all(|r| r.status == EvidenceStatus::Ok));
+    }
+
+    #[test]
+    fn evidence_consumes_repeated_synthetic_call_ids_in_order() {
+        let messages = vec![
+            msg("user", "diagnose", None, None),
+            msg(
+                "assistant",
+                "",
+                None,
+                Some(vec![call("tc_0_0", "bash", r#"{"command":"first"}"#)]),
+            ),
+            msg("tool", "first result", Some("tc_0_0"), None),
+            msg(
+                "assistant",
+                "",
+                None,
+                Some(vec![call("tc_0_0", "bash", r#"{"command":"second"}"#)]),
+            ),
+            msg("tool", "second result", Some("tc_0_0"), None),
+        ];
+        let rows = collect_evidence(&messages, &test_scanner());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].output.as_deref(), Some("first result"));
+        assert_eq!(rows[1].output.as_deref(), Some("second result"));
     }
 
     #[test]
