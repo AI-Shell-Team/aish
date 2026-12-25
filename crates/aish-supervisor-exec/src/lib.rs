@@ -155,6 +155,10 @@ pub fn llm_session_from_config(config: &ConfigModel) -> LlmSession {
         Some(config.temperature),
         config.max_tokens,
     );
+    let policy = aish_security::load_policy(None);
+    session.set_tool_output_scanner(aish_security::secret::SecretScanner::new(
+        &policy.secret_patterns,
+    ));
     // The context window is what the SESSIONS meter and the 70% relay are
     // measured against. Leaving the default in place made both read a worker's
     // real usage against a placeholder window, so a session at 90% of its real

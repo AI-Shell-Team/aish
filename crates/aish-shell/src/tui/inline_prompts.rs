@@ -92,7 +92,11 @@ pub fn show_secret_dialog(title: &str, message: &str) -> SecretDialogChoice {
         DialogOption::new("allow", allow_label),
         DialogOption::new("abort", abort_label),
     ];
-    match show_selection_dialog(title, message, &options, false, true) {
+    // ChoicePanel renders its question on a single line; flatten the
+    // multi-line localized message so the matched rules/positions are
+    // visible before the person chooses to send plaintext.
+    let compact = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    match show_selection_dialog(title, &compact, &options, false, true) {
         DialogResult::Selected(v) => match v.as_str() {
             "redact" => SecretDialogChoice::Redact,
             "allow" => SecretDialogChoice::Allow,
