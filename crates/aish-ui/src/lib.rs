@@ -23,5 +23,5 @@ pub use skill_ui::{SkillCategoryInfo, SkillItem, SkillItemKind, SkillOutcome, Sk
 pub use slash_input::{
     SlashCommandEntry, SlashCommandStatus, SlashInputOutcome, SlashInputSession,
 };
-pub use text::strip_ansi_escapes;
+pub use text::{compact_inline_text, strip_ansi_escapes};
 pub use util::{padded_area, truncate_line, truncate_str, unicode_width_ch, PANEL_PADDING_X};

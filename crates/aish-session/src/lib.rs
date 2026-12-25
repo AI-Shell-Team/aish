@@ -17,7 +17,7 @@ pub mod models;
 pub mod store;
 
 pub use models::{
-    AuditEventRecord, AuditQuery, HistoryEntry, SessionContextMessage, SessionRecord,
-    SessionStateSnapshot,
+    AuditEventRecord, AuditQuery, HistoryEntry, LiveSessionHint, SessionContextMessage,
+    SessionRecord, SessionStateSnapshot,
 };
 pub use store::{AuditStore, SessionStore};

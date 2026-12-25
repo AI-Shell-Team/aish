@@ -8,8 +8,8 @@ use uuid::Uuid;
 use aish_core::{AishError, AuditEvent, AuditEventType, AuditSink, MemoryType, Result};
 
 use crate::models::{
-    AuditEventRecord, AuditQuery, HistoryEntry, SessionContextMessage, SessionRecord,
-    SessionStateSnapshot,
+    AuditEventRecord, AuditQuery, HistoryEntry, LiveSessionHint, SessionContextMessage,
+    SessionRecord, SessionStateSnapshot,
 };
 
 const SCHEMA: &str = r#"
@@ -294,6 +294,24 @@ impl SessionStore {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(AishError::Session(format!("failed to query session: {e}"))),
         }
+    }
+
+    /// Best-effort display context for a live PTY session: the latest saved
+    /// cwd and the last user input. Missing rows/history yield empty fields.
+    pub fn live_session_hint(&self, session_uuid: &str) -> LiveSessionHint {
+        let cwd = self
+            .get_session(session_uuid)
+            .ok()
+            .flatten()
+            .and_then(|record| record.state_snapshot().cwd)
+            .filter(|cwd| !cwd.trim().is_empty());
+        let last_input = self
+            .get_history(session_uuid, 1)
+            .ok()
+            .and_then(|entries| entries.into_iter().next())
+            .map(|entry| entry.command)
+            .filter(|command| !command.trim().is_empty());
+        LiveSessionHint { cwd, last_input }
     }
 
     /// List the most recent sessions, ordered by last state update descending.
