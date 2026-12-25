@@ -445,6 +445,33 @@ mod tests {
             .iter()
             .any(|m| m.role == "tool" && m.content.contains("MARKER_B")));
 
+        // Failure path: if the session-state update is rejected, the whole
+        // checkpoint transaction must roll back so neither transcript rows nor
+        // the recovery snapshot advance.
+        let before_transcript = store.get_ai_messages(&uuid).unwrap().len();
+        let before_snapshot =
+            serde_json::to_value(store.get_session(&uuid).unwrap().unwrap().state_snapshot())
+                .unwrap();
+        let connection = rusqlite::Connection::open(_temp.path().join("sessions.db")).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_state_update BEFORE UPDATE ON sessions \
+                 BEGIN SELECT RAISE(ABORT, 'injected state failure'); END;",
+            )
+            .unwrap();
+        checkpoint.checkpoint_round(&tool_round("call_3", "MARKER_C"));
+        assert_eq!(
+            store.get_ai_messages(&uuid).unwrap().len(),
+            before_transcript,
+            "failed checkpoint must not leave transcript rows behind"
+        );
+        assert_eq!(
+            serde_json::to_value(store.get_session(&uuid).unwrap().unwrap().state_snapshot())
+                .unwrap(),
+            before_snapshot,
+            "failed checkpoint must not replace the recovery snapshot"
+        );
+
         checkpoint.finish_turn();
         assert!(!persisted(
             &checkpoint,
