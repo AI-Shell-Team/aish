@@ -159,10 +159,11 @@ fn same_turn_message(left: &ContextMessage, right: &ContextMessage) -> bool {
         "assistant" => match (&left.tool_calls, &right.tool_calls) {
             (Some(left_calls), Some(right_calls)) => {
                 left_calls.len() == right_calls.len()
-                    && left_calls
-                        .iter()
-                        .zip(right_calls)
-                        .all(|(left, right)| left.id == right.id)
+                    && left_calls.iter().zip(right_calls).all(|(left, right)| {
+                        left.id == right.id
+                            && left.name == right.name
+                            && left.arguments == right.arguments
+                    })
             }
             _ => false,
         },
@@ -223,18 +224,42 @@ impl DurableTurnCheckpoint {
         *active = None;
     }
 
-    /// Whether `message` was already written by an earlier checkpoint of the
-    /// active turn and must not be appended to the transcript again.
-    pub fn message_persisted(&self, message: &ContextMessage) -> bool {
+    /// The canonical text prompt captured for the active turn.
+    pub fn current_question(&self) -> Option<String> {
         self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|turn| {
-                turn.turn_messages
+            .map(|turn| turn.question.clone())
+    }
+
+    /// For each candidate turn message, whether it was already written by an
+    /// earlier checkpoint. Matching consumes stored messages in order so two
+    /// separate executions that share a synthetic call ID are distinguished
+    /// rather than both treated as persisted.
+    pub fn persisted_flags(&self, messages: &[ContextMessage]) -> Vec<bool> {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(turn) = active.as_ref() else {
+            return vec![false; messages.len()];
+        };
+        let mut used = vec![false; turn.turn_messages.len()];
+        messages
+            .iter()
+            .map(|message| {
+                let matched = turn
+                    .turn_messages
                     .iter()
-                    .any(|persisted| same_turn_message(persisted, message))
+                    .enumerate()
+                    .find(|(index, stored)| !used[*index] && same_turn_message(stored, message))
+                    .map(|(index, _)| index);
+                if let Some(index) = matched {
+                    used[index] = true;
+                    true
+                } else {
+                    false
+                }
             })
+            .collect()
     }
 
     /// Persist one completed tool round (synchronous, before the provider
@@ -319,6 +344,10 @@ mod tests {
         }
     }
 
+    fn persisted(checkpoint: &DurableTurnCheckpoint, message: &ContextMessage) -> bool {
+        checkpoint.persisted_flags(std::slice::from_ref(message))[0]
+    }
+
     fn tool_round(call_id: &str, marker: &str) -> Vec<ChatMessage> {
         let mut assistant = ChatMessage::assistant("");
         assistant.content = None;
@@ -351,9 +380,16 @@ mod tests {
             context_message("assistant", "previous answer"),
         ];
         checkpoint.begin_turn(base.clone(), "print the marker".to_string());
+        assert_eq!(
+            checkpoint.current_question().as_deref(),
+            Some("print the marker")
+        );
 
         checkpoint.checkpoint_round(&tool_round("call_1", "MARKER_A"));
-        assert!(checkpoint.message_persisted(&context_message("user", "print the marker")));
+        assert!(persisted(
+            &checkpoint,
+            &context_message("user", "print the marker")
+        ));
 
         let transcript = store.get_ai_messages(&uuid).unwrap();
         let roles: Vec<&str> = transcript.iter().map(|m| m.role.as_str()).collect();
@@ -396,7 +432,10 @@ mod tests {
             .any(|m| m.role == "tool" && m.content.contains("MARKER_B")));
 
         checkpoint.finish_turn();
-        assert!(!checkpoint.message_persisted(&context_message("user", "print the marker")));
+        assert!(!persisted(
+            &checkpoint,
+            &context_message("user", "print the marker")
+        ));
     }
 
     #[test]
@@ -431,6 +470,29 @@ mod tests {
         assert_eq!(snapshot.summary_preview.as_deref(), Some("preview"));
         assert_eq!(snapshot.context_messages_snapshot.len(), 3);
         assert!(snapshot.updated_at.is_some());
+    }
+
+    #[test]
+    fn persisted_flags_consume_duplicate_call_ids_across_rounds() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("sessions.db");
+        let store = SessionStore::open(Some(&db_path)).unwrap();
+        let uuid = store.create_session("model", None).unwrap().session_uuid;
+        let checkpoint =
+            DurableTurnCheckpoint::new(Some(&db_path), TranscriptSessionHandle::new(uuid), None);
+        checkpoint.begin_turn(Vec::new(), "task".to_string());
+        let first = tool_round("tc_0_0", "FIRST");
+        checkpoint.checkpoint_round(&first);
+        let second = tool_round("tc_0_0", "SECOND");
+        let mut proposed = vec![context_message("user", "task")];
+        proposed.extend(redact_turn_messages(&first, None));
+        proposed.extend(redact_turn_messages(&second, None));
+        let flags = checkpoint.persisted_flags(&proposed);
+        assert_eq!(
+            flags,
+            vec![true, true, true, false, false],
+            "only the first execution of a reused call ID is checkpointed"
+        );
     }
 
     #[test]

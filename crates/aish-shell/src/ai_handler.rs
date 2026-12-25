@@ -926,11 +926,11 @@ impl AiHandler {
             reasoning_content: None,
         });
         turn_messages.extend(self.redact_turn_messages(messages));
-        for ctx_msg in turn_messages {
-            let persisted = self
-                .turn_checkpoint
-                .as_ref()
-                .is_some_and(|checkpoint| checkpoint.message_persisted(&ctx_msg));
+        let flags = self.turn_checkpoint.as_ref().map_or_else(
+            || vec![false; turn_messages.len()],
+            |checkpoint| checkpoint.persisted_flags(&turn_messages),
+        );
+        for (ctx_msg, persisted) in turn_messages.into_iter().zip(flags) {
             if persisted {
                 self.context_manager.add_memory_persisted(ctx_msg);
             } else {
@@ -1242,12 +1242,18 @@ impl AiHandler {
             self.finish_turn_checkpoint();
             return;
         }
-        let question = partial
-            .first()
-            .filter(|m| m.role == "user")
-            .and_then(|m| m.content.as_ref())
-            .and_then(|content| content.to_text())
-            .unwrap_or_default();
+        let question = self
+            .turn_checkpoint
+            .as_ref()
+            .and_then(|checkpoint| checkpoint.current_question())
+            .unwrap_or_else(|| {
+                partial
+                    .first()
+                    .filter(|m| m.role == "user")
+                    .and_then(|m| m.content.as_ref())
+                    .and_then(|content| content.to_text())
+                    .unwrap_or_default()
+            });
         self.commit_partial_messages(&question, &partial, PartialTurnStop::Cancelled);
     }
 
@@ -4114,7 +4120,7 @@ mod tests {
         checkpoint.begin_turn(Vec::new(), "run marker".to_string());
         checkpoint.checkpoint_round(&partial[1..]);
         let user_ctx = handler.redact_turn_messages(&partial[..1]);
-        assert!(checkpoint.message_persisted(&user_ctx[0]));
+        assert!(checkpoint.persisted_flags(&user_ctx)[0]);
         let after_checkpoint = store.get_ai_messages(&uuid).unwrap();
         let roles: Vec<&str> = after_checkpoint.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, vec!["user", "assistant", "tool"]);
@@ -4154,7 +4160,7 @@ mod tests {
         assert!(rows[4].content.contains("second OUT"));
         assert!(rows[5].content.contains("provider error"));
         assert!(!serde_json::to_string(&rows).unwrap().contains("TOKEN"));
-        assert!(!checkpoint.message_persisted(&user_ctx[0]));
+        assert!(!checkpoint.persisted_flags(&user_ctx)[0]);
     }
 
     /// Issue #748: resuming a snapshot whose final message is a completed

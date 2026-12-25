@@ -6938,7 +6938,12 @@ impl AishShell {
                 .audit_log_path
                 .as_deref()
                 .map(std::path::PathBuf::from)
-                .or_else(|| session_db_path.clone());
+                .or_else(|| {
+                    config
+                        .session_db_path
+                        .as_ref()
+                        .map(|s| std::path::PathBuf::from(s))
+                });
             let open_result = match audit_path {
                 Some(ref p) => aish_session::AuditStore::open(Some(p)),
                 None => aish_session::AuditStore::open(None),
