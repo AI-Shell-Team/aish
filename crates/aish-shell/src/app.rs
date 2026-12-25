@@ -6720,14 +6720,19 @@ impl AishShell {
         // AgentTool is registered after skill loading so the parent session already
         // has SkillTool when general-purpose / troubleshoot inherit the tool pool.
 
+        // Resolve the configured session database path once (including
+        // leading `~`) so the primary store, transcript recorder, and turn
+        // checkpointer all open the same file.
+        let session_db_path: Option<std::path::PathBuf> = config
+            .session_db_path
+            .as_ref()
+            .map(|path| std::path::PathBuf::from(shellexpand::tilde(path).into_owned()));
+
         // Open session store (best-effort) — moved before memory tool
         // registration so the session UUID and host are available to the
         // memory store callback as provenance metadata.
-        let session_store = match &config.session_db_path {
-            Some(path) => SessionStore::open(Some(std::path::Path::new(
-                &shellexpand::tilde(path).into_owned(),
-            )))
-            .ok(),
+        let session_store = match &session_db_path {
+            Some(path) => SessionStore::open(Some(path)).ok(),
             None => SessionStore::open(None).ok(),
         };
         let session_uuid = if let Some(ref store) = session_store {
@@ -6933,12 +6938,7 @@ impl AishShell {
                 .audit_log_path
                 .as_deref()
                 .map(std::path::PathBuf::from)
-                .or_else(|| {
-                    config
-                        .session_db_path
-                        .as_ref()
-                        .map(|s| std::path::PathBuf::from(s))
-                });
+                .or_else(|| session_db_path.clone());
             let open_result = match audit_path {
                 Some(ref p) => aish_session::AuditStore::open(Some(p)),
                 None => aish_session::AuditStore::open(None),
@@ -7941,14 +7941,10 @@ impl AishShell {
         // Issue #530: record every context append into the append-only AI
         // transcript so `/export` survives compaction. Shares the session
         // db path (own connection; WAL allows multiple).
-        let session_db_path = config
-            .session_db_path
-            .as_ref()
-            .map(|s| std::path::Path::new(s));
         let transcript_session =
             crate::session_transcript::TranscriptSessionHandle::new(session_uuid.clone());
         crate::session_transcript::SessionTranscriptRecorder::open(
-            session_db_path,
+            session_db_path.as_deref(),
             transcript_session.clone(),
         )
         .install(&mut ai_handler);
@@ -7956,7 +7952,7 @@ impl AishShell {
         // Issue #748: durably checkpoint every completed tool round before
         // the next provider await so SIGHUP/SIGKILL cannot lose evidence.
         let turn_checkpoint = Arc::new(crate::turn_checkpoint::DurableTurnCheckpoint::new(
-            session_db_path,
+            session_db_path.as_deref(),
             transcript_session.clone(),
             Some(secret_redactor),
         ));

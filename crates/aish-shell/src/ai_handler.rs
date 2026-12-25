@@ -396,8 +396,8 @@ impl AiHandler {
     pub fn set_turn_checkpoint(&mut self, checkpoint: Arc<DurableTurnCheckpoint>) {
         let for_callback = Arc::clone(&checkpoint);
         self.llm_session
-            .set_turn_checkpoint_callback(Arc::new(move |user_msg, round| {
-                for_callback.checkpoint_round(user_msg, round)
+            .set_turn_checkpoint_callback(Arc::new(move |round| {
+                for_callback.checkpoint_round(round)
             }));
         self.turn_checkpoint = Some(checkpoint);
     }
@@ -911,24 +911,29 @@ impl AiHandler {
     }
 
     /// Append this turn's user + model/tool messages to the persistent
-    /// context. Checkpointed turns already wrote them to the transcript, so
-    /// only the in-memory context is updated to avoid duplicate rows.
+    /// context. Messages already written by a successful checkpoint update
+    /// only the in-memory context; any uncheckpointed suffix is recorded once
+    /// through the ordinary transcript path.
     fn append_turn_messages(&mut self, question_processed: &str, messages: &[ChatMessage]) {
-        let redacted = self.redact_turn_messages(messages);
-        if self
-            .turn_checkpoint
-            .as_ref()
-            .is_some_and(|checkpoint| checkpoint.turn_checkpointed())
-        {
-            self.context_manager
-                .add_message_persisted("user", question_processed, MemoryType::Llm);
-            for ctx_msg in redacted {
+        let mut turn_messages = Vec::with_capacity(messages.len() + 1);
+        turn_messages.push(ContextMessage {
+            role: "user".to_string(),
+            content: question_processed.to_string(),
+            memory_type: MemoryType::Llm,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            reasoning_content: None,
+        });
+        turn_messages.extend(self.redact_turn_messages(messages));
+        for ctx_msg in turn_messages {
+            let persisted = self
+                .turn_checkpoint
+                .as_ref()
+                .is_some_and(|checkpoint| checkpoint.message_persisted(&ctx_msg));
+            if persisted {
                 self.context_manager.add_memory_persisted(ctx_msg);
-            }
-        } else {
-            self.context_manager
-                .add_message("user", question_processed, MemoryType::Llm);
-            for ctx_msg in redacted {
+            } else {
                 self.context_manager.add_memory(MemoryType::Llm, ctx_msg);
             }
         }
@@ -1079,7 +1084,10 @@ impl AiHandler {
             ChatMessage::user_with_images(extracted.cleaned_text, extracted.image_urls)
         };
         if let Some(checkpoint) = &self.turn_checkpoint {
-            checkpoint.begin_turn(self.context_manager.messages_snapshot());
+            checkpoint.begin_turn(
+                self.context_manager.messages_snapshot(),
+                question_processed.clone(),
+            );
         }
         let process_result = match self
             .llm_session
@@ -4103,24 +4111,50 @@ mod tests {
             },
             ChatMessage::tool_result("call_cp", "TOKEN"),
         ];
-        checkpoint.begin_turn(Vec::new());
-        checkpoint.checkpoint_round(&partial[0], &partial[1..]);
-        assert!(checkpoint.turn_checkpointed());
+        checkpoint.begin_turn(Vec::new(), "run marker".to_string());
+        checkpoint.checkpoint_round(&partial[1..]);
+        let user_ctx = handler.redact_turn_messages(&partial[..1]);
+        assert!(checkpoint.message_persisted(&user_ctx[0]));
         let after_checkpoint = store.get_ai_messages(&uuid).unwrap();
         let roles: Vec<&str> = after_checkpoint.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, vec!["user", "assistant", "tool"]);
 
-        handler.commit_partial_messages("run marker", &partial, PartialTurnStop::ProviderError);
+        // A later batch that never reached its checkpoint callback (the
+        // cancelled/partial path) must still be recorded once by the final
+        // commit, while the checkpointed prefix is skipped.
+        let mut committed = partial.to_vec();
+        committed.push({
+            let mut a = ChatMessage::assistant("");
+            a.content = None;
+            a.tool_calls = Some(vec![aish_llm::ToolCall {
+                id: "call_cp2".to_string(),
+                name: "bash".to_string(),
+                arguments: r#"{"command":"printf second"}"#.to_string(),
+                provider_metadata: None,
+            }]);
+            a
+        });
+        committed.push(ChatMessage::tool_result("call_cp2", "second OUT"));
+
+        handler.commit_partial_messages("run marker", &committed, PartialTurnStop::ProviderError);
         let rows = store.get_ai_messages(&uuid).unwrap();
         let roles: Vec<&str> = rows.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(
             roles,
-            vec!["user", "assistant", "tool", "assistant"],
-            "checkpointed rows must not be recorded twice"
+            vec![
+                "user",
+                "assistant",
+                "tool",
+                "assistant",
+                "tool",
+                "assistant"
+            ],
+            "only the uncheckpointed suffix may be recorded by the final commit"
         );
-        assert!(rows[3].content.contains("provider error"));
+        assert!(rows[4].content.contains("second OUT"));
+        assert!(rows[5].content.contains("provider error"));
         assert!(!serde_json::to_string(&rows).unwrap().contains("TOKEN"));
-        assert!(!checkpoint.turn_checkpointed());
+        assert!(!checkpoint.message_persisted(&user_ctx[0]));
     }
 
     /// Issue #748: resuming a snapshot whose final message is a completed

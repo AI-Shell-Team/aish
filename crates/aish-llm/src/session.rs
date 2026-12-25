@@ -343,7 +343,7 @@ pub struct LlmSession {
     /// Durable checkpoint invoked after each complete tool batch (issue #748).
     /// Runs synchronously before the next provider await so SIGHUP/SIGKILL
     /// cannot lose completed tool evidence.
-    turn_checkpoint_callback: Option<Arc<dyn Fn(&ChatMessage, &[ChatMessage]) + Send + Sync>>,
+    turn_checkpoint_callback: Option<Arc<dyn Fn(&[ChatMessage]) + Send + Sync>>,
     confirmation_callback:
         Option<Arc<dyn Fn(&PreflightSecurityContext) -> ApprovalChoice + Send + Sync>>,
     security_notice_callback: Option<Arc<dyn Fn(&PreflightSecurityContext) + Send + Sync>>,
@@ -606,13 +606,10 @@ impl LlmSession {
     }
 
     /// Install the durable turn checkpoint callback (issue #748). It receives
-    /// the user message and the just-completed tool batch
+    /// the just-completed tool batch
     /// (`[assistant(tool_calls), tool(result)...]`) exactly once after every
-    /// call in the batch has a real result.
-    pub fn set_turn_checkpoint_callback(
-        &mut self,
-        cb: Arc<dyn Fn(&ChatMessage, &[ChatMessage]) + Send + Sync>,
-    ) {
+    /// call in the batch has a paired result.
+    pub fn set_turn_checkpoint_callback(&mut self, cb: Arc<dyn Fn(&[ChatMessage]) + Send + Sync>) {
         self.turn_checkpoint_callback = Some(cb);
     }
 
@@ -2334,16 +2331,11 @@ impl LlmSession {
     /// assistant tool_calls message has fully paired results (actual results
     /// plus explicit skipped placeholders), so the final commit can reuse the
     /// checkpointed rows without missing or duplicating any round.
-    fn notify_turn_checkpoint(
-        &self,
-        user_msg: &ChatMessage,
-        messages: &[ChatMessage],
-        round_start: usize,
-    ) {
+    fn notify_turn_checkpoint(&self, messages: &[ChatMessage], round_start: usize) {
         if let Some(cb) = &self.turn_checkpoint_callback {
             if let Some(round) = messages.get(round_start..) {
                 if !round.is_empty() {
-                    cb(user_msg, round);
+                    cb(round);
                 }
             }
         }
@@ -2417,7 +2409,7 @@ impl LlmSession {
                     SKIPPED_CANCELLED_TOOL_RESULT,
                 ));
             }
-            self.notify_turn_checkpoint(user_msg, messages, round_start);
+            self.notify_turn_checkpoint(messages, round_start);
             return None;
         }
 
@@ -2467,7 +2459,7 @@ impl LlmSession {
                             rest_result.output.clone(),
                         ));
                     }
-                    self.notify_turn_checkpoint(user_msg, messages, round_start);
+                    self.notify_turn_checkpoint(messages, round_start);
                     return Some(crate::types::ProcessResult {
                         text: pr.text,
                         new_messages: slice_from_initial_len(messages, initial_len).to_vec(),
@@ -2490,7 +2482,7 @@ impl LlmSession {
                             SKIPPED_CANCELLED_TOOL_RESULT,
                         ));
                     }
-                    self.notify_turn_checkpoint(user_msg, messages, round_start);
+                    self.notify_turn_checkpoint(messages, round_start);
                     return None;
                 }
                 let result = if conflicting_ids.contains(&tool_call.id) {
@@ -2521,7 +2513,7 @@ impl LlmSession {
                             SKIPPED_BLOCKED_TOOL_RESULT,
                         ));
                     }
-                    self.notify_turn_checkpoint(user_msg, messages, round_start);
+                    self.notify_turn_checkpoint(messages, round_start);
                     return Some(crate::types::ProcessResult {
                         text: pr.text,
                         new_messages: slice_from_initial_len(messages, initial_len).to_vec(),
@@ -2538,7 +2530,7 @@ impl LlmSession {
         // Every call in the batch now has its real result. Persist this
         // completed round synchronously before the next provider await so a
         // SIGHUP/SIGKILL still leaves paired evidence on disk (issue #748).
-        self.notify_turn_checkpoint(user_msg, messages, round_start);
+        self.notify_turn_checkpoint(messages, round_start);
         None
     }
 
@@ -5583,11 +5575,10 @@ mod tests {
             ],
             log,
         );
-        let captured: std::sync::Arc<
-            std::sync::Mutex<Vec<(String, Vec<(String, Option<String>)>)>>,
-        > = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured: std::sync::Arc<std::sync::Mutex<Vec<Vec<(String, Option<String>)>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = captured.clone();
-        session.set_turn_checkpoint_callback(std::sync::Arc::new(move |user, round| {
+        session.set_turn_checkpoint_callback(std::sync::Arc::new(move |round| {
             let messages = round
                 .iter()
                 .map(|m| {
@@ -5597,9 +5588,7 @@ mod tests {
                     )
                 })
                 .collect();
-            sink.lock()
-                .unwrap()
-                .push((user.text_content().unwrap_or("").to_string(), messages));
+            sink.lock().unwrap().push(messages);
         }));
 
         let result = session
@@ -5609,14 +5598,9 @@ mod tests {
 
         let captured = captured.lock().unwrap();
         assert_eq!(captured.len(), 1, "one completed batch => one checkpoint");
-        assert_eq!(captured[0].0, "run the task");
-        let roles: Vec<&str> = captured[0]
-            .1
-            .iter()
-            .map(|(role, _)| role.as_str())
-            .collect();
+        let roles: Vec<&str> = captured[0].iter().map(|(role, _)| role.as_str()).collect();
         assert_eq!(roles, vec!["assistant", "tool"]);
-        let tool_output = captured[0].1[1]
+        let tool_output = captured[0][1]
             .1
             .as_deref()
             .expect("tool result carries its real output");

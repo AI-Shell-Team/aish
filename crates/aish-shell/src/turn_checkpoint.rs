@@ -46,7 +46,11 @@ pub fn redact_turn_messages(
 
     messages
         .iter()
-        .filter(|m| m.content.is_none() || m.text_content().is_some())
+        .filter(|m| {
+            m.content
+                .as_ref()
+                .is_none_or(|content| content.to_text().is_some())
+        })
         .filter(|m| {
             m.role != "tool"
                 || m.tool_call_id
@@ -83,11 +87,15 @@ pub fn redact_turn_messages(
                 return None;
             }
 
-            // Non-text content (image blocks) cannot round-trip through
-            // ContextMessage and is skipped above. Tool-call assistant
-            // messages commonly have null content — keep them with an
-            // empty string so their tool_calls stay paired with results.
-            let mut content = m.text_content().unwrap_or("").to_string();
+            // Image-only content cannot round-trip through ContextMessage
+            // and is skipped above; text parts survive without image data.
+            // Tool-call assistant messages commonly have null content — keep
+            // them with an empty string so their tool_calls stay paired.
+            let mut content = m
+                .content
+                .as_ref()
+                .and_then(|content| content.to_text())
+                .unwrap_or_default();
             if m.role == "tool" {
                 if let Some(redactor) = secret_redactor {
                     content = redactor(&content);
@@ -130,14 +138,37 @@ fn session_message(message: &ContextMessage) -> SessionContextMessage {
 
 struct ActiveTurn {
     base_context: Vec<ContextMessage>,
+    /// Text prompt recorded independently of any wire image blocks.
+    question: String,
     /// Redacted user + completed tool rounds already written by this turn.
     turn_messages: Vec<ContextMessage>,
-    /// True once at least one completed round was durably checkpointed and no
-    /// later checkpoint failed.
-    checkpointed: bool,
-    /// Any checkpoint failure disables further checkpoints for this turn so
-    /// the final commit writes the full turn instead of losing a round.
+    /// Any checkpoint failure disables further checkpoints for this turn;
+    /// the retained `turn_messages` prefix still identifies what is durable.
     failed: bool,
+}
+
+/// Whether two turn messages represent the same logical message. Tool output
+/// content may be compacted between checkpoint and final commit, so tool
+/// results and tool-call assistant messages match by call identity.
+fn same_turn_message(left: &ContextMessage, right: &ContextMessage) -> bool {
+    if left.role != right.role {
+        return false;
+    }
+    match left.role.as_str() {
+        "user" => left.content == right.content,
+        "assistant" => match (&left.tool_calls, &right.tool_calls) {
+            (Some(left_calls), Some(right_calls)) => {
+                left_calls.len() == right_calls.len()
+                    && left_calls
+                        .iter()
+                        .zip(right_calls)
+                        .all(|(left, right)| left.id == right.id)
+            }
+            _ => false,
+        },
+        "tool" => left.tool_call_id.is_some() && left.tool_call_id == right.tool_call_id,
+        _ => left.content == right.content,
+    }
 }
 
 /// Crash-safe checkpoints for the active main-session turn.
@@ -176,12 +207,12 @@ impl DurableTurnCheckpoint {
 
     /// Capture the committed context before this turn starts. The snapshot
     /// written by checkpoints is this base plus the turn's completed evidence.
-    pub fn begin_turn(&self, base_context: Vec<ContextMessage>) {
+    pub fn begin_turn(&self, base_context: Vec<ContextMessage>, question: String) {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         *active = Some(ActiveTurn {
             base_context,
+            question,
             turn_messages: Vec::new(),
-            checkpointed: false,
             failed: false,
         });
     }
@@ -192,20 +223,24 @@ impl DurableTurnCheckpoint {
         *active = None;
     }
 
-    /// Whether the active turn's completed user/tool messages were written by
-    /// checkpoints and must not be appended to the transcript a second time.
-    pub fn turn_checkpointed(&self) -> bool {
+    /// Whether `message` was already written by an earlier checkpoint of the
+    /// active turn and must not be appended to the transcript again.
+    pub fn message_persisted(&self, message: &ContextMessage) -> bool {
         self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|turn| turn.checkpointed)
+            .is_some_and(|turn| {
+                turn.turn_messages
+                    .iter()
+                    .any(|persisted| same_turn_message(persisted, message))
+            })
     }
 
     /// Persist one completed tool round (synchronous, before the provider
     /// await). `round` is `[assistant(tool_calls), tool(result)...]` with every
-    /// call paired; the user message is included on the first round.
-    pub fn checkpoint_round(&self, user_msg: &ChatMessage, round: &[ChatMessage]) {
+    /// call paired; the stored turn starts with the text prompt on round one.
+    pub fn checkpoint_round(&self, round: &[ChatMessage]) {
         if round.is_empty() {
             return;
         }
@@ -220,21 +255,29 @@ impl DurableTurnCheckpoint {
             return;
         }
 
-        let mut raw = Vec::with_capacity(round.len() + 1);
         let first_round = turn.turn_messages.is_empty();
+        let mut new_messages = redact_turn_messages(round, self.redactor.as_ref());
         if first_round {
-            raw.push(user_msg.clone());
+            new_messages.insert(
+                0,
+                ContextMessage {
+                    role: "user".to_string(),
+                    content: turn.question.clone(),
+                    memory_type: MemoryType::Llm,
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                    reasoning_content: None,
+                },
+            );
         }
-        raw.extend_from_slice(round);
-        let new_messages = redact_turn_messages(&raw, self.redactor.as_ref());
         if !new_messages.iter().any(|message| message.role == "tool") {
             return;
         }
 
-        let mut pending = turn.turn_messages.clone();
-        pending.extend(new_messages.iter().cloned());
         let mut snapshot = turn.base_context.clone();
-        snapshot.extend(pending.iter().cloned());
+        snapshot.extend(turn.turn_messages.iter().cloned());
+        snapshot.extend(new_messages.iter().cloned());
         let session_messages: Vec<SessionContextMessage> =
             new_messages.iter().map(session_message).collect();
         let snapshot_messages: Vec<SessionContextMessage> =
@@ -246,13 +289,9 @@ impl DurableTurnCheckpoint {
             store.record_turn_checkpoint(&session_uuid, &session_messages, &snapshot_messages)
         };
         match result {
-            Ok(()) => {
-                turn.turn_messages = pending;
-                turn.checkpointed = true;
-            }
+            Ok(()) => turn.turn_messages.extend(new_messages),
             Err(error) => {
                 turn.failed = true;
-                turn.checkpointed = false;
                 tracing::warn!(
                     %error,
                     session_uuid = %session_uuid,
@@ -311,11 +350,10 @@ mod tests {
             context_message("system", "core"),
             context_message("assistant", "previous answer"),
         ];
-        checkpoint.begin_turn(base.clone());
+        checkpoint.begin_turn(base.clone(), "print the marker".to_string());
 
-        let user = ChatMessage::user("print the marker");
-        checkpoint.checkpoint_round(&user, &tool_round("call_1", "MARKER_A"));
-        assert!(checkpoint.turn_checkpointed());
+        checkpoint.checkpoint_round(&tool_round("call_1", "MARKER_A"));
+        assert!(checkpoint.message_persisted(&context_message("user", "print the marker")));
 
         let transcript = store.get_ai_messages(&uuid).unwrap();
         let roles: Vec<&str> = transcript.iter().map(|m| m.role.as_str()).collect();
@@ -337,7 +375,7 @@ mod tests {
         // A second completed round appends only its own delta to the
         // append-only transcript while the snapshot still contains the whole
         // turn evidence.
-        checkpoint.checkpoint_round(&user, &tool_round("call_2", "MARKER_B"));
+        checkpoint.checkpoint_round(&tool_round("call_2", "MARKER_B"));
         let transcript = store.get_ai_messages(&uuid).unwrap();
         let roles: Vec<&str> = transcript.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(
@@ -358,7 +396,7 @@ mod tests {
             .any(|m| m.role == "tool" && m.content.contains("MARKER_B")));
 
         checkpoint.finish_turn();
-        assert!(!checkpoint.turn_checkpointed());
+        assert!(!checkpoint.message_persisted(&context_message("user", "print the marker")));
     }
 
     #[test]
@@ -386,13 +424,47 @@ mod tests {
             TranscriptSessionHandle::new(uuid.clone()),
             None,
         );
-        checkpoint.begin_turn(Vec::new());
-        checkpoint.checkpoint_round(&ChatMessage::user("task"), &tool_round("call_1", "MARKER"));
+        checkpoint.begin_turn(Vec::new(), "task".to_string());
+        checkpoint.checkpoint_round(&tool_round("call_1", "MARKER"));
         let snapshot = store.get_session(&uuid).unwrap().unwrap().state_snapshot();
         assert_eq!(snapshot.cwd.as_deref(), Some("/work"));
         assert_eq!(snapshot.summary_preview.as_deref(), Some("preview"));
         assert_eq!(snapshot.context_messages_snapshot.len(), 3);
         assert!(snapshot.updated_at.is_some());
+    }
+
+    #[test]
+    fn checkpoint_keeps_text_of_image_bearing_user_prompt() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("sessions.db");
+        let store = SessionStore::open(Some(&db_path)).unwrap();
+        let uuid = store.create_session("model", None).unwrap().session_uuid;
+        let checkpoint = DurableTurnCheckpoint::new(
+            Some(&db_path),
+            TranscriptSessionHandle::new(uuid.clone()),
+            None,
+        );
+        let wire_user = ChatMessage::user_with_images(
+            "inspect the screenshot".to_string(),
+            vec!["data:image/png;base64,AAAA".to_string()],
+        );
+        let redacted_user = redact_turn_messages(&[wire_user], None);
+        assert_eq!(redacted_user[0].content, "inspect the screenshot");
+        checkpoint.begin_turn(Vec::new(), "inspect the screenshot".to_string());
+        checkpoint.checkpoint_round(&tool_round("call_img", "MARKER_IMG"));
+        let transcript = store.get_ai_messages(&uuid).unwrap();
+        let user_message = transcript
+            .iter()
+            .find(|message| message.role == "user")
+            .expect("user prompt text must be persisted");
+        assert_eq!(user_message.content, "inspect the screenshot");
+        let snapshot = store.get_session(&uuid).unwrap().unwrap().state_snapshot();
+        assert!(snapshot
+            .context_messages_snapshot
+            .iter()
+            .any(|message| message.role == "user" && message.content == "inspect the screenshot"));
+        let serialized = serde_json::to_string(&snapshot).unwrap();
+        assert!(!serialized.contains("data:image"));
     }
 
     #[test]
@@ -409,8 +481,10 @@ mod tests {
             TranscriptSessionHandle::new(uuid.clone()),
             Some(redactor),
         );
-        checkpoint.begin_turn(Vec::new());
-        let user = ChatMessage::user("use the stored credential in the command");
+        checkpoint.begin_turn(
+            Vec::new(),
+            "use the stored credential in the command".to_string(),
+        );
         let mut assistant = ChatMessage::assistant("");
         assistant.content = None;
         assistant.tool_calls = Some(vec![ToolCall {
@@ -423,7 +497,7 @@ mod tests {
             assistant,
             ChatMessage::tool_result("c1", "output sk-secret"),
         ];
-        checkpoint.checkpoint_round(&user, &round);
+        checkpoint.checkpoint_round(&round);
         let transcript = store.get_ai_messages(&uuid).unwrap();
         let serialized = serde_json::to_string(&transcript).unwrap();
         assert!(!serialized.contains("sk-secret"));
