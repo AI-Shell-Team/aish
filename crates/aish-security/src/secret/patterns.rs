@@ -77,7 +77,7 @@ pub fn builtin_patterns() -> Vec<SecretPattern> {
         },
         SecretPattern {
             name: "Credential UUID",
-            regex: r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+            regex: r#"(?i)\b[a-z0-9_-]*(?:key|secret|token|password|credential)[a-z0-9_-]*["']?\s*[:=]\s*["']?(?P<secret>[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})["']?"#,
             secret_type: SecretType::Credential,
         },
         SecretPattern {

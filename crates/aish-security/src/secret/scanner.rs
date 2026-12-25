@@ -8,6 +8,8 @@ pub struct SecretScanner {
     compiled: Vec<Regex>,
     pattern_names: Vec<String>,
     pattern_types: Vec<SecretType>,
+    /// Pattern carries a named `secret` group; redact only that span.
+    capture_secret: Vec<bool>,
 }
 
 impl SecretScanner {
@@ -53,12 +55,17 @@ impl SecretScanner {
                     .unwrap_or_else(|e| panic!("regex that passed RegexSet failed Regex::new: {e}"))
             })
             .collect();
+        let capture_secret: Vec<bool> = compiled
+            .iter()
+            .map(|re| re.capture_names().flatten().any(|name| name == "secret"))
+            .collect();
 
         Self {
             set,
             compiled,
             pattern_names: names,
             pattern_types: types,
+            capture_secret,
         }
     }
 
@@ -70,6 +77,7 @@ impl SecretScanner {
             compiled: Vec::new(),
             pattern_names: Vec::new(),
             pattern_types: Vec::new(),
+            capture_secret: Vec::new(),
         }
     }
 
@@ -85,32 +93,46 @@ impl SecretScanner {
             let Some(re) = self.compiled.get(idx) else {
                 continue;
             };
-            for mat in re.find_iter(input) {
+            let pattern_name = &self.pattern_names[idx];
+            let secret_type = self.pattern_types[idx];
+            let mut push = |start: usize, end: usize| {
                 results.push(SecretMatch {
-                    pattern_name: self.pattern_names[idx].clone(),
-                    start: mat.start(),
-                    end: mat.end(),
-                    secret_type: self.pattern_types[idx],
+                    pattern_name: pattern_name.clone(),
+                    start,
+                    end,
+                    secret_type,
                 });
+            };
+            if self.capture_secret.get(idx).copied().unwrap_or(false) {
+                for caps in re.captures_iter(input) {
+                    if let Some(mat) = caps.name("secret") {
+                        push(mat.start(), mat.end());
+                    }
+                }
+            } else {
+                for mat in re.find_iter(input) {
+                    push(mat.start(), mat.end());
+                }
             }
         }
 
         results.sort_by(|a, b| {
             a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)) // narrower span first
         });
-        // Deduplicate overlapping matches: keep the first (narrowest/most-specific) match
-        // for each overlapping region. Built-in patterns are ordered from most specific
-        // to least specific, so earlier pattern indices produce better results.
-        let mut deduped: Vec<SecretMatch> = Vec::new();
+        // Merge overlapping matches so a shorter built-in match cannot hide a
+        // longer custom match starting at the same position. The first pattern's
+        // metadata is kept.
+        let mut merged: Vec<SecretMatch> = Vec::new();
         for m in results {
-            if let Some(prev) = deduped.last() {
+            if let Some(prev) = merged.last_mut() {
                 if m.start < prev.end {
+                    prev.end = prev.end.max(m.end);
                     continue;
                 }
             }
-            deduped.push(m);
+            merged.push(m);
         }
-        deduped
+        merged
     }
 }
 
@@ -195,5 +217,19 @@ mod tests {
         let matches = scanner.scan(input);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].pattern_name, "OpenAI API Key");
+    }
+
+    #[test]
+    fn scan_merges_overlapping_matches_to_cover_longer_custom_rule() {
+        let full = "ah-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:suffix123";
+        let custom = vec![CustomPattern {
+            name: "AH Key With Suffix".to_string(),
+            pattern: r"ah-[0-9a-f]{64}:[A-Za-z0-9]+".to_string(),
+            secret_type: SecretType::Token,
+        }];
+        let scanner = SecretScanner::new(&custom);
+        let matches = scanner.scan(full);
+        assert_eq!(matches.len(), 1);
+        assert_eq!((matches[0].start, matches[0].end), (0, full.len()));
     }
 }

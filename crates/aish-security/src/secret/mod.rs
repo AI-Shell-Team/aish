@@ -75,6 +75,8 @@ mod tests {
                mirror:\n\
                  apiKey: {anthropic}\n\
                database_url: postgres://admin:s3cret@db.example.com:5432/app\n\
+               session_id: 11111111-2222-4333-8444-555555555555\n\
+               device: /dev/disk/by-uuid/11111111-2222-4333-8444-555555555555\n\
                region: east-1\n\
              log_level: info"
         );
@@ -107,18 +109,18 @@ mod tests {
         assert!(redacted.contains("apiKey: [REDACTED:credential]"));
         assert_eq!(redacted.matches("apiKey: [REDACTED:api_key]").count(), 2);
         assert!(redacted.contains("[REDACTED:password]"));
+        assert!(redacted.contains("session_id: 11111111-2222-4333-8444-555555555555"));
+        assert!(redacted.contains("device: /dev/disk/by-uuid/11111111-2222-4333-8444-555555555555"));
         assert!(redacted.contains("region: east-1"));
         assert!(redacted.contains("log_level: info"));
     }
 
     #[test]
-    fn uuid_shape_is_redacted_without_field_context() {
+    fn uuid_in_ordinary_log_text_is_not_redacted_without_credential_context() {
         let scanner = SecretScanner::new(&[]);
-        let input = "session 7f3a1c2d-4b5e-4f60-8a1b-2c3d4e5f6a7b completed";
-        assert_eq!(
-            redact_secrets(input, &scanner),
-            "session [REDACTED:credential] completed"
-        );
+        let input = "session 11111111-2222-4333-8444-555555555555 device /dev/disk/by-uuid/11111111-2222-4333-8444-555555555555";
+        assert!(scanner.scan(input).is_empty());
+        assert_eq!(redact_secrets(input, &scanner), input);
     }
 
     #[test]

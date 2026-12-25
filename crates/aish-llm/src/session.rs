@@ -705,6 +705,45 @@ impl LlmSession {
         result.output = self.redact_sensitive_text(&result.output);
     }
 
+    fn redact_json_value(&self, value: &mut serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(text) => {
+                let redacted = self.redact_sensitive_text(text);
+                if redacted == *text {
+                    false
+                } else {
+                    *text = redacted;
+                    true
+                }
+            }
+            serde_json::Value::Array(items) => {
+                let mut changed = false;
+                for item in items {
+                    changed |= self.redact_json_value(item);
+                }
+                changed
+            }
+            serde_json::Value::Object(map) => {
+                let mut changed = false;
+                for item in map.values_mut() {
+                    changed |= self.redact_json_value(item);
+                }
+                changed
+            }
+            _ => false,
+        }
+    }
+
+    fn redact_tool_arguments(&self, arguments: &str) -> String {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(arguments) else {
+            return self.redact_sensitive_text(arguments);
+        };
+        if !self.redact_json_value(&mut value) {
+            return arguments.to_string();
+        }
+        serde_json::to_string(&value).unwrap_or_else(|_| arguments.to_string())
+    }
+
     /// Redact historical outbound messages so a session loaded from pre-fix
     /// storage cannot replay raw tool results to the model.
     fn redact_outbound_message(&self, message: &mut ChatMessage) {
@@ -727,7 +766,7 @@ impl LlmSession {
         }
         if let Some(calls) = &mut message.tool_calls {
             for call in calls {
-                call.arguments = self.redact_sensitive_text(&call.arguments);
+                call.arguments = self.redact_tool_arguments(&call.arguments);
             }
         }
         if let Some(reasoning) = &mut message.reasoning_content {
@@ -7524,5 +7563,23 @@ mod tests {
             .expect("tool message");
         assert_eq!(tool.tool_call_id.as_deref(), Some("call-hist"));
         assert_representative_secrets_redacted(&tool.text_content().unwrap());
+    }
+
+    #[tokio::test]
+    async fn redacted_tool_arguments_remain_valid_json() {
+        use aish_security::secret::SecretType;
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        let scanner = SecretScanner::new(&[aish_security::secret::CustomPattern {
+            name: "Bearer Token".to_string(),
+            pattern: r"Bearer\s+\S+".to_string(),
+            secret_type: SecretType::Token,
+        }]);
+        session.set_tool_output_scanner(scanner);
+        let args = serde_json::json!({"command": "echo Bearer example-token"}).to_string();
+        let redacted = session.redact_tool_arguments(&args);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&redacted).expect("redacted arguments must remain valid JSON");
+        assert_eq!(parsed["command"], "echo [REDACTED:token]");
+        assert!(!redacted.contains("example-token"));
     }
 }
