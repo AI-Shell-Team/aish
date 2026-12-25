@@ -96,10 +96,12 @@ pub fn redact_turn_messages(
                 .as_ref()
                 .and_then(|content| content.to_text())
                 .unwrap_or_default();
-            if m.role == "tool" {
-                if let Some(redactor) = secret_redactor {
+            if let Some(redactor) = secret_redactor {
+                if m.role == "tool" || m.role == "assistant" {
                     content = redactor(&content);
                 }
+            }
+            if m.role == "tool" {
                 // Backstop only: construction already capped the wire bytes.
                 content = aish_llm::cap_tool_output(content);
             }
@@ -547,8 +549,7 @@ mod tests {
             Vec::new(),
             "use the stored credential in the command".to_string(),
         );
-        let mut assistant = ChatMessage::assistant("");
-        assistant.content = None;
+        let mut assistant = ChatMessage::assistant("echoing sk-secret");
         assistant.tool_calls = Some(vec![ToolCall {
             id: "c1".into(),
             name: "bash".into(),
