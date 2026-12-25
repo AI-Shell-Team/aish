@@ -643,6 +643,7 @@ async fn run_turn(
     let scanner = aish_security::SecurityManager::new(policy.clone())
         .secret_scanner()
         .clone();
+    session.set_tool_output_scanner(scanner.clone());
     let audit_db_path = config.session_db_path.as_deref().map(PathBuf::from);
     if let Ok(audit) = aish_session::AuditStore::open(audit_db_path.as_deref()) {
         let audit_scanner = scanner.clone();

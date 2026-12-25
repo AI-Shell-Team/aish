@@ -71,6 +71,16 @@ pub fn builtin_patterns() -> Vec<SecretPattern> {
             secret_type: SecretType::ApiKey,
         },
         SecretPattern {
+            name: "AH API Key",
+            regex: r"\bah-[0-9a-fA-F]{64}\b",
+            secret_type: SecretType::ApiKey,
+        },
+        SecretPattern {
+            name: "Credential UUID",
+            regex: r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+            secret_type: SecretType::Credential,
+        },
+        SecretPattern {
             name: "Google API Key",
             regex: r"\bAIza[0-9A-Za-z-_]{35}\b",
             secret_type: SecretType::ApiKey,

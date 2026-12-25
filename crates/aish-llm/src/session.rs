@@ -6,6 +6,7 @@ use aish_core::{
     AishError, AuditEvent, AuditSink, LlmEvent, LlmEventType, MemoryType, PlanApprovalStatus,
     PlanModeState, PlanPhase, ReasoningEffort,
 };
+use aish_security::secret::{redact_secrets, SecretScanner};
 
 use crate::api::{stream_simple, ApiDialect, StreamContext};
 use crate::approval_memory::{ApprovalChoice, ApprovalMemory};
@@ -356,6 +357,9 @@ pub struct LlmSession {
     iteration_limit_callback: Option<Arc<dyn Fn(u32) -> bool + Send + Sync>>,
     audit_sink: Option<Arc<dyn AuditSink>>,
     audit_redactor: Option<Arc<dyn Fn(&str) -> String + Send + Sync>>,
+    /// Redacts secret values from every tool output before it enters the
+    /// session's messages, events, or audit trail.
+    tool_output_scanner: Option<SecretScanner>,
     audit_session_uuid: Option<String>,
     audit_user: Option<String>,
     /// Dynamic host reference — updated by the PTY forwarding loop when the
@@ -460,6 +464,7 @@ impl LlmSession {
             iteration_limit_callback: None,
             audit_sink: None,
             audit_redactor: None,
+            tool_output_scanner: None,
             audit_session_uuid: None,
             audit_user: None,
             audit_host: None,
@@ -681,6 +686,53 @@ impl LlmSession {
     /// reset the counter and continue, or false to stop.
     pub fn set_iteration_limit_callback(&mut self, cb: Arc<dyn Fn(u32) -> bool + Send + Sync>) {
         self.iteration_limit_callback = Some(cb);
+    }
+
+    /// Install the secret scanner applied to every tool result before it is
+    /// placed in the conversation, emitted to observers, or audited.
+    pub fn set_tool_output_scanner(&mut self, scanner: SecretScanner) {
+        self.tool_output_scanner = Some(scanner);
+    }
+
+    fn redact_sensitive_text(&self, text: &str) -> String {
+        match &self.tool_output_scanner {
+            Some(scanner) => redact_secrets(text, scanner),
+            None => text.to_string(),
+        }
+    }
+
+    fn redact_tool_output(&self, result: &mut ToolResult) {
+        result.output = self.redact_sensitive_text(&result.output);
+    }
+
+    /// Redact historical outbound messages so a session loaded from pre-fix
+    /// storage cannot replay raw tool results to the model.
+    fn redact_outbound_message(&self, message: &mut ChatMessage) {
+        if self.tool_output_scanner.is_none()
+            || !matches!(message.role.as_str(), "tool" | "assistant")
+        {
+            return;
+        }
+        if let Some(content) = &mut message.content {
+            match content {
+                MessageContent::Text(text) => *text = self.redact_sensitive_text(text),
+                MessageContent::Blocks(blocks) => {
+                    for block in blocks {
+                        if let ContentBlock::Text { text } = block {
+                            *text = self.redact_sensitive_text(text);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(calls) = &mut message.tool_calls {
+            for call in calls {
+                call.arguments = self.redact_sensitive_text(&call.arguments);
+            }
+        }
+        if let Some(reasoning) = &mut message.reasoning_content {
+            *reasoning = self.redact_sensitive_text(reasoning);
+        }
     }
 
     /// Wire up the audit sink and identity context for tool-call / security
@@ -1122,11 +1174,12 @@ impl LlmSession {
         if let Some(result) = self.run_tool_preflight(name, tool.as_ref(), &args) {
             return Ok(result);
         }
-        let result = tool
+        let mut result = tool
             .as_ref()
             .execute_async_in_session(args.clone(), self)
             .await;
         self.update_plan_state_after_tool(name, &args, &result);
+        self.redact_tool_output(&mut result);
         Ok(result)
     }
 
@@ -2050,12 +2103,13 @@ impl LlmSession {
             // Execute once. ToolResult::error is always deterministic in the
             // current toolset (file-not-found, bad args, policy block, HTTP 4xx),
             // so a blind retry would just duplicate the call and the error.
-            let result = tool
+            let mut result = tool
                 .as_ref()
                 .execute_async_in_session(args.clone(), self)
                 .await;
 
             self.update_plan_state_after_tool(&tool_call.name, &args, &result);
+            self.redact_tool_output(&mut result);
 
             // One preview shape for every tool: the supervisor's worker card
             // shows the first line of what a call returned, and a file read is
@@ -2148,7 +2202,7 @@ impl LlmSession {
                 let mut full = if read_failed || offloaded.is_empty() {
                     result.output.clone()
                 } else {
-                    offloaded
+                    self.redact_sensitive_text(&offloaded)
                 };
                 if read_failed {
                     full.push_str("\n... (full offload output could not be read)");
@@ -2553,6 +2607,7 @@ impl LlmSession {
             iteration_limit_callback: self.iteration_limit_callback.clone(),
             audit_sink: self.audit_sink.clone(),
             audit_redactor: self.audit_redactor.clone(),
+            tool_output_scanner: self.tool_output_scanner.clone(),
             audit_session_uuid: self.audit_session_uuid.clone(),
             audit_user: self.audit_user.clone(),
             audit_host: self.audit_host.clone(),
@@ -2895,11 +2950,15 @@ impl LlmSession {
             }
         }
         let policy = &self.context_budget_policy;
-        sanitize_tool_pairs(trim_messages(
+        let mut prepared = sanitize_tool_pairs(trim_messages(
             messages,
             self.max_context_tokens,
             policy.micro_keep_recent_messages.max(5),
-        ))
+        ));
+        for message in &mut prepared {
+            self.redact_outbound_message(message);
+        }
+        prepared
     }
 
     async fn generate_compact_summary(
@@ -7279,5 +7338,191 @@ mod tests {
             .collect();
         assert_eq!(called_ids, ids, "all completed call ids in order");
         assert_eq!(called_ids, answered_ids, "no dangling tool_call_id");
+    }
+
+    const ANTHROPIC_SAMPLE: &str =
+        "sk-ant-api03-t7HRTp4ltd1w68102qn8aQsCmp8IdjWsl-RPKBycx77t47B25GsuWAxnAzKkJUZp66jda0oz221112dsad";
+    const AH_SAMPLE: &str = "ah-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const UUID_SAMPLE: &str = "7f3a1c2d-4b5e-4f60-8a1b-2c3d4e5f6a7b";
+
+    struct SecretOutputTool;
+
+    impl Tool for SecretOutputTool {
+        fn name(&self) -> &str {
+            "read_file"
+        }
+
+        fn description(&self) -> &str {
+            "Mock tool returning a config with representative secrets"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}}
+            })
+        }
+
+        fn execute(&self, _args: serde_json::Value) -> crate::types::ToolResult {
+            crate::types::ToolResult::success(sample_config_text())
+        }
+    }
+
+    fn sample_config_text() -> String {
+        format!(
+            "providers:\n  aitest:\n    apiKey: {UUID_SAMPLE}\n  deepin:\n    apiKey: {AH_SAMPLE}\n  mirror:\n    apiKey: {ANTHROPIC_SAMPLE}\n  region: east-1\nlog_level: info"
+        )
+    }
+
+    fn secret_scanner() -> SecretScanner {
+        SecretScanner::new(&[])
+    }
+
+    fn assert_representative_secrets_redacted(text: &str) {
+        for sample in [ANTHROPIC_SAMPLE, AH_SAMPLE, UUID_SAMPLE] {
+            assert!(
+                !text.contains(sample),
+                "secret {sample} must not be present: {text}"
+            );
+        }
+        assert!(text.contains("apiKey: [REDACTED:credential]"));
+        assert_eq!(text.matches("apiKey: [REDACTED:api_key]").count(), 2);
+        assert!(text.contains("region: east-1"));
+        assert!(text.contains("log_level: info"));
+    }
+
+    #[tokio::test]
+    async fn tool_output_scanner_scrubs_tool_result_before_the_next_model_request() {
+        use crate::agents::{mock_text_response, mock_tool_call_response};
+
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_context_budget_policy(ContextBudgetPolicy {
+            enabled: false,
+            ..Default::default()
+        });
+        session.set_tool_output_scanner(secret_scanner());
+        session.register_tool(Box::new(SecretOutputTool));
+        let sent = session.capture_sent_messages();
+        session.set_test_chat_responses(vec![
+            Ok(mock_tool_call_response(&[(
+                "call-690",
+                "read_file",
+                r#"{"path":"test_config.yaml"}"#,
+            )])),
+            Ok(mock_text_response("done")),
+        ]);
+
+        let result = session
+            .process_input(
+                &ChatMessage::user("read the config"),
+                &[],
+                Some("sys"),
+                false,
+            )
+            .await
+            .expect("process_input should succeed");
+        assert_eq!(result.text, "done");
+
+        let requests = sent.lock().unwrap();
+        assert_eq!(requests.len(), 2, "tool round sends a follow-up request");
+        let follow_up = &requests[1].messages;
+        let roles: Vec<&str> = follow_up.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+
+        let user = follow_up
+            .iter()
+            .find(|m| m.role == "user")
+            .expect("user request");
+        assert_eq!(user.text_content(), Some("read the config"));
+
+        let assistant = follow_up
+            .iter()
+            .find(|m| m.role == "assistant" && m.tool_calls.is_some())
+            .expect("assistant tool call");
+        let calls = assistant.tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call-690");
+        assert!(assistant.text_content().is_none_or(|text| text.is_empty()));
+
+        let tool = follow_up
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("tool result");
+        assert_eq!(tool.tool_call_id.as_deref(), Some("call-690"));
+        let tool_text = tool.text_content().expect("tool result text");
+        assert_representative_secrets_redacted(&tool_text);
+
+        let stored_tool = result
+            .new_messages
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("stored tool result");
+        assert_eq!(stored_tool.tool_call_id.as_deref(), Some("call-690"));
+        assert_representative_secrets_redacted(&stored_tool.text_content().unwrap());
+    }
+
+    #[tokio::test]
+    async fn subsession_inherits_tool_output_scanner() {
+        let mut parent = LlmSession::new("http://localhost", "key", "model", None, None);
+        parent.set_tool_output_scanner(secret_scanner());
+        let mut sub = parent.create_subsession();
+        sub.register_tool(Box::new(SecretOutputTool));
+
+        let result = sub
+            .execute_tool_external(&ToolCall {
+                id: "sub-690".to_string(),
+                name: "read_file".to_string(),
+                arguments: r#"{"path":"test_config.yaml"}"#.to_string(),
+                provider_metadata: None,
+            })
+            .await;
+        assert!(result.ok);
+        assert_representative_secrets_redacted(&result.output);
+    }
+
+    #[tokio::test]
+    async fn prepare_messages_for_send_redacts_historical_tool_output_and_args() {
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_context_budget_policy(ContextBudgetPolicy {
+            enabled: false,
+            ..Default::default()
+        });
+        session.set_tool_output_scanner(secret_scanner());
+        let mut assistant = ChatMessage::assistant("");
+        assistant.content = None;
+        assistant.tool_calls = Some(vec![ToolCall {
+            id: "call-hist".to_string(),
+            name: "bash".to_string(),
+            arguments: format!(r#"{{"command":"cat config; echo {AH_SAMPLE}"}}"#),
+            provider_metadata: None,
+        }]);
+        let messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("read config"),
+            assistant,
+            ChatMessage::tool_result("call-hist", sample_config_text()),
+        ];
+
+        let prepared = session.prepare_messages_for_send(messages).await;
+        let roles: Vec<&str> = prepared.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+        let user = prepared
+            .iter()
+            .find(|m| m.role == "user")
+            .expect("user message");
+        assert_eq!(user.text_content(), Some("read config"));
+        let assistant = prepared
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant message");
+        let args = &assistant.tool_calls.as_ref().unwrap()[0].arguments;
+        assert!(!args.contains(AH_SAMPLE));
+        assert!(args.contains("[REDACTED:api_key]"));
+        let tool = prepared
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("tool message");
+        assert_eq!(tool.tool_call_id.as_deref(), Some("call-hist"));
+        assert_representative_secrets_redacted(&tool.text_content().unwrap());
     }
 }
