@@ -11,7 +11,7 @@ pub use vault::SecretVault;
 pub const REDACTION_RULES_VERSION: &str = "v2";
 
 /// Marker suffix for a redacted secret type, e.g. `[REDACTED:api_key]`.
-pub fn redaction_marker(secret_type: SecretType) -> &'static str {
+fn redaction_marker(secret_type: SecretType) -> &'static str {
     match secret_type {
         SecretType::ApiKey => "api_key",
         SecretType::Token => "token",
