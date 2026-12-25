@@ -8,7 +8,7 @@ pub use vault::SecretVault;
 
 /// Version tag embedded in exported artifacts so receivers can tell which
 /// redaction rule set produced them.
-pub const REDACTION_RULES_VERSION: &str = "v1";
+pub const REDACTION_RULES_VERSION: &str = "v2";
 
 /// Marker suffix for a redacted secret type, e.g. `[REDACTED:api_key]`.
 pub fn redaction_marker(secret_type: SecretType) -> &'static str {

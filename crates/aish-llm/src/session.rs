@@ -738,27 +738,45 @@ impl LlmSession {
         let Some(scanner) = &self.tool_output_scanner else {
             return value.to_string();
         };
-        let (context, prefix_len) = match field {
-            Some(field) => (format!("{field}: {value}"), field.len() + 2),
-            None => (value.to_string(), 0),
-        };
+        let mut spans: Vec<(usize, usize, &'static str)> = scanner
+            .scan(value)
+            .into_iter()
+            .map(|m| (m.start, m.end, redaction_marker(m.secret_type)))
+            .collect();
+        if let Some(field) = field {
+            let context = format!("{field}: {value}");
+            let prefix_len = field.len() + 2;
+            for m in scanner.scan(&context) {
+                if m.end <= prefix_len {
+                    continue;
+                }
+                let start = m.start.saturating_sub(prefix_len);
+                let end = m.end - prefix_len;
+                if start < end && end <= value.len() {
+                    spans.push((start, end, redaction_marker(m.secret_type)));
+                }
+            }
+        }
+        if spans.is_empty() {
+            return value.to_string();
+        }
+        spans.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut merged: Vec<(usize, usize, &'static str)> = Vec::new();
+        for span in spans {
+            if let Some(prev) = merged.last_mut() {
+                if span.0 < prev.1 {
+                    prev.1 = prev.1.max(span.1);
+                    continue;
+                }
+            }
+            merged.push(span);
+        }
         let mut redacted = String::with_capacity(value.len());
         let mut last = 0;
-        for m in scanner.scan(&context) {
-            if m.end <= prefix_len {
-                continue;
-            }
-            let start = m.start.saturating_sub(prefix_len).max(last);
-            let end = m.end - prefix_len;
-            if end <= start || end > value.len() {
-                continue;
-            }
+        for (start, end, tag) in merged {
             redacted.push_str(&value[last..start]);
-            redacted.push_str(&format!("[REDACTED:{}]", redaction_marker(m.secret_type)));
+            redacted.push_str(&format!("[REDACTED:{tag}]"));
             last = end;
-        }
-        if last == 0 {
-            return value.to_string();
         }
         redacted.push_str(&value[last..]);
         redacted
@@ -775,6 +793,86 @@ impl LlmSession {
             return arguments.to_string();
         }
         serde_json::to_string(&value).unwrap_or_else(|_| arguments.to_string())
+    }
+
+    fn tag_body_range(text: &str, tag: &str) -> Option<(usize, usize)> {
+        let open = format!("<{tag}>\n");
+        let close = format!("\n</{tag}>");
+        let start = text.find(&open)? + open.len();
+        let end = start + text[start..].find(&close)?;
+        Some((start, end))
+    }
+
+    fn preview_prefix(text: &str, max_bytes: usize) -> &str {
+        if text.len() <= max_bytes {
+            return text;
+        }
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    }
+
+    fn replace_tag_body(text: &mut String, tag: &str, replacement: &str) {
+        if let Some((start, end)) = Self::tag_body_range(text, tag) {
+            text.replace_range(start..end, replacement);
+        }
+    }
+
+    fn withhold_bash_preview(output: &mut String) {
+        for tag in ["stdout", "stderr"] {
+            if Self::tag_body_range(output, tag).is_some() {
+                Self::replace_tag_body(
+                    output,
+                    tag,
+                    "[preview withheld: offloaded output unavailable]",
+                );
+            }
+        }
+    }
+
+    /// Derive a safe preview from sanitized offload files, or withhold a
+    /// preview whose full source is unavailable.
+    fn sanitize_offloaded_result(&self, result: &mut ToolResult) -> (Vec<String>, String, bool) {
+        let Some(offload) = result.meta.as_ref().and_then(|m| m.get("offload")) else {
+            return (Vec::new(), String::new(), false);
+        };
+        if offload.get("status").and_then(|value| value.as_str()) == Some("failed") {
+            Self::withhold_bash_preview(&mut result.output);
+            return (Vec::new(), String::new(), false);
+        }
+        let mut paths = Vec::new();
+        let mut full = String::new();
+        let mut read_failed = false;
+        for (tag, key) in [("stdout", "stdout_path"), ("stderr", "stderr_path")] {
+            let Some(path) = offload
+                .get(key)
+                .and_then(|value| value.as_str())
+                .filter(|path| !path.is_empty())
+            else {
+                continue;
+            };
+            paths.push(path.to_string());
+            match std::fs::read_to_string(path) {
+                Ok(text) => {
+                    let safe = self.redact_sensitive_text(&text);
+                    if let Some((start, end)) = Self::tag_body_range(&result.output, tag) {
+                        let preview = Self::preview_prefix(&safe, end - start);
+                        Self::replace_tag_body(&mut result.output, tag, preview);
+                    }
+                    if !full.is_empty() && !safe.is_empty() && !full.ends_with('\n') {
+                        full.push('\n');
+                    }
+                    full.push_str(&safe);
+                }
+                Err(_) => read_failed = true,
+            }
+        }
+        if read_failed {
+            Self::withhold_bash_preview(&mut result.output);
+        }
+        (paths, full, read_failed)
     }
 
     /// Redact historical outbound messages so a session loaded from pre-fix
@@ -2199,6 +2297,8 @@ impl LlmSession {
 
             self.update_plan_state_after_tool(&tool_call.name, &args, &result);
             self.redact_tool_output(&mut result);
+            let (offload_paths, offloaded_full, offload_read_failed) =
+                self.sanitize_offloaded_result(&mut result);
 
             // One preview shape for every tool: the supervisor's worker card
             // shows the first line of what a call returned, and a file read is
@@ -2253,47 +2353,20 @@ impl LlmSession {
                 // Cap at 256 KB to avoid passing huge data through events.
                 const MAX_FULL_OUTPUT: usize = 256 * 1024;
                 // Offloaded output keeps the complete stdout and stderr on
-                // disk. Read both (a stderr-only result would otherwise look
-                // empty) and pass the paths so the Ctrl+O panel can point at
-                // the full output when the event cap truncates this copy.
-                let mut offload_paths = Vec::new();
-                let mut offloaded = String::new();
-                let mut read_failed = false;
-                if let Some(offload) = result.meta.as_ref().and_then(|m| m.get("offload")) {
-                    for key in ["stdout_path", "stderr_path"] {
-                        let Some(path) = offload.get(key).and_then(|v| v.as_str()) else {
-                            continue;
-                        };
-                        if path.is_empty() {
-                            continue;
-                        }
-                        offload_paths.push(path.to_string());
-                        match std::fs::read_to_string(path) {
-                            Ok(text) => {
-                                if !offloaded.is_empty()
-                                    && !text.is_empty()
-                                    && !offloaded.ends_with('\n')
-                                {
-                                    offloaded.push('\n');
-                                }
-                                offloaded.push_str(&text);
-                            }
-                            Err(_) => read_failed = true,
-                        }
-                    }
-                }
+                // disk; sanitize_offloaded_result already read and sanitized
+                // both so the event can pass them to the Ctrl+O panel.
                 if !offload_paths.is_empty() {
                     event_data["output_offload_paths"] = serde_json::json!(offload_paths);
                 }
                 // A failed read must not silently drop the other stream: fall
                 // back to the preview (which carries both) and say why the
                 // full copy is missing.
-                let mut full = if read_failed || offloaded.is_empty() {
+                let mut full = if offload_read_failed || offloaded_full.is_empty() {
                     result.output.clone()
                 } else {
-                    self.redact_sensitive_text(&offloaded)
+                    offloaded_full
                 };
-                if read_failed {
+                if offload_read_failed {
                     full.push_str("\n... (full offload output could not be read)");
                 }
                 let full = if full.len() > MAX_FULL_OUTPUT {
@@ -7619,14 +7692,22 @@ mod tests {
     async fn redacted_tool_arguments_remain_valid_json() {
         use aish_security::secret::SecretType;
         let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
-        let scanner = SecretScanner::new(&[aish_security::secret::CustomPattern {
-            name: "Bearer Token".to_string(),
-            pattern: r"Bearer\s+\S+".to_string(),
-            secret_type: SecretType::Token,
-        }]);
+        let scanner = SecretScanner::new(&[
+            aish_security::secret::CustomPattern {
+                name: "Bearer Token".to_string(),
+                pattern: r"Bearer\s+\S+".to_string(),
+                secret_type: SecretType::Token,
+            },
+            aish_security::secret::CustomPattern {
+                name: "Anchored Token".to_string(),
+                pattern: r"^int_[a-z]{8}$".to_string(),
+                secret_type: SecretType::Token,
+            },
+        ]);
         session.set_tool_output_scanner(scanner);
         let args = serde_json::json!({
             "command": "echo Bearer example-token",
+            "token": "int_abcdefgh",
             "config": {"apiKey": UUID_SAMPLE},
             "apiKeys": [UUID_SAMPLE],
         })
@@ -7635,9 +7716,11 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&redacted).expect("redacted arguments must remain valid JSON");
         assert_eq!(parsed["command"], "echo [REDACTED:token]");
+        assert_eq!(parsed["token"], "[REDACTED:token]");
         assert_eq!(parsed["config"]["apiKey"], "[REDACTED:credential]");
         assert_eq!(parsed["apiKeys"][0], "[REDACTED:credential]");
         assert!(!redacted.contains("example-token"));
+        assert!(!redacted.contains("int_abcdefgh"));
         assert!(!redacted.contains(UUID_SAMPLE));
     }
 
@@ -7670,5 +7753,67 @@ mod tests {
             .map(|message| message.text_content().unwrap_or_default())
             .collect::<String>();
         assert_representative_secrets_redacted(&prompt);
+    }
+
+    struct OffloadPreviewTool {
+        preview: String,
+        stdout_path: String,
+    }
+
+    impl Tool for OffloadPreviewTool {
+        fn name(&self) -> &str {
+            "bash"
+        }
+
+        fn description(&self) -> &str {
+            "mock offloaded bash result"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+
+        fn execute(&self, _args: serde_json::Value) -> crate::types::ToolResult {
+            let offload = serde_json::json!({
+                "status": "offloaded",
+                "stdout_path": self.stdout_path,
+                "stderr_path": "",
+                "hint": "Read offload paths for full output",
+            });
+            crate::types::ToolResult {
+                ok: true,
+                output: format!(
+                    "<stdout>\n{}\n</stdout>\n<return_code>\n0\n</return_code>\n<offload>\n{}\n</offload>",
+                    self.preview, offload
+                ),
+                meta: Some(serde_json::json!({"offload": offload})),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn offloaded_bash_preview_is_rebuilt_from_redacted_full_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let stdout_path = dir.path().join("stdout.txt");
+        std::fs::write(&stdout_path, format!("{AH_SAMPLE}\nrest")).unwrap();
+        let preview = &AH_SAMPLE[..40];
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_tool_output_scanner(secret_scanner());
+        session.register_tool(Box::new(OffloadPreviewTool {
+            preview: preview.to_string(),
+            stdout_path: stdout_path.to_string_lossy().to_string(),
+        }));
+        let result = session
+            .execute_tool_external(&ToolCall {
+                id: "offload-690".to_string(),
+                name: "bash".to_string(),
+                arguments: "{}".to_string(),
+                provider_metadata: None,
+            })
+            .await;
+        assert!(result.ok);
+        assert!(!result.output.contains(preview));
+        assert!(result.output.contains("[REDACTED:api_key]"));
+        assert!(result.output.contains("rest"));
     }
 }

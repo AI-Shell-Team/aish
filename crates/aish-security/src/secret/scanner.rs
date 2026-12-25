@@ -57,7 +57,10 @@ impl SecretScanner {
             .collect();
         let capture_secret: Vec<bool> = compiled
             .iter()
-            .map(|re| re.capture_names().flatten().any(|name| name == "secret"))
+            .enumerate()
+            .map(|(idx, re)| {
+                idx < builtins.len() && re.capture_names().flatten().any(|name| name == "secret")
+            })
             .collect();
 
         Self {
@@ -235,11 +238,11 @@ mod tests {
     }
 
     #[test]
-    fn scan_falls_back_to_full_match_when_secret_group_does_not_participate() {
-        let input = "backup_abcdefgh";
+    fn scan_custom_patterns_keep_whole_match_semantics() {
+        let input = "prefix_abcdefgh_suffix";
         let custom = vec![CustomPattern {
-            name: "Alternating".to_string(),
-            pattern: r"(?P<secret>int_[a-z]{8})|backup_[a-z]{8}".to_string(),
+            name: "Prefixed".to_string(),
+            pattern: r"prefix_(?P<secret>[a-z]{8})_suffix".to_string(),
             secret_type: SecretType::Token,
         }];
         let scanner = SecretScanner::new(&custom);
