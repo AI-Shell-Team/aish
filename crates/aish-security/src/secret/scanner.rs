@@ -105,7 +105,8 @@ impl SecretScanner {
             };
             if self.capture_secret.get(idx).copied().unwrap_or(false) {
                 for caps in re.captures_iter(input) {
-                    if let Some(mat) = caps.name("secret") {
+                    let span = caps.name("secret").or_else(|| caps.get(0));
+                    if let Some(mat) = span {
                         push(mat.start(), mat.end());
                     }
                 }
@@ -231,5 +232,19 @@ mod tests {
         let matches = scanner.scan(full);
         assert_eq!(matches.len(), 1);
         assert_eq!((matches[0].start, matches[0].end), (0, full.len()));
+    }
+
+    #[test]
+    fn scan_falls_back_to_full_match_when_secret_group_does_not_participate() {
+        let input = "backup_abcdefgh";
+        let custom = vec![CustomPattern {
+            name: "Alternating".to_string(),
+            pattern: r"(?P<secret>int_[a-z]{8})|backup_[a-z]{8}".to_string(),
+            secret_type: SecretType::Token,
+        }];
+        let scanner = SecretScanner::new(&custom);
+        let matches = scanner.scan(input);
+        assert_eq!(matches.len(), 1);
+        assert_eq!((matches[0].start, matches[0].end), (0, input.len()));
     }
 }

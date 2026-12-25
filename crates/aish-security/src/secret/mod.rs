@@ -10,6 +10,16 @@ pub use vault::SecretVault;
 /// redaction rule set produced them.
 pub const REDACTION_RULES_VERSION: &str = "v1";
 
+/// Marker suffix for a redacted secret type, e.g. `[REDACTED:api_key]`.
+pub fn redaction_marker(secret_type: SecretType) -> &'static str {
+    match secret_type {
+        SecretType::ApiKey => "api_key",
+        SecretType::Token => "token",
+        SecretType::Password => "password",
+        SecretType::Credential => "credential",
+    }
+}
+
 /// [`redact_secrets`] variant that also reports how many secrets were
 /// replaced. Shared by every export path that needs a preview count.
 pub fn redact_secrets_with_hits(text: &str, scanner: &SecretScanner) -> (String, usize) {
@@ -21,13 +31,7 @@ pub fn redact_secrets_with_hits(text: &str, scanner: &SecretScanner) -> (String,
     let mut last_end = 0;
     for m in &matches {
         result.push_str(&text[last_end..m.start]);
-        let tag = match m.secret_type {
-            SecretType::ApiKey => "api_key",
-            SecretType::Token => "token",
-            SecretType::Password => "password",
-            SecretType::Credential => "credential",
-        };
-        result.push_str(&format!("[REDACTED:{tag}]"));
+        result.push_str(&format!("[REDACTED:{}]", redaction_marker(m.secret_type)));
         last_end = m.end;
     }
     result.push_str(&text[last_end..]);

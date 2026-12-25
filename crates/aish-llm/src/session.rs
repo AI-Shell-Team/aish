@@ -6,7 +6,7 @@ use aish_core::{
     AishError, AuditEvent, AuditSink, LlmEvent, LlmEventType, MemoryType, PlanApprovalStatus,
     PlanModeState, PlanPhase, ReasoningEffort,
 };
-use aish_security::secret::{redact_secrets, SecretScanner};
+use aish_security::secret::{redact_secrets, redaction_marker, SecretScanner};
 
 use crate::api::{stream_simple, ApiDialect, StreamContext};
 use crate::approval_memory::{ApprovalChoice, ApprovalMemory};
@@ -705,10 +705,10 @@ impl LlmSession {
         result.output = self.redact_sensitive_text(&result.output);
     }
 
-    fn redact_json_value(&self, value: &mut serde_json::Value) -> bool {
+    fn redact_json_value(&self, value: &mut serde_json::Value, field: Option<&str>) -> bool {
         match value {
             serde_json::Value::String(text) => {
-                let redacted = self.redact_sensitive_text(text);
+                let redacted = self.redact_string_in_field(field, text);
                 if redacted == *text {
                     false
                 } else {
@@ -719,14 +719,14 @@ impl LlmSession {
             serde_json::Value::Array(items) => {
                 let mut changed = false;
                 for item in items {
-                    changed |= self.redact_json_value(item);
+                    changed |= self.redact_json_value(item, field);
                 }
                 changed
             }
             serde_json::Value::Object(map) => {
                 let mut changed = false;
-                for item in map.values_mut() {
-                    changed |= self.redact_json_value(item);
+                for (key, item) in map.iter_mut() {
+                    changed |= self.redact_json_value(item, Some(key));
                 }
                 changed
             }
@@ -734,11 +734,44 @@ impl LlmSession {
         }
     }
 
+    fn redact_string_in_field(&self, field: Option<&str>, value: &str) -> String {
+        let Some(scanner) = &self.tool_output_scanner else {
+            return value.to_string();
+        };
+        let (context, prefix_len) = match field {
+            Some(field) => (format!("{field}: {value}"), field.len() + 2),
+            None => (value.to_string(), 0),
+        };
+        let mut redacted = String::with_capacity(value.len());
+        let mut last = 0;
+        for m in scanner.scan(&context) {
+            if m.end <= prefix_len {
+                continue;
+            }
+            let start = m.start.saturating_sub(prefix_len).max(last);
+            let end = m.end - prefix_len;
+            if end <= start || end > value.len() {
+                continue;
+            }
+            redacted.push_str(&value[last..start]);
+            redacted.push_str(&format!("[REDACTED:{}]", redaction_marker(m.secret_type)));
+            last = end;
+        }
+        if last == 0 {
+            return value.to_string();
+        }
+        redacted.push_str(&value[last..]);
+        redacted
+    }
+
     fn redact_tool_arguments(&self, arguments: &str) -> String {
+        if self.tool_output_scanner.is_none() {
+            return arguments.to_string();
+        }
         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(arguments) else {
             return self.redact_sensitive_text(arguments);
         };
-        if !self.redact_json_value(&mut value) {
+        if !self.redact_json_value(&mut value, None) {
             return arguments.to_string();
         }
         serde_json::to_string(&value).unwrap_or_else(|_| arguments.to_string())
@@ -1190,6 +1223,20 @@ impl LlmSession {
         summary_max_tokens: usize,
         focus: Option<&str>,
     ) -> Result<String, AishError> {
+        let redacted;
+        let messages = if self.tool_output_scanner.is_some() {
+            redacted = messages
+                .iter()
+                .map(|message| {
+                    let mut message = message.clone();
+                    message.content = self.redact_sensitive_text(&message.content);
+                    message
+                })
+                .collect::<Vec<_>>();
+            redacted.as_slice()
+        } else {
+            messages
+        };
         let prompt = build_context_summary_prompt(messages, plan_state, summary_max_tokens, focus);
         self.generate_compact_summary(prompt, summary_max_tokens)
             .await
@@ -1210,7 +1257,8 @@ impl LlmSession {
             .tools
             .get(name)
             .ok_or_else(|| format!("Unknown tool: {}", name))?;
-        if let Some(result) = self.run_tool_preflight(name, tool.as_ref(), &args) {
+        if let Some(mut result) = self.run_tool_preflight(name, tool.as_ref(), &args) {
+            self.redact_tool_output(&mut result);
             return Ok(result);
         }
         let mut result = tool
@@ -2120,7 +2168,9 @@ impl LlmSession {
             serde_json::from_str(&tool_call.arguments).unwrap_or(serde_json::Value::Null);
 
         if let Some(tool) = self.tools.get(&tool_call.name) {
-            if let Some(result) = self.run_tool_preflight(&tool_call.name, tool.as_ref(), &args) {
+            if let Some(mut result) = self.run_tool_preflight(&tool_call.name, tool.as_ref(), &args)
+            {
+                self.redact_tool_output(&mut result);
                 return result;
             }
 
@@ -7575,11 +7625,50 @@ mod tests {
             secret_type: SecretType::Token,
         }]);
         session.set_tool_output_scanner(scanner);
-        let args = serde_json::json!({"command": "echo Bearer example-token"}).to_string();
+        let args = serde_json::json!({
+            "command": "echo Bearer example-token",
+            "config": {"apiKey": UUID_SAMPLE},
+            "apiKeys": [UUID_SAMPLE],
+        })
+        .to_string();
         let redacted = session.redact_tool_arguments(&args);
         let parsed: serde_json::Value =
             serde_json::from_str(&redacted).expect("redacted arguments must remain valid JSON");
         assert_eq!(parsed["command"], "echo [REDACTED:token]");
+        assert_eq!(parsed["config"]["apiKey"], "[REDACTED:credential]");
+        assert_eq!(parsed["apiKeys"][0], "[REDACTED:credential]");
         assert!(!redacted.contains("example-token"));
+        assert!(!redacted.contains(UUID_SAMPLE));
+    }
+
+    #[tokio::test]
+    async fn summarize_context_messages_redacts_historical_tool_output() {
+        use crate::agents::mock_text_response;
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_tool_output_scanner(secret_scanner());
+        let sent = session.capture_sent_messages();
+        session.set_test_chat_responses(vec![Ok(mock_text_response("summary"))]);
+        let messages = [ContextMessage {
+            role: "tool".to_string(),
+            content: sample_config_text(),
+            memory_type: MemoryType::Llm,
+            name: None,
+            tool_call_id: Some("call-hist".to_string()),
+            tool_calls: None,
+            reasoning_content: None,
+        }];
+        let summary = session
+            .summarize_context_messages(&messages, None, 256, None)
+            .await
+            .expect("summary succeeds");
+        assert!(summary.contains("summary"));
+        let requests = sent.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let prompt = requests[0]
+            .messages
+            .iter()
+            .map(|message| message.text_content().unwrap_or_default())
+            .collect::<String>();
+        assert_representative_secrets_redacted(&prompt);
     }
 }
