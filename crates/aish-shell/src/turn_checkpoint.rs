@@ -365,17 +365,29 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn checkpoint_round_persists_transcript_and_snapshot_atomically() {
+    fn setup(
+        redactor: Option<SecretRedactor>,
+    ) -> (
+        tempfile::TempDir,
+        SessionStore,
+        String,
+        DurableTurnCheckpoint,
+    ) {
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("sessions.db");
         let store = SessionStore::open(Some(&db_path)).unwrap();
-        let record = store
-            .create_session("model", Some("http://localhost/v1"))
-            .unwrap();
-        let uuid = record.session_uuid;
-        let handle = TranscriptSessionHandle::new(uuid.clone());
-        let checkpoint = DurableTurnCheckpoint::new(Some(&db_path), handle.clone(), None);
+        let uuid = store.create_session("model", None).unwrap().session_uuid;
+        let checkpoint = DurableTurnCheckpoint::new(
+            Some(&db_path),
+            TranscriptSessionHandle::new(uuid.clone()),
+            redactor,
+        );
+        (temp, store, uuid, checkpoint)
+    }
+
+    #[test]
+    fn checkpoint_round_persists_transcript_and_snapshot_atomically() {
+        let (_temp, store, uuid, checkpoint) = setup(None);
 
         let base = vec![
             context_message("system", "core"),
@@ -442,13 +454,7 @@ mod tests {
 
     #[test]
     fn checkpoint_preserves_existing_state_fields() {
-        let temp = tempfile::tempdir().unwrap();
-        let db_path = temp.path().join("sessions.db");
-        let store = SessionStore::open(Some(&db_path)).unwrap();
-        let record = store
-            .create_session("model", Some("http://localhost/v1"))
-            .unwrap();
-        let uuid = record.session_uuid;
+        let (_temp, store, uuid, checkpoint) = setup(None);
         store
             .update_session_state(
                 &uuid,
@@ -460,11 +466,6 @@ mod tests {
                 },
             )
             .unwrap();
-        let checkpoint = DurableTurnCheckpoint::new(
-            Some(&db_path),
-            TranscriptSessionHandle::new(uuid.clone()),
-            None,
-        );
         checkpoint.begin_turn(Vec::new(), "task".to_string());
         checkpoint.checkpoint_round(&tool_round("call_1", "MARKER"));
         let snapshot = store.get_session(&uuid).unwrap().unwrap().state_snapshot();
@@ -476,12 +477,7 @@ mod tests {
 
     #[test]
     fn persisted_flags_consume_duplicate_call_ids_across_rounds() {
-        let temp = tempfile::tempdir().unwrap();
-        let db_path = temp.path().join("sessions.db");
-        let store = SessionStore::open(Some(&db_path)).unwrap();
-        let uuid = store.create_session("model", None).unwrap().session_uuid;
-        let checkpoint =
-            DurableTurnCheckpoint::new(Some(&db_path), TranscriptSessionHandle::new(uuid), None);
+        let (_temp, _store, _uuid, checkpoint) = setup(None);
         checkpoint.begin_turn(Vec::new(), "task".to_string());
         let first = tool_round("tc_0_0", "FIRST");
         checkpoint.checkpoint_round(&first);
@@ -499,15 +495,7 @@ mod tests {
 
     #[test]
     fn checkpoint_keeps_text_of_image_bearing_user_prompt() {
-        let temp = tempfile::tempdir().unwrap();
-        let db_path = temp.path().join("sessions.db");
-        let store = SessionStore::open(Some(&db_path)).unwrap();
-        let uuid = store.create_session("model", None).unwrap().session_uuid;
-        let checkpoint = DurableTurnCheckpoint::new(
-            Some(&db_path),
-            TranscriptSessionHandle::new(uuid.clone()),
-            None,
-        );
+        let (_temp, store, uuid, checkpoint) = setup(None);
         let wire_user = ChatMessage::user_with_images(
             "inspect the screenshot".to_string(),
             vec!["data:image/png;base64,AAAA".to_string()],
@@ -533,18 +521,9 @@ mod tests {
 
     #[test]
     fn checkpoint_redacts_secrets_in_tool_output_and_arguments() {
-        let temp = tempfile::tempdir().unwrap();
-        let db_path = temp.path().join("sessions.db");
-        let store = SessionStore::open(Some(&db_path)).unwrap();
-        let record = store.create_session("model", None).unwrap();
-        let uuid = record.session_uuid;
         let redactor: SecretRedactor =
             Arc::new(|text: &str| text.replace("sk-secret", "[REDACTED]"));
-        let checkpoint = DurableTurnCheckpoint::new(
-            Some(&db_path),
-            TranscriptSessionHandle::new(uuid.clone()),
-            Some(redactor),
-        );
+        let (_temp, store, uuid, checkpoint) = setup(Some(redactor));
         checkpoint.begin_turn(
             Vec::new(),
             "use the stored credential in the command".to_string(),
