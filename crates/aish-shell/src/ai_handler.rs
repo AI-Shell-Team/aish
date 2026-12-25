@@ -17,6 +17,8 @@ use aish_prompts::PromptManager;
 use aish_session::SessionContextMessage;
 use aish_skills::SharedSkillManager;
 
+use crate::turn_checkpoint::{DurableTurnCheckpoint, SecretRedactor};
+
 /// Prefix shared by every synthetic turn note.
 ///
 /// [`AiHandler::commit_partial_messages`] appends one of these as an
@@ -37,6 +39,12 @@ pub const TURN_NOTE_CANCELLED: &str =
 /// Synthetic note appended after a provider-error turn's completed tool evidence.
 pub const TURN_NOTE_PROVIDER_ERROR: &str =
     "[turn interrupted by a provider error before completion; the tool results above are partial evidence — do not re-run completed side effects]";
+
+/// Synthetic note appended when a resumed session's last durable snapshot
+/// ends on a completed tool round without a final answer: the shell process
+/// terminated mid-turn (issue #748, e.g. SIGHUP/SIGKILL).
+pub const TURN_NOTE_INTERRUPTED: &str =
+    "[turn interrupted before completion because the shell process ended; the tool results above are completed evidence — do not re-run completed side effects; verify any unrecorded steps before retrying]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PartialTurnStop {
@@ -234,7 +242,7 @@ pub struct AiHandler {
     auto_search: bool,
     /// Optional secret redactor applied to tool outputs before they enter
     /// the persistent context (memory + session snapshot).
-    secret_redactor: Option<Arc<dyn Fn(&str) -> String + Send + Sync>>,
+    secret_redactor: Option<SecretRedactor>,
     /// Tool-message count committed by the most recent `commit_partial_turn`
     /// (0 when the last turn succeeded or failed before any tool ran).
     last_partial_turn_steps: usize,
@@ -260,6 +268,8 @@ pub struct AiHandler {
     supervisor_memory: Option<aish_supervisor::memory::SharedSupervisorMemory>,
     /// Optional shared-agent mirror; `None` when the shell is not opted in.
     agent_bridge: Option<Arc<crate::agent_bridge::AgentBridge>>,
+    /// Durable completed-tool-round checkpoints for the active turn (#748).
+    turn_checkpoint: Option<Arc<DurableTurnCheckpoint>>,
 }
 
 impl AiHandler {
@@ -302,6 +312,7 @@ impl AiHandler {
             last_partial_turn_cancelled: false,
             supervisor_memory: None,
             agent_bridge: None,
+            turn_checkpoint: None,
         }
     }
 
@@ -376,8 +387,19 @@ impl AiHandler {
     }
 
     /// Set the secret redactor used before persisting tool outputs.
-    pub fn set_secret_redactor(&mut self, redactor: Arc<dyn Fn(&str) -> String + Send + Sync>) {
+    pub fn set_secret_redactor(&mut self, redactor: SecretRedactor) {
         self.secret_redactor = Some(redactor);
+    }
+
+    /// Install durable tool-round checkpoints for this handler's LLM session
+    /// (issue #748).
+    pub fn set_turn_checkpoint(&mut self, checkpoint: Arc<DurableTurnCheckpoint>) {
+        let for_callback = Arc::clone(&checkpoint);
+        self.llm_session
+            .set_turn_checkpoint_callback(Arc::new(move |user_msg, round| {
+                for_callback.checkpoint_round(user_msg, round)
+            }));
+        self.turn_checkpoint = Some(checkpoint);
     }
 
     /// Set the event callback for real-time LLM streaming display.
@@ -435,6 +457,31 @@ impl AiHandler {
 
     pub fn restore_context_messages(&mut self, messages: Vec<ContextMessage>) {
         self.context_manager.replace_messages(messages);
+        self.context_manager.trim();
+    }
+
+    /// Recover a durable snapshot that ended on a completed tool round
+    /// because the previous shell process terminated mid-turn (issue #748).
+    /// Appends an explicit interruption note so the next model call knows the
+    /// evidence is real but the turn did not finish.
+    pub fn recover_interrupted_turn(&mut self) {
+        let needs_note = self
+            .context_manager
+            .messages_snapshot()
+            .last()
+            .is_some_and(|message| {
+                message.role == "tool"
+                    || (message.role == "assistant"
+                        && message
+                            .tool_calls
+                            .as_ref()
+                            .is_some_and(|calls| !calls.is_empty()))
+            });
+        if !needs_note {
+            return;
+        }
+        self.context_manager
+            .add_message("assistant", TURN_NOTE_INTERRUPTED, MemoryType::Llm);
         self.context_manager.trim();
     }
 
@@ -857,6 +904,36 @@ impl AiHandler {
         self.last_partial_turn_cancelled = false;
     }
 
+    fn finish_turn_checkpoint(&self) {
+        if let Some(checkpoint) = &self.turn_checkpoint {
+            checkpoint.finish_turn();
+        }
+    }
+
+    /// Append this turn's user + model/tool messages to the persistent
+    /// context. Checkpointed turns already wrote them to the transcript, so
+    /// only the in-memory context is updated to avoid duplicate rows.
+    fn append_turn_messages(&mut self, question_processed: &str, messages: &[ChatMessage]) {
+        let redacted = self.redact_turn_messages(messages);
+        if self
+            .turn_checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| checkpoint.turn_checkpointed())
+        {
+            self.context_manager
+                .add_message_persisted("user", question_processed, MemoryType::Llm);
+            for ctx_msg in redacted {
+                self.context_manager.add_memory_persisted(ctx_msg);
+            }
+        } else {
+            self.context_manager
+                .add_message("user", question_processed, MemoryType::Llm);
+            for ctx_msg in redacted {
+                self.context_manager.add_memory(MemoryType::Llm, ctx_msg);
+            }
+        }
+    }
+
     /// Handle an AI question: send to LLM and return the response text.
     pub async fn handle_question(&mut self, question: &str) -> aish_core::Result<String> {
         // Reset hints from the previous turn before any await; a cancelled
@@ -1001,6 +1078,9 @@ impl AiHandler {
         } else {
             ChatMessage::user_with_images(extracted.cleaned_text, extracted.image_urls)
         };
+        if let Some(checkpoint) = &self.turn_checkpoint {
+            checkpoint.begin_turn(self.context_manager.messages_snapshot());
+        }
         let process_result = match self
             .llm_session
             .process_input(&user_msg, &context_messages, Some(&static_core), true)
@@ -1075,14 +1155,11 @@ impl AiHandler {
         // resumed session — can see what the AI executed. `new_messages`
         // never contains the final assistant text, so the response is
         // appended unconditionally without duplication.
-        self.context_manager
-            .add_message("user", &question_processed, MemoryType::Llm);
-        for ctx_msg in self.redact_turn_messages(&process_result.new_messages) {
-            self.context_manager.add_memory(MemoryType::Llm, ctx_msg);
-        }
+        self.append_turn_messages(&question_processed, &process_result.new_messages);
         self.context_manager
             .add_message("assistant", &response, MemoryType::Llm);
         self.context_manager.trim();
+        self.finish_turn_checkpoint();
 
         // Step 8: Auto-retain user preferences/facts
         self.auto_retain_memory(&question_processed, &response);
@@ -1154,6 +1231,7 @@ impl AiHandler {
     pub fn commit_cancelled_turn(&mut self) {
         let partial = self.llm_session.take_last_partial_turn();
         if partial.is_empty() {
+            self.finish_turn_checkpoint();
             return;
         }
         let question = partial
@@ -1177,6 +1255,7 @@ impl AiHandler {
     ) {
         if partial.is_empty() {
             self.reset_partial_turn_hint();
+            self.finish_turn_checkpoint();
             return;
         }
         // The session prepends the user message; the shell commits it here
@@ -1199,13 +1278,10 @@ impl AiHandler {
         self.last_partial_turn_cancelled = stop == PartialTurnStop::Cancelled;
 
         if tool_messages.is_empty() {
+            self.finish_turn_checkpoint();
             return;
         }
-        self.context_manager
-            .add_message("user", question_processed, MemoryType::Llm);
-        for ctx_msg in self.redact_turn_messages(tool_messages) {
-            self.context_manager.add_memory(MemoryType::Llm, ctx_msg);
-        }
+        self.append_turn_messages(question_processed, tool_messages);
         // No final assistant text exists (the turn stopped), so nothing is
         // appended after the tool messages. Mark why the transcript stopped
         // and that the evidence above was already executed, so the next turn
@@ -1242,6 +1318,7 @@ impl AiHandler {
             reason,
             "Persisted partial-turn tool evidence"
         );
+        self.finish_turn_checkpoint();
     }
 
     /// Number of tool-loop messages persisted by the most recent
@@ -1268,106 +1345,7 @@ impl AiHandler {
     /// ContextMessages, applying secret redaction and a size cap to tool
     /// results before they enter long-lived context.
     fn redact_turn_messages(&self, messages: &[ChatMessage]) -> Vec<ContextMessage> {
-        // Write-time pairing repair: only persist tool_calls that actually
-        // received results, and drop orphan results, so the stored context
-        // is self-consistent without relying on the send-path sanitizer.
-        let called: std::collections::HashSet<&str> = messages
-            .iter()
-            .filter(|m| m.role == "assistant")
-            .flat_map(|m| m.tool_calls.iter().flatten())
-            .map(|tc| tc.id.as_str())
-            .collect();
-        let answered: std::collections::HashSet<&str> = messages
-            .iter()
-            .filter(|m| m.role == "tool")
-            .filter_map(|m| m.tool_call_id.as_deref())
-            .filter(|id| called.contains(id))
-            .collect();
-
-        messages
-            .iter()
-            .filter(|m| m.content.is_none() || m.text_content().is_some())
-            .filter(|m| {
-                m.role != "tool"
-                    || m.tool_call_id
-                        .as_deref()
-                        .is_some_and(|id| called.contains(id))
-            })
-            .filter_map(|m| {
-                let kept_calls: Option<Vec<aish_core::ContextToolCall>> =
-                    m.tool_calls.as_ref().map(|calls| {
-                        calls
-                            .iter()
-                            .filter(|tc| answered.contains(tc.id.as_str()))
-                            .map(|tc| {
-                                // Arguments routinely echo secrets (e.g.
-                                // bearer tokens inside bash commands); the
-                                // audit path redacts them (session.rs
-                                // execute_tool), so must the persistence
-                                // path. Redaction is string-preserving, so
-                                // the JSON arguments stay valid.
-                                let arguments = match &self.secret_redactor {
-                                    Some(redactor) => redactor(&tc.arguments),
-                                    None => tc.arguments.clone(),
-                                };
-                                aish_core::ContextToolCall {
-                                    id: tc.id.clone(),
-                                    name: tc.name.clone(),
-                                    arguments,
-                                    provider_metadata: tc.provider_metadata.clone(),
-                                }
-                            })
-                            .collect()
-                    });
-                if m.role == "assistant"
-                    && m.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
-                    && kept_calls.as_ref().is_none_or(|c| c.is_empty())
-                    && m.text_content().is_none_or(|t| t.is_empty())
-                {
-                    return None;
-                }
-
-                // Non-text content (image blocks) cannot round-trip through
-                // ContextMessage and is skipped above. Tool-call assistant
-                // messages commonly have null content — keep them with an
-                // empty string so their tool_calls stay paired with results.
-                let mut content = m.text_content().unwrap_or("").to_string();
-                if m.role == "tool" {
-                    if let Some(redactor) = &self.secret_redactor {
-                        content = redactor(&content);
-                    }
-                    // Backstop only: construction already capped the wire
-                    // bytes (ChatMessage::tool_result), so for fresh turns
-                    // this is a no-op and replay stays byte-identical. It
-                    // still guards tool outputs restored from legacy
-                    // snapshots that predate the construction-time cap.
-                    // Redaction itself is the one accepted divergence:
-                    // secrets must not persist even at the cost of a cache
-                    // re-write for that (rare) turn.
-                    content = aish_llm::cap_tool_output(content);
-                }
-
-                Some(ContextMessage {
-                    role: m.role.clone(),
-                    content,
-                    memory_type: MemoryType::Llm,
-                    name: m.name.clone(),
-                    tool_call_id: m.tool_call_id.clone(),
-                    tool_calls: kept_calls.filter(|c| !c.is_empty()),
-                    // Reasoning content must replay byte-identically or the
-                    // provider prompt cache busts at this message on every
-                    // following turn (observed with DeepSeek-style
-                    // reasoning models). Redaction is string-preserving;
-                    // no truncation so replayed bytes equal wire bytes.
-                    reasoning_content: m.reasoning_content.as_ref().map(|r| {
-                        match &self.secret_redactor {
-                            Some(redactor) => redactor(r),
-                            None => r.clone(),
-                        }
-                    }),
-                })
-            })
-            .collect()
+        crate::turn_checkpoint::redact_turn_messages(messages, self.secret_redactor.as_ref())
     }
 
     /// Handle error correction: analyze a failed command and suggest a fix.
@@ -4085,6 +4063,110 @@ mod tests {
         assert!(!tool_text.contains("SECRET_TOKEN"));
         // The synthetic note explains the interruption.
         assert!(context[3].text_content().unwrap().contains("interrupted"));
+    }
+
+    /// Issue #748: a completed tool round is already in `ai_messages` and the
+    /// context snapshot before the provider await. The final partial commit
+    /// must add the synthetic note without duplicating the checkpointed rows.
+    #[test]
+    fn checkpointed_turn_commit_does_not_duplicate_transcript_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("sessions.db");
+        let store = aish_session::SessionStore::open(Some(&db_path)).unwrap();
+        let uuid = store.create_session("model", None).unwrap().session_uuid;
+        let handle = crate::session_transcript::TranscriptSessionHandle::new(uuid.clone());
+        let redactor: crate::turn_checkpoint::SecretRedactor =
+            Arc::new(|text: &str| text.replace("TOKEN", "[R]"));
+        let mut handler = test_handler();
+        handler.set_secret_redactor(redactor.clone());
+        crate::session_transcript::SessionTranscriptRecorder::open(Some(&db_path), handle.clone())
+            .install(&mut handler);
+        let checkpoint = Arc::new(crate::turn_checkpoint::DurableTurnCheckpoint::new(
+            Some(&db_path),
+            handle,
+            Some(redactor),
+        ));
+        handler.set_turn_checkpoint(checkpoint.clone());
+
+        let partial = [
+            ChatMessage::user("run marker"),
+            {
+                let mut a = ChatMessage::assistant("");
+                a.content = None;
+                a.tool_calls = Some(vec![aish_llm::ToolCall {
+                    id: "call_cp".to_string(),
+                    name: "bash".to_string(),
+                    arguments: r#"{"command":"printf TOKEN"}"#.to_string(),
+                    provider_metadata: None,
+                }]);
+                a
+            },
+            ChatMessage::tool_result("call_cp", "TOKEN"),
+        ];
+        checkpoint.begin_turn(Vec::new());
+        checkpoint.checkpoint_round(&partial[0], &partial[1..]);
+        assert!(checkpoint.turn_checkpointed());
+        let after_checkpoint = store.get_ai_messages(&uuid).unwrap();
+        let roles: Vec<&str> = after_checkpoint.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool"]);
+
+        handler.commit_partial_messages("run marker", &partial, PartialTurnStop::ProviderError);
+        let rows = store.get_ai_messages(&uuid).unwrap();
+        let roles: Vec<&str> = rows.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            vec!["user", "assistant", "tool", "assistant"],
+            "checkpointed rows must not be recorded twice"
+        );
+        assert!(rows[3].content.contains("provider error"));
+        assert!(!serde_json::to_string(&rows).unwrap().contains("TOKEN"));
+        assert!(!checkpoint.turn_checkpointed());
+    }
+
+    /// Issue #748: resuming a snapshot whose final message is a completed
+    /// tool result appends an explicit interruption note.
+    #[test]
+    fn resume_recovery_annotates_interrupted_tool_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("sessions.db");
+        let store = aish_session::SessionStore::open(Some(&db_path)).unwrap();
+        let uuid = store.create_session("model", None).unwrap().session_uuid;
+        let handle = crate::session_transcript::TranscriptSessionHandle::new(uuid.clone());
+        let mut handler = test_handler();
+        crate::session_transcript::SessionTranscriptRecorder::open(Some(&db_path), handle)
+            .install(&mut handler);
+        handler.restore_context_messages(vec![
+            ContextMessage {
+                role: "user".into(),
+                content: "run marker".into(),
+                memory_type: MemoryType::Llm,
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+                reasoning_content: None,
+            },
+            ContextMessage {
+                role: "tool".into(),
+                content: "marker output".into(),
+                memory_type: MemoryType::Llm,
+                name: None,
+                tool_call_id: Some("call_i".into()),
+                tool_calls: None,
+                reasoning_content: None,
+            },
+        ]);
+        handler.recover_interrupted_turn();
+        let context = handler.build_context_messages();
+        let last = context.last().unwrap();
+        assert_eq!(last.role, "assistant");
+        assert!(last
+            .text_content()
+            .unwrap()
+            .contains("interrupted before completion"));
+        let rows = store.get_ai_messages(&uuid).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].role, "assistant");
+        assert!(rows[0].content.contains("interrupted before completion"));
     }
 
     /// Issue #572: committing a partial turn that stopped at the iteration

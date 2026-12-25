@@ -340,6 +340,10 @@ pub struct LlmSession {
     tools: HashMap<String, Arc<dyn Tool>>,
     cancellation_token: Arc<CancellationToken>,
     event_callback: Option<Arc<dyn Fn(LlmEvent) -> Option<LlmCallbackResult> + Send + Sync>>,
+    /// Durable checkpoint invoked after each complete tool batch (issue #748).
+    /// Runs synchronously before the next provider await so SIGHUP/SIGKILL
+    /// cannot lose completed tool evidence.
+    turn_checkpoint_callback: Option<Arc<dyn Fn(&ChatMessage, &[ChatMessage]) + Send + Sync>>,
     confirmation_callback:
         Option<Arc<dyn Fn(&PreflightSecurityContext) -> ApprovalChoice + Send + Sync>>,
     security_notice_callback: Option<Arc<dyn Fn(&PreflightSecurityContext) + Send + Sync>>,
@@ -449,6 +453,7 @@ impl LlmSession {
             tools: HashMap::with_capacity(16),
             cancellation_token: Arc::new(CancellationToken::new()),
             event_callback: None,
+            turn_checkpoint_callback: None,
             confirmation_callback: None,
             approval_memory: None,
             security_notice_callback: None,
@@ -598,6 +603,17 @@ impl LlmSession {
         cb: Arc<dyn Fn(LlmEvent) -> Option<LlmCallbackResult> + Send + Sync>,
     ) {
         self.event_callback = Some(cb);
+    }
+
+    /// Install the durable turn checkpoint callback (issue #748). It receives
+    /// the user message and the just-completed tool batch
+    /// (`[assistant(tool_calls), tool(result)...]`) exactly once after every
+    /// call in the batch has a real result.
+    pub fn set_turn_checkpoint_callback(
+        &mut self,
+        cb: Arc<dyn Fn(&ChatMessage, &[ChatMessage]) + Send + Sync>,
+    ) {
+        self.turn_checkpoint_callback = Some(cb);
     }
 
     /// Clone the current event callback, if any.
@@ -2313,6 +2329,26 @@ impl LlmSession {
         None
     }
 
+    /// Invoke the durable turn checkpoint for the round that started at
+    /// `round_start`. Called on every exit path of `run_tool_calls` where the
+    /// assistant tool_calls message has fully paired results (actual results
+    /// plus explicit skipped placeholders), so the final commit can reuse the
+    /// checkpointed rows without missing or duplicating any round.
+    fn notify_turn_checkpoint(
+        &self,
+        user_msg: &ChatMessage,
+        messages: &[ChatMessage],
+        round_start: usize,
+    ) {
+        if let Some(cb) = &self.turn_checkpoint_callback {
+            if let Some(round) = messages.get(round_start..) {
+                if !round.is_empty() {
+                    cb(user_msg, round);
+                }
+            }
+        }
+    }
+
     /// Execute a batch of tool calls and post-process every result.
     ///
     /// When every call targets the `Agent` sub-agent tool and there is more
@@ -2333,6 +2369,12 @@ impl LlmSession {
         let normalized = normalize_tool_call_batch(tool_calls);
         let tool_calls = normalized.calls;
         let conflicting_ids = normalized.conflicting_ids;
+        // The caller just appended the assistant message for this batch, so
+        // its completed round starts at the last assistant tool_calls message.
+        let round_start = messages
+            .iter()
+            .rposition(|m| m.role == "assistant" && m.tool_calls.is_some())
+            .unwrap_or(messages.len());
 
         // Keep the assistant history aligned with what is actually dispatched.
         // Providers require one result per call ID, and duplicate IDs must not
@@ -2375,6 +2417,7 @@ impl LlmSession {
                     SKIPPED_CANCELLED_TOOL_RESULT,
                 ));
             }
+            self.notify_turn_checkpoint(user_msg, messages, round_start);
             return None;
         }
 
@@ -2424,6 +2467,7 @@ impl LlmSession {
                             rest_result.output.clone(),
                         ));
                     }
+                    self.notify_turn_checkpoint(user_msg, messages, round_start);
                     return Some(crate::types::ProcessResult {
                         text: pr.text,
                         new_messages: slice_from_initial_len(messages, initial_len).to_vec(),
@@ -2446,6 +2490,7 @@ impl LlmSession {
                             SKIPPED_CANCELLED_TOOL_RESULT,
                         ));
                     }
+                    self.notify_turn_checkpoint(user_msg, messages, round_start);
                     return None;
                 }
                 let result = if conflicting_ids.contains(&tool_call.id) {
@@ -2476,6 +2521,7 @@ impl LlmSession {
                             SKIPPED_BLOCKED_TOOL_RESULT,
                         ));
                     }
+                    self.notify_turn_checkpoint(user_msg, messages, round_start);
                     return Some(crate::types::ProcessResult {
                         text: pr.text,
                         new_messages: slice_from_initial_len(messages, initial_len).to_vec(),
@@ -2489,6 +2535,10 @@ impl LlmSession {
                 );
             }
         }
+        // Every call in the batch now has its real result. Persist this
+        // completed round synchronously before the next provider await so a
+        // SIGHUP/SIGKILL still leaves paired evidence on disk (issue #748).
+        self.notify_turn_checkpoint(user_msg, messages, round_start);
         None
     }
 
@@ -2504,6 +2554,7 @@ impl LlmSession {
             tools: HashMap::with_capacity(16),
             cancellation_token: Arc::new(CancellationToken::new()),
             event_callback: self.event_callback.clone(),
+            turn_checkpoint_callback: None,
             confirmation_callback: self.confirmation_callback.clone(),
             approval_memory: self.approval_memory.clone(),
             security_notice_callback: self.security_notice_callback.clone(),
@@ -5515,6 +5566,61 @@ mod tests {
         let roles: Vec<&str> = partial.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, vec!["user", "assistant", "tool"]);
         assert_eq!(*log.lock().unwrap(), vec!["grep".to_string()]);
+    }
+
+    /// Issue #748: each completed tool batch must invoke the durable
+    /// checkpoint callback with the user message and the paired round before
+    /// the next provider await.
+    #[tokio::test]
+    async fn completed_tool_round_invokes_turn_checkpoint_callback() {
+        use crate::agents::{mock_text_response, mock_tool_call_response};
+
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut session = partial_turn_session(
+            vec![
+                Ok(mock_tool_call_response(&[("c1", "grep", "{}")])),
+                Ok(mock_text_response("done")),
+            ],
+            log,
+        );
+        let captured: std::sync::Arc<
+            std::sync::Mutex<Vec<(String, Vec<(String, Option<String>)>)>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        session.set_turn_checkpoint_callback(std::sync::Arc::new(move |user, round| {
+            let messages = round
+                .iter()
+                .map(|m| {
+                    (
+                        m.role.clone(),
+                        m.text_content().map(|text| text.to_string()),
+                    )
+                })
+                .collect();
+            sink.lock()
+                .unwrap()
+                .push((user.text_content().unwrap_or("").to_string(), messages));
+        }));
+
+        let result = session
+            .process_input(&ChatMessage::user("run the task"), &[], Some("core"), false)
+            .await;
+        assert!(result.is_ok());
+
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.len(), 1, "one completed batch => one checkpoint");
+        assert_eq!(captured[0].0, "run the task");
+        let roles: Vec<&str> = captured[0]
+            .1
+            .iter()
+            .map(|(role, _)| role.as_str())
+            .collect();
+        assert_eq!(roles, vec!["assistant", "tool"]);
+        let tool_output = captured[0].1[1]
+            .1
+            .as_deref()
+            .expect("tool result carries its real output");
+        assert!(tool_output.contains("grep executed"), "{tool_output}");
     }
 
     /// Issue #779 regression: the shell's Ctrl+C select drops the

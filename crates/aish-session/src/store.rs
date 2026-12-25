@@ -552,23 +552,67 @@ impl SessionStore {
         session_uuid: &str,
         message: &SessionContextMessage,
     ) -> Result<i64> {
-        let extra = serialize_ai_extra(message)?;
-        self.conn
-            .execute(
-                "INSERT INTO ai_messages
-                    (session_uuid, role, content, memory_type, extra, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    session_uuid,
-                    message.role,
-                    message.content,
-                    memory_type_str(&message.memory_type),
-                    extra,
-                    Utc::now().to_rfc3339(),
-                ],
-            )
-            .map_err(|e| AishError::Session(format!("failed to append ai message: {e}")))?;
-        Ok(self.conn.last_insert_rowid())
+        append_ai_message_on(&self.conn, session_uuid, message, &Utc::now().to_rfc3339())
+    }
+
+    /// Atomically append completed tool-round messages to the AI transcript
+    /// and persist the updated context snapshot (issue #748).
+    ///
+    /// The foreground process can be terminated by SIGHUP/SIGKILL while it
+    /// waits for the next model reply. Completed tool evidence must therefore
+    /// be durable before that await: both `ai_messages` and
+    /// `sessions.state.context_messages_snapshot` are updated in one
+    /// transaction so a crash can never recover only half of the evidence.
+    /// Existing state fields (`cwd`, `summary_preview`, etc.) are preserved.
+    pub fn record_turn_checkpoint(
+        &self,
+        session_uuid: &str,
+        new_messages: &[SessionContextMessage],
+        context_messages: &[SessionContextMessage],
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.unchecked_transaction().map_err(|e| {
+            AishError::Session(format!("failed to start turn checkpoint transaction: {e}"))
+        })?;
+
+        for message in new_messages {
+            append_ai_message_on(&tx, session_uuid, message, &now)?;
+        }
+
+        let state_json: Option<String> = match tx.query_row(
+            "SELECT state FROM sessions WHERE session_uuid = ?1",
+            params![session_uuid],
+            |row| row.get(0),
+        ) {
+            Ok(state) => state,
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => {
+                return Err(AishError::Session(format!(
+                    "failed to read session state for checkpoint: {e}"
+                )))
+            }
+        };
+        let Some(state_json) = state_json else {
+            return Err(AishError::Session(format!(
+                "session not found for turn checkpoint: {session_uuid}"
+            )));
+        };
+        let mut state: serde_json::Value =
+            serde_json::from_str(&state_json).unwrap_or_else(|_| serde_json::json!({}));
+        if !state.is_object() {
+            state = serde_json::json!({});
+        }
+        state["context_messages_snapshot"] = serde_json::to_value(context_messages)?;
+        state["updated_at"] = serde_json::Value::String(now);
+        tx.execute(
+            "UPDATE sessions SET state = ?2 WHERE session_uuid = ?1",
+            params![session_uuid, serde_json::to_string(&state)?],
+        )
+        .map_err(|e| AishError::Session(format!("failed to update turn checkpoint state: {e}")))?;
+        tx.commit().map_err(|e| {
+            AishError::Session(format!("failed to commit turn checkpoint transaction: {e}"))
+        })?;
+        Ok(())
     }
 
     /// Read a session's full AI transcript in append order (oldest first).
@@ -854,6 +898,30 @@ fn serialize_ai_extra(message: &SessionContextMessage) -> Result<Option<String>>
     serde_json::to_string(&value)
         .map(Some)
         .map_err(|e| AishError::Session(format!("failed to serialize ai message extra: {e}")))
+}
+
+fn append_ai_message_on(
+    conn: &rusqlite::Connection,
+    session_uuid: &str,
+    message: &SessionContextMessage,
+    created_at: &str,
+) -> Result<i64> {
+    let extra = serialize_ai_extra(message)?;
+    conn.execute(
+        "INSERT INTO ai_messages
+            (session_uuid, role, content, memory_type, extra, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            session_uuid,
+            message.role,
+            message.content,
+            memory_type_str(&message.memory_type),
+            extra,
+            created_at,
+        ],
+    )
+    .map_err(|e| AishError::Session(format!("failed to append AI transcript message: {e}")))?;
+    Ok(conn.last_insert_rowid())
 }
 
 /// Build a [`SessionRecord`] from a query row in the canonical column order:
