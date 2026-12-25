@@ -29,6 +29,14 @@ pub fn strip_ansi_escapes(s: &str) -> String {
         .collect()
 }
 
+/// Collapse whitespace into one display line, strip ANSI/control bytes, and
+/// truncate to `max_width` display columns.
+pub fn compact_inline_text(s: &str, max_width: usize) -> String {
+    let cleaned = strip_ansi_escapes(s);
+    let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::util::truncate_str(&normalized, max_width)
+}
+
 #[cfg(test)]
 mod tests {
     use super::strip_ansi_escapes;

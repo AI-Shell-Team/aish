@@ -56,6 +56,14 @@ impl SessionRecord {
     }
 }
 
+/// Display context for a live PTY session, read from the persisted row so
+/// unnamed sessions stay identifiable in session pickers.
+#[derive(Debug)]
+pub struct LiveSessionHint {
+    pub cwd: Option<String>,
+    pub last_input: Option<String>,
+}
+
 /// A single command history entry associated with a session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {

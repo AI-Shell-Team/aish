@@ -12623,13 +12623,27 @@ impl AishShell {
                         .as_ref()
                         .map(|c| c == &s.session_id || s.session_id.starts_with(c))
                         .unwrap_or(false);
-                    let cwd_display = if !home.is_empty() && s.cwd.starts_with(&home) {
-                        format!("~{}", &s.cwd[home.len()..])
+                    let hint = self
+                        .session_store
+                        .as_ref()
+                        .map(|store| store.live_session_hint(&s.session_id));
+                    let cwd = hint
+                        .as_ref()
+                        .and_then(|h| h.cwd.as_deref())
+                        .unwrap_or(s.cwd.as_str());
+                    let cwd_display = if !home.is_empty() && cwd.starts_with(&home) {
+                        format!("~{}", &cwd[home.len()..])
                     } else {
-                        s.cwd.clone()
+                        cwd.to_string()
                     };
+                    let last_input = hint
+                        .as_ref()
+                        .and_then(|h| h.last_input.as_deref())
+                        // Leave room for age/tag/resource on 80-120 col terminals.
+                        .map(|input| aish_ui::compact_inline_text(input, 56))
+                        .filter(|text| !text.is_empty());
                     let age_str = format_age(now.saturating_sub(s.started_at));
-                    let base_detail =
+                    let started =
                         t_with_args("shell.live_sessions.started_label", &age_args(age_str));
                     // Append live CPU/RSS so runaway sessions are visible
                     // directly in the picker.
@@ -12643,20 +12657,25 @@ impl AishShell {
                             )
                         })
                         .unwrap_or_default();
-                    let detail = if is_current {
-                        format!(
-                            "{} {} · {}",
-                            base_detail,
-                            t("shell.live_sessions.current_tag"),
-                            resource_detail
-                        )
-                    } else {
-                        format!("{} · {}", base_detail, resource_detail)
-                    };
-                    // Label is short id + cwd; a custom name (if any) is the
-                    // bold green highlight prefix so it stands out at a glance.
+                    let mut detail_parts: Vec<String> = Vec::new();
+                    if let Some(input) = last_input.as_deref() {
+                        detail_parts.push(input.to_string());
+                    }
+                    detail_parts.push(started);
+                    if is_current {
+                        detail_parts.push(t("shell.live_sessions.current_tag"));
+                    }
+                    if !resource_detail.is_empty() {
+                        detail_parts.push(resource_detail);
+                    }
+                    let detail = detail_parts.join(" · ");
+                    // Label is short id + latest cwd; a custom name (if any) is
+                    // the bold green highlight prefix so it stands out at a glance.
                     let label = format!("{short} {cwd_display}");
-                    let search_text = format!("{name} {short} {cwd_display}");
+                    let search_text = format!(
+                        "{name} {short} {cwd_display} {}",
+                        last_input.as_deref().unwrap_or("")
+                    );
                     let mut item = aish_ui::SearchSelectItem::new(format!("session:{}", i), label)
                         .with_detail(detail)
                         .with_search_text(search_text)

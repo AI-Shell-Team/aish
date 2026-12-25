@@ -1933,7 +1933,8 @@ fn run_shell_continue(config: aish_config::ConfigModel, launch_config: &PtyDaemo
     let sessions = aish_pty::discover_sessions();
 
     if !sessions.is_empty() {
-        match show_session_picker(sessions) {
+        let session_store = open_session_store(&config);
+        match show_session_picker(sessions, session_store.as_ref()) {
             SessionAction::Attach(s) => {
                 let short = &s.session_id[..8.min(s.session_id.len())];
                 eprintln!("\x1b[32m[aish] Attaching to session {short}\x1b[0m");
@@ -1964,11 +1965,23 @@ enum SessionAction {
     Cancel,
 }
 
+/// Open the session DB the running shells persist into; best-effort.
+fn open_session_store(config: &aish_config::ConfigModel) -> Option<aish_session::SessionStore> {
+    let path = config
+        .session_db_path
+        .as_deref()
+        .map(|path| std::path::PathBuf::from(shellexpand::tilde(path).into_owned()));
+    aish_session::SessionStore::open(path.as_deref()).ok()
+}
+
 /// Interactive session picker with inline rename support. Arrow keys move,
 /// Enter attaches to the highlighted session, Ctrl+E renames it (then re-shows
 /// the refreshed list), and Esc cancels. "Create new session" spawns a fresh
 /// daemon. Owns the session list so renames can refresh it between rounds.
-fn show_session_picker(initial_sessions: Vec<aish_pty::DaemonSessionInfo>) -> SessionAction {
+fn show_session_picker(
+    initial_sessions: Vec<aish_pty::DaemonSessionInfo>,
+    session_store: Option<&aish_session::SessionStore>,
+) -> SessionAction {
     use aish_ui::{
         PanelOutcome, PanelRuntime, SearchSelectItem, SearchSelectOutcome, SearchSelectPanel,
     };
@@ -1986,23 +1999,38 @@ fn show_session_picker(initial_sessions: Vec<aish_pty::DaemonSessionInfo>) -> Se
             .iter()
             .enumerate()
             .map(|(i, s)| {
-                let cwd_display = display_cwd(&s.cwd);
+                let hint = session_store.map(|store| store.live_session_hint(&s.session_id));
+                let cwd = hint
+                    .as_ref()
+                    .and_then(|h| h.cwd.as_deref())
+                    .unwrap_or(s.cwd.as_str());
+                let cwd_display = display_cwd(cwd);
                 let age_str = format_duration(now.saturating_sub(s.started_at));
+                let last_input = hint
+                    .as_ref()
+                    .and_then(|h| h.last_input.as_deref())
+                    // Leave room for the trailing age on 80-120 col terminals.
+                    .map(|input| aish_ui::compact_inline_text(input, 72))
+                    .filter(|text| !text.is_empty());
                 let short_id = &s.session_id[..8.min(s.session_id.len())];
                 let name = s.name.as_deref().unwrap_or("");
-                // Label is the short id + cwd; a custom name (if any) is the
-                // bold green highlight prefix so it stands out at a glance.
+                // Label is the short id + latest cwd; a custom name (if any) is
+                // the bold green highlight prefix so it stands out at a glance.
                 let label = format!("{short_id}  {cwd_display}");
-                let search_text = format!("{name} {short_id} {cwd_display}");
+                let search_text = format!(
+                    "{name} {short_id} {cwd_display} {}",
+                    last_input.as_deref().unwrap_or("")
+                );
+                let started = aish_i18n::t_with_args(
+                    "shell.live_sessions.started_label",
+                    &std::collections::HashMap::from([("age".into(), age_str)]),
+                );
+                let detail = match last_input.as_deref() {
+                    Some(input) => format!("{input} · {started}"),
+                    None => started,
+                };
                 let mut item = SearchSelectItem::new(format!("session:{i}"), label)
-                    .with_detail(aish_i18n::t_with_args(
-                        "shell.live_sessions.started_label",
-                        &{
-                            let mut a = std::collections::HashMap::new();
-                            a.insert("age".to_string(), age_str);
-                            a
-                        },
-                    ))
+                    .with_detail(detail)
                     .with_search_text(search_text)
                     .with_renamable();
                 if !name.is_empty() {
