@@ -13,16 +13,31 @@ pub(crate) fn assess_sandbox_result(
     let command_name = extract_policy_command_name(command);
 
     if sandbox.changes.is_empty() {
-        let mut analysis = SecurityAnalysis {
-            risk_level: policy.default_risk_level,
-            reasons: vec![format!(
+        let nonzero = sandbox.exit_code != 0;
+        let risk_level = if nonzero && policy.default_risk_level != RiskLevel::High {
+            RiskLevel::Medium
+        } else {
+            policy.default_risk_level
+        };
+        let reasons = if nonzero {
+            vec![format!(
+                "sandbox execution returned non-zero exit code {}; preview inconclusive; require confirmation",
+                sandbox.exit_code
+            )]
+        } else {
+            vec![format!(
                 "sandbox observed no filesystem changes; using default risk level {}",
                 policy.default_risk_level.as_str()
-            )],
+            )]
+        };
+        let mut analysis = SecurityAnalysis {
+            risk_level,
+            reasons,
             changes,
             sandbox_off_action: Some(policy.sandbox_off_action),
             sandbox: SandboxStatus {
                 enabled: true,
+                reason: nonzero.then(|| "sandbox_execute_failed".to_string()),
                 exit_code: Some(sandbox.exit_code),
                 ..SandboxStatus::default()
             },
@@ -556,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn assess_sandbox_result_non_zero_exit_with_no_changes_uses_default_risk() {
+    fn assess_sandbox_result_non_zero_exit_with_no_changes_is_inconclusive() {
         let policy = SecurityPolicy {
             enable_sandbox: true,
             default_risk_level: RiskLevel::Low,
@@ -570,11 +585,15 @@ mod tests {
 
         let analysis = assess_sandbox_result(&policy, "ls /tmp/missing", &sandbox);
 
-        assert_eq!(analysis.risk_level, RiskLevel::Low);
+        assert_eq!(analysis.risk_level, RiskLevel::Medium);
         assert_eq!(analysis.sandbox.exit_code, Some(2));
         assert_eq!(
+            analysis.sandbox.reason.as_deref(),
+            Some("sandbox_execute_failed")
+        );
+        assert_eq!(
             analysis.reasons,
-            vec!["sandbox observed no filesystem changes; using default risk level LOW"]
+            vec!["sandbox execution returned non-zero exit code 2; preview inconclusive; require confirmation"]
         );
     }
 

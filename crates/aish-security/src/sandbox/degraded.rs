@@ -4,6 +4,7 @@ use crate::decision::{RiskLevel, SandboxOffAction, SandboxStatus, SecurityAnalys
 use crate::fallback::{FallbackRuleAssessment, FallbackRuleEngine};
 use crate::policy::SecurityPolicy;
 use crate::sandbox::error::SandboxReason;
+use crate::sudo::command_contains_sudo;
 use crate::types::{FsChange, MatchedRuleSummary};
 
 #[derive(Debug, Clone, Default)]
@@ -44,10 +45,32 @@ pub(crate) fn analyze_sandbox_degraded(
     details: SandboxDegradedDetails,
 ) -> SecurityAnalysis {
     match reason {
+        SandboxReason::IdentityValidationFailed | SandboxReason::PrivilegeDropFailed => {
+            analyze_hard_security_failure(reason, details)
+        }
+
+        SandboxReason::PrivilegedPreviewUnavailable => analyze_privileged_preview_unavailable(
+            policy,
+            fallback_engine,
+            command,
+            reason,
+            details,
+        ),
+
         SandboxReason::SandboxDisabled
         | SandboxReason::SandboxDisabledByPolicy
         | SandboxReason::SandboxIpcUnavailable => {
-            analyze_with_optional_fallback(policy, fallback_engine, command, reason, details)
+            if command_contains_sudo(command) {
+                analyze_privileged_preview_unavailable(
+                    policy,
+                    fallback_engine,
+                    command,
+                    SandboxReason::PrivilegedPreviewUnavailable,
+                    details,
+                )
+            } else {
+                analyze_with_optional_fallback(policy, fallback_engine, command, reason, details)
+            }
         }
 
         SandboxReason::BadRequest
@@ -61,7 +84,17 @@ pub(crate) fn analyze_sandbox_degraded(
         | SandboxReason::SandboxException
         | SandboxReason::SandboxFailed
         | SandboxReason::CommandNotFound => {
-            analyze_with_action(SandboxOffAction::Confirm, reason, details)
+            if command_contains_sudo(command) {
+                analyze_privileged_preview_unavailable(
+                    policy,
+                    fallback_engine,
+                    command,
+                    SandboxReason::PrivilegedPreviewUnavailable,
+                    details,
+                )
+            } else {
+                analyze_with_action(SandboxOffAction::Confirm, reason, details)
+            }
         }
 
         SandboxReason::SandboxUnavailable
@@ -70,8 +103,93 @@ pub(crate) fn analyze_sandbox_degraded(
         | SandboxReason::OverlayPermFailed
         | SandboxReason::BindMountFailed
         | SandboxReason::RemountRoFailed => {
-            analyze_with_action(policy.sandbox_off_action, reason, details)
+            if command_contains_sudo(command) {
+                analyze_privileged_preview_unavailable(
+                    policy,
+                    fallback_engine,
+                    command,
+                    SandboxReason::PrivilegedPreviewUnavailable,
+                    details,
+                )
+            } else {
+                analyze_with_action(policy.sandbox_off_action, reason, details)
+            }
         }
+    }
+}
+
+/// A non-root peer asked for sudo dynamic preflight, which is intentionally
+/// refused in P0. Keep static high-risk policy blocks, otherwise require an
+/// explicit one-shot user confirmation that discloses the missing preflight.
+fn analyze_privileged_preview_unavailable(
+    policy: &SecurityPolicy,
+    fallback_engine: &FallbackRuleEngine,
+    command: &str,
+    reason: SandboxReason,
+    details: SandboxDegradedDetails,
+) -> SecurityAnalysis {
+    let assessment = fallback_engine.assess_disabled_command_deep(command);
+    let note = aish_i18n::t("security.risk_reason.privileged_preview_unavailable");
+    let prompt = aish_i18n::t("shell.security.fallback.privileged_preview_unavailable_confirm");
+
+    if let Some(assessment) = assessment.as_ref() {
+        if assessment.level == RiskLevel::High {
+            let mut analysis = analysis_from_fallback(policy, assessment, reason, details);
+            push_note(&mut analysis.reasons, &note);
+            analysis.fail_open = false;
+            analysis.requires_explicit_confirmation = false;
+            return analysis;
+        }
+    }
+
+    if policy.sandbox_off_action == SandboxOffAction::Block
+        || (assessment.is_none() && policy.default_risk_level == RiskLevel::High)
+    {
+        let mut analysis = analyze_with_action(SandboxOffAction::Block, reason, details);
+        push_note(&mut analysis.reasons, &note);
+        analysis.fail_open = false;
+        analysis.requires_explicit_confirmation = false;
+        return analysis;
+    }
+
+    let mut analysis = match assessment.as_ref() {
+        Some(assessment) => analysis_from_fallback(policy, assessment, reason, details),
+        None => analyze_with_action(SandboxOffAction::Confirm, reason, details),
+    };
+    analysis.risk_level = RiskLevel::Medium;
+    analysis.fail_open = false;
+    analysis.requires_explicit_confirmation = true;
+    analysis.sandbox_off_action = Some(SandboxOffAction::Confirm);
+    analysis.confirm_message = Some(prompt);
+    push_note(&mut analysis.reasons, &note);
+    analysis
+}
+
+fn analyze_hard_security_failure(
+    reason: SandboxReason,
+    details: SandboxDegradedDetails,
+) -> SecurityAnalysis {
+    let note_key = match reason {
+        SandboxReason::IdentityValidationFailed => {
+            "security.risk_reason.identity_validation_failed"
+        }
+        SandboxReason::PrivilegeDropFailed => "security.risk_reason.privilege_drop_failed",
+        _ => "security.risk_reason.identity_validation_failed",
+    };
+    let note = aish_i18n::t(note_key);
+    let mut analysis = analyze_with_action(SandboxOffAction::Block, reason, details);
+    analysis.risk_level = RiskLevel::High;
+    analysis.fail_open = false;
+    analysis.requires_explicit_confirmation = false;
+    analysis.confirm_message = None;
+    analysis.reasons = vec![note];
+    analysis
+}
+
+fn push_note(reasons: &mut Vec<String>, note: &str) {
+    let note = note.trim();
+    if !note.is_empty() && !reasons.iter().any(|reason| reason == note) {
+        reasons.push(note.to_string());
     }
 }
 
@@ -145,6 +263,7 @@ fn analysis_from_fallback(
         suggested_alternatives: parse_suggestions(primary_rule.suggestion.as_deref()),
         confirm_message: primary_rule.confirm_message.clone(),
         fail_open: false,
+        requires_explicit_confirmation: false,
         fallback_rule_matched: true,
         matched_rule: Some(MatchedRuleSummary {
             id: primary_rule.rule_id.clone(),
@@ -328,5 +447,181 @@ mod tests {
             .reasons
             .iter()
             .any(|reason| reason.contains("exit_code: 7")));
+    }
+
+    #[test]
+    fn privileged_preview_unavailable_requires_explicit_confirmation() {
+        let policy = policy_with_rule_and_action(None, SandboxOffAction::Allow);
+        let engine = FallbackRuleEngine::new(policy.clone());
+
+        let analysis = analyze_sandbox_degraded(
+            &policy,
+            &engine,
+            "sudo echo hi",
+            SandboxReason::PrivilegedPreviewUnavailable,
+            SandboxDegradedDetails::default(),
+        );
+
+        assert_eq!(analysis.risk_level, RiskLevel::Medium);
+        assert!(!analysis.fail_open);
+        assert!(analysis.requires_explicit_confirmation);
+        assert_eq!(analysis.sandbox_off_action, Some(SandboxOffAction::Confirm));
+        assert_eq!(
+            analysis.sandbox.reason.as_deref(),
+            Some("privileged_preview_unavailable")
+        );
+        assert!(analysis
+            .confirm_message
+            .as_deref()
+            .is_some_and(|message| message.contains("sudo")));
+    }
+
+    #[test]
+    fn privileged_preview_unavailable_high_static_rule_blocks() {
+        let policy = policy_with_rule_and_action(
+            Some(PolicyRule {
+                pattern: "/etc/**".to_string(),
+                risk: RiskLevel::High,
+                description: Some("etc protected".to_string()),
+                operations: Some(BTreeSet::from(["DELETE".to_string()])),
+                command_list: None,
+                exclude: None,
+                rule_id: Some("H-SEC-001".to_string()),
+                name: Some("protect etc".to_string()),
+                reason: Some("system config is protected".to_string()),
+                confirm_message: None,
+                suggestion: None,
+            }),
+            SandboxOffAction::Allow,
+        );
+        let engine = FallbackRuleEngine::new(policy.clone());
+
+        let analysis = analyze_sandbox_degraded(
+            &policy,
+            &engine,
+            "sudo rm -f /etc/aish/security_policy.yaml && ls -l /etc/aish/",
+            SandboxReason::PrivilegedPreviewUnavailable,
+            SandboxDegradedDetails::default(),
+        );
+
+        assert_eq!(analysis.risk_level, RiskLevel::High);
+        assert!(!analysis.fail_open);
+        assert!(!analysis.requires_explicit_confirmation);
+        assert!(analysis.fallback_rule_matched);
+        assert_eq!(
+            analysis.matched_rule.as_ref().and_then(|r| r.id.as_deref()),
+            Some("H-SEC-001")
+        );
+    }
+
+    #[test]
+    fn privileged_preview_unavailable_policy_block_blocks() {
+        let policy = policy_with_rule_and_action(None, SandboxOffAction::Block);
+        let engine = FallbackRuleEngine::new(policy.clone());
+
+        let analysis = analyze_sandbox_degraded(
+            &policy,
+            &engine,
+            "sudo echo hi",
+            SandboxReason::PrivilegedPreviewUnavailable,
+            SandboxDegradedDetails::default(),
+        );
+
+        assert_eq!(analysis.risk_level, RiskLevel::High);
+        assert!(!analysis.fail_open);
+        assert!(!analysis.requires_explicit_confirmation);
+        assert_eq!(analysis.sandbox_off_action, Some(SandboxOffAction::Block));
+    }
+
+    #[test]
+    fn identity_validation_failed_and_privilege_drop_failed_hard_block() {
+        let policy = policy_with_rule_and_action(None, SandboxOffAction::Allow);
+        let engine = FallbackRuleEngine::new(policy.clone());
+
+        for (reason, expected) in [
+            (
+                SandboxReason::IdentityValidationFailed,
+                "identity_validation_failed",
+            ),
+            (SandboxReason::PrivilegeDropFailed, "privilege_drop_failed"),
+        ] {
+            let analysis = analyze_sandbox_degraded(
+                &policy,
+                &engine,
+                "echo hi",
+                reason,
+                SandboxDegradedDetails::default().with_error("stage"),
+            );
+
+            assert_eq!(analysis.risk_level, RiskLevel::High);
+            assert!(!analysis.fail_open);
+            assert!(!analysis.requires_explicit_confirmation);
+            assert_eq!(analysis.sandbox_off_action, Some(SandboxOffAction::Block));
+            assert_eq!(analysis.sandbox.reason.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn sudo_command_with_sandbox_unavailable_requires_explicit_confirmation() {
+        let policy = policy_with_rule_and_action(None, SandboxOffAction::Allow);
+        let engine = FallbackRuleEngine::new(policy.clone());
+
+        let ordinary = analyze_sandbox_degraded(
+            &policy,
+            &engine,
+            "echo hi",
+            SandboxReason::SandboxIpcUnavailable,
+            SandboxDegradedDetails::default(),
+        );
+        assert_eq!(ordinary.risk_level, RiskLevel::Low);
+        assert!(ordinary.fail_open);
+
+        let sudo = analyze_sandbox_degraded(
+            &policy,
+            &engine,
+            "echo hi && sudo id",
+            SandboxReason::SandboxIpcUnavailable,
+            SandboxDegradedDetails::default(),
+        );
+        assert_eq!(sudo.risk_level, RiskLevel::Medium);
+        assert!(!sudo.fail_open);
+        assert!(sudo.requires_explicit_confirmation);
+        assert_eq!(
+            sudo.sandbox.reason.as_deref(),
+            Some("privileged_preview_unavailable")
+        );
+    }
+
+    #[test]
+    fn sudo_command_with_sandbox_unavailable_still_blocks_high_static_rule() {
+        let policy = policy_with_rule_and_action(
+            Some(PolicyRule {
+                pattern: "/etc/**".to_string(),
+                risk: RiskLevel::High,
+                description: None,
+                operations: Some(BTreeSet::from(["DELETE".to_string()])),
+                command_list: Some(BTreeSet::from(["rm".to_string()])),
+                exclude: None,
+                rule_id: Some("H-001".to_string()),
+                name: Some("protect etc".to_string()),
+                reason: Some("etc protected".to_string()),
+                confirm_message: None,
+                suggestion: None,
+            }),
+            SandboxOffAction::Allow,
+        );
+        let engine = FallbackRuleEngine::new(policy.clone());
+
+        let analysis = analyze_sandbox_degraded(
+            &policy,
+            &engine,
+            "echo hi && sudo rm -rf /etc/aish",
+            SandboxReason::SandboxIpcUnavailable,
+            SandboxDegradedDetails::default(),
+        );
+
+        assert_eq!(analysis.risk_level, RiskLevel::High);
+        assert!(!analysis.fail_open);
+        assert!(!analysis.requires_explicit_confirmation);
     }
 }

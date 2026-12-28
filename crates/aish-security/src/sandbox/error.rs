@@ -23,6 +23,9 @@ pub(crate) enum SandboxReason {
     BindMountFailed,
     RemountRoFailed,
     CommandNotFound,
+    PrivilegedPreviewUnavailable,
+    IdentityValidationFailed,
+    PrivilegeDropFailed,
 }
 
 impl SandboxReason {
@@ -48,6 +51,9 @@ impl SandboxReason {
             Self::BindMountFailed => "bind_mount_failed",
             Self::RemountRoFailed => "remount_ro_failed",
             Self::CommandNotFound => "command_not_found",
+            Self::PrivilegedPreviewUnavailable => "privileged_preview_unavailable",
+            Self::IdentityValidationFailed => "identity_validation_failed",
+            Self::PrivilegeDropFailed => "privilege_drop_failed",
         }
     }
 
@@ -73,6 +79,9 @@ impl SandboxReason {
             "bind_mount_failed" => Some(Self::BindMountFailed),
             "remount_ro_failed" => Some(Self::RemountRoFailed),
             "command_not_found" => Some(Self::CommandNotFound),
+            "privileged_preview_unavailable" => Some(Self::PrivilegedPreviewUnavailable),
+            "identity_validation_failed" => Some(Self::IdentityValidationFailed),
+            "privilege_drop_failed" => Some(Self::PrivilegeDropFailed),
             _ => None,
         }
     }

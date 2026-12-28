@@ -2795,8 +2795,11 @@ impl LlmSession {
         //     user-approved sudo command with no prompt).
         let memory_command = args.get("command").and_then(|value| value.as_str());
         let memory_target = tool.approval_memory_key(args);
+        let is_sudo_shell_command = tool_name == SHELL_COMMAND_TOOL
+            && memory_command.is_some_and(aish_security::sudo::command_contains_sudo);
         let memory_allowed = !self.approval_memory_disabled()
             && !tool_name.starts_with(MCP_TOOL_PREFIX)
+            && !is_sudo_shell_command
             && ((tool_name == SHELL_COMMAND_TOOL
                 && memory_command.is_some_and(|command| {
                     self.approval_memory
@@ -2848,12 +2851,24 @@ impl LlmSession {
                         SecurityPanelMode::Confirm,
                     )
                 });
-                let choice = if let Some(ref cb) = self.confirmation_callback {
+                let requires_explicit = security
+                    .decision
+                    .as_ref()
+                    .is_some_and(|decision| decision.analysis.requires_explicit_confirmation);
+                let mut choice = if let Some(ref cb) = self.confirmation_callback {
                     cb(&security)
+                } else if requires_explicit {
+                    // Unattended / no approval UI: never auto-approve a
+                    // confirmation that explicitly requires a human decision.
+                    ApprovalChoice::Deny
                 } else {
                     // No callback = allow once (backward compatible).
                     ApprovalChoice::Once
                 };
+                if requires_explicit && matches!(choice, ApprovalChoice::RememberSession) {
+                    // Privileged-preview confirmations are one-shot.
+                    choice = ApprovalChoice::Once;
+                }
                 if matches!(choice, ApprovalChoice::RememberSession) {
                     if let Some(memory) = &self.approval_memory {
                         // Only the shell tool's confirmation speaks for a shell
@@ -2862,7 +2877,9 @@ impl LlmSession {
                         // command that was never run as a shell command.
                         if tool_name == SHELL_COMMAND_TOOL {
                             if let Some(command) = memory_command {
-                                memory.lock().remember(command);
+                                if !aish_security::sudo::command_contains_sudo(command) {
+                                    memory.lock().remember(command);
+                                }
                             }
                         }
                         if let Some(target) = memory_target.as_deref() {
@@ -5257,6 +5274,161 @@ mod tests {
         fn execute(&self, _args: serde_json::Value) -> ToolResult {
             ToolResult::success("executed")
         }
+    }
+
+    struct ExplicitConfirmTool {
+        preflight_calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        execute_calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl Tool for ExplicitConfirmTool {
+        fn name(&self) -> &str {
+            "bash"
+        }
+        fn description(&self) -> &str {
+            "explicit-confirm test tool"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn preflight(&self, _args: &serde_json::Value) -> PreflightResult {
+            self.preflight_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut analysis = aish_security::SecurityAnalysis {
+                risk_level: aish_security::RiskLevel::Medium,
+                reasons: vec!["sudo preview unavailable".to_string()],
+                requires_explicit_confirmation: true,
+                ..Default::default()
+            };
+            analysis.sandbox.reason = Some("privileged_preview_unavailable".to_string());
+            let decision = aish_security::SecurityDecision::confirm(
+                aish_security::RiskLevel::Medium,
+                analysis,
+            );
+            PreflightResult::Confirm {
+                message: "sudo confirmation".to_string(),
+                security: Some(PreflightSecurityContext {
+                    tool_name: "bash".to_string(),
+                    target: Some("sudo echo hi".to_string()),
+                    message: "sudo confirmation".to_string(),
+                    mode: SecurityPanelMode::Confirm,
+                    decision: Some(decision),
+                }),
+            }
+        }
+        fn execute(&self, _args: serde_json::Value) -> ToolResult {
+            self.execute_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ToolResult::success("executed")
+        }
+    }
+
+    fn explicit_confirm_tool_call() -> ToolCall {
+        ToolCall {
+            id: "call_explicit".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": "sudo echo hi" }).to_string(),
+            provider_metadata: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_confirmation_without_callback_is_denied() {
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        let preflight = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let executed = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        session.register_tool(Box::new(ExplicitConfirmTool {
+            preflight_calls: preflight.clone(),
+            execute_calls: executed.clone(),
+        }));
+
+        let result = session
+            .execute_tool_external(&explicit_confirm_tool_call())
+            .await;
+
+        assert!(!result.ok);
+        assert_eq!(preflight.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(executed.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn explicit_confirmation_callback_deny_does_not_execute() {
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        let preflight = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let executed = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        session.register_tool(Box::new(ExplicitConfirmTool {
+            preflight_calls: preflight.clone(),
+            execute_calls: executed.clone(),
+        }));
+        session.set_confirmation_callback(std::sync::Arc::new(
+            |_ctx: &PreflightSecurityContext| ApprovalChoice::Deny,
+        ));
+
+        let result = session
+            .execute_tool_external(&explicit_confirm_tool_call())
+            .await;
+
+        assert!(!result.ok);
+        assert_eq!(preflight.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(executed.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn explicit_confirmation_is_not_remembered_session_wide() {
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        let preflight = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let executed = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        session.register_tool(Box::new(ExplicitConfirmTool {
+            preflight_calls: preflight.clone(),
+            execute_calls: executed.clone(),
+        }));
+        session.set_confirmation_callback(std::sync::Arc::new(
+            |_ctx: &PreflightSecurityContext| ApprovalChoice::RememberSession,
+        ));
+        session.set_approval_memory(std::sync::Arc::new(parking_lot::Mutex::new(
+            ApprovalMemory::new(),
+        )));
+
+        let first = session
+            .execute_tool_external(&explicit_confirm_tool_call())
+            .await;
+        let second = session
+            .execute_tool_external(&explicit_confirm_tool_call())
+            .await;
+
+        assert!(first.ok);
+        assert!(second.ok);
+        assert_eq!(preflight.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(executed.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn approval_memory_never_skips_preflight_for_sudo_commands() {
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        session.register_tool(Box::new(ConfirmCountingTool::new(counter.clone())));
+        session.set_confirmation_callback(std::sync::Arc::new(
+            |_ctx: &PreflightSecurityContext| ApprovalChoice::Once,
+        ));
+        let memory = std::sync::Arc::new(parking_lot::Mutex::new(ApprovalMemory::new()));
+        memory.lock().remember("sudo systemctl restart nginx");
+        session.set_approval_memory(memory);
+
+        let tool_call = ToolCall {
+            id: "call_sudo_memory".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": "sudo systemctl restart nginx" }).to_string(),
+            provider_metadata: None,
+        };
+
+        let result = session.execute_tool_external(&tool_call).await;
+
+        assert!(result.ok);
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "sudo commands must never skip preflight through approval memory"
+        );
     }
 
     #[tokio::test]

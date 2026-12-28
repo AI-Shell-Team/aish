@@ -3,7 +3,7 @@ use std::path::{Component, Path};
 
 use crate::decision::RiskLevel;
 use crate::policy::{PolicyRule, SecurityPolicy};
-use crate::sudo::strip_sudo_prefix;
+use crate::sudo::{shell_command_segments, strip_sudo_prefix};
 use crate::types::MatchedRuleSummary;
 
 const SHELL_WRAPPERS: &[&str] = &["bash", "sh"];
@@ -41,6 +41,33 @@ impl FallbackRuleEngine {
     }
 
     pub fn assess_disabled_command(&self, command: &str) -> Option<FallbackRuleAssessment> {
+        self.assess_single_disabled_command(command)
+    }
+
+    /// Evaluate the full command and every simple-command segment (including
+    /// nested `sh -c` scripts and command substitutions), returning the
+    /// highest-risk assessment. Used where a compound sudo command must not
+    /// bypass a static high-risk rule.
+    pub fn assess_disabled_command_deep(&self, command: &str) -> Option<FallbackRuleAssessment> {
+        let mut best = self.assess_single_disabled_command(command);
+        for segment in shell_command_segments(command) {
+            if segment == command {
+                continue;
+            }
+            let Some(candidate) = self.assess_single_disabled_command(&segment) else {
+                continue;
+            };
+            if best
+                .as_ref()
+                .is_none_or(|current| risk_rank(candidate.level) > risk_rank(current.level))
+            {
+                best = Some(candidate);
+            }
+        }
+        best
+    }
+
+    fn assess_single_disabled_command(&self, command: &str) -> Option<FallbackRuleAssessment> {
         let parsed = self.parse_policy_command(command)?;
 
         let mut hits = Vec::new();
@@ -110,8 +137,7 @@ impl FallbackRuleEngine {
         }
 
         let command_name = normalize_command_name(argv.first()?)?;
-        let supported_commands = self.policy_command_list();
-        if supported_commands.is_empty() || !supported_commands.contains(&command_name) {
+        if !self.policy_supports_command(&command_name) {
             return None;
         }
 
@@ -126,21 +152,11 @@ impl FallbackRuleEngine {
         })
     }
 
-    fn policy_command_list(&self) -> BTreeSet<String> {
-        let mut commands = BTreeSet::new();
-
-        for rule in &self.policy.rules {
-            let Some(command_list) = &rule.command_list else {
-                continue;
-            };
-            for command in command_list {
-                if let Some(name) = normalize_command_name(command) {
-                    commands.insert(name);
-                }
-            }
-        }
-
-        commands
+    fn policy_supports_command(&self, command_name: &str) -> bool {
+        self.policy
+            .rules
+            .iter()
+            .any(|rule| rule_accepts_command(Some(command_name), rule.command_list.as_ref()))
     }
 
     fn match_rule(&self, command_name: &str, path: &str) -> Option<PolicyRule> {
@@ -205,6 +221,14 @@ pub(crate) fn rule_accepts_command(
             .as_ref()
             .is_some_and(|normalized| normalized == command_name)
     })
+}
+
+fn risk_rank(level: RiskLevel) -> u8 {
+    match level {
+        RiskLevel::Low => 1,
+        RiskLevel::Medium => 2,
+        RiskLevel::High => 3,
+    }
 }
 
 fn highest_risk(levels: impl IntoIterator<Item = RiskLevel>) -> Option<RiskLevel> {
@@ -585,6 +609,72 @@ mod tests {
         let assessment = engine.assess_disabled_command("rm -rf /etc/ssl/private/key.pem");
 
         assert!(assessment.is_none());
+    }
+
+    #[test]
+    fn matches_rule_without_command_list() {
+        let engine = FallbackRuleEngine::new(SecurityPolicy {
+            rules: vec![PolicyRule {
+                pattern: "/etc/**".to_string(),
+                risk: RiskLevel::High,
+                operations: Some(BTreeSet::from(["WRITE".to_string(), "DELETE".to_string()])),
+                command_list: None,
+                exclude: None,
+                rule_id: Some("H-SEC-001".to_string()),
+                name: Some("protect etc".to_string()),
+                description: None,
+                reason: Some("system config is protected".to_string()),
+                confirm_message: None,
+                suggestion: None,
+            }],
+            ..SecurityPolicy::default()
+        });
+
+        let assessment = engine
+            .assess_disabled_command(
+                "sudo rm -f /etc/aish/security_policy.yaml && ls -l /etc/aish/",
+            )
+            .expect("a rule without command_list applies to every command");
+
+        assert_eq!(assessment.level, RiskLevel::High);
+        assert_eq!(assessment.matched_rule.id.as_deref(), Some("H-SEC-001"));
+        assert!(assessment
+            .matched_paths
+            .contains(&"/etc/aish/security_policy.yaml".to_string()));
+    }
+
+    #[test]
+    fn deep_assessment_matches_sudo_after_compound_operator_and_nested_shell() {
+        let engine = test_engine();
+
+        for command in [
+            "echo hi && sudo rm -rf /etc/aish",
+            "echo hi; sudo rm -rf /etc/aish",
+            "echo hi | sudo rm -rf /etc/aish",
+            "bash -lc 'echo hi && sudo rm -rf /etc/aish'",
+        ] {
+            let assessment = engine
+                .assess_disabled_command_deep(command)
+                .unwrap_or_else(|| panic!("expected deep match for: {command}"));
+            assert_eq!(assessment.level, RiskLevel::High, "command={command}");
+            assert_eq!(
+                assessment.matched_paths,
+                vec!["/etc/aish"],
+                "command={command}"
+            );
+        }
+    }
+
+    #[test]
+    fn deep_assessment_does_not_match_quoted_mentions() {
+        let engine = test_engine();
+
+        assert!(engine
+            .assess_disabled_command_deep("echo 'sudo rm -rf /etc/aish'")
+            .is_none());
+        assert!(engine
+            .assess_disabled_command_deep("git commit -m 'fix sudo rm /etc/aish'")
+            .is_none());
     }
 
     fn test_engine() -> FallbackRuleEngine {

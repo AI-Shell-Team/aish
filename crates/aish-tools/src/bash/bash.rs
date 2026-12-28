@@ -1664,4 +1664,178 @@ mod tests {
             other => panic!("unexpected preflight result: {other:?}"),
         }
     }
+
+    fn spawn_single_response_socket(
+        socket_path: std::path::PathBuf,
+        reason: &'static str,
+    ) -> thread::JoinHandle<()> {
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request_buf = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            loop {
+                let read = stream.read(&mut chunk).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request_buf.extend_from_slice(&chunk[..read]);
+                if request_buf.contains(&b'\n') {
+                    break;
+                }
+            }
+            let request: serde_json::Value = serde_json::from_slice(&request_buf).unwrap();
+            let id = request["id"].as_str().unwrap();
+            let response = serde_json::json!({
+                "id": id,
+                "ok": false,
+                "reason": reason
+            });
+            writeln!(stream, "{}", response).unwrap();
+        })
+    }
+
+    #[test]
+    fn test_bash_tool_preflight_sudo_without_sandbox_requires_explicit_confirmation() {
+        let dir = tempdir().unwrap();
+        let policy_path = dir.path().join("security_policy.yaml");
+        fs::write(
+            &policy_path,
+            "global:\n  enable_sandbox: false\n  sandbox_off_action: ALLOW\n  default_risk_level: LOW\nrules: []\n",
+        )
+        .unwrap();
+
+        let result = security_preflight("sudo echo hi", None, Some(policy_path.as_path()));
+
+        match result {
+            PreflightResult::Confirm {
+                message,
+                security: Some(security),
+            } => {
+                assert!(message.contains("sudo"), "message={message}");
+                assert_eq!(security.target.as_deref(), Some("sudo echo hi"));
+                assert_eq!(security.mode, SecurityPanelMode::Confirm);
+                let decision = security.decision.expect("decision");
+                assert_eq!(decision.level.to_string(), "MEDIUM");
+                assert!(decision.require_confirmation);
+                assert!(decision.analysis.requires_explicit_confirmation);
+                assert_eq!(
+                    decision.analysis.sandbox.reason.as_deref(),
+                    Some("privileged_preview_unavailable")
+                );
+            }
+            other => panic!("unexpected preflight result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_bash_tool_preflight_sudo_without_sandbox_high_static_rule_blocks() {
+        let dir = tempdir().unwrap();
+        let policy_path = dir.path().join("security_policy.yaml");
+        fs::write(
+            &policy_path,
+            "global:\n  enable_sandbox: false\n  sandbox_off_action: ALLOW\n  default_risk_level: LOW\nrules:\n  - id: H-SEC-001\n    name: Protect security policy\n    path: [/etc/**]\n    operations: [DELETE, WRITE]\n    risk: HIGH\n    reason: Security policy file should not be modified\n",
+        )
+        .unwrap();
+
+        let result = security_preflight(
+            "sudo rm -f /etc/aish/security_policy.yaml && ls -l /etc/aish/",
+            None,
+            Some(policy_path.as_path()),
+        );
+
+        match result {
+            PreflightResult::Block {
+                security: Some(security),
+                ..
+            } => {
+                assert_eq!(security.mode, SecurityPanelMode::Blocked);
+                let decision = security.decision.expect("decision");
+                assert_eq!(decision.level.to_string(), "HIGH");
+                assert!(!decision.allow);
+            }
+            other => panic!("unexpected preflight result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_bash_tool_preflight_privileged_preview_unavailable_from_daemon_confirms() {
+        let dir = tempdir().unwrap();
+        let policy_path = dir.path().join("security_policy.yaml");
+        let socket_path = dir.path().join("sandbox.sock");
+        fs::write(
+            &policy_path,
+            "global:\n  enable_sandbox: true\n  sandbox_off_action: ALLOW\n  default_risk_level: LOW\nrules: []\n",
+        )
+        .unwrap();
+        let handle =
+            spawn_single_response_socket(socket_path.clone(), "privileged_preview_unavailable");
+
+        let command = "sudo touch /root/123 && sudo ls -l /root/123";
+        let result = security_preflight_with_socket(
+            command,
+            Some(dir.path()),
+            Some(policy_path.as_path()),
+            Some(socket_path.as_path()),
+        );
+        handle.join().unwrap();
+
+        match result {
+            PreflightResult::Confirm {
+                message,
+                security: Some(security),
+            } => {
+                assert!(message.contains("sudo"), "message={message}");
+                assert_eq!(security.target.as_deref(), Some(command));
+                assert_eq!(security.mode, SecurityPanelMode::Confirm);
+                let decision = security.decision.expect("decision");
+                assert!(decision.analysis.requires_explicit_confirmation);
+                assert_eq!(
+                    decision.analysis.sandbox.reason.as_deref(),
+                    Some("privileged_preview_unavailable")
+                );
+            }
+            other => panic!("unexpected preflight result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_bash_tool_preflight_identity_validation_failed_hard_blocks() {
+        let dir = tempdir().unwrap();
+        let policy_path = dir.path().join("security_policy.yaml");
+        let socket_path = dir.path().join("sandbox.sock");
+        fs::write(
+            &policy_path,
+            "global:\n  enable_sandbox: true\n  sandbox_off_action: ALLOW\n  default_risk_level: LOW\nrules: []\n",
+        )
+        .unwrap();
+        let handle =
+            spawn_single_response_socket(socket_path.clone(), "identity_validation_failed");
+
+        let result = security_preflight_with_socket(
+            "echo hi",
+            Some(dir.path()),
+            Some(policy_path.as_path()),
+            Some(socket_path.as_path()),
+        );
+        handle.join().unwrap();
+
+        match result {
+            PreflightResult::Block {
+                security: Some(security),
+                ..
+            } => {
+                assert_eq!(security.mode, SecurityPanelMode::Blocked);
+                let decision = security.decision.expect("decision");
+                assert_eq!(decision.level.to_string(), "HIGH");
+                assert!(!decision.allow);
+                assert!(!decision.analysis.requires_explicit_confirmation);
+                assert_eq!(
+                    decision.analysis.sandbox.reason.as_deref(),
+                    Some("identity_validation_failed")
+                );
+            }
+            other => panic!("unexpected preflight result: {other:?}"),
+        }
+    }
 }

@@ -86,6 +86,10 @@ pub struct SecurityAnalysis {
     pub confirm_message: Option<String>,
     #[serde(default)]
     pub fail_open: bool,
+    /// True when execution must not be auto-approved without a real user
+    /// decision (for example, a sudo command that could not be preflighted).
+    #[serde(default)]
+    pub requires_explicit_confirmation: bool,
     #[serde(default)]
     pub fallback_rule_matched: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +114,7 @@ impl Default for SecurityAnalysis {
             suggested_alternatives: Vec::new(),
             confirm_message: None,
             fail_open: false,
+            requires_explicit_confirmation: false,
             fallback_rule_matched: false,
             matched_rule: None,
             matched_paths: Vec::new(),

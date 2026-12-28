@@ -848,6 +848,7 @@ shell:
   confirm_dialog_tool: "Tool:"
   confirm_dialog_command: "Command:"
   confirm_dialog_options: "[y] Allow once   [a] Remember this session   [r] Reply to AI (try another way)   [n] Deny"
+  confirm_dialog_options_explicit: "[y] Allow once   [r] Reply to AI (try another way)   [n] Deny"
   confirm_dialog_question: "Your choice (default n):"
   confirm_choice_once: "Allow once"
   confirm_choice_remember: "Remember this session"
@@ -885,6 +886,7 @@ shell:
       no_additional_info: "No additional information provided."
 
     fallback:
+      privileged_preview_unavailable_confirm: "This command uses sudo and cannot be fully previewed in the sandbox. Continuing will run it on the real system and may modify system files or services. Continue?"
       sandbox_execute_failed: "Command pre-execution failed, so risk cannot be assessed. Please confirm before running the real command."
       sandbox_timeout: "Command pre-execution timed out, so risk cannot be assessed. Please confirm before running the real command."
       sandbox_ipc_timeout: "Waiting for command pre-evaluation timed out, so risk cannot be assessed. Please confirm before running the real command."
@@ -1809,6 +1811,9 @@ security:
     sandbox_unavailable: "Sandbox initialization/execution failed; file changes cannot be inspected for risk evaluation. Action: {action}."
     sandbox_exception: "Sandbox execution error; file changes cannot be inspected for risk evaluation. Action: {action}."
     sandbox_failed: "Sandbox failed; file changes cannot be inspected for risk evaluation. Action: {action}."
+    privileged_preview_unavailable: "This command uses sudo and cannot be fully previewed in the sandbox."
+    identity_validation_failed: "Sandbox identity validation failed; preview was stopped."
+    privilege_drop_failed: "Sandbox privilege-drop verification failed; preview was stopped."
     policy_fallback_rule_match: "With sandbox disabled by policy, command {command} matched {count} fallback-rule paths; handling as {risk} risk."
 
   ai_risk:
