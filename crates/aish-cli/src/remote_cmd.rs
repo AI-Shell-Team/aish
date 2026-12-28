@@ -1916,6 +1916,27 @@ pub fn agent_audit_events(since: Option<&str>) {
     }
 }
 
+const DIAG_SUMMARY_CHAR_LIMIT: usize = 8192;
+
+/// Build the bounded summary evidence for a diagnostic check.
+///
+/// stderr is placed before stdout so scope warnings (for example journalctl's
+/// restricted-visibility notice) survive the summary length cap. Truncation
+/// is measured in characters to match the character-based slice.
+fn compose_diagnose_summary(stdout: &str, stderr: &str) -> (String, bool) {
+    let mut text = String::with_capacity(stdout.len() + stderr.len());
+    if !stderr.trim().is_empty() {
+        text.push_str(stderr.trim_end());
+        if !stdout.is_empty() {
+            text.push('\n');
+        }
+    }
+    text.push_str(stdout);
+    let truncated = text.chars().count() > DIAG_SUMMARY_CHAR_LIMIT;
+    let body: String = text.chars().take(DIAG_SUMMARY_CHAR_LIMIT).collect();
+    (body.trim_end().to_string(), truncated)
+}
+
 /// `--remote-diagnose --checks <list>`: run whitelisted read-only checks and
 /// print one JSON line per check result. The whitelist is enforced here
 /// regardless of what the coordinator requested.
@@ -1956,18 +1977,9 @@ pub fn agent_diagnose(checks: &str, enforce_read_only: bool) {
             .output();
         match output {
             Ok(out) => {
-                // Merge stdout and stderr so remote warnings stay visible in
-                // the evidence instead of vanishing into the frame stream.
-                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+                let stdout = String::from_utf8_lossy(&out.stdout);
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                if !stderr.trim().is_empty() {
-                    if !text.is_empty() && !text.ends_with('\n') {
-                        text.push('\n');
-                    }
-                    text.push_str(stderr.trim_end());
-                }
-                let truncated = text.len() > 8192;
-                let body: String = text.chars().take(8192).collect();
+                let (body, truncated) = compose_diagnose_summary(&stdout, &stderr);
                 let lines = body.lines().filter(|l| !l.trim().is_empty()).count();
                 println!(
                     "{}",
@@ -1976,7 +1988,7 @@ pub fn agent_diagnose(checks: &str, enforce_read_only: bool) {
                         "exit_code": out.status.code(),
                         "truncated": truncated,
                         "lines": lines,
-                        "summary": body.trim_end(),
+                        "summary": body,
                     })
                 );
             }
@@ -1987,6 +1999,49 @@ pub fn agent_diagnose(checks: &str, enforce_read_only: bool) {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod diagnose_summary_tests {
+    use super::{compose_diagnose_summary, DIAG_SUMMARY_CHAR_LIMIT};
+
+    const SCOPE_WARNING: &str =
+        "Hint: You are currently not seeing messages from other users and the system.";
+
+    #[test]
+    fn scope_warning_survives_truncated_log_body() {
+        let stdout = "log line ".repeat(2000);
+        let (summary, truncated) = compose_diagnose_summary(&stdout, SCOPE_WARNING);
+        assert!(truncated);
+        assert!(summary.starts_with(SCOPE_WARNING), "got: {summary}");
+        assert!(summary.contains("log line"));
+        assert_eq!(summary.chars().count(), DIAG_SUMMARY_CHAR_LIMIT);
+    }
+
+    #[test]
+    fn full_access_truncated_logs_have_no_permission_warning() {
+        let stdout = "log line ".repeat(2000);
+        let (summary, truncated) = compose_diagnose_summary(&stdout, "");
+        assert!(truncated);
+        assert!(summary.starts_with("log line"));
+        assert!(!summary.contains("not seeing messages"));
+    }
+
+    #[test]
+    fn untruncated_warning_stays_with_logs() {
+        let (summary, truncated) = compose_diagnose_summary("short log", SCOPE_WARNING);
+        assert!(!truncated);
+        assert!(summary.starts_with(SCOPE_WARNING), "got: {summary}");
+        assert!(summary.ends_with("short log"), "got: {summary}");
+    }
+
+    #[test]
+    fn truncation_counts_characters_not_bytes() {
+        let stdout = "日".repeat(DIAG_SUMMARY_CHAR_LIMIT);
+        let (summary, truncated) = compose_diagnose_summary(&stdout, "");
+        assert!(!truncated);
+        assert_eq!(summary.chars().count(), DIAG_SUMMARY_CHAR_LIMIT);
     }
 }
 
