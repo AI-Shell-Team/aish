@@ -694,7 +694,8 @@ impl LlmSession {
         self.tool_output_scanner = Some(scanner);
     }
 
-    fn redact_sensitive_text(&self, text: &str) -> String {
+    /// Redact secret values using the session's installed tool-output scanner.
+    pub fn redact_sensitive_text(&self, text: &str) -> String {
         match &self.tool_output_scanner {
             Some(scanner) => redact_secrets(text, scanner),
             None => text.to_string(),

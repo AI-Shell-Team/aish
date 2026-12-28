@@ -1,6 +1,8 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
-use aish_llm::{CancellationToken, Tool, ToolContext, ToolResult};
+use aish_llm::{CancellationToken, LlmSession, Tool, ToolContext, ToolResult};
 use aish_security::SecurityDecision;
 
 use crate::bash::{preflight_enforce, PtySlot};
@@ -129,6 +131,14 @@ impl Tool for SecureBashTool {
     fn execute(&self, args: serde_json::Value) -> ToolResult {
         // Security check is now handled by preflight()
         self.inner.execute(args)
+    }
+
+    fn execute_async_in_session<'a>(
+        &'a self,
+        args: serde_json::Value,
+        session: &'a LlmSession,
+    ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
+        self.inner.execute_async_in_session(args, session)
     }
 }
 

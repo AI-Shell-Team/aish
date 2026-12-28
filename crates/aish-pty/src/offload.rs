@@ -720,8 +720,10 @@ impl BashOutputOffload {
         let (stdout_preview, stdout_truncated) =
             truncate_utf8_safe(stdout.as_bytes(), self.settings.preview_bytes);
         let stdout_preview_str = String::from_utf8_lossy(&stdout_preview).to_string();
+        let mut write_error = None;
         if let Err(e) = fs::write(&stdout_path, stdout.as_bytes()) {
             tracing::warn!("failed to write stdout offload: {e}");
+            write_error = Some(e.to_string());
         }
 
         // Write stderr file.
@@ -732,6 +734,22 @@ impl BashOutputOffload {
         let stderr_preview_str = String::from_utf8_lossy(&stderr_preview).to_string();
         if let Err(e) = fs::write(&stderr_path, stderr.as_bytes()) {
             tracing::warn!("failed to write stderr offload: {e}");
+            if write_error.is_none() {
+                write_error = Some(e.to_string());
+            }
+        }
+
+        if let Some(error) = write_error {
+            return BashOffloadResult {
+                stdout_text: stdout_preview_str,
+                stderr_text: stderr_preview_str,
+                offloaded: false,
+                offload_payload: Some(serde_json::json!({
+                    "status": "failed",
+                    "error": error,
+                    "hint": "Output shown as preview only"
+                })),
+            };
         }
 
         // Write internal metadata to disk (detailed, for debugging).
@@ -1288,6 +1306,29 @@ mod tests {
         assert_eq!(meta["return_code"], 0);
         assert_eq!(meta["cwd"], "/home/user");
         assert!(meta["command_sha256"].is_string());
+    }
+
+    #[test]
+    fn test_bash_offload_write_failure_reports_failed() {
+        let dir = tmp_dir("bash_write_fail");
+        let offload_dir = dir.join("aish-offload").join("test-session-write-fail");
+        fs::create_dir_all(offload_dir.join("stdout.txt")).unwrap();
+        let settings = BashOffloadSettings {
+            enabled: true,
+            threshold_bytes: 5,
+            preview_bytes: 10,
+            base_dir: Some(dir.to_str().unwrap().to_string()),
+        };
+        let offload = BashOutputOffload::new("test-session-write-fail", "/home/user", settings);
+        let result = offload.render("long output here", "", "ls -la", 0);
+
+        assert!(!result.offloaded);
+        let payload = result.offload_payload.expect("failed offload payload");
+        assert_eq!(payload["status"], "failed");
+        assert!(payload["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty()));
+        assert_eq!(payload["hint"], "Output shown as preview only");
     }
 
     #[test]

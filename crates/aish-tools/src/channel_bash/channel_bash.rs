@@ -12,10 +12,12 @@
 //! aborts the wait immediately instead of blocking for up to the full
 //! timeout, and the LLM session stops cleanly on the short-circuit result.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aish_llm::{CancellationToken, Tool, ToolResult};
+use aish_llm::{CancellationToken, LlmSession, Tool, ToolResult};
 use aish_pty::{truncate_utf8_safe, AiEvent, BashExecResult};
 
 use super::prompt;
@@ -63,6 +65,29 @@ impl Tool for ChannelBashTool {
     }
 
     fn execute(&self, args: serde_json::Value) -> ToolResult {
+        self.execute_with_redactor(args, None)
+    }
+
+    fn execute_async_in_session<'a>(
+        &'a self,
+        args: serde_json::Value,
+        session: &'a LlmSession,
+    ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
+        Box::pin(async move {
+            self.execute_with_redactor(
+                args,
+                Some(&|text: &str| session.redact_sensitive_text(text)),
+            )
+        })
+    }
+}
+
+impl ChannelBashTool {
+    fn execute_with_redactor(
+        &self,
+        args: serde_json::Value,
+        redactor: Option<&dyn Fn(&str) -> String>,
+    ) -> ToolResult {
         let command = match args.get("command").and_then(|v| v.as_str()) {
             Some(c) => c.to_string(),
             None => return ToolResult::error(aish_i18n::t("tools.bash.missing_command")),
@@ -134,11 +159,15 @@ impl Tool for ChannelBashTool {
                     raw_offload_path.clone()
                 }
             };
-            let preview = if result.output.len() > 1024 {
-                let (truncated, _) = truncate_utf8_safe(result.output.as_bytes(), 1024);
+            let safe_output = match redactor {
+                Some(redact) => redact(&result.output),
+                None => result.output.clone(),
+            };
+            let preview = if safe_output.len() > 1024 {
+                let (truncated, _) = truncate_utf8_safe(safe_output.as_bytes(), 1024);
                 String::from_utf8_lossy(&truncated).to_string()
             } else {
-                result.output.clone()
+                safe_output
             };
             let offload_payload = serde_json::json!({
                 "status": "offloaded",
@@ -162,7 +191,11 @@ impl Tool for ChannelBashTool {
 
         let settings = aish_pty::BashOffloadSettings::default();
         let offloader = aish_pty::BashOutputOffload::new(&session_uuid, &cwd, settings);
-        let offload_result = offloader.render(&result.output, "", &command, 0);
+        let safe_output = match redactor {
+            Some(redact) => redact(&result.output),
+            None => result.output.clone(),
+        };
+        let offload_result = offloader.render(&safe_output, "", &command, 0);
 
         let output_text = crate::registry::format_tagged_result(
             &offload_result.stdout_text,
@@ -241,6 +274,37 @@ mod tests {
             result.meta.and_then(|m| m.get("reason").cloned()),
             Some(serde_json::json!("user_cancelled"))
         );
+    }
+
+    #[tokio::test]
+    async fn offload_preview_is_redacted_before_truncation() {
+        let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
+        let secret = "ah-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let output = format!("{}{} tail", " ".repeat(958), secret);
+        std::thread::spawn(move || {
+            if let Ok(AiEvent::BashExec { output_sender, .. }) = rx.recv() {
+                let _ = output_sender.send(BashExecResult {
+                    output,
+                    offload_path: Some("/tmp/offload-clean.txt".to_string()),
+                });
+            }
+        });
+
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_tool_output_scanner(aish_security::secret::SecretScanner::new(&[]));
+        session.register_tool(Box::new(ChannelBashTool::new(tx)));
+        let result = session
+            .execute_tool_by_name("bash", serde_json::json!({"command": "cat big"}))
+            .await
+            .expect("channel bash tool should be registered");
+
+        assert!(result.ok);
+        assert!(
+            result.output.contains("[REDACTED:api_key]"),
+            "SSH preview must be truncated from redacted output: {}",
+            result.output
+        );
+        assert!(!result.output.contains("ah-0123456789"));
     }
 
     /// Issue #551 review: the schema has no upper bound on `timeout`, and
