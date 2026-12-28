@@ -12,6 +12,7 @@ use crate::sandbox::error::{SandboxError, SandboxReason};
 use crate::sandbox::ipc::client::SandboxRunner;
 use crate::sandbox::types::SandboxRunRequest;
 use crate::secret::SecretScanner;
+use crate::sudo::command_contains_sudo;
 use crate::SandboxClient;
 
 const DEFAULT_SANDBOX_SOCKET_PATH: &str = "/run/aish/sandbox.sock";
@@ -161,6 +162,17 @@ impl SecurityManager {
 
         if self.policy.enable_sandbox {
             let analysis = self.analyze_with_sandbox(command, request);
+            return (analysis.risk_level, analysis);
+        }
+
+        if command_contains_sudo(command) {
+            let analysis = analyze_sandbox_degraded(
+                &self.policy,
+                &self.fallback_engine,
+                command,
+                SandboxReason::PrivilegedPreviewUnavailable,
+                SandboxDegradedDetails::default(),
+            );
             return (analysis.risk_level, analysis);
         }
 
@@ -498,6 +510,200 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_privileged_preview_unavailable_forces_explicit_confirmation() {
+        let runner = FakeSandboxRunner::failure(SandboxError::from_reason(
+            SandboxReason::PrivilegedPreviewUnavailable,
+        ));
+        let manager = SecurityManager::new(SecurityPolicy {
+            enable_sandbox: true,
+            sandbox_off_action: SandboxOffAction::Allow,
+            ..SecurityPolicy::default()
+        })
+        .with_sandbox_runner(runner);
+        let request = SecurityRequest::ai_command()
+            .with_cwd("/")
+            .with_repo_root("/");
+
+        let decision = manager.decide_with_request("sudo echo hi", &request);
+
+        assert_eq!(decision.level, RiskLevel::Medium);
+        assert!(decision.allow);
+        assert!(decision.require_confirmation);
+        assert!(decision.analysis.requires_explicit_confirmation);
+        assert!(!decision.analysis.fail_open);
+        assert_eq!(
+            decision.analysis.sandbox.reason.as_deref(),
+            Some("privileged_preview_unavailable")
+        );
+    }
+
+    #[test]
+    fn sandbox_privileged_preview_unavailable_static_high_rule_blocks() {
+        let runner = FakeSandboxRunner::failure(SandboxError::from_reason(
+            SandboxReason::PrivilegedPreviewUnavailable,
+        ));
+        let manager = SecurityManager::new(SecurityPolicy {
+            enable_sandbox: true,
+            sandbox_off_action: SandboxOffAction::Allow,
+            rules: vec![PolicyRule {
+                pattern: "/etc/**".to_string(),
+                risk: RiskLevel::High,
+                description: Some("system config protected".to_string()),
+                operations: Some(BTreeSet::from(["WRITE".to_string(), "DELETE".to_string()])),
+                command_list: None,
+                exclude: None,
+                rule_id: Some("H-SEC-001".to_string()),
+                name: Some("Protect /etc".to_string()),
+                reason: Some("system config is protected".to_string()),
+                confirm_message: None,
+                suggestion: None,
+            }],
+            ..SecurityPolicy::default()
+        })
+        .with_sandbox_runner(runner);
+        let request = SecurityRequest::ai_command()
+            .with_cwd("/")
+            .with_repo_root("/");
+
+        let decision = manager.decide_with_request(
+            "sudo rm -f /etc/aish/security_policy.yaml && ls -l /etc/aish/",
+            &request,
+        );
+
+        assert_eq!(decision.level, RiskLevel::High);
+        assert!(!decision.allow);
+        assert!(!decision.require_confirmation);
+        assert!(!decision.analysis.requires_explicit_confirmation);
+        assert!(decision.analysis.fallback_rule_matched);
+    }
+
+    #[test]
+    fn sandbox_identity_and_drop_failures_hard_block() {
+        for reason in [
+            SandboxReason::IdentityValidationFailed,
+            SandboxReason::PrivilegeDropFailed,
+        ] {
+            let runner = FakeSandboxRunner::failure(SandboxError::from_reason(reason));
+            let manager = SecurityManager::new(SecurityPolicy {
+                enable_sandbox: true,
+                sandbox_off_action: SandboxOffAction::Allow,
+                ..SecurityPolicy::default()
+            })
+            .with_sandbox_runner(runner);
+            let request = SecurityRequest::ai_command()
+                .with_cwd("/")
+                .with_repo_root("/");
+
+            let decision = manager.decide_with_request("echo hi", &request);
+
+            assert_eq!(decision.level, RiskLevel::High);
+            assert!(!decision.allow);
+            assert!(!decision.require_confirmation);
+            assert!(!decision.analysis.requires_explicit_confirmation);
+            assert!(!decision.analysis.fail_open);
+            assert_eq!(
+                decision.analysis.sandbox.reason.as_deref(),
+                Some(reason.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_ipc_unavailable_sudo_confirms_but_ordinary_command_allows() {
+        let policy = SecurityPolicy {
+            enable_sandbox: true,
+            sandbox_off_action: SandboxOffAction::Allow,
+            ..SecurityPolicy::default()
+        };
+        let request = SecurityRequest::ai_command()
+            .with_cwd("/")
+            .with_repo_root("/");
+
+        let runner_ordinary = FakeSandboxRunner::failure(SandboxError::from_reason(
+            SandboxReason::SandboxIpcUnavailable,
+        ));
+        let ordinary = SecurityManager::new(policy.clone())
+            .with_sandbox_runner(runner_ordinary)
+            .decide_with_request("echo hi", &request);
+        assert_eq!(ordinary.level, RiskLevel::Low);
+        assert!(ordinary.allow);
+        assert!(!ordinary.require_confirmation);
+        assert!(ordinary.analysis.fail_open);
+
+        let runner_sudo = FakeSandboxRunner::failure(SandboxError::from_reason(
+            SandboxReason::SandboxIpcUnavailable,
+        ));
+        let sudo = SecurityManager::new(policy)
+            .with_sandbox_runner(runner_sudo)
+            .decide_with_request("echo hi && sudo id", &request);
+        assert_eq!(sudo.level, RiskLevel::Medium);
+        assert!(sudo.allow);
+        assert!(sudo.require_confirmation);
+        assert!(sudo.analysis.requires_explicit_confirmation);
+        assert!(!sudo.analysis.fail_open);
+    }
+
+    #[test]
+    fn sandbox_disabled_sudo_requires_explicit_confirmation_while_ordinary_allows() {
+        let manager = SecurityManager::new(SecurityPolicy {
+            enable_sandbox: false,
+            default_risk_level: RiskLevel::Low,
+            ..SecurityPolicy::default()
+        });
+        let request = SecurityRequest::ai_command()
+            .with_cwd("/")
+            .with_repo_root("/");
+
+        let ordinary = manager.decide_with_request("echo hi", &request);
+        assert_eq!(ordinary.level, RiskLevel::Low);
+        assert!(ordinary.allow);
+        assert!(!ordinary.require_confirmation);
+
+        let sudo = manager.decide_with_request("sudo echo hi", &request);
+        assert_eq!(sudo.level, RiskLevel::Medium);
+        assert!(sudo.allow);
+        assert!(sudo.require_confirmation);
+        assert!(sudo.analysis.requires_explicit_confirmation);
+        assert_eq!(
+            sudo.analysis.sandbox.reason.as_deref(),
+            Some("privileged_preview_unavailable")
+        );
+    }
+
+    #[test]
+    fn sandbox_disabled_sudo_high_static_rule_blocks() {
+        let manager = SecurityManager::new(SecurityPolicy {
+            enable_sandbox: false,
+            default_risk_level: RiskLevel::Low,
+            rules: vec![PolicyRule {
+                pattern: "/etc/**".to_string(),
+                risk: RiskLevel::High,
+                description: None,
+                operations: Some(BTreeSet::from(["DELETE".to_string()])),
+                command_list: None,
+                exclude: None,
+                rule_id: Some("H-SEC-001".to_string()),
+                name: Some("Protect /etc".to_string()),
+                reason: Some("protected".to_string()),
+                confirm_message: None,
+                suggestion: None,
+            }],
+            ..SecurityPolicy::default()
+        });
+        let request = SecurityRequest::ai_command()
+            .with_cwd("/")
+            .with_repo_root("/");
+
+        let decision = manager.decide_with_request(
+            "sudo rm -f /etc/aish/security_policy.yaml && ls -l /etc/aish/",
+            &request,
+        );
+
+        assert_eq!(decision.level, RiskLevel::High);
+        assert!(!decision.allow);
+    }
+
+    #[test]
     fn sandbox_success_drives_assess_and_blocks_high_risk_change() {
         let runner = FakeSandboxRunner::success(sandbox_result_with_change(
             "/etc/aish/config.yaml",
@@ -579,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_non_zero_exit_with_no_changes_uses_assessed_result() {
+    fn sandbox_non_zero_exit_with_no_changes_requires_confirmation() {
         let runner = FakeSandboxRunner::success(crate::sandbox::types::SandboxResult {
             exit_code: 2,
             changes: Vec::new(),
@@ -597,14 +803,18 @@ mod tests {
 
         let decision = manager.decide_with_request("ls /tmp/missing", &request);
 
-        assert_eq!(decision.level, RiskLevel::Low);
+        assert_eq!(decision.level, RiskLevel::Medium);
         assert!(decision.allow);
-        assert!(!decision.require_confirmation);
+        assert!(decision.require_confirmation);
         assert!(decision.analysis.sandbox.enabled);
         assert_eq!(decision.analysis.sandbox.exit_code, Some(2));
         assert_eq!(
+            decision.analysis.sandbox.reason.as_deref(),
+            Some("sandbox_execute_failed")
+        );
+        assert_eq!(
             decision.analysis.reasons,
-            vec!["sandbox observed no filesystem changes; using default risk level LOW"]
+            vec!["sandbox execution returned non-zero exit code 2; preview inconclusive; require confirmation"]
         );
     }
 

@@ -237,6 +237,13 @@ fn localized_sandbox_degraded_reason(
             aish_i18n::t_with_args("security.risk_reason.sandbox_exception", &args)
         }
         "sandbox_failed" => aish_i18n::t_with_args("security.risk_reason.sandbox_failed", &args),
+        "privileged_preview_unavailable" => {
+            aish_i18n::t("security.risk_reason.privileged_preview_unavailable")
+        }
+        "identity_validation_failed" => {
+            aish_i18n::t("security.risk_reason.identity_validation_failed")
+        }
+        "privilege_drop_failed" => aish_i18n::t("security.risk_reason.privilege_drop_failed"),
         _ => reason.to_string(),
     }
 }
@@ -474,5 +481,98 @@ mod tests {
             strip_message_annotation("home path is protected (M-001)"),
             "home path is protected"
         );
+    }
+
+    #[test]
+    fn security_panel_rows_show_privileged_preview_reason_and_full_command() {
+        let mut analysis = SecurityAnalysis {
+            risk_level: RiskLevel::Medium,
+            reasons: vec![
+                "sandbox degraded because privileged_preview_unavailable; using CONFIRM"
+                    .to_string(),
+            ],
+            confirm_message: Some(aish_i18n::t(
+                "shell.security.fallback.privileged_preview_unavailable_confirm",
+            )),
+            requires_explicit_confirmation: true,
+            ..Default::default()
+        };
+        analysis.sandbox.enabled = false;
+        analysis.sandbox.reason = Some("privileged_preview_unavailable".to_string());
+        let decision = SecurityDecision::confirm(RiskLevel::Medium, analysis);
+        let context = PreflightSecurityContext {
+            tool_name: "bash".to_string(),
+            target: Some("sudo rm -f /etc/aish/x && echo done".to_string()),
+            message: aish_i18n::t("shell.security.fallback.privileged_preview_unavailable_confirm"),
+            mode: SecurityPanelMode::Confirm,
+            decision: Some(decision),
+        };
+
+        let rows = security_panel_rows(&context);
+        assert_eq!(
+            row_value(
+                &rows,
+                &[
+                    "Command",
+                    "命令",
+                    "コマンド",
+                    "Befehl",
+                    "Commande",
+                    "Comando"
+                ]
+            ),
+            Some("sudo rm -f /etc/aish/x && echo done")
+        );
+        assert_eq!(
+            row_value(
+                &rows,
+                &["Reason", "原因", "理由", "Motivos", "Raisons", "Gründe"]
+            ),
+            Some(aish_i18n::t("security.risk_reason.privileged_preview_unavailable").as_str())
+        );
+        assert!(row_value(
+            &rows,
+            &["Note", "提示", "Hinweis", "Nota", "Remarque", "注記"]
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn security_panel_rows_show_identity_and_privilege_drop_failures() {
+        for (reason, key) in [
+            (
+                "identity_validation_failed",
+                "security.risk_reason.identity_validation_failed",
+            ),
+            (
+                "privilege_drop_failed",
+                "security.risk_reason.privilege_drop_failed",
+            ),
+        ] {
+            let mut analysis = SecurityAnalysis {
+                risk_level: RiskLevel::High,
+                reasons: vec![aish_i18n::t(key)],
+                ..Default::default()
+            };
+            analysis.sandbox.enabled = false;
+            analysis.sandbox.reason = Some(reason.to_string());
+            let decision = SecurityDecision::block(RiskLevel::High, analysis);
+            let context = PreflightSecurityContext {
+                tool_name: "bash".to_string(),
+                target: Some("echo hi".to_string()),
+                message: aish_i18n::t(key),
+                mode: SecurityPanelMode::Blocked,
+                decision: Some(decision),
+            };
+
+            let rows = security_panel_rows(&context);
+            assert_eq!(
+                row_value(
+                    &rows,
+                    &["Reason", "原因", "理由", "Motivos", "Raisons", "Gründe"]
+                ),
+                Some(aish_i18n::t(key).as_str())
+            );
+        }
     }
 }

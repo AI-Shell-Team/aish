@@ -132,35 +132,23 @@ pub(crate) enum PayloadIdentity {
 }
 
 impl PayloadIdentity {
-    pub(crate) const fn from_request_identity(
-        identity: RequestIdentity,
-        run_as_root: bool,
-    ) -> Self {
-        if run_as_root {
-            Self::Root
-        } else {
-            Self::User {
-                uid: identity.uid,
-                gid: identity.gid,
-            }
-        }
-    }
-
     pub(crate) const fn is_root(self) -> bool {
         matches!(self, Self::Root)
     }
 }
 
+/// Internal daemon -> worker context. Both identities and the resolved
+/// command are required: the worker must never re-derive privilege from
+/// client-controlled command text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SandboxRunContext {
     pub(crate) request: SandboxRunRequest,
     pub(crate) limits: SandboxLimits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) socket_path: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) request_identity: Option<RequestIdentity>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) payload_identity: Option<PayloadIdentity>,
+    pub(crate) request_identity: RequestIdentity,
+    pub(crate) payload_identity: PayloadIdentity,
+    pub(crate) resolved_command: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -204,10 +192,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{
-        FsChangeKind, PayloadIdentity, RequestIdentity, SandboxDeadline, SandboxLimits,
-        SandboxResult,
-    };
+    use super::{FsChangeKind, SandboxDeadline, SandboxLimits, SandboxResult};
 
     #[test]
     fn fs_change_kind_serializes_to_lowercase_values() {
@@ -240,17 +225,6 @@ mod tests {
         assert_eq!(limits.clamp_timeout_s(0.1), 1.0);
         assert_eq!(limits.clamp_timeout_s(999.0), 300.0);
         assert_eq!(limits.clamp_timeout_s(12.5), 12.5);
-    }
-
-    #[test]
-    fn payload_identity_tracks_root_and_user_execution() {
-        let identity = RequestIdentity::from_peer_credentials(42, 1000, 1000);
-
-        let user = PayloadIdentity::from_request_identity(identity, false);
-        assert!(!user.is_root());
-
-        let root = PayloadIdentity::from_request_identity(identity, true);
-        assert!(root.is_root());
     }
 
     #[test]

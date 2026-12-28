@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::sandbox::error::{SandboxError, SandboxReason};
-use crate::sandbox::types::{SandboxLimits, SandboxResult, SandboxRunRequest};
+use crate::sandbox::types::{
+    PayloadIdentity, RequestIdentity, SandboxLimits, SandboxResult, SandboxRunRequest,
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SandboxIpcRequest {
@@ -11,6 +13,16 @@ pub(crate) struct SandboxIpcRequest {
     pub(crate) repo_root: std::path::PathBuf,
     pub(crate) client_pid: u32,
     pub(crate) timeout_s: f64,
+    // Legacy/identity claims. These are never used for authorization; if the
+    // daemon receives them they are only checked against SO_PEERCRED.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) gid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) request_identity: Option<RequestIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) payload_identity: Option<serde_json::Value>,
 }
 
 impl From<SandboxRunRequest> for SandboxIpcRequest {
@@ -22,6 +34,10 @@ impl From<SandboxRunRequest> for SandboxIpcRequest {
             repo_root: value.repo_root,
             client_pid: value.client_pid,
             timeout_s: value.timeout_s,
+            uid: None,
+            gid: None,
+            request_identity: None,
+            payload_identity: None,
         }
     }
 }
@@ -37,6 +53,45 @@ impl SandboxIpcRequest {
             timeout_s: limits.clamp_timeout_s(self.timeout_s),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PayloadIdentityClaim {
+    Root,
+    User { uid: u32, gid: u32 },
+}
+
+impl PayloadIdentityClaim {
+    pub(crate) fn matches(self, identity: PayloadIdentity) -> bool {
+        match (self, identity) {
+            (Self::Root, PayloadIdentity::Root) => true,
+            (
+                Self::User { uid, gid },
+                PayloadIdentity::User {
+                    uid: expected_uid,
+                    gid: expected_gid,
+                },
+            ) => uid == expected_uid && gid == expected_gid,
+            _ => false,
+        }
+    }
+}
+
+/// Identity-related fields supplied by a client, kept only for consistency
+/// checks against the trusted socket peer credentials.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ClientIdentityClaims {
+    pub(crate) uid: Option<u32>,
+    pub(crate) gid: Option<u32>,
+    pub(crate) request_identity: Option<RequestIdentity>,
+    pub(crate) payload_identity: Option<PayloadIdentityClaim>,
+    pub(crate) malformed: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DecodedSandboxIpcRequest {
+    pub(crate) request: SandboxRunRequest,
+    pub(crate) identity_claims: ClientIdentityClaims,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -79,6 +134,13 @@ pub(crate) fn decode_request_line(
     raw: &[u8],
     limits: SandboxLimits,
 ) -> Result<SandboxRunRequest, SandboxError> {
+    decode_request_line_with_claims(raw, limits).map(|decoded| decoded.request)
+}
+
+pub(crate) fn decode_request_line_with_claims(
+    raw: &[u8],
+    limits: SandboxLimits,
+) -> Result<DecodedSandboxIpcRequest, SandboxError> {
     if raw.len() > limits.request_bytes {
         return Err(SandboxError::from_reason(SandboxReason::RequestTooLarge));
     }
@@ -101,7 +163,58 @@ pub(crate) fn decode_request_line(
         ));
     }
 
-    Ok(request.into_run_request(limits))
+    let mut malformed = None;
+    let payload_identity = match request.payload_identity.as_ref() {
+        Some(value) => match parse_payload_identity_claim(value) {
+            Ok(claim) => Some(claim),
+            Err(detail) => {
+                malformed = Some(detail);
+                None
+            }
+        },
+        None => None,
+    };
+    let identity_claims = ClientIdentityClaims {
+        uid: request.uid,
+        gid: request.gid,
+        request_identity: request.request_identity,
+        payload_identity,
+        malformed,
+    };
+    let request = request.into_run_request(limits);
+
+    Ok(DecodedSandboxIpcRequest {
+        request,
+        identity_claims,
+    })
+}
+
+fn parse_payload_identity_claim(
+    value: &serde_json::Value,
+) -> Result<PayloadIdentityClaim, &'static str> {
+    match value {
+        serde_json::Value::String(text) if text.eq_ignore_ascii_case("root") => {
+            Ok(PayloadIdentityClaim::Root)
+        }
+        serde_json::Value::Object(map) => match map.get("kind").and_then(|value| value.as_str()) {
+            Some(kind) if kind.eq_ignore_ascii_case("root") => Ok(PayloadIdentityClaim::Root),
+            Some(kind) if kind.eq_ignore_ascii_case("user") => {
+                let uid = map
+                    .get("uid")
+                    .and_then(|value| value.as_u64())
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or("invalid_payload_identity_claim")?;
+                let gid = map
+                    .get("gid")
+                    .and_then(|value| value.as_u64())
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or("invalid_payload_identity_claim")?;
+                Ok(PayloadIdentityClaim::User { uid, gid })
+            }
+            _ => Err("invalid_payload_identity_claim"),
+        },
+        _ => Err("invalid_payload_identity_claim"),
+    }
 }
 
 pub(crate) fn encode_success_response_line(
@@ -224,8 +337,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        decode_request_line, decode_response_line, encode_failure_response_line,
-        encode_request_line, encode_success_response_line, SandboxIpcRequest,
+        decode_request_line, decode_request_line_with_claims, decode_response_line,
+        encode_failure_response_line, encode_request_line, encode_success_response_line,
+        SandboxIpcRequest,
     };
     use crate::sandbox::error::SandboxReason;
     use crate::sandbox::types::{FsChange, FsChangeKind, SandboxLimits, SandboxResult};
@@ -238,6 +352,10 @@ mod tests {
             repo_root: PathBuf::from("/"),
             client_pid: 12345,
             timeout_s: 999.0,
+            uid: None,
+            gid: None,
+            request_identity: None,
+            payload_identity: None,
         }
     }
 
@@ -363,6 +481,59 @@ mod tests {
         let error = decode_response_line(&raw, "req-1", SandboxLimits::default()).unwrap_err();
         assert_eq!(error.reason(), SandboxReason::SandboxIpcFailed);
         assert_eq!(error.details(), Some("something happened"));
+    }
+
+    #[test]
+    fn decode_request_extracts_client_identity_claims_without_authorizing() {
+        let raw = br#"{"id":"req-id","command":"echo hi","cwd":"/tmp","repo_root":"/","client_pid":1,"timeout_s":5,"uid":1000,"gid":1001,"payload_identity":"root","request_identity":{"pid":42,"uid":1000,"gid":1001}}"#;
+        let mut raw = raw.to_vec();
+        raw.push(b'\n');
+
+        let decoded = decode_request_line_with_claims(&raw, SandboxLimits::default()).unwrap();
+
+        assert_eq!(decoded.identity_claims.uid, Some(1000));
+        assert_eq!(decoded.identity_claims.gid, Some(1001));
+        assert_eq!(
+            decoded.identity_claims.request_identity,
+            Some(crate::sandbox::types::RequestIdentity::from_peer_credentials(42, 1000, 1001))
+        );
+        assert_eq!(
+            decoded.identity_claims.payload_identity,
+            Some(super::PayloadIdentityClaim::Root)
+        );
+        assert!(decoded.identity_claims.malformed.is_none());
+        assert_eq!(decoded.request.command, "echo hi");
+    }
+
+    #[test]
+    fn decode_request_marks_malformed_payload_identity_claim() {
+        let raw = br#"{"id":"req-id","command":"echo hi","cwd":"/tmp","repo_root":"/","client_pid":1,"timeout_s":5,"payload_identity":"administrator"}"#;
+        let mut raw = raw.to_vec();
+        raw.push(b'\n');
+
+        let decoded = decode_request_line_with_claims(&raw, SandboxLimits::default()).unwrap();
+        assert_eq!(
+            decoded.identity_claims.malformed,
+            Some("invalid_payload_identity_claim")
+        );
+    }
+
+    #[test]
+    fn security_reasons_survive_ipc_round_trip() {
+        let limits = SandboxLimits::default();
+        for reason in [
+            SandboxReason::PrivilegedPreviewUnavailable,
+            SandboxReason::IdentityValidationFailed,
+            SandboxReason::PrivilegeDropFailed,
+        ] {
+            let raw =
+                encode_failure_response_line("req-sec", reason, Some("stage"), limits).unwrap();
+            let text = String::from_utf8(raw.clone()).unwrap();
+            assert!(text.contains(&format!("\"reason\":\"{}\"", reason.as_str())));
+            let error = decode_response_line(&raw, "req-sec", limits).unwrap_err();
+            assert_eq!(error.reason(), reason);
+            assert_eq!(error.details(), Some("stage"));
+        }
     }
 
     #[test]

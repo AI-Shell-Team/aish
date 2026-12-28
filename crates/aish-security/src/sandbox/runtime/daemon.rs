@@ -10,12 +10,15 @@ use std::time::Duration;
 
 use crate::sandbox::error::{SandboxError, SandboxReason};
 use crate::sandbox::ipc::protocol::{
-    decode_request_line, encode_failure_response_line, encode_success_response_line,
+    decode_request_line_with_claims, encode_failure_response_line, encode_success_response_line,
+    ClientIdentityClaims, DecodedSandboxIpcRequest,
 };
 use crate::sandbox::runtime::worker::spawn_worker_process;
 use crate::sandbox::types::{
-    RequestIdentity, SandboxLimits, SandboxResult, SandboxRunContext, SandboxRunRequest,
+    PayloadIdentity, RequestIdentity, SandboxLimits, SandboxResult, SandboxRunContext,
+    SandboxRunRequest,
 };
+use crate::sudo::{command_contains_sudo, strip_sudo_prefix, SudoPayloadKind};
 
 pub(crate) const DEFAULT_SANDBOX_SOCKET_PATH: &str = "/run/aish/sandbox.sock";
 const DEFAULT_READ_BUFFER_BYTES: usize = 64 * 1024;
@@ -62,6 +65,7 @@ pub(crate) fn bind_listener(socket_path: &Path) -> Result<UnixListener, SandboxE
     let listener = UnixListener::bind(socket_path).map_err(|error| {
         SandboxError::with_details(SandboxReason::SandboxUnavailable, error.to_string())
     })?;
+    set_close_on_exec(listener.as_raw_fd())?;
 
     let permissions = fs::Permissions::from_mode(DEFAULT_SOCKET_MODE);
     fs::set_permissions(socket_path, permissions).map_err(|error| {
@@ -75,23 +79,10 @@ pub(crate) fn serve_once(
     listener: &UnixListener,
     options: &SandboxDaemonOptions,
 ) -> Result<SandboxDaemonRequest, SandboxError> {
-    let (mut stream, _addr) = listener.accept().map_err(|error| {
+    let (stream, _addr) = listener.accept().map_err(|error| {
         SandboxError::with_details(SandboxReason::SandboxUnavailable, error.to_string())
     })?;
-
-    set_stream_timeouts(&stream, accept_to_request_timeout())?;
-    let request = read_request(&mut stream, options.limits)?;
-    set_stream_timeouts(&stream, request_timeout(options.limits, request.timeout_s))?;
-    let identity = peer_credentials(&stream)?;
-
-    let response = execute_request(&request, identity, options)?;
-    log_request_succeeded(&request, &identity, &response);
-    let raw = encode_success_response_line(&request.id, &response, options.limits)?;
-    stream.write_all(&raw).map_err(|error| {
-        SandboxError::with_details(SandboxReason::SandboxIpcFailed, error.to_string())
-    })?;
-
-    Ok(SandboxDaemonRequest { request, identity })
+    handle_stream(stream, options)
 }
 
 pub(crate) fn run_forever(options: &SandboxDaemonOptions) -> Result<(), SandboxError> {
@@ -123,8 +114,35 @@ fn activated_listener_from_env() -> Result<Option<UnixListener>, SandboxError> {
         return Ok(None);
     }
 
+    set_close_on_exec(SYSTEMD_SOCKET_ACTIVATION_FD)?;
     let listener = unsafe { UnixListener::from_raw_fd(SYSTEMD_SOCKET_ACTIVATION_FD) };
     Ok(Some(listener))
+}
+
+/// systemd passes socket activation fds without `FD_CLOEXEC`. Mark every
+/// listener close-on-exec so daemon/worker/bwrap children never inherit the
+/// privileged listening socket.
+fn set_close_on_exec(fd: RawFd) -> Result<(), SandboxError> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(SandboxError::with_details(
+            SandboxReason::SandboxUnavailable,
+            format!(
+                "fcntl(F_GETFD, fd={fd}) failed: {}",
+                std::io::Error::last_os_error()
+            ),
+        ));
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(SandboxError::with_details(
+            SandboxReason::SandboxUnavailable,
+            format!(
+                "fcntl(F_SETFD, fd={fd}) failed: {}",
+                std::io::Error::last_os_error()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn should_use_systemd_socket(
@@ -161,78 +179,229 @@ fn should_use_systemd_socket(
 }
 
 pub(crate) fn serve_connection(
+    stream: UnixStream,
+    options: &SandboxDaemonOptions,
+) -> Result<SandboxDaemonRequest, SandboxError> {
+    handle_stream(stream, options)
+}
+
+fn handle_stream(
     mut stream: UnixStream,
     options: &SandboxDaemonOptions,
 ) -> Result<SandboxDaemonRequest, SandboxError> {
     set_stream_timeouts(&stream, accept_to_request_timeout())?;
-    let identity = peer_credentials(&stream)?;
-    match read_request(&mut stream, options.limits) {
-        Ok(request) => {
-            set_stream_timeouts(&stream, request_timeout(options.limits, request.timeout_s))?;
-            let raw = match execute_request(&request, identity, options) {
-                Ok(response) => {
-                    log_request_succeeded(&request, &identity, &response);
-                    encode_success_response_line(&request.id, &response, options.limits)?
-                }
-                Err(error) => {
-                    log_request_failed(&request, &identity, error.reason(), error.details());
-                    encode_failure_response_line(
-                        &request.id,
-                        error.reason(),
-                        error.details(),
-                        options.limits,
-                    )?
-                }
-            };
-            stream.write_all(&raw).map_err(|error| {
-                SandboxError::with_details(SandboxReason::SandboxIpcFailed, error.to_string())
-            })?;
-            Ok(SandboxDaemonRequest { request, identity })
+
+    let identity = match peer_credentials(&stream) {
+        Ok(identity) => identity,
+        Err(error) => {
+            log_peer_credentials_failed(&error);
+            if let Ok(decoded) = read_request(&mut stream, options.limits) {
+                let _ = write_failure_response(
+                    &mut stream,
+                    &decoded.request.id,
+                    &error,
+                    options.limits,
+                );
+            }
+            return Err(error);
         }
+    };
+
+    let decoded = match read_request(&mut stream, options.limits) {
+        Ok(decoded) => decoded,
         Err(error) => {
             log_bad_request(&identity, &error);
-            let raw =
-                encode_failure_response_line("", error.reason(), error.details(), options.limits)?;
-            stream.write_all(&raw).map_err(|write_error| {
-                SandboxError::with_details(SandboxReason::SandboxIpcFailed, write_error.to_string())
-            })?;
-            Err(error)
+            write_failure_response(&mut stream, "", &error, options.limits)?;
+            return Err(error);
         }
-    }
+    };
+    set_stream_timeouts(
+        &stream,
+        request_timeout(options.limits, decoded.request.timeout_s),
+    )?;
+
+    let raw = match execute_request(&decoded, identity, options) {
+        Ok(response) => {
+            log_request_succeeded(&decoded.request, &identity, &response);
+            encode_success_response_line(&decoded.request.id, &response, options.limits)?
+        }
+        Err(error) => {
+            log_request_failed(&decoded.request, &identity, error.reason(), error.details());
+            encode_failure_response_line(
+                &decoded.request.id,
+                error.reason(),
+                error.details(),
+                options.limits,
+            )?
+        }
+    };
+    stream.write_all(&raw).map_err(|error| {
+        SandboxError::with_details(SandboxReason::SandboxIpcFailed, error.to_string())
+    })?;
+
+    Ok(SandboxDaemonRequest {
+        request: decoded.request,
+        identity,
+    })
+}
+
+fn write_failure_response(
+    stream: &mut UnixStream,
+    request_id: &str,
+    error: &SandboxError,
+    limits: SandboxLimits,
+) -> Result<(), SandboxError> {
+    let raw = encode_failure_response_line(request_id, error.reason(), error.details(), limits)?;
+    stream.write_all(&raw).map_err(|write_error| {
+        SandboxError::with_details(SandboxReason::SandboxIpcFailed, write_error.to_string())
+    })
 }
 
 pub(crate) fn make_run_context(
     request: SandboxRunRequest,
     identity: RequestIdentity,
     options: &SandboxDaemonOptions,
-) -> SandboxRunContext {
-    SandboxRunContext {
+) -> Result<SandboxRunContext, SandboxError> {
+    validate_request_identity(identity)?;
+    let (payload_identity, resolved_command) = determine_payload_execution(&request, identity)?;
+    Ok(SandboxRunContext {
         request,
         limits: options.limits,
         socket_path: Some(options.socket_path.clone()),
-        request_identity: Some(identity),
-        payload_identity: None,
+        request_identity: identity,
+        payload_identity,
+        resolved_command,
+    })
+}
+
+fn validate_request_identity(identity: RequestIdentity) -> Result<(), SandboxError> {
+    if identity.pid == 0 || identity.uid == u32::MAX || identity.gid == u32::MAX {
+        return Err(SandboxError::with_details(
+            SandboxReason::IdentityValidationFailed,
+            "invalid_request_identity",
+        ));
     }
+    Ok(())
+}
+
+/// Decide the execution identity from the trusted peer credentials.
+///
+/// Command text only decides whether a request is rejected: a non-root peer
+/// may never enter the privileged branch, regardless of how the sudo command
+/// was written or whether its target user/group resolves. Root callers keep
+/// the previous semantics.
+fn determine_payload_execution(
+    request: &SandboxRunRequest,
+    identity: RequestIdentity,
+) -> Result<(PayloadIdentity, String), SandboxError> {
+    if identity.uid != 0 {
+        if command_contains_sudo(&request.command) {
+            return Err(SandboxError::from_reason(
+                SandboxReason::PrivilegedPreviewUnavailable,
+            ));
+        }
+        return Ok((
+            PayloadIdentity::User {
+                uid: identity.uid,
+                gid: identity.gid,
+            },
+            request.command.clone(),
+        ));
+    }
+
+    let stripped = strip_sudo_prefix(&request.command);
+    if stripped.sudo_detected && !stripped.ok {
+        return Err(SandboxError::with_details(
+            SandboxReason::SandboxExecuteFailed,
+            "sudo_without_command",
+        ));
+    }
+    let payload_identity = match stripped
+        .payload_kind()
+        .map_err(|detail| SandboxError::with_details(SandboxReason::SandboxExecuteFailed, detail))?
+    {
+        SudoPayloadKind::NotSudo => PayloadIdentity::User {
+            uid: identity.uid,
+            gid: identity.gid,
+        },
+        SudoPayloadKind::Root => PayloadIdentity::Root,
+        SudoPayloadKind::User { uid, gid } => PayloadIdentity::User { uid, gid },
+    };
+    let resolved_command = if stripped.sudo_detected {
+        stripped.command
+    } else {
+        request.command.clone()
+    };
+    Ok((payload_identity, resolved_command))
+}
+
+fn validate_client_identity_claims(
+    claims: &ClientIdentityClaims,
+    peer: RequestIdentity,
+    payload: PayloadIdentity,
+) -> Result<(), SandboxError> {
+    if let Some(detail) = claims.malformed {
+        return Err(SandboxError::with_details(
+            SandboxReason::IdentityValidationFailed,
+            detail,
+        ));
+    }
+    if let Some(uid) = claims.uid {
+        if uid != peer.uid {
+            return Err(SandboxError::with_details(
+                SandboxReason::IdentityValidationFailed,
+                "client_uid_mismatch",
+            ));
+        }
+    }
+    if let Some(gid) = claims.gid {
+        if gid != peer.gid {
+            return Err(SandboxError::with_details(
+                SandboxReason::IdentityValidationFailed,
+                "client_gid_mismatch",
+            ));
+        }
+    }
+    if let Some(request_identity) = claims.request_identity {
+        if request_identity.pid != peer.pid
+            || request_identity.uid != peer.uid
+            || request_identity.gid != peer.gid
+        {
+            return Err(SandboxError::with_details(
+                SandboxReason::IdentityValidationFailed,
+                "client_request_identity_mismatch",
+            ));
+        }
+    }
+    if let Some(claimed_payload) = claims.payload_identity {
+        if !claimed_payload.matches(payload) {
+            return Err(SandboxError::with_details(
+                SandboxReason::IdentityValidationFailed,
+                "client_payload_identity_mismatch",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn execute_request(
-    request: &SandboxRunRequest,
+    decoded: &DecodedSandboxIpcRequest,
     identity: RequestIdentity,
     options: &SandboxDaemonOptions,
 ) -> Result<SandboxResult, SandboxError> {
+    let context = make_run_context(decoded.request.clone(), identity, options)?;
+    validate_client_identity_claims(&decoded.identity_claims, identity, context.payload_identity)?;
+
     match &options.worker_program {
-        Some(worker_program) => {
-            let context = make_run_context(request.clone(), identity, options);
-            spawn_worker_process(worker_program, &context)
-        }
-        None => Ok(fake_result_for(request)),
+        Some(worker_program) => spawn_worker_process(worker_program, &context),
+        None => Ok(fake_result_for(&decoded.request)),
     }
 }
 
 fn read_request(
     stream: &mut UnixStream,
     limits: SandboxLimits,
-) -> Result<SandboxRunRequest, SandboxError> {
+) -> Result<DecodedSandboxIpcRequest, SandboxError> {
     let mut buf = Vec::new();
     let mut chunk = [0_u8; DEFAULT_READ_BUFFER_BYTES];
 
@@ -264,7 +433,7 @@ fn read_request(
         }
     }
 
-    decode_request_line(&buf, limits)
+    decode_request_line_with_claims(&buf, limits)
 }
 
 fn accept_to_request_timeout() -> Duration {
@@ -312,13 +481,42 @@ fn peer_credentials(stream: &UnixStream) -> Result<RequestIdentity, SandboxError
         )
     };
 
+    let error = (rc != 0).then(|| std::io::Error::last_os_error().to_string());
+    peer_credentials_from_result(rc, cred, len as usize, error)
+}
+
+fn peer_credentials_from_result(
+    rc: libc::c_int,
+    cred: libc::ucred,
+    len: usize,
+    last_error: Option<String>,
+) -> Result<RequestIdentity, SandboxError> {
     if rc != 0 {
         return Err(SandboxError::with_details(
-            SandboxReason::SandboxUnavailable,
-            std::io::Error::last_os_error().to_string(),
+            SandboxReason::IdentityValidationFailed,
+            format!(
+                "peer_credentials_unavailable: {}",
+                last_error.unwrap_or_else(|| "unknown error".to_string())
+            ),
+        ));
+    }
+    if len != std::mem::size_of::<libc::ucred>() {
+        return Err(SandboxError::with_details(
+            SandboxReason::IdentityValidationFailed,
+            "invalid_peer_credentials_length",
         ));
     }
 
+    validate_peer_credentials(cred)
+}
+
+fn validate_peer_credentials(cred: libc::ucred) -> Result<RequestIdentity, SandboxError> {
+    if cred.pid <= 0 || cred.uid == u32::MAX || cred.gid == u32::MAX {
+        return Err(SandboxError::with_details(
+            SandboxReason::IdentityValidationFailed,
+            "invalid_peer_credentials",
+        ));
+    }
     Ok(RequestIdentity::from_peer_credentials(
         cred.pid as u32,
         cred.uid,
@@ -355,6 +553,14 @@ fn log_request_failed(
 
 fn log_bad_request(identity: &RequestIdentity, error: &SandboxError) {
     eprintln!("{}", format_bad_request_log(identity, error));
+}
+
+fn log_peer_credentials_failed(error: &SandboxError) {
+    eprintln!(
+        "sandboxd(pid={}) peer_credentials_failed: {}",
+        std::process::id(),
+        error
+    );
 }
 
 fn format_daemon_started_log(options: &SandboxDaemonOptions, socket_activated: bool) -> String {
@@ -559,6 +765,7 @@ fn log_optional_field(value: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
@@ -568,12 +775,19 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        bind_listener, format_request_succeeded_log, make_run_context, read_request,
-        serve_connection, serve_once, should_use_systemd_socket, SandboxDaemonOptions,
-        DEFAULT_SOCKET_MODE,
+        bind_listener, determine_payload_execution, execute_request, format_request_succeeded_log,
+        make_run_context, peer_credentials_from_result, read_request, serve_connection, serve_once,
+        should_use_systemd_socket, validate_client_identity_claims, validate_peer_credentials,
+        SandboxDaemonOptions, DEFAULT_SOCKET_MODE,
     };
     use crate::sandbox::error::SandboxReason;
-    use crate::sandbox::types::{RequestIdentity, SandboxLimits, SandboxResult, SandboxRunRequest};
+    use crate::sandbox::ipc::protocol::{
+        decode_request_line_with_claims, ClientIdentityClaims, DecodedSandboxIpcRequest,
+        PayloadIdentityClaim,
+    };
+    use crate::sandbox::types::{
+        PayloadIdentity, RequestIdentity, SandboxLimits, SandboxResult, SandboxRunRequest,
+    };
 
     #[test]
     fn serve_connection_round_trips_request_and_fake_response() {
@@ -661,9 +875,17 @@ mod tests {
         assert_eq!(served.request.id, "req-2");
         assert!(buf.contains("\"ok\":true"));
 
-        let context = make_run_context(served.request, served.identity, &options);
+        let expected_identity = served.identity;
+        let context = make_run_context(served.request, expected_identity, &options).unwrap();
         assert_eq!(context.socket_path, Some(socket_path));
-        assert!(context.request_identity.is_some());
+        assert_eq!(context.request_identity, expected_identity);
+        assert_eq!(
+            context.payload_identity,
+            PayloadIdentity::User {
+                uid: expected_identity.uid,
+                gid: expected_identity.gid,
+            }
+        );
     }
 
     #[test]
@@ -804,6 +1026,16 @@ mod tests {
     }
 
     #[test]
+    fn listeners_are_marked_close_on_exec() {
+        let temp = tempdir().unwrap();
+        let socket_path = temp.path().join("sandbox.sock");
+        let listener = bind_listener(&socket_path).unwrap();
+        let flags = unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    }
+
+    #[test]
     fn systemd_socket_activation_env_is_strictly_scoped_to_current_process() {
         let pid = std::process::id();
 
@@ -814,6 +1046,477 @@ mod tests {
 
         let error = should_use_systemd_socket(Some(&pid.to_string()), Some("2"), pid).unwrap_err();
         assert_eq!(error.reason(), SandboxReason::SandboxUnavailable);
+    }
+
+    fn run_request(command: &str) -> SandboxRunRequest {
+        SandboxRunRequest {
+            id: "req-authz".to_string(),
+            command: command.to_string(),
+            cwd: PathBuf::from("/tmp"),
+            repo_root: PathBuf::from("/"),
+            client_pid: 123,
+            timeout_s: 12.0,
+        }
+    }
+
+    fn decoded_request_with_claims(
+        command: &str,
+        claims: ClientIdentityClaims,
+    ) -> DecodedSandboxIpcRequest {
+        DecodedSandboxIpcRequest {
+            request: run_request(command),
+            identity_claims: claims,
+        }
+    }
+
+    #[test]
+    fn non_root_plain_command_gets_peer_identity() {
+        let identity = RequestIdentity::from_peer_credentials(123, 1000, 1001);
+        let context = make_run_context(
+            run_request("echo hi"),
+            identity,
+            &SandboxDaemonOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            context.payload_identity,
+            PayloadIdentity::User {
+                uid: 1000,
+                gid: 1001
+            }
+        );
+        assert_eq!(context.resolved_command, "echo hi");
+        assert_eq!(context.request_identity, identity);
+    }
+
+    #[test]
+    fn non_root_sudo_forms_are_rejected_before_identity_lookup() {
+        let identity = RequestIdentity::from_peer_credentials(123, 1000, 1001);
+        for command in [
+            "sudo id",
+            "sudo -u root id",
+            "sudo -u 65534 id",
+            "sudo -g root id",
+            "sudo -u",
+            "sudo -u aish-no-such-user-xyz id",
+            "  sudo id",
+            "/usr/bin/sudo id",
+            "echo hi && sudo cat /etc/shadow",
+            "bash -c 'sudo id'",
+        ] {
+            let error = determine_payload_execution(&run_request(command), identity).unwrap_err();
+            assert_eq!(
+                error.reason(),
+                SandboxReason::PrivilegedPreviewUnavailable,
+                "command={command}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_root_sudo_rejection_does_not_start_worker() {
+        let temp = tempdir().unwrap();
+        let marker = temp.path().join("worker-started");
+        let worker_path = temp.path().join("marker-worker.sh");
+        std::fs::write(
+            &worker_path,
+            format!(
+                "#!/bin/sh\ntouch '{}'\ncat >/dev/null\nprintf '{{\"ok\":true,\"result\":{{\"exit_code\":0,\"changes\":[]}}}}'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&worker_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&worker_path, perms).unwrap();
+        let options = SandboxDaemonOptions {
+            socket_path: temp.path().join("sandbox.sock"),
+            limits: SandboxLimits::default(),
+            worker_program: Some(worker_path),
+        };
+
+        let error = execute_request(
+            &decoded_request_with_claims("sudo id", ClientIdentityClaims::default()),
+            RequestIdentity::from_peer_credentials(123, 1000, 1001),
+            &options,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.reason(), SandboxReason::PrivilegedPreviewUnavailable);
+        assert!(!marker.exists(), "worker must not start for rejected sudo");
+    }
+
+    #[test]
+    fn root_caller_preserves_existing_identity_semantics() {
+        let root = RequestIdentity::from_peer_credentials(1, 0, 0);
+
+        let context = make_run_context(
+            run_request("echo hi"),
+            root,
+            &SandboxDaemonOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            context.payload_identity,
+            PayloadIdentity::User { uid: 0, gid: 0 }
+        );
+        assert_eq!(context.resolved_command, "echo hi");
+
+        let context = make_run_context(
+            run_request("sudo echo hi"),
+            root,
+            &SandboxDaemonOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(context.payload_identity, PayloadIdentity::Root);
+        assert_eq!(context.resolved_command, "echo hi");
+
+        let context = make_run_context(
+            run_request("sudo -u 65534 echo hi"),
+            root,
+            &SandboxDaemonOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            context.payload_identity,
+            PayloadIdentity::User {
+                uid: 65534,
+                gid: 65534
+            }
+        );
+        assert_eq!(context.resolved_command, "echo hi");
+
+        let unknown = make_run_context(
+            run_request("sudo -u aish-no-such-user-xyz id"),
+            root,
+            &SandboxDaemonOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(unknown.reason(), SandboxReason::SandboxExecuteFailed);
+        assert_eq!(unknown.details(), Some("sudo_unknown_user"));
+
+        let incomplete = make_run_context(
+            run_request("sudo -u root"),
+            root,
+            &SandboxDaemonOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(incomplete.reason(), SandboxReason::SandboxExecuteFailed);
+        assert_eq!(incomplete.details(), Some("sudo_without_command"));
+    }
+
+    #[test]
+    fn request_body_identity_fields_conflicting_with_peer_are_rejected() {
+        let peer = RequestIdentity::from_peer_credentials(123, 1000, 1001);
+        let payload = PayloadIdentity::User {
+            uid: 1000,
+            gid: 1001,
+        };
+        let cases = [
+            (
+                ClientIdentityClaims {
+                    uid: Some(0),
+                    ..Default::default()
+                },
+                "client_uid_mismatch",
+            ),
+            (
+                ClientIdentityClaims {
+                    gid: Some(0),
+                    ..Default::default()
+                },
+                "client_gid_mismatch",
+            ),
+            (
+                ClientIdentityClaims {
+                    payload_identity: Some(PayloadIdentityClaim::Root),
+                    ..Default::default()
+                },
+                "client_payload_identity_mismatch",
+            ),
+            (
+                ClientIdentityClaims {
+                    request_identity: Some(RequestIdentity::from_peer_credentials(123, 0, 1001)),
+                    ..Default::default()
+                },
+                "client_request_identity_mismatch",
+            ),
+            (
+                ClientIdentityClaims {
+                    malformed: Some("invalid_payload_identity_claim"),
+                    ..Default::default()
+                },
+                "invalid_payload_identity_claim",
+            ),
+        ];
+
+        for (claims, expected) in cases {
+            let error = validate_client_identity_claims(&claims, peer, payload).unwrap_err();
+            assert_eq!(error.reason(), SandboxReason::IdentityValidationFailed);
+            assert_eq!(error.details(), Some(expected));
+        }
+
+        // Matching claims are accepted, but never used to select identity.
+        let matching = ClientIdentityClaims {
+            uid: Some(1000),
+            gid: Some(1001),
+            request_identity: Some(peer),
+            payload_identity: Some(PayloadIdentityClaim::User {
+                uid: 1000,
+                gid: 1001,
+            }),
+            malformed: None,
+        };
+        validate_client_identity_claims(&matching, peer, payload).unwrap();
+    }
+
+    #[test]
+    fn request_body_identity_fields_cannot_override_peer_credentials() {
+        let raw = b"{\"id\":\"req-1\",\"command\":\"echo hi\",\"cwd\":\"/tmp\",\"repo_root\":\"/\",\"client_pid\":1,\"timeout_s\":5,\"uid\":0,\"gid\":0,\"payload_identity\":\"root\",\"request_identity\":{\"pid\":1,\"uid\":0,\"gid\":0}}\n";
+        let decoded = decode_request_line_with_claims(raw, SandboxLimits::default()).unwrap();
+        let peer = RequestIdentity::from_peer_credentials(123, 1000, 1001);
+        let context = make_run_context(
+            decoded.request.clone(),
+            peer,
+            &SandboxDaemonOptions::default(),
+        )
+        .unwrap();
+        let error = validate_client_identity_claims(
+            &decoded.identity_claims,
+            peer,
+            context.payload_identity,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.reason(), SandboxReason::IdentityValidationFailed);
+        assert_eq!(
+            context.payload_identity,
+            PayloadIdentity::User {
+                uid: 1000,
+                gid: 1001
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_peer_credentials_are_rejected() {
+        let invalid = libc::ucred {
+            pid: 0,
+            uid: 1000,
+            gid: 1000,
+        };
+        let error = validate_peer_credentials(invalid).unwrap_err();
+        assert_eq!(error.reason(), SandboxReason::IdentityValidationFailed);
+
+        let invalid_backend = libc::ucred {
+            pid: 123,
+            uid: u32::MAX,
+            gid: 1000,
+        };
+        let error = validate_peer_credentials(invalid_backend).unwrap_err();
+        assert_eq!(error.reason(), SandboxReason::IdentityValidationFailed);
+    }
+
+    #[test]
+    fn peer_credentials_read_failure_and_bad_length_are_identity_errors() {
+        let valid_cred = libc::ucred {
+            pid: 123,
+            uid: 1000,
+            gid: 1000,
+        };
+        let error = peer_credentials_from_result(
+            -1,
+            valid_cred,
+            std::mem::size_of::<libc::ucred>(),
+            Some("socket error".to_string()),
+        )
+        .unwrap_err();
+        assert_eq!(error.reason(), SandboxReason::IdentityValidationFailed);
+        assert!(error
+            .details()
+            .is_some_and(|details| details.contains("peer_credentials_unavailable")));
+
+        let error = peer_credentials_from_result(
+            0,
+            valid_cred,
+            std::mem::size_of::<libc::ucred>() - 1,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.reason(), SandboxReason::IdentityValidationFailed);
+        assert_eq!(error.details(), Some("invalid_peer_credentials_length"));
+    }
+
+    #[test]
+    fn undetected_sudo_text_still_gets_peer_identity() {
+        let identity = RequestIdentity::from_peer_credentials(123, 1000, 1001);
+        // Dynamic command substitution hides `sudo` from static text scanning;
+        // authorization must still be bounded by the peer identity.
+        let context = make_run_context(
+            run_request("$(echo sudo) id"),
+            identity,
+            &SandboxDaemonOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            context.payload_identity,
+            PayloadIdentity::User {
+                uid: 1000,
+                gid: 1001
+            }
+        );
+        assert_eq!(context.resolved_command, "$(echo sudo) id");
+    }
+
+    #[test]
+    fn make_run_context_rejects_invalid_peer_identity() {
+        let invalid = RequestIdentity::from_peer_credentials(0, 1000, 1000);
+        let error = make_run_context(
+            run_request("echo hi"),
+            invalid,
+            &SandboxDaemonOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.reason(), SandboxReason::IdentityValidationFailed);
+    }
+
+    #[test]
+    fn serve_connection_returns_privileged_preview_unavailable_on_wire() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let options = SandboxDaemonOptions::default();
+        let handle = thread::spawn(move || serve_connection(server, &options));
+
+        client
+            .write_all(
+                b"{\"id\":\"req-sec\",\"command\":\"sudo id\",\"cwd\":\"/tmp\",\"repo_root\":\"/\",\"client_pid\":123,\"timeout_s\":12}\n",
+            )
+            .unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut buf = String::new();
+        client.read_to_string(&mut buf).unwrap();
+        let _ = handle.join().unwrap();
+
+        assert!(
+            buf.contains("\"reason\":\"privileged_preview_unavailable\""),
+            "{buf}"
+        );
+        assert!(!buf.contains("\"ok\":true"), "{buf}");
+    }
+
+    #[test]
+    fn serve_connection_rejects_conflicting_identity_claims_on_wire() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let options = SandboxDaemonOptions::default();
+        let handle = thread::spawn(move || serve_connection(server, &options));
+
+        client
+            .write_all(
+                b"{\"id\":\"req-claim\",\"command\":\"echo hi\",\"cwd\":\"/tmp\",\"repo_root\":\"/\",\"client_pid\":123,\"timeout_s\":12,\"uid\":0,\"payload_identity\":\"root\"}\n",
+            )
+            .unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut buf = String::new();
+        client.read_to_string(&mut buf).unwrap();
+        let _ = handle.join().unwrap();
+
+        assert!(
+            buf.contains("\"reason\":\"identity_validation_failed\""),
+            "{buf}"
+        );
+        assert!(buf.contains("client_uid_mismatch"), "{buf}");
+    }
+
+    #[test]
+    fn serve_connection_writes_worker_security_reason_without_rewriting() {
+        let temp = tempdir().unwrap();
+        let worker_path = temp.path().join("failing-worker.sh");
+        std::fs::write(
+            &worker_path,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":false,\"reason\":\"privilege_drop_failed\",\"error\":\"groups_mismatch\"}\n'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&worker_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&worker_path, perms).unwrap();
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let options = SandboxDaemonOptions {
+            socket_path: temp.path().join("sandbox.sock"),
+            limits: SandboxLimits::default(),
+            worker_program: Some(worker_path),
+        };
+        let handle = thread::spawn(move || serve_connection(server, &options));
+
+        client
+            .write_all(
+                b"{\"id\":\"req-drop\",\"command\":\"echo hi\",\"cwd\":\"/tmp\",\"repo_root\":\"/\",\"client_pid\":123,\"timeout_s\":12}\n",
+            )
+            .unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut buf = String::new();
+        client.read_to_string(&mut buf).unwrap();
+
+        let _ = handle.join().unwrap().unwrap();
+        assert!(buf.contains("\"reason\":\"privilege_drop_failed\""));
+        assert!(buf.contains("groups_mismatch"));
+        assert!(!buf.contains("sandbox_unavailable"));
+    }
+
+    #[test]
+    fn concurrent_connections_keep_identity_isolated() {
+        let root = RequestIdentity::from_peer_credentials(1, 0, 0);
+        let user = RequestIdentity::from_peer_credentials(2, 1000, 1000);
+        let temp = tempdir().unwrap();
+        let worker_path = temp.path().join("sleepy-worker.sh");
+        std::fs::write(
+            &worker_path,
+            "#!/bin/sh\ncat >/dev/null\nsleep 0.05\nprintf '{\"ok\":true,\"result\":{\"exit_code\":0,\"changes\":[]}}'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&worker_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&worker_path, perms).unwrap();
+        let options = SandboxDaemonOptions {
+            socket_path: temp.path().join("sandbox.sock"),
+            limits: SandboxLimits::default(),
+            worker_program: Some(worker_path),
+        };
+
+        let root_context = make_run_context(run_request("sudo id"), root, &options).unwrap();
+        let user_context = make_run_context(run_request("echo hi"), user, &options).unwrap();
+        assert_eq!(root_context.payload_identity, PayloadIdentity::Root);
+        assert_eq!(
+            user_context.payload_identity,
+            PayloadIdentity::User {
+                uid: 1000,
+                gid: 1000
+            }
+        );
+
+        let root_handle = {
+            let options = options.clone();
+            thread::spawn(move || {
+                execute_request(
+                    &decoded_request_with_claims("sudo id", ClientIdentityClaims::default()),
+                    root,
+                    &options,
+                )
+            })
+        };
+        let user_handle = {
+            let options = options.clone();
+            thread::spawn(move || {
+                execute_request(
+                    &decoded_request_with_claims("echo hi", ClientIdentityClaims::default()),
+                    user,
+                    &options,
+                )
+            })
+        };
+        assert!(root_handle.join().unwrap().is_ok());
+        assert!(user_handle.join().unwrap().is_ok());
     }
 
     #[test]

@@ -848,6 +848,7 @@ shell:
   confirm_dialog_tool: "工具："
   confirm_dialog_command: "命令："
   confirm_dialog_options: "[y] 允许一次   [a] 本会话记住   [r] 回复 AI 换方案   [n] 拒绝"
+  confirm_dialog_options_explicit: "[y] 允许一次   [r] 回复 AI 换方案   [n] 拒绝"
   confirm_dialog_question: "你的选择（默认 n）："
   confirm_choice_once: "允许一次"
   confirm_choice_remember: "本会话记住"
@@ -885,6 +886,7 @@ shell:
       no_additional_info: "未提供更多信息。"
 
     fallback:
+      privileged_preview_unavailable_confirm: "这条命令包含 sudo，当前沙箱无法完整预演。继续后将在真实系统中执行，可能修改系统文件或服务。是否继续？"
       sandbox_execute_failed: "命令预执行失败，无法检测命令风险，请确认后执行。"
       sandbox_timeout: "命令预执行超时，无法检测命令风险，请确认后执行。"
       sandbox_ipc_timeout: "等待命令预评估超时，无法检测命令风险，请确认后执行。"
@@ -1808,6 +1810,9 @@ security:
     sandbox_unavailable: "沙箱构建/执行失败，未能获取文件变更信息进行风险评估；将按“{action}”处理。"
     sandbox_exception: "沙箱执行异常，未能获取文件变更信息进行风险评估；将按“{action}”处理。"
     sandbox_failed: "沙箱执行失败，未能获取文件变更信息进行风险评估；将按“{action}”处理。"
+    privileged_preview_unavailable: "这条命令包含 sudo，当前沙箱无法完整预演。"
+    identity_validation_failed: "沙箱身份校验失败，已终止本次预演。"
+    privilege_drop_failed: "沙箱降权校验失败，已终止本次预演。"
     policy_fallback_rule_match: "沙箱按策略关闭时，命令 {command} 命中了 {count} 条兜底规则路径；按 {risk} 风险处理。"
 
   ai_risk:

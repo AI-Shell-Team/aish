@@ -1,4 +1,4 @@
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -17,15 +17,77 @@ use crate::sandbox::runtime::overlay::{
     read_host_mount_points_under, setup_overlay_plan, OverlayPlan, OverlayPlanBuilder,
     OverlayStrategy,
 };
-use crate::sandbox::types::{
-    PayloadIdentity, RequestIdentity, SandboxDeadline, SandboxResult, SandboxRunContext,
-};
-use crate::sudo::{strip_sudo_prefix, StrippedSudoCommand, SudoPayloadKind};
+use crate::sandbox::types::{PayloadIdentity, SandboxDeadline, SandboxResult, SandboxRunContext};
+use crate::sudo::command_contains_sudo;
 
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const BASH_PATH: &str = "/usr/bin/bash";
 const SETPRIV_PATH: &str = "/usr/bin/setpriv";
 const SINGLE_REPO_RUNTIME_BIND_ROOTS: [&str; 5] = ["/usr", "/bin", "/lib", "/lib64", "/etc"];
+
+pub(crate) const PRIVDROP_GUARD_START_MARKER: &str = "AISH_SANDBOX_GUARD_START";
+pub(crate) const PRIVDROP_GUARD_FAIL_PREFIX: &str = "AISH_SANDBOX_GUARD_FAIL:";
+pub(crate) const PRIVDROP_WRAPPER_DONE_PREFIX: &str = "AISH_SANDBOX_WRAPPER_DONE:";
+
+const PRIVDROP_GUARD_SCRIPT: &str = r#"fail() { printf 'AISH_SANDBOX_GUARD_FAIL:%s\n' "$1" >&2; exit 125; }
+want_uid=$1
+want_gid=$2
+want_groups=$3
+cmd=$4
+printf 'AISH_SANDBOX_GUARD_START\n' >&2
+declare -A st=()
+while IFS=: read -r key value; do
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  value="${value//$'\t'/ }"
+  st[$key]=$value
+done < /proc/self/status
+check_four() {
+  local name=$1 expected=$2
+  local -a parts=()
+  read -r -a parts <<< "${st[$name]:-}"
+  [ "${#parts[@]}" -eq 4 ] || fail "${name,,}_missing"
+  local part
+  for part in "${parts[@]}"; do
+    [ "$part" = "$expected" ] || fail "${name,,}_mismatch"
+  done
+}
+check_four Uid "$want_uid"
+check_four Gid "$want_gid"
+[[ "${st[NoNewPrivs]:-}" = "1" ]] || fail "no_new_privs"
+for name in CapInh CapPrm CapEff CapAmb CapBnd; do
+  [[ "${st[$name]:-}" =~ ^0+$ ]] || fail "${name,,}"
+done
+if [ "$want_groups" = "-" ]; then
+  [ -z "${st[Groups]:-}" ] || fail "groups_mismatch"
+else
+  want_groups="${want_groups//,/ }"
+  [ "${st[Groups]:-}" = "$want_groups" ] || fail "groups_mismatch"
+fi
+for fd in /proc/self/fd/*; do
+  case "${fd##*/}" in
+    0|1|2) ;;
+    *) [ -e "$fd" ] && fail "unexpected_fd_${fd##*/}" ;;
+  esac
+done
+exec /usr/bin/bash -lc "$cmd"
+"#;
+
+const PRIVDROP_WRAPPER_SCRIPT: &str = r#"uid=$1
+gid=$2
+groups=$3
+guard=$4
+cmd=$5
+if [ "$groups" = "-" ]; then
+  group_args=(--clear-groups)
+else
+  group_args=(--groups "$groups")
+fi
+/usr/bin/setpriv --reuid "$uid" --regid "$gid" "${group_args[@]}" --inh-caps=-all --ambient-caps=-all --bounding-set=-all --nnp /usr/bin/bash --noprofile --norc -c "$guard" aish-sandbox-guard "$uid" "$gid" "$groups" "$cmd"
+status=$?
+printf 'AISH_SANDBOX_WRAPPER_DONE:%s\n' "$status" >&2
+exit "$status"
+"#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PayloadCommand {
@@ -64,6 +126,7 @@ struct TruncatedOutput {
 struct ProcessOutput {
     exit_status: ExitStatus,
     stdout: TruncatedOutput,
+    stderr: TruncatedOutput,
 }
 
 #[derive(Debug)]
@@ -177,6 +240,11 @@ pub(crate) fn execute_worker_context_with_runtime(
         let _ = run_guard.close();
     })?;
 
+    if let Some(error) = privilege_drop_failure_from_output(&output) {
+        let _ = run_guard.close();
+        return Err(error);
+    }
+
     let collected = collect_changes(&plan, context.limits).inspect_err(|_error| {
         let _ = run_guard.close();
     })?;
@@ -273,6 +341,22 @@ pub(crate) fn run_worker_from_reader_writer(
 }
 
 pub(crate) fn run_sandbox_worker_stdio() -> std::io::Result<()> {
+    // The worker is an internal component started only by the root
+    // aish-sandbox daemon over its private stdin pipe. Reject direct
+    // invocation by a non-root user before touching any mount namespaces.
+    if unsafe { libc::geteuid() } != 0 {
+        let response = serde_json::to_vec(&SandboxWorkerFailureResponse {
+            ok: false,
+            reason: SandboxReason::IdentityValidationFailed,
+            error: "sandbox_worker_requires_root_daemon".to_string(),
+        })
+        .map_err(std::io::Error::other)?;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&response)?;
+        stdout.write_all(b"\n")?;
+        return Ok(());
+    }
+
     let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
     run_worker_from_reader_writer(&mut stdin, &mut stdout)
@@ -357,8 +441,28 @@ fn decode_worker_request(reader: &mut impl Read) -> Result<SandboxRunContext, Sa
         ));
     }
 
-    serde_json::from_str::<SandboxRunContext>(&raw)
-        .map_err(|_| SandboxError::with_details(SandboxReason::BadRequest, "invalid_json"))
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|_| SandboxError::with_details(SandboxReason::BadRequest, "invalid_json"))?;
+    let Some(object) = value.as_object() else {
+        return Err(SandboxError::with_details(
+            SandboxReason::BadRequest,
+            "invalid_json",
+        ));
+    };
+    for field in ["request_identity", "payload_identity", "resolved_command"] {
+        if object.get(field).is_none_or(serde_json::Value::is_null) {
+            return Err(SandboxError::with_details(
+                SandboxReason::IdentityValidationFailed,
+                format!("missing_identity_context: {field}"),
+            ));
+        }
+    }
+    serde_json::from_value::<SandboxRunContext>(value).map_err(|_| {
+        SandboxError::with_details(
+            SandboxReason::IdentityValidationFailed,
+            "invalid_worker_context",
+        )
+    })
 }
 
 fn decode_worker_response(raw: &str) -> Result<SandboxResult, SandboxError> {
@@ -391,52 +495,55 @@ fn decode_worker_response(raw: &str) -> Result<SandboxResult, SandboxError> {
 fn resolve_payload_execution(
     context: &SandboxRunContext,
 ) -> Result<ResolvedPayloadExecution, SandboxError> {
-    let stripped = strip_sudo_prefix(&context.request.command);
-    if stripped.sudo_detected && !stripped.ok {
-        return Err(SandboxError::with_details(
-            SandboxReason::SandboxExecuteFailed,
-            "sudo_without_command",
-        ));
-    }
-
-    let payload_identity = match context.payload_identity {
-        Some(payload_identity) => payload_identity,
-        None => {
-            let request_identity = context.request_identity.ok_or_else(|| {
-                SandboxError::with_details(
-                    SandboxReason::SandboxExecuteFailed,
-                    "missing_request_identity",
-                )
-            })?;
-            payload_identity_from_sudo(request_identity, &stripped)?
-        }
-    };
-
+    validate_payload_identity(context)?;
     Ok(ResolvedPayloadExecution {
-        command: if stripped.sudo_detected {
-            stripped.command
-        } else {
-            context.request.command.clone()
-        },
-        payload_identity,
+        command: context.resolved_command.clone(),
+        payload_identity: context.payload_identity,
     })
 }
 
-fn payload_identity_from_sudo(
-    request_identity: RequestIdentity,
-    stripped: &StrippedSudoCommand,
-) -> Result<PayloadIdentity, SandboxError> {
-    match stripped
-        .payload_kind()
-        .map_err(|detail| SandboxError::with_details(SandboxReason::SandboxExecuteFailed, detail))?
-    {
-        SudoPayloadKind::NotSudo => Ok(PayloadIdentity::User {
-            uid: request_identity.uid,
-            gid: request_identity.gid,
-        }),
-        SudoPayloadKind::Root => Ok(PayloadIdentity::Root),
-        SudoPayloadKind::User { uid, gid } => Ok(PayloadIdentity::User { uid, gid }),
+fn validate_payload_identity(context: &SandboxRunContext) -> Result<(), SandboxError> {
+    let peer = context.request_identity;
+    if peer.pid == 0 || peer.uid == u32::MAX || peer.gid == u32::MAX {
+        return Err(SandboxError::with_details(
+            SandboxReason::IdentityValidationFailed,
+            "invalid_request_identity",
+        ));
     }
+    if let PayloadIdentity::User { uid, gid } = context.payload_identity {
+        if uid == u32::MAX || gid == u32::MAX {
+            return Err(SandboxError::with_details(
+                SandboxReason::IdentityValidationFailed,
+                "invalid_payload_identity",
+            ));
+        }
+    }
+
+    if peer.uid != 0 {
+        match context.payload_identity {
+            PayloadIdentity::User { uid, gid } if uid == peer.uid && gid == peer.gid => {}
+            _ => {
+                return Err(SandboxError::with_details(
+                    SandboxReason::IdentityValidationFailed,
+                    "payload_identity_mismatch",
+                ));
+            }
+        }
+        if context.resolved_command != context.request.command {
+            return Err(SandboxError::with_details(
+                SandboxReason::IdentityValidationFailed,
+                "resolved_command_mismatch",
+            ));
+        }
+        if command_contains_sudo(&context.request.command) {
+            return Err(SandboxError::with_details(
+                SandboxReason::IdentityValidationFailed,
+                "sudo_in_non_root_context",
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 fn build_payload_command(
@@ -460,21 +567,9 @@ fn build_payload_command(
     append_payload_home(&mut args, payload_identity);
 
     match payload_identity {
-        PayloadIdentity::User { uid, gid } => {
-            args.extend([
-                SETPRIV_PATH.to_string(),
-                "--reuid".to_string(),
-                uid.to_string(),
-                "--regid".to_string(),
-                gid.to_string(),
-                "--clear-groups".to_string(),
-                "--inh-caps=-all".to_string(),
-                BASH_PATH.to_string(),
-                "-lc".to_string(),
-                command.to_string(),
-            ]);
-        }
         PayloadIdentity::Root => {
+            // Root callers using sudo keep the previous capability-whitelisted
+            // root semantics.
             args.push("--cap-drop".to_string());
             args.push("ALL".to_string());
             for cap in ["CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_CHOWN", "CAP_FSETID"] {
@@ -487,12 +582,160 @@ fn build_payload_command(
                 command.to_string(),
             ]);
         }
+        PayloadIdentity::User { uid: 0, gid } => {
+            // A root peer's plain command keeps the previous root behavior.
+            args.extend([
+                SETPRIV_PATH.to_string(),
+                "--reuid".to_string(),
+                "0".to_string(),
+                "--regid".to_string(),
+                gid.to_string(),
+                "--clear-groups".to_string(),
+                "--inh-caps=-all".to_string(),
+                BASH_PATH.to_string(),
+                "-lc".to_string(),
+                command.to_string(),
+            ]);
+        }
+        PayloadIdentity::User { uid, gid } => {
+            let groups = supplementary_groups_for_uid(uid, gid);
+            let groups_arg = if groups.is_empty() {
+                "-".to_string()
+            } else {
+                groups
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+
+            // Unset shell startup hooks before running the trusted root wrapper so
+            // no shell startup file can run before the privilege drop.
+            args.extend([
+                "--unsetenv".to_string(),
+                "BASH_ENV".to_string(),
+                "--unsetenv".to_string(),
+                "ENV".to_string(),
+                BASH_PATH.to_string(),
+                "--noprofile".to_string(),
+                "--norc".to_string(),
+                "-c".to_string(),
+                PRIVDROP_WRAPPER_SCRIPT.to_string(),
+                "aish-sandbox-drop".to_string(),
+                uid.to_string(),
+                gid.to_string(),
+                groups_arg,
+                PRIVDROP_GUARD_SCRIPT.to_string(),
+                command.to_string(),
+            ]);
+        }
     }
 
     PayloadCommand {
         program: "bwrap".to_string(),
         args,
     }
+}
+
+fn supplementary_groups_for_uid(uid: u32, primary_gid: u32) -> Vec<u32> {
+    // SO_PEERCRED only carries pid/uid/gid, not supplementary groups. Derive
+    // them from the trusted host NSS account database for the target UID and
+    // never inherit the root daemon's groups. If the lookup fails, clear all
+    // supplementary groups (least privilege).
+    let Some((name, passwd_primary_gid)) = resolve_passwd_name_and_gid(uid) else {
+        return Vec::new();
+    };
+    let Ok(c_name) = CString::new(name) else {
+        return Vec::new();
+    };
+
+    let mut capacity: libc::c_int = 32;
+    loop {
+        let mut groups = vec![0 as libc::gid_t; capacity.max(0) as usize];
+        let mut ngroups = capacity;
+        let rc = unsafe {
+            libc::getgrouplist(
+                c_name.as_ptr(),
+                passwd_primary_gid as libc::gid_t,
+                groups.as_mut_ptr(),
+                &mut ngroups,
+            )
+        };
+        if rc >= 0 {
+            groups.truncate(ngroups.max(0) as usize);
+            groups.retain(|gid| *gid != primary_gid);
+            groups.sort_unstable();
+            groups.dedup();
+            return groups;
+        }
+        if ngroups <= capacity || capacity >= 4096 {
+            return Vec::new();
+        }
+        capacity = ngroups;
+    }
+}
+
+fn resolve_passwd_name_and_gid(uid: u32) -> Option<(String, u32)> {
+    let mut pwd = libc::passwd {
+        pw_name: std::ptr::null_mut(),
+        pw_passwd: std::ptr::null_mut(),
+        pw_uid: 0,
+        pw_gid: 0,
+        pw_gecos: std::ptr::null_mut(),
+        pw_dir: std::ptr::null_mut(),
+        pw_shell: std::ptr::null_mut(),
+    };
+    let mut result = std::ptr::null_mut();
+    let mut buffer = vec![0_u8; 16384];
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut pwd,
+            buffer.as_mut_ptr() as *mut libc::c_char,
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
+        return None;
+    }
+    let name = unsafe { CStr::from_ptr(pwd.pw_name) }
+        .to_string_lossy()
+        .into_owned();
+    Some((name, pwd.pw_gid))
+}
+
+fn privilege_drop_failure_from_output(output: &ProcessOutput) -> Option<SandboxError> {
+    let stderr = &output.stderr.text;
+    if let Some(index) = stderr.find(PRIVDROP_GUARD_FAIL_PREFIX) {
+        let stage = stderr[index + PRIVDROP_GUARD_FAIL_PREFIX.len()..]
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim();
+        let stage = if stage.is_empty() {
+            "unknown".to_string()
+        } else {
+            stage
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+                .take(64)
+                .collect::<String>()
+        };
+        return Some(SandboxError::with_details(
+            SandboxReason::PrivilegeDropFailed,
+            stage,
+        ));
+    }
+    if stderr.contains(PRIVDROP_WRAPPER_DONE_PREFIX)
+        && !stderr.contains(PRIVDROP_GUARD_START_MARKER)
+    {
+        return Some(SandboxError::with_details(
+            SandboxReason::PrivilegeDropFailed,
+            "setpriv_failed",
+        ));
+    }
+    None
 }
 
 fn append_payload_home(args: &mut Vec<String>, payload_identity: PayloadIdentity) {
@@ -620,11 +863,12 @@ fn wait_for_child_output(
     };
 
     let stdout = join_output_reader(stdout_reader)?;
-    let _ = join_output_reader(stderr_reader)?;
+    let stderr = join_output_reader(stderr_reader)?;
 
     Ok(ProcessOutput {
         exit_status,
         stdout,
+        stderr,
     })
 }
 
@@ -698,8 +942,11 @@ mod tests {
 
     use super::{
         build_payload_command, create_temp_root, execute_worker_context_with_runtime,
-        run_worker_from_reader_writer, spawn_worker_process, PayloadCommand, WorkerHandle,
-        WorkerRuntime, BASH_PATH, SETPRIV_PATH,
+        privilege_drop_failure_from_output, run_worker_from_reader_writer, spawn_worker_process,
+        supplementary_groups_for_uid, PayloadCommand, ProcessOutput, TruncatedOutput, WorkerHandle,
+        WorkerRuntime, BASH_PATH, PRIVDROP_GUARD_FAIL_PREFIX, PRIVDROP_GUARD_SCRIPT,
+        PRIVDROP_GUARD_START_MARKER, PRIVDROP_WRAPPER_DONE_PREFIX, PRIVDROP_WRAPPER_SCRIPT,
+        SETPRIV_PATH,
     };
     use crate::sandbox::error::SandboxReason;
     use crate::sandbox::runtime::mount::{MountCall, MountExecutor};
@@ -746,7 +993,12 @@ mod tests {
         }
     }
 
-    fn sample_context(command: &str) -> SandboxRunContext {
+    fn context_with(
+        command: &str,
+        resolved_command: &str,
+        request_identity: RequestIdentity,
+        payload_identity: PayloadIdentity,
+    ) -> SandboxRunContext {
         SandboxRunContext {
             request: SandboxRunRequest {
                 id: "req-1".to_string(),
@@ -758,9 +1010,22 @@ mod tests {
             },
             limits: SandboxLimits::default(),
             socket_path: None,
-            request_identity: Some(RequestIdentity::from_peer_credentials(42, 1000, 1001)),
-            payload_identity: None,
+            request_identity,
+            payload_identity,
+            resolved_command: resolved_command.to_string(),
         }
+    }
+
+    fn sample_context(command: &str) -> SandboxRunContext {
+        context_with(
+            command,
+            command,
+            RequestIdentity::from_peer_credentials(42, 1000, 1001),
+            PayloadIdentity::User {
+                uid: 1000,
+                gid: 1001,
+            },
+        )
     }
 
     #[test]
@@ -800,7 +1065,7 @@ mod tests {
     }
 
     #[test]
-    fn build_payload_command_uses_setpriv_for_user_payload() {
+    fn build_payload_command_uses_full_drop_for_user_payload() {
         let temp = tempdir().unwrap();
         let plan = crate::sandbox::runtime::overlay::OverlayPlanBuilder::new(
             "/repo",
@@ -820,8 +1085,45 @@ mod tests {
         );
 
         assert_eq!(command.program, "bwrap");
-        assert!(command.args.iter().any(|arg| arg == SETPRIV_PATH));
-        assert!(command.args.iter().any(|arg| arg == "--reuid"));
+        assert!(command
+            .args
+            .iter()
+            .any(|arg| arg == PRIVDROP_WRAPPER_SCRIPT));
+        assert!(command.args.iter().any(|arg| arg == PRIVDROP_GUARD_SCRIPT));
+        assert!(PRIVDROP_WRAPPER_SCRIPT.contains(SETPRIV_PATH));
+        for expected in [
+            "--reuid",
+            "--regid",
+            "--groups",
+            "--clear-groups",
+            "--inh-caps=-all",
+            "--ambient-caps=-all",
+            "--bounding-set=-all",
+            "--nnp",
+        ] {
+            assert!(
+                PRIVDROP_WRAPPER_SCRIPT.contains(expected),
+                "missing setpriv option: {expected}"
+            );
+        }
+        for expected in [
+            "NoNewPrivs",
+            "CapInh",
+            "CapPrm",
+            "CapEff",
+            "CapAmb",
+            "CapBnd",
+            "Uid",
+            "Gid",
+            "Groups",
+        ] {
+            assert!(PRIVDROP_GUARD_SCRIPT.contains(expected));
+        }
+        assert!(payload_has_flag(&command.args, "--unsetenv", "BASH_ENV"));
+        assert!(payload_has_flag(&command.args, "--unsetenv", "ENV"));
+        // P0 intentionally preserves the existing network/PID behavior.
+        assert!(!command.args.iter().any(|arg| arg == "--unshare-net"));
+        assert!(!command.args.iter().any(|arg| arg == "--unshare-pid"));
         assert!(command.args.windows(3).any(|window| {
             window[0] == "--setenv" && window[1] == "HOME" && window[2] != "/root"
         }));
@@ -850,6 +1152,38 @@ mod tests {
         assert!(command.args.windows(3).any(|window| {
             window[0] == "--setenv" && window[1] == "HOME" && window[2] == "/root"
         }));
+        assert_eq!(command.args.last().map(String::as_str), Some("echo hi"));
+    }
+
+    #[test]
+    fn build_payload_command_preserves_root_behavior_for_uid_zero_user_identity() {
+        let temp = tempdir().unwrap();
+        let plan = crate::sandbox::runtime::overlay::OverlayPlanBuilder::new(
+            "/repo",
+            "/repo",
+            temp.path(),
+        )
+        .build()
+        .unwrap();
+
+        let command =
+            build_payload_command(&plan, "echo hi", PayloadIdentity::User { uid: 0, gid: 0 });
+
+        assert!(!command
+            .args
+            .iter()
+            .any(|arg| arg == PRIVDROP_WRAPPER_SCRIPT));
+        assert!(!command.args.iter().any(|arg| arg == "--cap-drop"));
+        assert!(command
+            .args
+            .windows(2)
+            .any(|window| window[0] == SETPRIV_PATH && window[1] == "--reuid"));
+        assert!(command
+            .args
+            .windows(2)
+            .any(|window| window[0] == "--reuid" && window[1] == "0"));
+        assert!(!command.args.iter().any(|arg| arg == "--unshare-net"));
+        assert!(!command.args.iter().any(|arg| arg == "--unshare-pid"));
         assert_eq!(command.args.last().map(String::as_str), Some("echo hi"));
     }
 
@@ -908,75 +1242,205 @@ mod tests {
     }
 
     #[test]
-    fn execute_worker_context_uses_root_identity_for_sudo() {
+    fn execute_worker_context_uses_root_branch_for_root_caller_sudo() {
         let seen_commands = Arc::new(Mutex::new(Vec::new()));
         let runtime = FakeRuntime {
             seen_commands: seen_commands.clone(),
             script: "printf 'abcdef'; printf 'xyz' >&2",
         };
-        let context = sample_context("sudo echo hi");
+        let context = context_with(
+            "sudo echo hi",
+            "echo hi",
+            RequestIdentity::from_peer_credentials(42, 0, 0),
+            PayloadIdentity::Root,
+        );
 
         let result = execute_worker_context_with_runtime(&context, &runtime).unwrap();
 
         assert_eq!(result.exit_code, 0);
         let command = seen_commands.lock().unwrap().pop().unwrap();
-        assert!(!command.args.iter().any(|arg| arg == SETPRIV_PATH));
+        assert!(!command
+            .args
+            .iter()
+            .any(|arg| arg == PRIVDROP_WRAPPER_SCRIPT));
         assert_root_payload_capability_whitelist(&command.args);
         assert_eq!(command.args.last().map(String::as_str), Some("echo hi"));
     }
 
     #[test]
-    fn execute_worker_context_uses_setpriv_for_sudo_user() {
+    fn execute_worker_context_uses_full_drop_for_root_caller_sudo_user() {
         let seen_commands = Arc::new(Mutex::new(Vec::new()));
         let runtime = FakeRuntime {
             seen_commands: seen_commands.clone(),
             script: "printf ok",
         };
-        let context = sample_context("sudo -u 65534 echo hi");
+        let context = context_with(
+            "sudo -u 65534 echo hi",
+            "echo hi",
+            RequestIdentity::from_peer_credentials(42, 0, 0),
+            PayloadIdentity::User {
+                uid: 65534,
+                gid: 65534,
+            },
+        );
 
         let result = execute_worker_context_with_runtime(&context, &runtime).unwrap();
 
         assert_eq!(result.exit_code, 0);
         let command = seen_commands.lock().unwrap().pop().unwrap();
-        assert!(command.args.iter().any(|arg| arg == SETPRIV_PATH));
         assert!(command
             .args
-            .windows(2)
-            .any(|window| window[0] == "--reuid" && window[1] == "65534"));
-        assert!(!command.args.iter().any(|arg| arg == "--cap-drop"));
+            .iter()
+            .any(|arg| arg == PRIVDROP_WRAPPER_SCRIPT));
         assert_eq!(command.args.last().map(String::as_str), Some("echo hi"));
+        assert!(!command.args.iter().any(|arg| arg == "--cap-drop"));
+        // The uid/gid/groups are passed to the root wrapper, which invokes setpriv.
+        let wrapper_index = command
+            .args
+            .iter()
+            .position(|arg| arg == PRIVDROP_WRAPPER_SCRIPT)
+            .expect("wrapper script");
+        assert_eq!(
+            command.args.get(wrapper_index + 2),
+            Some(&"65534".to_string())
+        );
+        assert_eq!(
+            command.args.get(wrapper_index + 3),
+            Some(&"65534".to_string())
+        );
     }
 
     #[test]
-    fn execute_worker_context_keeps_root_for_sudo_u_root() {
+    fn execute_worker_context_rejects_non_root_sudo_context() {
         let seen_commands = Arc::new(Mutex::new(Vec::new()));
         let runtime = FakeRuntime {
             seen_commands: seen_commands.clone(),
             script: "printf ok",
         };
-        let context = sample_context("sudo -u root echo hi");
+        let context = sample_context("sudo echo hi");
 
-        execute_worker_context_with_runtime(&context, &runtime).unwrap();
+        let error = execute_worker_context_with_runtime(&context, &runtime).unwrap_err();
 
-        let command = seen_commands.lock().unwrap().pop().unwrap();
-        assert!(!command.args.iter().any(|arg| arg == SETPRIV_PATH));
-        assert_root_payload_capability_whitelist(&command.args);
+        assert_eq!(error.reason(), SandboxReason::IdentityValidationFailed);
+        assert_eq!(error.details(), Some("sudo_in_non_root_context"));
+        assert!(seen_commands.lock().unwrap().is_empty());
     }
 
     #[test]
-    fn execute_worker_context_rejects_unknown_sudo_user() {
+    fn execute_worker_context_rejects_non_root_root_identity() {
+        let seen_commands = Arc::new(Mutex::new(Vec::new()));
+        let runtime = FakeRuntime {
+            seen_commands: seen_commands.clone(),
+            script: "printf ok",
+        };
+        let context = context_with(
+            "echo hi",
+            "echo hi",
+            RequestIdentity::from_peer_credentials(42, 1000, 1001),
+            PayloadIdentity::Root,
+        );
+
+        let error = execute_worker_context_with_runtime(&context, &runtime).unwrap_err();
+
+        assert_eq!(error.reason(), SandboxReason::IdentityValidationFailed);
+        assert_eq!(error.details(), Some("payload_identity_mismatch"));
+        assert!(seen_commands.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn execute_worker_context_rejects_non_root_uid_or_gid_mismatch() {
+        let seen_commands = Arc::new(Mutex::new(Vec::new()));
+        let runtime = FakeRuntime {
+            seen_commands: seen_commands.clone(),
+            script: "printf ok",
+        };
+        let identity = RequestIdentity::from_peer_credentials(42, 1000, 1001);
+        for payload in [
+            PayloadIdentity::User {
+                uid: 1001,
+                gid: 1001,
+            },
+            PayloadIdentity::User {
+                uid: 1000,
+                gid: 1002,
+            },
+        ] {
+            let context = context_with("echo hi", "echo hi", identity, payload);
+            let error = execute_worker_context_with_runtime(&context, &runtime).unwrap_err();
+            assert_eq!(error.reason(), SandboxReason::IdentityValidationFailed);
+            assert_eq!(error.details(), Some("payload_identity_mismatch"));
+        }
+        assert!(seen_commands.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn execute_worker_context_rejects_non_root_resolved_command_mismatch() {
+        let seen_commands = Arc::new(Mutex::new(Vec::new()));
+        let runtime = FakeRuntime {
+            seen_commands: seen_commands.clone(),
+            script: "printf ok",
+        };
+        let identity = RequestIdentity::from_peer_credentials(42, 1000, 1001);
+        let context = context_with(
+            "echo hi",
+            "id",
+            identity,
+            PayloadIdentity::User {
+                uid: 1000,
+                gid: 1001,
+            },
+        );
+
+        let error = execute_worker_context_with_runtime(&context, &runtime).unwrap_err();
+
+        assert_eq!(error.reason(), SandboxReason::IdentityValidationFailed);
+        assert_eq!(error.details(), Some("resolved_command_mismatch"));
+        assert!(seen_commands.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn worker_rejects_context_missing_identity_fields() {
+        for field in ["request_identity", "payload_identity", "resolved_command"] {
+            let mut value = serde_json::to_value(sample_context("echo hi")).unwrap();
+            value.as_object_mut().unwrap().remove(field);
+            let raw = serde_json::to_vec(&value).unwrap();
+            let mut input = raw.as_slice();
+            let mut output = Vec::new();
+
+            run_worker_from_reader_writer(&mut input, &mut output).unwrap();
+
+            let text = String::from_utf8(output).unwrap();
+            assert!(
+                text.contains("\"reason\":\"identity_validation_failed\""),
+                "field={field}, output={text}"
+            );
+            assert!(
+                text.contains(&format!("missing_identity_context: {field}")),
+                "field={field}, output={text}"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_rejects_invalid_request_identity() {
+        let identity = RequestIdentity::from_peer_credentials(0, 1000, 1001);
+        let context = context_with(
+            "echo hi",
+            "echo hi",
+            identity,
+            PayloadIdentity::User {
+                uid: 1000,
+                gid: 1001,
+            },
+        );
         let runtime = FakeRuntime {
             seen_commands: Arc::new(Mutex::new(Vec::new())),
             script: "printf ok",
         };
-        let error = execute_worker_context_with_runtime(
-            &sample_context("sudo -u aish-no-such-user-xyz echo hi"),
-            &runtime,
-        )
-        .unwrap_err();
 
-        assert_eq!(error.reason(), SandboxReason::SandboxExecuteFailed);
-        assert_eq!(error.details(), Some("sudo_unknown_user"));
+        let error = execute_worker_context_with_runtime(&context, &runtime).unwrap_err();
+        assert_eq!(error.reason(), SandboxReason::IdentityValidationFailed);
+        assert_eq!(error.details(), Some("invalid_request_identity"));
     }
 
     #[test]
@@ -997,18 +1461,116 @@ mod tests {
     }
 
     #[test]
-    fn execute_worker_context_rejects_sudo_without_command() {
+    fn worker_guard_rejects_unsafe_state_before_user_command() {
+        let temp = tempdir().unwrap();
+        let marker = temp.path().join("user-command-ran");
+        let expected_uid = unsafe { libc::getuid() }.wrapping_add(1);
+        let expected_gid = unsafe { libc::getgid() };
+        let output = Command::new(BASH_PATH)
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                PRIVDROP_GUARD_SCRIPT,
+                "aish-sandbox-guard",
+            ])
+            .arg(expected_uid.to_string())
+            .arg(expected_gid.to_string())
+            .arg("-")
+            .arg(format!("touch '{}'", marker.display()))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(125));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(PRIVDROP_GUARD_START_MARKER), "{stderr}");
+        assert!(stderr.contains(PRIVDROP_GUARD_FAIL_PREFIX), "{stderr}");
+        assert!(stderr.contains("uid_mismatch"), "{stderr}");
+        assert!(
+            !marker.exists(),
+            "user command must not start on guard failure"
+        );
+    }
+
+    fn process_output_with_stderr(stderr: &str) -> ProcessOutput {
+        ProcessOutput {
+            exit_status: Command::new("true").status().unwrap(),
+            stdout: TruncatedOutput {
+                text: String::new(),
+                truncated: false,
+            },
+            stderr: TruncatedOutput {
+                text: stderr.to_string(),
+                truncated: false,
+            },
+        }
+    }
+
+    #[test]
+    fn privilege_drop_failure_mapping_distinguishes_guard_and_setpriv_failures() {
+        let guard = process_output_with_stderr(&format!(
+            "{PRIVDROP_GUARD_START_MARKER}\n{PRIVDROP_GUARD_FAIL_PREFIX}groups_mismatch\n{PRIVDROP_WRAPPER_DONE_PREFIX}125\n"
+        ));
+        let error = privilege_drop_failure_from_output(&guard).unwrap();
+        assert_eq!(error.reason(), SandboxReason::PrivilegeDropFailed);
+        assert_eq!(error.details(), Some("groups_mismatch"));
+
+        let setpriv = process_output_with_stderr(&format!("{PRIVDROP_WRAPPER_DONE_PREFIX}1\n"));
+        let error = privilege_drop_failure_from_output(&setpriv).unwrap();
+        assert_eq!(error.reason(), SandboxReason::PrivilegeDropFailed);
+        assert_eq!(error.details(), Some("setpriv_failed"));
+
+        let normal = process_output_with_stderr(&format!(
+            "{PRIVDROP_GUARD_START_MARKER}\n{PRIVDROP_WRAPPER_DONE_PREFIX}7\n"
+        ));
+        assert!(privilege_drop_failure_from_output(&normal).is_none());
+
+        let bwrap_error =
+            process_output_with_stderr("bwrap: setting up uid map: Permission denied\n");
+        assert!(privilege_drop_failure_from_output(&bwrap_error).is_none());
+    }
+
+    #[test]
+    fn execute_worker_context_maps_guard_failure_to_privilege_drop_failed() {
         let seen_commands = Arc::new(Mutex::new(Vec::new()));
         let runtime = FakeRuntime {
-            seen_commands,
-            script: "printf ok",
+            seen_commands: seen_commands.clone(),
+            script: "printf 'AISH_SANDBOX_GUARD_START\\nAISH_SANDBOX_GUARD_FAIL:cap_eff\\nAISH_SANDBOX_WRAPPER_DONE:125\\n' >&2; exit 125",
         };
 
-        let error = execute_worker_context_with_runtime(&sample_context("sudo -u root"), &runtime)
-            .unwrap_err();
+        let error =
+            execute_worker_context_with_runtime(&sample_context("echo hi"), &runtime).unwrap_err();
 
-        assert_eq!(error.reason(), SandboxReason::SandboxExecuteFailed);
-        assert_eq!(error.details(), Some("sudo_without_command"));
+        assert_eq!(error.reason(), SandboxReason::PrivilegeDropFailed);
+        assert_eq!(error.details(), Some("cap_eff"));
+        assert_eq!(seen_commands.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn execute_worker_context_maps_setpriv_failure_to_privilege_drop_failed() {
+        let runtime = FakeRuntime {
+            seen_commands: Arc::new(Mutex::new(Vec::new())),
+            script: "printf 'setpriv: failed\\nAISH_SANDBOX_WRAPPER_DONE:1\\n' >&2; exit 1",
+        };
+
+        let error =
+            execute_worker_context_with_runtime(&sample_context("echo hi"), &runtime).unwrap_err();
+
+        assert_eq!(error.reason(), SandboxReason::PrivilegeDropFailed);
+        assert_eq!(error.details(), Some("setpriv_failed"));
+    }
+
+    #[test]
+    fn supplementary_groups_are_sorted_deduped_and_exclude_primary() {
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        let groups = supplementary_groups_for_uid(uid, gid);
+
+        assert!(groups.windows(2).all(|window| window[0] < window[1]));
+        assert!(!groups.contains(&gid));
+        assert!(supplementary_groups_for_uid(u32::MAX, 0).is_empty());
     }
 
     #[test]

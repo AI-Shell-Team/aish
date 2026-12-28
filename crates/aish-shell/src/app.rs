@@ -20617,6 +20617,10 @@ fn render_security_context_panel(
 ) -> (aish_llm::ApprovalChoice, bool) {
     let panel = build_security_panel(ctx);
     let rows = security_panel_rows(ctx);
+    let requires_explicit = ctx
+        .decision
+        .as_ref()
+        .is_some_and(|decision| decision.analysis.requires_explicit_confirmation);
     // Pause EscWatcher before CPR/ScrollUp so space reservation is reliable.
     let _input_guard = if interactive {
         Some(aish_tools::bash::acquire_interactive_input_guard())
@@ -20701,7 +20705,11 @@ fn render_security_context_panel(
         return (aish_llm::ApprovalChoice::Deny, false);
     }
 
-    let options_text = t("shell.confirm_dialog_options");
+    let options_text = if requires_explicit {
+        t("shell.confirm_dialog_options_explicit")
+    } else {
+        t("shell.confirm_dialog_options")
+    };
     let prompt_text = t("shell.confirm_dialog_question");
     let prompt_vis = ansi_display_width(&prompt_text);
 
@@ -20727,7 +20735,7 @@ fn render_security_context_panel(
         crossterm::cursor::MoveToColumn(col),
     );
     let _ = std::io::stdout().flush();
-    let (pressed, choice, from_remote) = read_approval_choice(remote_bridge);
+    let (pressed, choice, from_remote) = read_approval_choice(remote_bridge, requires_explicit);
     let echo_ch = match pressed {
         b'\r' | b'\n' => '↵',
         0 => '?',
@@ -21515,6 +21523,7 @@ fn read_raw_confirmation() -> bool {
 /// [`read_raw_confirmation`].
 fn read_approval_choice(
     remote_bridge: Option<&crate::agent_bridge::AgentBridge>,
+    requires_explicit: bool,
 ) -> (u8, aish_llm::ApprovalChoice, bool) {
     let _ig = aish_tools::bash::acquire_interactive_input_guard();
     // Actually enter input-raw mode for the read. Without this the terminal
@@ -21534,6 +21543,10 @@ fn read_approval_choice(
         {
             break match decision {
                 aish_agent::ApprovalDecision::Approve => {
+                    (b'y', aish_llm::ApprovalChoice::Once, true)
+                }
+                aish_agent::ApprovalDecision::RememberSession if requires_explicit => {
+                    // Privileged-preview confirmations are one-shot.
                     (b'y', aish_llm::ApprovalChoice::Once, true)
                 }
                 aish_agent::ApprovalDecision::RememberSession => {
@@ -21577,6 +21590,7 @@ fn read_approval_choice(
                 let ch = byte[0];
                 let choice = match ch {
                     b'y' | b'Y' => aish_llm::ApprovalChoice::Once,
+                    b'a' | b'A' if requires_explicit => aish_llm::ApprovalChoice::Deny,
                     b'a' | b'A' => aish_llm::ApprovalChoice::RememberSession,
                     b'r' | b'R' => aish_llm::ApprovalChoice::ReplyToAi,
                     _ => aish_llm::ApprovalChoice::Deny,
