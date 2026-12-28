@@ -1,12 +1,14 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aish_i18n;
 use aish_llm::{
-    CancellationToken, PreflightResult, PreflightSecurityContext, SecurityPanelMode, Tool,
-    ToolContext, ToolResult,
+    CancellationToken, LlmSession, PreflightResult, PreflightSecurityContext, SecurityPanelMode,
+    Tool, ToolContext, ToolResult,
 };
 use aish_pty::{BashOffloadSettings, BashOutputOffload, CancelToken, PtyExecutor};
 use aish_security::{
@@ -479,12 +481,26 @@ impl BashTool {
         }
     }
 
+    /// Apply vault and session redaction before offline preview truncation.
+    fn sanitize_before_offload(
+        &self,
+        text: &str,
+        redactor: Option<&dyn Fn(&str) -> String>,
+    ) -> String {
+        let (vault_redacted, _) = self.redact_output(text);
+        match redactor {
+            Some(redact) => redact(&vault_redacted),
+            None => vault_redacted,
+        }
+    }
+
     /// Execute via PersistentPty — supports Ctrl+Z/bg/fg job control.
     fn execute_via_persistent_pty(
         &self,
         command: &str,
         timeout_secs: Option<u64>,
         pty_arc: Arc<Mutex<aish_pty::PersistentPty>>,
+        redactor: Option<&dyn Fn(&str) -> String>,
     ) -> ToolResult {
         let interactive = needs_interactive(command);
         let cancel_token = Arc::new(CancelToken::new());
@@ -569,6 +585,7 @@ impl BashTool {
         match result {
             Ok((output, exit_code, _cwd)) => {
                 let raw_line_count = output.lines().count();
+                let safe_output = self.sanitize_before_offload(&output, redactor);
                 let session_uuid = uuid::Uuid::new_v4().to_string();
                 let cwd = std::env::current_dir()
                     .map(|p| p.to_string_lossy().to_string())
@@ -576,7 +593,7 @@ impl BashTool {
 
                 let settings = BashOffloadSettings::default();
                 let offloader = BashOutputOffload::new(&session_uuid, &cwd, settings);
-                let offload_result = offloader.render(&output, &"", command, exit_code);
+                let offload_result = offloader.render(&safe_output, &"", command, exit_code);
 
                 let output_text = crate::registry::format_tagged_result(
                     &offload_result.stdout_text,
@@ -613,7 +630,12 @@ impl BashTool {
     }
 
     /// Execute via one-shot PtyExecutor — original behavior.
-    fn execute_via_pty_executor(&self, command: &str, timeout_secs: Option<u64>) -> ToolResult {
+    fn execute_via_pty_executor(
+        &self,
+        command: &str,
+        timeout_secs: Option<u64>,
+        redactor: Option<&dyn Fn(&str) -> String>,
+    ) -> ToolResult {
         let interactive = needs_interactive(command);
         let executor = if interactive {
             PtyExecutor::new(CAPTURE_KEEP_BYTES)
@@ -663,6 +685,9 @@ impl BashTool {
 
         match result {
             Ok(result) => {
+                let raw_line_count = result.stdout.lines().count() + result.stderr.lines().count();
+                let safe_stdout = self.sanitize_before_offload(&result.stdout, redactor);
+                let safe_stderr = self.sanitize_before_offload(&result.stderr, redactor);
                 let session_uuid = uuid::Uuid::new_v4().to_string();
                 let cwd = std::env::current_dir()
                     .map(|p| p.to_string_lossy().to_string())
@@ -671,7 +696,7 @@ impl BashTool {
                 let settings = BashOffloadSettings::default();
                 let offloader = BashOutputOffload::new(&session_uuid, &cwd, settings);
                 let offload_result =
-                    offloader.render(&result.stdout, &result.stderr, command, result.exit_code);
+                    offloader.render(&safe_stdout, &safe_stderr, command, result.exit_code);
 
                 let output = crate::registry::format_tagged_result(
                     &offload_result.stdout_text,
@@ -680,7 +705,6 @@ impl BashTool {
                     offload_result.offload_payload.as_ref(),
                 );
 
-                let raw_line_count = result.stdout.lines().count() + result.stderr.lines().count();
                 let mut meta = serde_json::json!({
                     "raw_line_count": raw_line_count,
                 });
@@ -725,6 +749,23 @@ impl Tool for BashTool {
         prompt::PROMPT
     }
 
+    fn execute(&self, args: serde_json::Value) -> ToolResult {
+        self.execute_with_redactor(args, None)
+    }
+
+    fn execute_async_in_session<'a>(
+        &'a self,
+        args: serde_json::Value,
+        session: &'a LlmSession,
+    ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
+        Box::pin(async move {
+            self.execute_with_redactor(
+                args,
+                Some(&|text: &str| session.redact_sensitive_text(text)),
+            )
+        })
+    }
+
     fn preflight(&self, args: &serde_json::Value) -> PreflightResult {
         bash_preflight(self, args, false)
     }
@@ -737,7 +778,22 @@ impl Tool for BashTool {
         bash_preflight(self, args, ctx.policy.enforce_read_only_bash)
     }
 
-    fn execute(&self, args: serde_json::Value) -> ToolResult {
+    fn for_sub_session(&self, sub: &aish_llm::LlmSession) -> Option<std::sync::Arc<dyn Tool>> {
+        // Sub-agents get a dedicated bash instance bound to the child cancel token
+        // (parent→child cascade still cancels via forward_cancellation → sub token).
+        // Share PTY/vault slots so remote/secret wiring from the parent still works.
+        Some(Arc::new(
+            self.for_sub_session_token(sub.cancellation_token_arc()),
+        ))
+    }
+}
+
+impl BashTool {
+    fn execute_with_redactor(
+        &self,
+        args: serde_json::Value,
+        redactor: Option<&dyn Fn(&str) -> String>,
+    ) -> ToolResult {
         let raw_command = match args.get("command").and_then(|c| c.as_str()) {
             Some(cmd) => cmd,
             None => return ToolResult::error(aish_i18n::t("tools.bash.missing_command")),
@@ -759,28 +815,12 @@ impl Tool for BashTool {
             let guard = self.pty_slot.lock().unwrap();
             guard.clone()
         };
-        let mut result = if let Some(pty_arc) = pty_arc {
-            self.execute_via_persistent_pty(&command, timeout_secs, pty_arc)
+        if let Some(pty_arc) = pty_arc {
+            self.execute_via_persistent_pty(&command, timeout_secs, pty_arc, redactor)
         } else {
             // Fallback: one-shot PtyExecutor.
-            self.execute_via_pty_executor(&command, timeout_secs)
-        };
-
-        // Redact secret values from output before returning to AI, regardless
-        // of exit status: a failed command can still print secret values.
-        let (redacted, _) = self.redact_output(&result.output);
-        result.output = redacted;
-
-        result
-    }
-
-    fn for_sub_session(&self, sub: &aish_llm::LlmSession) -> Option<std::sync::Arc<dyn Tool>> {
-        // Sub-agents get a dedicated bash instance bound to the child cancel token
-        // (parent→child cascade still cancels via forward_cancellation → sub token).
-        // Share PTY/vault slots so remote/secret wiring from the parent still works.
-        Some(Arc::new(
-            self.for_sub_session_token(sub.cancellation_token_arc()),
-        ))
+            self.execute_via_pty_executor(&command, timeout_secs, redactor)
+        }
     }
 }
 
@@ -1027,6 +1067,36 @@ mod tests {
             !result.ok,
             "tool execution should report ok=false when the command is killed by timeout"
         );
+    }
+
+    #[tokio::test]
+    async fn test_bash_offload_preview_is_redacted_before_truncation() {
+        let secret = "ah-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let command = format!("printf '%1634s%s tail%400s\\n' '' '{secret}' ''");
+        let mut session = aish_llm::LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_tool_output_scanner(aish_security::secret::SecretScanner::new(&[]));
+        session.register_tool(Box::new(BashTool::new()));
+        let result = session
+            .execute_tool_by_name("bash", serde_json::json!({"command": command}))
+            .await
+            .expect("bash tool should be registered");
+
+        assert!(result.ok);
+        assert!(
+            result.output.contains("[REDACTED:api_key]"),
+            "preview must be derived from redacted output: {}",
+            result.output
+        );
+        assert!(!result.output.contains("ah-0123456789"));
+        let offload = result
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("offload"))
+            .expect("offloaded result metadata");
+        assert_eq!(offload["status"], "offloaded");
+        let stored = fs::read_to_string(offload["stdout_path"].as_str().unwrap()).unwrap();
+        assert!(stored.contains("[REDACTED:api_key]"));
+        assert!(!stored.contains(secret));
     }
 
     #[test]

@@ -385,7 +385,7 @@ shell:
     hint_chat_narrow: "↑↓ 滚动 [ ] 卡 y/n ⏎ 详情 Tab → 右栏"
     hint_side_narrow: "↑↓ 条目 x 停 d 删 ⏎ 详情 Tab → 输入"
     proactive_none: "—"
-    proactive_hint: "↑/↓ 选择 · u 有用 · n 没用 · s 稍后提醒 · m 不再提醒此类 · M 恢复 · Enter/Esc 关闭"
+    proactive_hint: "↑/↓ 选择 · u 有用 · n 没用 · s 稍后提醒 · m 不再提醒此类 · M 恢复 · Enter/Esc 返回 supervisor"
     proactive_feedback_useful: "有用"
     proactive_feedback_not_useful: "没用"
     proactive_feedback_not_now: "稍后提醒"
@@ -540,8 +540,8 @@ shell:
     kind_review: "已完成，等你复核"
     kind_retry: "已失败，等你重试"
     kind_out_of_budget: "轮次预算用尽，尚未完成"
-    action_panel: "Shift+Tab 打开看板"
-    action_approval: "Shift+Tab 后 y 批准 / n 拒绝"
+    action_panel: "Shift+Tab 或 /supervisor 打开看板"
+    action_approval: "Shift+Tab 或 /supervisor 进入看板后 Tab 切到 CHAT，y 批准 / n 拒绝"
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(输入 /model 切换模型)"
@@ -618,6 +618,7 @@ shell:
     delegate: "在后台调度器中运行任务"
     schedule: "向 supervisor daemon 注册周期任务"
     proactive: "打开 supervisor 的主动监督面板"
+    supervisor: "打开 supervisor 面板"
   slash_group:
     diagnostics: "诊断"
     sessions: "会话"
