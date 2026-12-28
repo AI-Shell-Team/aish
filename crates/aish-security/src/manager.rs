@@ -678,5 +678,10 @@ mod tests {
         assert!(decision.require_confirmation);
         let secrets = decision.analysis.detected_secrets.unwrap();
         assert_eq!(secrets[0].pattern_name, "MyToken");
+        assert_eq!(secrets[0].start, 8);
+        assert_eq!(secrets[0].end, 24);
+        let reason = secrets[0].format_reason();
+        assert!(reason.contains("MyToken"));
+        assert!(reason.contains("position 8..24"));
     }
 }

@@ -7475,6 +7475,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configured_custom_rule_redacts_tool_results_from_all_sources() {
+        use crate::agents::{mock_text_response, mock_tool_call_response};
+        use aish_security::secret::{CustomPattern, SecretType};
+
+        struct CustomSecretTool {
+            name: String,
+            output: String,
+        }
+
+        impl Tool for CustomSecretTool {
+            fn name(&self) -> &str {
+                &self.name
+            }
+
+            fn description(&self) -> &str {
+                "Mock tool returning a synthetic configured secret"
+            }
+
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}}
+                })
+            }
+
+            fn execute(&self, _args: serde_json::Value) -> crate::types::ToolResult {
+                crate::types::ToolResult::success(self.output.clone())
+            }
+        }
+
+        let marker = "SYNTHETIC_690_MARKER_42";
+        let output = format!(
+            "config:\n  region: east-1\n  synthetic_token: {marker}\n  note: keep this line\nlog_level: info"
+        );
+        let redacted = output.replace(marker, "[REDACTED:token]");
+        let scanner = SecretScanner::new(&[CustomPattern {
+            name: "Synthetic Marker".to_string(),
+            pattern: r"SYNTHETIC_690_[A-Z0-9_]+".to_string(),
+            secret_type: SecretType::Token,
+        }]);
+        let user_text = "read the synthetic configuration";
+
+        for tool_name in ["read_file", "bash", "mcp__secret_probe"] {
+            let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+            session.set_context_budget_policy(ContextBudgetPolicy {
+                enabled: false,
+                ..Default::default()
+            });
+            session.set_tool_output_scanner(scanner.clone());
+            session.register_tool(Box::new(CustomSecretTool {
+                name: tool_name.to_string(),
+                output: output.clone(),
+            }));
+            let sent = session.capture_sent_messages();
+            let call_id = format!("call-{tool_name}");
+            session.set_test_chat_responses(vec![
+                Ok(mock_tool_call_response(&[(
+                    call_id.as_str(),
+                    tool_name,
+                    r#"{"path":"config.yaml"}"#,
+                )])),
+                Ok(mock_text_response("done")),
+            ]);
+            let result = session
+                .process_input(&ChatMessage::user(user_text), &[], Some("sys"), false)
+                .await
+                .expect("process_input should succeed");
+            assert_eq!(result.text, "done");
+
+            let requests = sent.lock().unwrap();
+            assert_eq!(requests.len(), 2, "{tool_name} sends a follow-up request");
+            let follow_up = &requests[1].messages;
+            let roles: Vec<&str> = follow_up.iter().map(|m| m.role.as_str()).collect();
+            assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+            let users: Vec<_> = follow_up.iter().filter(|m| m.role == "user").collect();
+            assert_eq!(users.len(), 1);
+            assert_eq!(users[0].text_content(), Some(user_text));
+
+            let assistant = follow_up
+                .iter()
+                .find(|m| m.role == "assistant" && m.tool_calls.is_some())
+                .expect("assistant tool call");
+            let calls = assistant.tool_calls.as_ref().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].id, call_id);
+            assert_eq!(calls[0].name, tool_name);
+            assert!(assistant.text_content().is_none_or(|text| text.is_empty()));
+
+            let tool = follow_up
+                .iter()
+                .find(|m| m.role == "tool")
+                .expect("tool result");
+            assert_eq!(tool.tool_call_id.as_deref(), Some(call_id.as_str()));
+            assert_eq!(tool.text_content(), Some(redacted.as_str()));
+
+            let stored_tool = result
+                .new_messages
+                .iter()
+                .find(|m| m.role == "tool")
+                .expect("stored tool result");
+            assert_eq!(stored_tool.tool_call_id.as_deref(), Some(call_id.as_str()));
+            assert_eq!(stored_tool.text_content(), Some(redacted.as_str()));
+        }
+    }
+
+    #[tokio::test]
     async fn subsession_inherits_tool_output_scanner() {
         let mut parent = LlmSession::new("http://localhost", "key", "model", None, None);
         parent.set_tool_output_scanner(secret_scanner());

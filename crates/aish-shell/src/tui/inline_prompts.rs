@@ -81,6 +81,10 @@ pub fn show_selection_dialog(
     }
 }
 
+fn compact_question(message: &str) -> String {
+    message.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Show a three-option dialog for secret detection (inline panel path).
 /// Default selection is "Redact" (safest option).
 pub fn show_secret_dialog(title: &str, message: &str) -> SecretDialogChoice {
@@ -95,8 +99,7 @@ pub fn show_secret_dialog(title: &str, message: &str) -> SecretDialogChoice {
     // ChoicePanel renders its question on a single line; flatten the
     // multi-line localized message so the matched rules/positions are
     // visible before the person chooses to send plaintext.
-    let compact = message.split_whitespace().collect::<Vec<_>>().join(" ");
-    match show_selection_dialog(title, &compact, &options, false, true) {
+    match show_selection_dialog(title, &compact_question(message), &options, false, true) {
         DialogResult::Selected(v) => match v.as_str() {
             "redact" => SecretDialogChoice::Redact,
             "allow" => SecretDialogChoice::Allow,
@@ -291,6 +294,16 @@ mod tests {
         let cloned = opt_with_desc.clone();
         assert_eq!(cloned.value, "value2");
         assert_eq!(cloned.description, Some("A description".to_string()));
+    }
+
+    #[test]
+    fn test_compact_question_preserves_rules_and_positions() {
+        let message =
+            "Detected sensitive data in input:\n  MyToken detected at position 8..24\n  Other detected at position 30..35\n\nChoose how to proceed:";
+        let compact = compact_question(message);
+        assert!(!compact.contains('\n'));
+        assert!(compact.contains("MyToken detected at position 8..24"));
+        assert!(compact.contains("Other detected at position 30..35"));
     }
 
     #[test]
