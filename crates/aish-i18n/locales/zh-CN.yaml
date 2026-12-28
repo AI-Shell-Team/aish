@@ -541,7 +541,7 @@ shell:
     kind_retry: "已失败，等你重试"
     kind_out_of_budget: "轮次预算用尽，尚未完成"
     action_panel: "Shift+Tab 或 /supervisor 打开看板"
-    action_approval: "Shift+Tab 或 /supervisor 进入看板后 y 批准 / n 拒绝"
+    action_approval: "Shift+Tab 或 /supervisor 进入看板后 Tab 切到 CHAT，y 批准 / n 拒绝"
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(输入 /model 切换模型)"

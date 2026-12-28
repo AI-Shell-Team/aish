@@ -541,7 +541,7 @@ shell:
     kind_retry: "failed, needs a retry"
     kind_out_of_budget: "ran out of its turn budget, still unfinished"
     action_panel: "Shift+Tab or /supervisor opens the panel"
-    action_approval: "Shift+Tab or /supervisor, then y approve / n deny"
+    action_approval: "Shift+Tab or /supervisor, then Tab to CHAT: y approve / n deny"
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(type /model to switch)"

@@ -361,7 +361,7 @@ shell:
     kind_retry: "失敗、再試行待ち"
     kind_out_of_budget: "ターン上限に達しました（未完了）"
     action_panel: "Shift+Tab または /supervisor でパネルを開く"
-    action_approval: "Shift+Tab または /supervisor の後 y 承認 / n 拒否"
+    action_approval: "Shift+Tab または /supervisor の後 Tab で CHAT へ、y 承認 / n 拒否"
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(/model で切り替え)"

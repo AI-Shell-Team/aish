@@ -361,7 +361,7 @@ shell:
     kind_retry: "en \u00e9chec, attend une nouvelle tentative"
     kind_out_of_budget: "a épuisé son budget de tours, inachevé"
     action_panel: "Shift+Tab ou /supervisor ouvre le panneau"
-    action_approval: "Shift+Tab ou /supervisor, puis y approuver / n refuser"
+    action_approval: "Shift+Tab ou /supervisor, puis Tab vers CHAT : y approuver / n refuser"
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(tapez /model pour changer)"

@@ -620,6 +620,12 @@ fn supervisor_command_opens_the_console_and_ctrl_c_restores_the_shell() {
     );
     session.send(b"\x1b");
     session.pump(Duration::from_millis(200));
+    assert!(
+        !session.text().contains(ALT_OFF),
+        "Esc closing help exited the whole fullscreen; saw:\n{}",
+        session.text()
+    );
+    session.clear_seen();
     leave_panel(&mut session);
 }
 
@@ -671,6 +677,12 @@ fn proactive_command_returns_to_the_console_before_exiting() {
     );
     session.send(b"\x1b");
     session.pump(Duration::from_millis(200));
+    assert!(
+        !session.text().contains(ALT_OFF),
+        "Esc closing help exited the whole fullscreen; saw:\n{}",
+        session.text()
+    );
+    session.clear_seen();
     leave_panel(&mut session);
 }
 

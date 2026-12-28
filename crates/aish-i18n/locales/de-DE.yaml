@@ -361,7 +361,7 @@ shell:
     kind_retry: "fehlgeschlagen, wartet auf Wiederholung"
     kind_out_of_budget: "ihr Zugbudget aufgebraucht, noch unfertig"
     action_panel: "Shift+Tab oder /supervisor \u00f6ffnet das Panel"
-    action_approval: "Shift+Tab oder /supervisor, dann y freigeben / n ablehnen"
+    action_approval: "Shift+Tab oder /supervisor, dann Tab zu CHAT: y freigeben / n ablehnen"
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(mit /model wechseln)"
