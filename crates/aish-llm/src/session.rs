@@ -705,64 +705,9 @@ impl LlmSession {
         result.output = self.redact_sensitive_text(&result.output);
     }
 
-    fn offload_payload(meta: &serde_json::Value) -> Option<&serde_json::Value> {
-        let payload = meta
-            .get("offload")
-            .filter(|value| !value.is_null())
-            .unwrap_or(meta);
-        let status = payload.get("status").and_then(|value| value.as_str())?;
-        matches!(status, "offloaded" | "failed").then_some(payload)
-    }
-
-    /// Offloaded previews are truncated before redaction. Withhold them when a
-    /// scanner is active so a secret split at the truncation boundary cannot
-    /// reach the model; keep the offload payload so paths stay usable.
-    fn withhold_offloaded_preview(&self, result: &mut ToolResult) {
-        if self.tool_output_scanner.is_none() {
-            return;
-        }
-        let Some(payload) = result.meta.as_ref().and_then(Self::offload_payload) else {
-            return;
-        };
-        let Ok(json) = serde_json::to_string(payload) else {
-            result.output = format!(
-                "[preview withheld: offloaded output]\n<ok>\n{}\n</ok>",
-                result.ok
-            );
-            return;
-        };
-        result.output = format!(
-            "[preview withheld: offloaded output]\n<ok>\n{}\n</ok>\n<offload>\n{json}\n</offload>",
-            result.ok
-        );
-    }
-
-    fn historical_offload_payload(text: &str) -> Option<serde_json::Value> {
-        let marker = "\n<offload>\n";
-        let start = text.rfind(marker)? + marker.len();
-        let remainder = &text[start..];
-        let end = remainder.find("\n</offload>")?;
-        let payload: serde_json::Value = serde_json::from_str(&remainder[..end]).ok()?;
-        let status = payload.get("status").and_then(|value| value.as_str())?;
-        matches!(status, "offloaded" | "failed").then_some(payload)
-    }
-
-    fn redact_tool_message_content(&self, text: &str) -> String {
-        if text.starts_with("[preview withheld: offloaded output]") {
-            return self.redact_sensitive_text(text);
-        }
-        if let Some(payload) = Self::historical_offload_payload(text) {
-            let json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-            return format!(
-                "[offloaded tool output withheld from historical context]\n<offload>\n{json}\n</offload>"
-            );
-        }
-        self.redact_sensitive_text(text)
-    }
-
     /// Redact historical outbound messages so a session loaded from pre-fix
     /// storage cannot replay raw tool results to the model.
-    fn redact_outbound_message(&self, message: &mut ChatMessage, is_bash_tool_result: bool) {
+    fn redact_outbound_message(&self, message: &mut ChatMessage) {
         if self.tool_output_scanner.is_none()
             || !matches!(message.role.as_str(), "tool" | "assistant")
         {
@@ -770,21 +715,11 @@ impl LlmSession {
         }
         if let Some(content) = &mut message.content {
             match content {
-                MessageContent::Text(text) => {
-                    *text = if message.role == "tool" && is_bash_tool_result {
-                        self.redact_tool_message_content(text)
-                    } else {
-                        self.redact_sensitive_text(text)
-                    };
-                }
+                MessageContent::Text(text) => *text = self.redact_sensitive_text(text),
                 MessageContent::Blocks(blocks) => {
                     for block in blocks {
                         if let ContentBlock::Text { text } = block {
-                            *text = if message.role == "tool" && is_bash_tool_result {
-                                self.redact_tool_message_content(text)
-                            } else {
-                                self.redact_sensitive_text(text)
-                            };
+                            *text = self.redact_sensitive_text(text);
                         }
                     }
                 }
@@ -1213,28 +1148,11 @@ impl LlmSession {
     ) -> Result<String, AishError> {
         let redacted;
         let messages = if self.tool_output_scanner.is_some() {
-            let bash_call_ids: HashSet<&str> = messages
-                .iter()
-                .filter_map(|message| message.tool_calls.as_ref())
-                .flatten()
-                .filter(|call| call.name == "bash")
-                .map(|call| call.id.as_str())
-                .collect();
             redacted = messages
                 .iter()
                 .map(|message| {
                     let mut message = message.clone();
-                    let is_bash_tool_result = message.role == "tool"
-                        && (message.name.as_deref() == Some("bash")
-                            || message
-                                .tool_call_id
-                                .as_deref()
-                                .is_some_and(|id| bash_call_ids.contains(id)));
-                    message.content = if is_bash_tool_result {
-                        self.redact_tool_message_content(&message.content)
-                    } else {
-                        self.redact_sensitive_text(&message.content)
-                    };
+                    message.content = self.redact_sensitive_text(&message.content);
                     message
                 })
                 .collect::<Vec<_>>();
@@ -1264,7 +1182,6 @@ impl LlmSession {
             .ok_or_else(|| format!("Unknown tool: {}", name))?;
         if let Some(mut result) = self.run_tool_preflight(name, tool.as_ref(), &args) {
             self.redact_tool_output(&mut result);
-            self.withhold_offloaded_preview(&mut result);
             return Ok(result);
         }
         let mut result = tool
@@ -1273,7 +1190,6 @@ impl LlmSession {
             .await;
         self.update_plan_state_after_tool(name, &args, &result);
         self.redact_tool_output(&mut result);
-        self.withhold_offloaded_preview(&mut result);
         Ok(result)
     }
 
@@ -2206,7 +2122,6 @@ impl LlmSession {
 
             self.update_plan_state_after_tool(&tool_call.name, &args, &result);
             self.redact_tool_output(&mut result);
-            self.withhold_offloaded_preview(&mut result);
 
             // One preview shape for every tool: the supervisor's worker card
             // shows the first line of what a call returned, and a file read is
@@ -2268,30 +2183,26 @@ impl LlmSession {
                 let mut offloaded = String::new();
                 let mut read_failed = false;
                 if let Some(offload) = result.meta.as_ref().and_then(|m| m.get("offload")) {
-                    if offload.get("status").and_then(|v| v.as_str()) == Some("failed") {
-                        read_failed = true;
-                    } else {
-                        for key in ["stdout_path", "stderr_path"] {
-                            let Some(path) = offload.get(key).and_then(|v| v.as_str()) else {
-                                continue;
-                            };
-                            if path.is_empty() {
-                                continue;
-                            }
-                            offload_paths.push(path.to_string());
-                            match std::fs::read_to_string(path) {
-                                Ok(text) => {
-                                    let safe = self.redact_sensitive_text(&text);
-                                    if !offloaded.is_empty()
-                                        && !safe.is_empty()
-                                        && !offloaded.ends_with('\n')
-                                    {
-                                        offloaded.push('\n');
-                                    }
-                                    offloaded.push_str(&safe);
+                    for key in ["stdout_path", "stderr_path"] {
+                        let Some(path) = offload.get(key).and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        if path.is_empty() {
+                            continue;
+                        }
+                        offload_paths.push(path.to_string());
+                        match std::fs::read_to_string(path) {
+                            Ok(text) => {
+                                let safe = self.redact_sensitive_text(&text);
+                                if !offloaded.is_empty()
+                                    && !safe.is_empty()
+                                    && !offloaded.ends_with('\n')
+                                {
+                                    offloaded.push('\n');
                                 }
-                                Err(_) => read_failed = true,
+                                offloaded.push_str(&safe);
                             }
+                            Err(_) => read_failed = true,
                         }
                     }
                 }
@@ -3057,20 +2968,8 @@ impl LlmSession {
             self.max_context_tokens,
             policy.micro_keep_recent_messages.max(5),
         ));
-        let bash_call_ids: HashSet<String> = prepared
-            .iter()
-            .filter_map(|message| message.tool_calls.as_ref())
-            .flatten()
-            .filter(|call| call.name == "bash")
-            .map(|call| call.id.clone())
-            .collect();
         for message in &mut prepared {
-            let is_bash_tool_result = message.role == "tool"
-                && message
-                    .tool_call_id
-                    .as_deref()
-                    .is_some_and(|id| bash_call_ids.contains(id));
-            self.redact_outbound_message(message, is_bash_tool_result);
+            self.redact_outbound_message(message);
         }
         prepared
     }
@@ -7634,208 +7533,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_messages_for_send_withholds_historical_offloaded_preview() {
-        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
-        session.set_context_budget_policy(ContextBudgetPolicy {
-            enabled: false,
-            ..Default::default()
-        });
-        session.set_tool_output_scanner(secret_scanner());
-        let partial = &AH_SAMPLE[..66];
-        let cases = [
-            (
-                "bash",
-                serde_json::json!({"status": "offloaded", "stdout_path": "/tmp/out"}),
-                true,
-            ),
-            (
-                "bash",
-                serde_json::json!({"status": "failed", "error": "disk full", "hint": "preview only"}),
-                true,
-            ),
-            (
-                "read_file",
-                serde_json::json!({"status": "offloaded", "stdout_path": "/tmp/out"}),
-                false,
-            ),
-        ];
-        for (tool_name, payload, withheld) in cases {
-            let mut assistant = ChatMessage::assistant("");
-            assistant.content = None;
-            assistant.tool_calls = Some(vec![ToolCall {
-                id: "call-offload".to_string(),
-                name: tool_name.to_string(),
-                arguments: "{}".to_string(),
-                provider_metadata: None,
-            }]);
-            let content = format!(
-                "<stdout>\n{partial}\n</stdout>\n<return_code>\n0\n</return_code>\n<offload>\n{payload}\n</offload>"
-            );
-            let messages = vec![
-                ChatMessage::system("sys"),
-                ChatMessage::user("inspect"),
-                assistant,
-                ChatMessage::tool_result("call-offload", content.clone()),
-            ];
-            let prepared = session.prepare_messages_for_send(messages).await;
-            let tool = prepared
-                .iter()
-                .find(|m| m.role == "tool")
-                .expect("tool message");
-            let text = tool.text_content().unwrap_or_default();
-            if withheld {
-                assert!(
-                    text.starts_with("[offloaded tool output withheld from historical context]")
-                );
-                assert!(text.contains(&payload.to_string()));
-                assert!(!text.contains(partial));
-            } else {
-                assert_eq!(text, content);
-                assert!(!text.contains("[offloaded tool output withheld"));
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn offloaded_bash_preview_is_withheld_for_local_and_remote_meta() {
-        struct OffloadMetaTool {
-            meta: serde_json::Value,
-            output: String,
-            ok: bool,
-        }
-
-        impl Tool for OffloadMetaTool {
-            fn name(&self) -> &str {
-                "bash"
-            }
-
-            fn description(&self) -> &str {
-                "offload metadata fixture"
-            }
-
-            fn parameters(&self) -> serde_json::Value {
-                serde_json::json!({"type": "object", "properties": {}})
-            }
-
-            fn execute(&self, _args: serde_json::Value) -> crate::types::ToolResult {
-                crate::types::ToolResult {
-                    ok: self.ok,
-                    output: self.output.clone(),
-                    meta: Some(self.meta.clone()),
-                }
-            }
-        }
-
-        let partial_output = format!(
-            "<stdout>\n{}\n</stdout>\n<return_code>\n0\n</return_code>",
-            &AH_SAMPLE[..66]
-        );
-        let payload = serde_json::json!({
-            "status": "offloaded",
-            "stdout_path": "/tmp/offload/stdout.txt",
-            "hint": "Read offload paths for full output",
-        });
-        let failed = serde_json::json!({
-            "status": "failed",
-            "error": "disk full",
-            "hint": "Output shown as preview only",
-        });
-        let inline = serde_json::json!({"status": "inline", "reason": "below_threshold"});
-        let cases = [
-            (
-                serde_json::json!({"offload": payload.clone()}),
-                partial_output.clone(),
-                true,
-                true,
-            ),
-            (payload.clone(), partial_output.clone(), true, true),
-            (failed.clone(), partial_output.clone(), false, true),
-            (
-                serde_json::json!({"offload": inline}),
-                "<stdout>\npwd ok\n</stdout>\n<return_code>\n0\n</return_code>".to_string(),
-                true,
-                false,
-            ),
-        ];
-        for (idx, (meta, output, ok, withheld)) in cases.into_iter().enumerate() {
-            let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
-            session.set_tool_output_scanner(secret_scanner());
-            session.register_tool(Box::new(OffloadMetaTool { meta, output, ok }));
-            let result = if idx == 1 {
-                session
-                    .execute_tool_by_name("bash", serde_json::json!({}))
-                    .await
-                    .expect("wrapper result")
-            } else {
-                session
-                    .execute_tool_external(&ToolCall {
-                        id: "offload-690".to_string(),
-                        name: "bash".to_string(),
-                        arguments: "{}".to_string(),
-                        provider_metadata: None,
-                    })
-                    .await
-            };
-            assert_eq!(result.ok, ok);
-            if withheld {
-                assert!(result
-                    .output
-                    .starts_with("[preview withheld: offloaded output]"));
-                assert!(result.output.contains(&format!("<ok>\n{ok}\n</ok>")));
-                assert!(result.output.contains("offload") || result.output.contains("failed"));
-                assert!(!result.output.contains(&AH_SAMPLE[..66]));
-            } else {
-                assert!(result.output.contains("pwd ok"));
-                assert!(result.output.contains("<return_code>"));
-                assert!(!result.output.contains("[preview withheld"));
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn summarize_context_messages_redacts_historical_tool_output() {
         use crate::agents::mock_text_response;
         let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
         session.set_tool_output_scanner(secret_scanner());
         let sent = session.capture_sent_messages();
         session.set_test_chat_responses(vec![Ok(mock_text_response("summary"))]);
-        let partial = &AH_SAMPLE[..66];
-        let messages = [
-            ContextMessage {
-                role: "assistant".to_string(),
-                content: String::new(),
-                memory_type: MemoryType::Llm,
-                name: None,
-                tool_call_id: None,
-                tool_calls: Some(vec![aish_core::ContextToolCall {
-                    id: "call-offload".to_string(),
-                    name: "bash".to_string(),
-                    arguments: "{}".to_string(),
-                    provider_metadata: None,
-                }]),
-                reasoning_content: None,
-            },
-            ContextMessage {
-                role: "tool".to_string(),
-                content: sample_config_text(),
-                memory_type: MemoryType::Llm,
-                name: None,
-                tool_call_id: Some("call-hist".to_string()),
-                tool_calls: None,
-                reasoning_content: None,
-            },
-            ContextMessage {
-                role: "tool".to_string(),
-                content: format!(
-                    "<stdout>\n{partial}\n</stdout>\n<offload>\n{{\"status\":\"offloaded\",\"stdout_path\":\"/tmp/out\"}}\n</offload>"
-                ),
-                memory_type: MemoryType::Llm,
-                name: None,
-                tool_call_id: Some("call-offload".to_string()),
-                tool_calls: None,
-                reasoning_content: None,
-            },
-        ];
+        let messages = [ContextMessage {
+            role: "tool".to_string(),
+            content: sample_config_text(),
+            memory_type: MemoryType::Llm,
+            name: None,
+            tool_call_id: Some("call-hist".to_string()),
+            tool_calls: None,
+            reasoning_content: None,
+        }];
         let summary = session
             .summarize_context_messages(&messages, None, 256, None)
             .await
@@ -7849,7 +7561,5 @@ mod tests {
             .map(|message| message.text_content().unwrap_or_default())
             .collect::<String>();
         assert_representative_secrets_redacted(&prompt);
-        assert!(prompt.contains("[offloaded tool output withheld from historical context]"));
-        assert!(!prompt.contains(partial));
     }
 }
