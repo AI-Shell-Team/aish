@@ -45,6 +45,11 @@ const ZONE_AUTO: &str = "AUTO";
 const ZONE_AGENDA: &str = "AGENDA";
 const ZONE_SESSIONS: &str = "SESSIONS";
 const ZONE_WATCH: &str = "WATCH";
+/// Short overlay-only marker that stays intact at the fixture's 110 columns.
+const PROACTIVE_MARKER: &str = "Recent decisions";
+/// Help-table text that only appears after the console opens `?`; an active
+/// proactive overlay consumes `?` to close itself instead.
+const HELP_MARKER: &str = "Switch pane: input";
 
 /// How long to wait for the shell's prompt or the panel before failing.
 const READY_TIMEOUT: Duration = Duration::from_secs(45);
@@ -602,10 +607,19 @@ fn supervisor_command_opens_the_console_and_ctrl_c_restores_the_shell() {
     );
     session.pump(Duration::from_millis(300));
     assert!(
-        !session.text().contains("Enter/Esc back to supervisor"),
+        !session.text().contains(PROACTIVE_MARKER),
         "/supervisor opened the proactive overlay instead of the console:\n{}",
         session.text()
     );
+    session.clear_seen();
+    session.send(b"?");
+    assert!(
+        session.wait_for(HELP_MARKER, STATE_TIMEOUT),
+        "the console help table never opened after /supervisor; saw:\n{}",
+        session.text()
+    );
+    session.send(b"\x1b");
+    session.pump(Duration::from_millis(200));
     leave_panel(&mut session);
 }
 
@@ -633,7 +647,7 @@ fn proactive_command_returns_to_the_console_before_exiting() {
         session.text()
     );
     assert!(
-        session.wait_for("Assistant", STATE_TIMEOUT),
+        session.wait_for(PROACTIVE_MARKER, STATE_TIMEOUT),
         "/proactive never opened the proactive overlay; saw:\n{}",
         session.text()
     );
@@ -648,7 +662,15 @@ fn proactive_command_returns_to_the_console_before_exiting() {
         "Esc on the proactive panel exited the whole fullscreen; saw:\n{}",
         session.text()
     );
-
+    session.clear_seen();
+    session.send(b"?");
+    assert!(
+        session.wait_for(HELP_MARKER, STATE_TIMEOUT),
+        "Esc did not return from the proactive overlay to the console; saw:\n{}",
+        session.text()
+    );
+    session.send(b"\x1b");
+    session.pump(Duration::from_millis(200));
     leave_panel(&mut session);
 }
 
