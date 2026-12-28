@@ -220,7 +220,7 @@ shell:
     hint_chat_narrow: "↑↓ mover [ ] tarjeta y/n ⏎ detalle Tab → lado"
     hint_side_narrow: "↑↓ fila x parar d borrar ⏎ detalle Tab → entrada"
     proactive_none: "—"
-    proactive_hint: "↑/↓ elegir · u útil · n inútil · s más tarde · m silenciar categoría · M activar · Enter/Esc cerrar"
+    proactive_hint: "↑/↓ elegir · u útil · n inútil · s más tarde · m silenciar categoría · M activar · Enter/Esc volver al supervisor"
     proactive_feedback_useful: "útil"
     proactive_feedback_not_useful: "inútil"
     proactive_feedback_not_now: "más tarde"
@@ -360,8 +360,8 @@ shell:
     kind_review: "terminado, espera revisi\u00f3n"
     kind_retry: "fall\u00f3, espera reintento"
     kind_out_of_budget: "agotó su presupuesto de turnos, sin terminar"
-    action_panel: "Shift+Tab abre el panel"
-    action_approval: "Shift+Tab, luego y aprobar / n rechazar"
+    action_panel: "Shift+Tab o /supervisor abre el panel"
+    action_approval: "Shift+Tab o /supervisor, luego y aprobar / n rechazar"
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(escribe /model para cambiar)"
@@ -422,6 +422,7 @@ shell:
     mcp: "Inspeccionar, recargar y reconectar servidores MCP y sus herramientas"
     schedule: "Registrar tarea periódica en el daemon supervisor"
     proactive: "Abrir el panel proactivo del supervisor"
+    supervisor: "Abrir el panel del supervisor"
 
   slash_group:
     diagnostics: "Diagnóstico"

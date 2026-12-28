@@ -553,6 +553,105 @@ fn the_console_paints_every_zone() {
     leave_panel(&mut session);
 }
 
+/// Submit a slash command through the real popup.
+///
+/// `/` at an empty prompt interrupts readline and opens the popup, whose
+/// startup drains queued input, so the command name must be sent only after
+/// the popup has painted. Enter on an exact command runs it.
+fn run_slash_command(session: &mut Session, name: &str) {
+    session.send(b"/");
+    assert!(
+        session.wait_for("Diagnostics", STATE_TIMEOUT),
+        "the slash popup never painted; saw:\n{}",
+        session.text()
+    );
+    session.send(name.as_bytes());
+    assert!(
+        session.wait_for(&format!("/{name}"), STATE_TIMEOUT),
+        "the popup never showed /{name}; saw:\n{}",
+        session.text()
+    );
+    session.send(b"\r");
+}
+
+/// `/supervisor` is the slash-command entry to the board for terminals whose
+/// Shift+Tab chord is taken over. Ctrl+C leaves it again.
+#[test]
+fn supervisor_command_opens_the_console_and_ctrl_c_restores_the_shell() {
+    let Some(mut session) = Session::start_with_config(
+        "supervisor-command",
+        "model: probe-model\napi_key: probe-key\napi_base: http://127.0.0.1:9/v1\n\
+         check_update_on_startup: false\noutput_language: en-US\n",
+    ) else {
+        eprintln!("skipping: build aish-cli first (target/debug/aish missing)");
+        return;
+    };
+    wait_for_prompt(&mut session);
+    session.clear_seen();
+
+    run_slash_command(&mut session, "supervisor");
+    assert!(
+        session.wait_for(ALT_ON, STATE_TIMEOUT),
+        "/supervisor never opened the panel; saw:\n{}",
+        session.text()
+    );
+    assert!(
+        session.wait_for(ZONE_CHAT, STATE_TIMEOUT),
+        "the console never painted; saw:\n{}",
+        session.text()
+    );
+    session.pump(Duration::from_millis(300));
+    assert!(
+        !session.text().contains("Enter/Esc back to supervisor"),
+        "/supervisor opened the proactive overlay instead of the console:\n{}",
+        session.text()
+    );
+    leave_panel(&mut session);
+}
+
+/// `/proactive` starts on the proactive overlay, and closing that overlay
+/// returns to the supervisor console instead of ending the fullscreen. Ctrl+C
+/// leaves the console to the shell. This is what makes `/proactive` usable on
+/// terminals where Shift+Tab is bound to something else.
+#[test]
+fn proactive_command_returns_to_the_console_before_exiting() {
+    let Some(mut session) = Session::start_with_config(
+        "proactive-command",
+        "model: probe-model\napi_key: probe-key\napi_base: http://127.0.0.1:9/v1\n\
+         check_update_on_startup: false\noutput_language: en-US\n",
+    ) else {
+        eprintln!("skipping: build aish-cli first (target/debug/aish missing)");
+        return;
+    };
+    wait_for_prompt(&mut session);
+    session.clear_seen();
+
+    run_slash_command(&mut session, "proactive");
+    assert!(
+        session.wait_for(ALT_ON, STATE_TIMEOUT),
+        "/proactive never opened the panel; saw:\n{}",
+        session.text()
+    );
+    assert!(
+        session.wait_for("Assistant", STATE_TIMEOUT),
+        "/proactive never opened the proactive overlay; saw:\n{}",
+        session.text()
+    );
+
+    // Esc closes the overlay and must leave the fullscreen running on the
+    // console. Before this behavior the alternate screen was released right
+    // here, which made `/proactive` a one-way exit from the board.
+    session.send(b"\x1b");
+    session.pump(Duration::from_millis(600));
+    assert!(
+        !session.text().contains(ALT_OFF),
+        "Esc on the proactive panel exited the whole fullscreen; saw:\n{}",
+        session.text()
+    );
+
+    leave_panel(&mut session);
+}
+
 #[test]
 fn stdout_works_again_after_the_panel_closes() {
     let Some(mut session) = Session::start("stdout") else {

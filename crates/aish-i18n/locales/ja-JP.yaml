@@ -220,7 +220,7 @@ shell:
     hint_chat_narrow: "↑↓ スクロール [ ] カード y/n ⏎ 詳細 Tab → 右"
     hint_side_narrow: "↑↓ 行 x 停止 d 削除 ⏎ 詳細 Tab → 入力"
     proactive_none: "—"
-    proactive_hint: "↑/↓ 選択 · u 有用 · n 不要 · s 後で · m この種類を通知しない · M 再開 · Enter/Esc 閉じる"
+    proactive_hint: "↑/↓ 選択 · u 有用 · n 不要 · s 後で · m この種類を通知しない · M 再開 · Enter/Esc で supervisor に戻る"
     proactive_feedback_useful: "有用"
     proactive_feedback_not_useful: "不要"
     proactive_feedback_not_now: "後で"
@@ -360,8 +360,8 @@ shell:
     kind_review: "完了、確認待ち"
     kind_retry: "失敗、再試行待ち"
     kind_out_of_budget: "ターン上限に達しました（未完了）"
-    action_panel: "Shift+Tab でパネルを開く"
-    action_approval: "Shift+Tab の後 y 承認 / n 拒否"
+    action_panel: "Shift+Tab または /supervisor でパネルを開く"
+    action_approval: "Shift+Tab または /supervisor の後 y 承認 / n 拒否"
   welcome2:
     header: ">_ AI Shell {version}"
     model_hint: "(/model で切り替え)"
@@ -422,6 +422,7 @@ shell:
     mcp: "MCP サーバーとそのツールを確認・再読込・再接続"
     schedule: "supervisor daemon に周期タスクを登録"
     proactive: "supervisor のプロアクティブパネルを開く"
+    supervisor: "supervisor パネルを開く"
 
   slash_group:
     diagnostics: "診断"
