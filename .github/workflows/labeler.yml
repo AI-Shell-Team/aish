@@ -418,6 +418,16 @@ jobs:
               return;
             }
 
+            // Keep issues from these authors excluded from the stale workflow.
+            const noStaleAuthors = new Set(["enderfirst"]);
+            if (noStaleAuthors.has(login)) {
+              await github.rest.issues.addLabels({
+                ...context.repo,
+                issue_number: context.payload.issue.number,
+                labels: ["no-stale"],
+              });
+            }
+
             const repo = `${context.repo.owner}/${context.repo.repo}`;
             const trustedLabel = "trusted-contributor";
             const experiencedLabel = "experienced-contributor";
