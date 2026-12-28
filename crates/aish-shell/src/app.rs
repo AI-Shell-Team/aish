@@ -6684,6 +6684,7 @@ impl AishShell {
         // security_policy.yaml is the sole authority for security globals.
         let policy = load_policy(None);
         let security_manager = SecurityManager::new(policy.clone());
+        llm_session.set_tool_output_scanner(security_manager.secret_scanner().clone());
         let input_guard =
             aish_security::input_guard::InputGuard::from_policy(security_manager.policy());
         // Live policy slot shared with BashTool preflight (same effective values
@@ -17123,6 +17124,7 @@ impl AishShell {
                 self.session_uuid.clone(),
                 self.audit_user.clone(),
                 Some(self.usage_merge_slot.clone()),
+                self.security_manager.secret_scanner().clone(),
             );
             let on_output: Option<Box<dyn Fn(&str) + Send>> = if is_session {
                 let recorder = self.shared_recorder.clone();
@@ -17735,6 +17737,7 @@ impl AishShell {
         shared_host: Arc<Mutex<Option<String>>>,
         shared_recorder: crate::recorder::SharedRecorder,
         usage_merge: Option<Arc<dyn Fn(&aish_llm::TokenStats) + Send + Sync>>,
+        secret_scanner: aish_security::secret::SecretScanner,
     ) -> Box<aish_pty::FollowupCallback> {
         let api_base_f = api_base.to_string();
         let api_key_f = api_key.to_string();
@@ -17804,6 +17807,7 @@ impl AishShell {
                 let conversation_history_th = history_f.clone();
                 let shared_host_th_f = shared_host_f.clone();
                 let shared_recorder_th = shared_recorder.clone();
+                let secret_scanner_th = secret_scanner.clone();
 
                 std::thread::spawn(move || {
                     let rt = match tokio::runtime::Runtime::new() {
@@ -17835,6 +17839,7 @@ impl AishShell {
                         temperature,
                         max_tokens,
                     );
+                    session.set_tool_output_scanner(secret_scanner_th.clone());
                     // Send cancellation token to main thread
                     let _ = token_tx.send(session.cancellation_token_arc());
                     let channel_cancel_token = session.cancellation_token_arc();
@@ -18134,6 +18139,7 @@ impl AishShell {
                             shared_host_th_f.clone(),
                             shared_recorder_th.clone(),
                             usage_merge_th.clone(),
+                            secret_scanner_th.clone(),
                         );
                         Some(aish_pty::AiResponse {
                             command: next_cmd,
@@ -18534,6 +18540,7 @@ impl AishShell {
         audit_session_uuid: String,
         audit_user: Option<String>,
         usage_merge: Option<Arc<dyn Fn(&aish_llm::TokenStats) + Send + Sync>>,
+        secret_scanner: aish_security::secret::SecretScanner,
     ) -> Option<Box<aish_pty::AiCallback>> {
         let api_base = config.api_base.clone();
         let api_key = config.api_key.clone();
@@ -18795,6 +18802,7 @@ impl AishShell {
             let audit_user_th = audit_user_cb.clone();
             let audit_host_th = dossier_host.clone();
             let usage_merge_th = usage_merge_cb.clone();
+            let secret_scanner_th = secret_scanner.clone();
             let history_committed_th = history_committed.clone();
 
             std::thread::spawn(move || {
@@ -18811,6 +18819,7 @@ impl AishShell {
                         Some(temperature),
                         max_tokens,
                     );
+                    session.set_tool_output_scanner(secret_scanner_th.clone());
 
                     if let Some(ref sink) = audit_sink_th {
                         session.set_audit_context(
@@ -19242,6 +19251,7 @@ impl AishShell {
                                 shared_host_th.clone(),
                                 shared_recorder_th.clone(),
                                 usage_merge_th.clone(),
+                                secret_scanner_th.clone(),
                             )
                         });
                         Some(aish_pty::AiResponse {
