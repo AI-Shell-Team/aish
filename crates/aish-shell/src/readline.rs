@@ -226,6 +226,13 @@ pub const SLASH_COMMANDS: &[SlashCommandMeta] = &[
         enter: EnterPolicy::Execute,
     },
     SlashCommandMeta {
+        name: "/supervisor",
+        desc: "Open the supervisor panel",
+        group: SlashGroup::Sessions,
+        keywords: &["supervisor", "board", "panel", "fullscreen"],
+        enter: EnterPolicy::Execute,
+    },
+    SlashCommandMeta {
         name: "/schedule",
         desc: "Register a periodic task with the supervisor daemon",
         group: SlashGroup::Sessions,
@@ -1174,7 +1181,20 @@ mod tests {
                 cmd.name
             );
         }
-        assert_eq!(SLASH_COMMANDS.len(), 32);
+        assert_eq!(SLASH_COMMANDS.len(), 33);
+    }
+
+    #[test]
+    fn supervisor_slash_command_opens_with_enter() {
+        let cmd = SLASH_COMMANDS
+            .iter()
+            .find(|cmd| cmd.name == "/supervisor")
+            .expect("/supervisor is registered");
+        assert_eq!(cmd.enter, EnterPolicy::Execute);
+        assert!(cmd.keywords.contains(&"supervisor"));
+        assert!(cmd.keywords.contains(&"panel"));
+        assert_eq!(canonical_slash_command("/supervisor"), Some("/supervisor"));
+        assert!(is_slash_command_name("/supervisor"));
     }
 
     #[test]

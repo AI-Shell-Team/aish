@@ -2837,10 +2837,19 @@ impl AishShell {
 
     /// `/proactive` — open the fullscreen supervisor with the proactive panel.
     ///
-    /// The overlay is opened before the first frame; closing it leaves the
-    /// console and returns to the shell exactly like the Shift+Tab mode.
+    /// Closing the overlay returns to the supervisor console; `Ctrl+C` leaves
+    /// the fullscreen. This makes `/proactive` a way into the board on machines
+    /// whose Shift+Tab chord is taken over.
     fn handle_proactive_command(&mut self) {
         self.run_fullscreen_mode_with_proactive(true);
+    }
+
+    /// `/supervisor` — open the fullscreen supervisor console directly.
+    ///
+    /// The slash-command equivalent of Shift+Tab, for terminals where that
+    /// chord does something else.
+    fn handle_supervisor_command(&mut self) {
+        self.run_fullscreen_mode();
     }
 
     /// `/schedule <every Ns|Nm|Nh> <task>` — register a periodic task.
@@ -3156,7 +3165,8 @@ impl AishShell {
     /// panel before the first frame.
     ///
     /// `/proactive` enters the same supervisor view with the proactive overlay
-    /// already open; closing it returns to the shell.
+    /// already open; closing that overlay returns to the supervisor console,
+    /// and only `Ctrl+C` returns to the shell.
     fn run_fullscreen_mode_with_proactive(&mut self, open_proactive: bool) {
         use crate::supervisor_client::SupervisorClient as _;
         use aish_supervisor::decision::{Decision as DecisionRecord, DecisionKind, DecisionState};
@@ -9956,6 +9966,7 @@ impl AishShell {
             Some("/status") => self.handle_status_command(),
             Some("/delegate") => self.handle_delegate_command(&parts),
             Some("/proactive") => self.handle_proactive_command(),
+            Some("/supervisor") => self.handle_supervisor_command(),
             Some("/schedule") => self.handle_schedule_command(&parts),
             Some("/mcp") => self.handle_mcp_command(&parts),
             Some("/live_sessions") => self.handle_live_sessions_command(),

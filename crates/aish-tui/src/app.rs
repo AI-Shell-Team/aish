@@ -512,7 +512,11 @@ pub fn run<H: AppHooks>(hooks: H) -> io::Result<()> {
 }
 
 /// Run the fullscreen mode with the proactive panel open, returning to the
-/// caller when that panel is closed.
+/// supervisor console when that panel is closed.
+///
+/// Only `Ctrl+C` leaves the fullscreen; closing the overlay is a step back to
+/// the console, not an exit, so a machine whose Shift+Tab chord is taken over
+/// can still reach the board through `/proactive`.
 pub fn run_proactive<H: AppHooks>(hooks: H) -> io::Result<()> {
     run_loop(hooks, true)
 }
@@ -605,11 +609,6 @@ fn run_loop<H: AppHooks>(mut hooks: H, start_proactive: bool) -> io::Result<()> 
                             let key = Key::from_key_event(key_event);
                             match apply_key(key, &mut panel, &mut hooks, width, height) {
                                 Outcome::Continue => {
-                                    // `run_proactive` returns to its caller as
-                                    // soon as the panel that opened it closes.
-                                    if start_proactive && panel.proactive_panel.is_none() {
-                                        break 'panel;
-                                    }
                                     // One clock serves every confirmation, and
                                     // it never extends itself.
                                     confirms.observe(&panel, Instant::now());
