@@ -622,15 +622,19 @@ fn trust_preflight(
                     ("args", summary.as_str()),
                 ]),
             );
-            PreflightResult::Confirm {
+            let security = Some(PreflightSecurityContext {
+                tool_name: registry_name.to_string(),
+                target: Some(format!("{server}/{tool}")),
                 message: message.clone(),
-                security: Some(PreflightSecurityContext {
-                    tool_name: registry_name.to_string(),
-                    target: Some(format!("{server}/{tool}")),
-                    message,
-                    mode: SecurityPanelMode::Confirm,
-                    decision: Some(SecurityDecision::confirm(risk, analysis)),
-                }),
+                mode: SecurityPanelMode::Confirm,
+                decision: Some(SecurityDecision::confirm(risk, analysis)),
+            });
+            if ctx.policy.write_policy == aish_llm::WritePolicy::Confirm
+                && matches!(effective, SideEffects::Write | SideEffects::Unknown)
+            {
+                PreflightResult::WriteConfirm { message, security }
+            } else {
+                PreflightResult::Confirm { message, security }
             }
         }
     }
@@ -1511,7 +1515,7 @@ mod tests {
 
         let write = preflight_with_policy(
             &runtime,
-            settings,
+            settings.clone(),
             json!({"action": "call", "tool": "write_file", "arguments": {}}),
             aish_llm::WritePolicy::ReadOnly,
         );
@@ -1523,6 +1527,17 @@ mod tests {
             }
             other => panic!("expected Block under ReadOnly, got {other:?}"),
         }
+
+        let confirm_write = preflight_with_policy(
+            &runtime,
+            settings,
+            json!({"action": "call", "tool": "write_file", "arguments": {}}),
+            aish_llm::WritePolicy::Confirm,
+        );
+        assert!(
+            matches!(confirm_write, PreflightResult::WriteConfirm { .. }),
+            "Confirm policy must fail closed for write-capable MCP calls, got {confirm_write:?}"
+        );
     }
 
     #[test]

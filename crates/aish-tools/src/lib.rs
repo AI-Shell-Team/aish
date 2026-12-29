@@ -42,6 +42,7 @@ pub mod bash {
 
     pub(crate) use self::bash::render_offload_with_policy;
     pub use self::bash::*;
+    pub(crate) use self::read_only::merge_write_gate;
     pub use self::read_only::{classify, is_read_only, write_gate, ReadOnlyVerdict};
 }
 

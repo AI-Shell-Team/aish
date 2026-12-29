@@ -948,7 +948,14 @@ mod tests {
 
     /// Helper to create an isolated temporary directory for tests.
     fn tmp_dir(name: &str) -> TempTestDir {
-        let dir = std::env::temp_dir().join("aish-pty-test").join(name);
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let unique = format!(
+            "{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = std::env::temp_dir().join("aish-pty-test").join(unique);
         // Fix permissions before removing (previous tests may have set 0600).
         fix_perms_recursive(&dir);
         let _ = fs::remove_dir_all(&dir);

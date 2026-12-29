@@ -45,12 +45,49 @@ pub fn classify(command: &str) -> ReadOnlyVerdict {
         if let Some(reason) = non_readonly_segment_reason(seg) {
             return ReadOnlyVerdict::NotReadOnly { reason };
         }
+        let wrapped =
+            extract_subshell_inner(seg).is_some() || extract_wrapper_script(seg).is_some();
         if let Some(verdict) = wrapper_or_subshell_verdict(seg) {
             return verdict;
+        }
+        if !wrapped && !is_known_read_only_command(seg) {
+            let base = segment_base(seg);
+            return ReadOnlyVerdict::NotReadOnly {
+                reason: format!("unrecognized command: {base}"),
+            };
         }
     }
 
     ReadOnlyVerdict::ReadOnly
+}
+
+fn segment_base(segment: &str) -> String {
+    let tokens = tokenize_shell_words(segment);
+    tokens
+        .first()
+        .map(|token| normalize_shell_word(token))
+        .unwrap_or_default()
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+const READ_ONLY_COMMANDS: &str = "\
+systemctl journalctl service ss ps pstree pgrep which whereis type command \
+cat head tail less more rg grep egrep fgrep find fd locate tree \
+df du free ls lsblk blkid findmnt mount stat file lsattr getfacl \
+wc sort uniq cut tr paste column nl tac rev od hexdump strings \
+base64 md5sum sha1sum sha256sum sha512sum cksum echo printf seq sleep true false test [ \
+uname hostname hostnamectl uptime w who whoami id groups last lastlog loginctl \
+dmesg lscpu lsmem lspci lsusb dmidecode sensors \
+ip ifconfig route netstat lsof ping ping6 dig nslookup host traceroute tracepath mtr \
+iostat vmstat mpstat sar pidstat top htop iotop date cal locale printenv \
+realpath readlink basename dirname pwd sed curl dd git";
+
+fn is_known_read_only_command(segment: &str) -> bool {
+    let base = segment_base(segment);
+    READ_ONLY_COMMANDS.split_whitespace().any(|cmd| cmd == base)
 }
 
 /// Returns `true` when the command is classified as read-only.
@@ -85,6 +122,32 @@ pub fn write_gate(command: &str, policy: WritePolicy) -> Option<PreflightResult>
                 t("tools.bash.write_confirm.unparseable"),
             )),
         },
+    }
+}
+
+pub(crate) fn merge_write_gate(
+    command: &str,
+    write_policy: WritePolicy,
+    security_result: PreflightResult,
+) -> PreflightResult {
+    if write_policy != WritePolicy::Confirm {
+        return security_result;
+    }
+    match security_result {
+        PreflightResult::Allow => {
+            write_gate(command, write_policy).unwrap_or(PreflightResult::Allow)
+        }
+        PreflightResult::Confirm { message, security } => {
+            if matches!(
+                write_gate(command, write_policy),
+                Some(PreflightResult::WriteConfirm { .. })
+            ) {
+                PreflightResult::WriteConfirm { message, security }
+            } else {
+                PreflightResult::Confirm { message, security }
+            }
+        }
+        other => other,
     }
 }
 
@@ -244,13 +307,44 @@ fn has_background_operator(command: &str) -> bool {
     false
 }
 
+fn has_command_or_process_substitution(segment: &str) -> bool {
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut chars = segment.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single_quote {
+            if ch == '\'' {
+                in_single_quote = false;
+            }
+            continue;
+        }
+        if ch == '\\' {
+            chars.next();
+            continue;
+        }
+        if ch == '\'' && !in_double_quote {
+            in_single_quote = true;
+            continue;
+        }
+        if ch == '"' {
+            in_double_quote = !in_double_quote;
+            continue;
+        }
+        // Command substitutions run inside double quotes as well.
+        if ch == '`' || (ch == '$' && chars.peek() == Some(&'(')) {
+            return true;
+        }
+        if !in_double_quote && (ch == '<' || ch == '>') && chars.peek() == Some(&'(') {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn non_readonly_segment_reason(segment: &str) -> Option<String> {
-    if scan_outside_quotes(segment, |window| {
-        window.starts_with("$(")
-            || window.starts_with('`')
-            || window.starts_with("<(")
-            || window.starts_with(">(")
-    }) {
+    if has_command_or_process_substitution(segment) {
         return Some("command or process substitution".into());
     }
     if scan_outside_quotes(segment, |window| {
@@ -308,10 +402,141 @@ fn non_readonly_segment_reason(segment: &str) -> Option<String> {
             let t = token.to_lowercase();
             if matches!(
                 t.as_str(),
-                "start" | "stop" | "restart" | "reload" | "enable" | "disable"
+                "start"
+                    | "stop"
+                    | "restart"
+                    | "reload"
+                    | "enable"
+                    | "disable"
+                    | "daemon-reload"
+                    | "mask"
+                    | "unmask"
+                    | "kill"
+                    | "edit"
+                    | "set-property"
+                    | "reset-failed"
+                    | "preset"
+                    | "revert"
             ) {
                 return Some(format!("service control: {t}"));
             }
+        }
+    }
+
+    if base == "dd"
+        && tokens
+            .iter()
+            .skip(1)
+            .any(|token| token.to_ascii_lowercase().starts_with("of="))
+    {
+        return Some("dd output file".into());
+    }
+
+    if base == "sort"
+        && tokens.iter().skip(1).any(|token| {
+            let lower = token.to_ascii_lowercase();
+            lower == "-o" || lower.starts_with("-o") || lower.starts_with("--output")
+        })
+    {
+        return Some("sort output file".into());
+    }
+
+    if base == "journalctl"
+        && tokens
+            .iter()
+            .skip(1)
+            .any(|token| token.to_ascii_lowercase().starts_with("--vacuum"))
+    {
+        return Some("journal vacuum".into());
+    }
+
+    if base == "date"
+        && tokens.iter().skip(1).any(|token| {
+            let lower = token.to_ascii_lowercase();
+            lower == "-s" || lower.starts_with("--set")
+        })
+    {
+        return Some("date set".into());
+    }
+
+    if base == "hostname" && tokens.iter().skip(1).any(|token| !token.starts_with('-')) {
+        return Some("hostname set".into());
+    }
+
+    if base == "mount" && tokens.iter().skip(1).any(|token| !token.starts_with('-')) {
+        return Some("mount arguments".into());
+    }
+
+    if base == "ip"
+        && tokens.iter().skip(1).any(|token| {
+            matches!(
+                token.to_ascii_lowercase().as_str(),
+                "add"
+                    | "delete"
+                    | "del"
+                    | "set"
+                    | "flush"
+                    | "change"
+                    | "replace"
+                    | "append"
+                    | "exec"
+            )
+        })
+    {
+        return Some("ip mutation".into());
+    }
+
+    if base == "ifconfig" && tokens.len() > 2 {
+        return Some("ifconfig mutation".into());
+    }
+
+    if base == "git" {
+        let sub = tokens
+            .get(1)
+            .map(|token| token.to_ascii_lowercase())
+            .unwrap_or_default();
+        const GIT_READ_ONLY: &[&str] = &[
+            "status",
+            "log",
+            "diff",
+            "show",
+            "branch",
+            "rev-parse",
+            "describe",
+            "blame",
+            "remote",
+            "tag",
+            "grep",
+            "ls-files",
+            "show-ref",
+            "for-each-ref",
+            "cat-file",
+            "ls-tree",
+        ];
+        if !GIT_READ_ONLY.contains(&sub.as_str()) {
+            return Some(format!("git {sub}"));
+        }
+        if tokens
+            .iter()
+            .skip(2)
+            .any(|token| token.to_ascii_lowercase().starts_with("--output"))
+        {
+            return Some("git output file".into());
+        }
+        if matches!(sub.as_str(), "branch" | "tag")
+            && tokens.iter().skip(2).any(|token| !token.starts_with('-'))
+        {
+            return Some(format!("git {sub} mutation"));
+        }
+        if sub == "remote"
+            && tokens.iter().skip(2).any(|token| {
+                matches!(
+                    token.to_ascii_lowercase().as_str(),
+                    "add" | "remove" | "rm" | "rename" | "set-url" | "set-head" | "prune"
+                )
+            })
+        {
+            return Some("git remote mutation".into());
         }
     }
 
@@ -740,8 +965,8 @@ mod tests {
 
     #[test]
     fn allows_redirect_to_dev_null() {
-        assert_read_only("cmd 2>/dev/null");
-        assert_read_only("cmd >>/dev/null");
+        assert_read_only("ls 2>/dev/null");
+        assert_read_only("ls >>/dev/null");
     }
 
     #[test]
@@ -801,6 +1026,10 @@ mod tests {
     fn blocks_command_substitution() {
         assert_not_read_only("echo $(rm -rf /)");
         assert_not_read_only("echo `rm -rf /`");
+        assert_not_read_only(r#"printf '%s' "$(touch /tmp/x)""#);
+        assert_not_read_only(r#"echo "`touch /tmp/x`""#);
+        assert_read_only(r#"echo '$(touch /tmp/x)'"#);
+        assert_read_only(r#"echo "\$(touch /tmp/x)""#);
     }
 
     #[test]
@@ -847,10 +1076,10 @@ mod tests {
         assert_read_only("grep bar file 2>&1 | head");
         assert_read_only("echo hi >&2");
         assert_read_only("echo hi >&-");
-        assert_read_only("cmd <&2");
+        assert_read_only("ls <&2");
         // Real background operators and write redirects are still caught.
         assert_not_read_only("sleep 10 &");
-        assert_not_read_only("cmd > file &");
+        assert_not_read_only("ls > file &");
         assert_not_read_only("echo hi > file");
         // `>&word` where `word` is NOT a digit redirects stdout to a file
         // (verified in bash: `echo x >& /tmp/f` writes the file). These must
@@ -924,6 +1153,48 @@ mod tests {
         let segments = split_compound_segments(r#"echo 'a;b' && ls"#);
         assert_eq!(segments.len(), 2);
         assert!(segments[0].contains("'a;b'"));
+    }
+
+    #[test]
+    fn blocks_unrecognized_commands_and_write_options() {
+        assert_not_read_only("dd if=/dev/null of=marker status=none");
+        assert_read_only("dd if=/dev/null status=none");
+        assert_not_read_only("sort -o /tmp/out file");
+        assert_not_read_only("git commit -m x");
+        assert_not_read_only("git push");
+        assert_read_only("git status");
+        assert_read_only("git log --oneline -5");
+        assert_not_read_only("totally-unknown-command --flag");
+    }
+
+    #[test]
+    fn merge_write_gate_keeps_fail_closed_on_security_confirm() {
+        let security = PreflightResult::Confirm {
+            message: "security confirmation".into(),
+            security: None,
+        };
+        match merge_write_gate("printf x > /tmp/x", WritePolicy::Confirm, security) {
+            PreflightResult::WriteConfirm { message, .. } => {
+                assert_eq!(message, "security confirmation");
+            }
+            other => panic!("expected WriteConfirm, got {other:?}"),
+        }
+        let read_only = PreflightResult::Confirm {
+            message: "security confirmation".into(),
+            security: None,
+        };
+        assert!(matches!(
+            merge_write_gate("seq 1 3", WritePolicy::Confirm, read_only),
+            PreflightResult::Confirm { .. }
+        ));
+        let security = PreflightResult::Confirm {
+            message: "security confirmation".into(),
+            security: None,
+        };
+        assert!(matches!(
+            merge_write_gate("printf x > /tmp/x", WritePolicy::ReadOnly, security),
+            PreflightResult::Confirm { .. }
+        ));
     }
 
     #[test]

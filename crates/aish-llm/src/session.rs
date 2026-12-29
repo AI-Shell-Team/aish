@@ -342,8 +342,18 @@ fn is_memory_mutation(tool_name: &str, args: &serde_json::Value) -> bool {
         )
 }
 
+fn is_host_note_mutation(tool_name: &str, args: &serde_json::Value) -> bool {
+    tool_name == "host_note"
+        && matches!(
+            args.get("action").and_then(|value| value.as_str()),
+            Some("store") | Some("forget")
+        )
+}
+
 fn is_policy_guarded_mutation(tool_name: &str, args: &serde_json::Value) -> bool {
-    DEDICATED_WRITE_TOOLS.contains(&tool_name) || is_memory_mutation(tool_name, args)
+    DEDICATED_WRITE_TOOLS.contains(&tool_name)
+        || is_memory_mutation(tool_name, args)
+        || is_host_note_mutation(tool_name, args)
 }
 
 fn write_tool_target(args: &serde_json::Value) -> Option<String> {
@@ -5410,25 +5420,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_only_policy_blocks_memory_store_and_forget() {
-        for action in ["store", "forget"] {
+    async fn read_only_policy_blocks_memory_and_host_note_mutations() {
+        for (tool, action) in [
+            ("memory", "store"),
+            ("memory", "forget"),
+            ("host_note", "store"),
+            ("host_note", "forget"),
+        ] {
             let preflights = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
             let executes = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
             let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
             session.set_tool_execution_policy(crate::ToolExecutionPolicy::read_only());
             session.register_tool(Box::new(PolicyReportingTool {
-                name: "memory",
+                name: tool,
                 preflight_calls: preflights.clone(),
                 execute_calls: executes.clone(),
             }));
             let result = session
                 .execute_tool_by_name(
-                    "memory",
+                    tool,
                     serde_json::json!({"action": action, "content": "x", "memory_id": 1}),
                 )
                 .await
-                .expect("memory tool should be registered");
-            assert!(!result.ok, "read-only must block memory {action}");
+                .expect("tool should be registered");
+            assert!(!result.ok, "read-only must block {tool} {action}");
             assert_eq!(preflights.load(std::sync::atomic::Ordering::SeqCst), 0);
             assert_eq!(executes.load(std::sync::atomic::Ordering::SeqCst), 0);
         }

@@ -236,17 +236,9 @@ fn bash_preflight(
         security_preflight(&command, cwd.as_deref(), None)
     };
 
-    // Existing policy Block/Confirm decisions must not be downgraded by the
-    // generic write confirmation.
-    if !matches!(security_result, PreflightResult::Allow) {
-        return security_result;
-    }
-    if write_policy == WritePolicy::Confirm {
-        if let Some(result) = write_gate(&command, write_policy) {
-            return result;
-        }
-    }
-    PreflightResult::Allow
+    // Existing policy Block decisions always win; under Confirm, a security
+    // Confirm is converted to WriteConfirm when the command also writes.
+    read_only::merge_write_gate(&command, write_policy, security_result)
 }
 
 /// Decide whether an implicit temp-file write may proceed and render the

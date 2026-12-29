@@ -7057,6 +7057,12 @@ fn pop_last_utf8_from_string(s: &mut String) {
 
 /// Find where a trailing shell prompt begins on `line`, if any.
 fn prompt_suffix_start(line: &str) -> Option<usize> {
+    // Include an injected SSH marker prefix such as `[ssh:host] `.
+    if let Some(pos) = line.find("[ssh:") {
+        if looks_like_remote_prompt(&line.as_bytes()[pos..]) {
+            return Some(pos);
+        }
+    }
     // Bracket-delimited prompt such as `[user@host dir]$ `.
     if let Some(pos) = line.rfind('[') {
         if looks_like_remote_prompt(&line.as_bytes()[pos..]) {
@@ -7082,8 +7088,10 @@ fn prompt_suffix_start(line: &str) -> Option<usize> {
     // Bare zsh/fish prompt token such as `host% `.
     let token_start = line
         .trim_end()
-        .rfind(char::is_whitespace)
-        .map(|idx| idx + 1)
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(idx, ch)| idx + ch.len_utf8())
         .unwrap_or(0);
     if token_start < line.len() && looks_like_remote_prompt(&line.as_bytes()[token_start..]) {
         return Some(token_start);
@@ -8066,6 +8074,13 @@ mod tests {
             "output sharing the line with the prompt must be preserved"
         );
         assert_eq!(strip_ansi_and_prompt("[root@host ~]# "), "");
+        assert_eq!(
+            strip_ansi_and_prompt("value\n[ssh:user@host] [user@host ~]$ "),
+            "value",
+            "injected SSH marker must be removed with the prompt"
+        );
+        let long_prompt = format!("output\n[user@host /{}\u{2003}dir]$ ", "a".repeat(80));
+        assert!(strip_ansi_and_prompt(&long_prompt).starts_with("output"));
     }
 
     #[test]

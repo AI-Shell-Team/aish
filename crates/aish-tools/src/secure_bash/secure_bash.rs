@@ -5,7 +5,7 @@ use std::sync::Arc;
 use aish_llm::{CancellationToken, LlmSession, Tool, ToolContext, ToolResult, WritePolicy};
 use aish_security::SecurityDecision;
 
-use crate::bash::{write_gate, PtySlot};
+use crate::bash::{merge_write_gate, write_gate, PtySlot};
 
 /// Type of the security check callback.
 type SecurityCheckFn = Box<dyn Fn(&str) -> SecurityDecision + Send + Sync>;
@@ -178,18 +178,21 @@ fn secure_bash_preflight(
                 .confirm_message
                 .clone()
                 .unwrap_or_else(|| decision.analysis.impact_description.clone());
-            return aish_llm::PreflightResult::Confirm {
-                message: reason,
-                security: None,
-            };
+            return merge_write_gate(
+                effective_command,
+                write_policy,
+                aish_llm::PreflightResult::Confirm {
+                    message: reason,
+                    security: None,
+                },
+            );
         }
     }
-    if write_policy == WritePolicy::Confirm {
-        if let Some(result) = write_gate(effective_command, write_policy) {
-            return result;
-        }
-    }
-    aish_llm::PreflightResult::Allow
+    merge_write_gate(
+        effective_command,
+        write_policy,
+        aish_llm::PreflightResult::Allow,
+    )
 }
 
 #[cfg(test)]
