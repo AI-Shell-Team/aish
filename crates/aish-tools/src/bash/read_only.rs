@@ -45,49 +45,12 @@ pub fn classify(command: &str) -> ReadOnlyVerdict {
         if let Some(reason) = non_readonly_segment_reason(seg) {
             return ReadOnlyVerdict::NotReadOnly { reason };
         }
-        let wrapped =
-            extract_subshell_inner(seg).is_some() || extract_wrapper_script(seg).is_some();
         if let Some(verdict) = wrapper_or_subshell_verdict(seg) {
             return verdict;
-        }
-        if !wrapped && !is_known_read_only_command(seg) {
-            let base = segment_base(seg);
-            return ReadOnlyVerdict::NotReadOnly {
-                reason: format!("unrecognized command: {base}"),
-            };
         }
     }
 
     ReadOnlyVerdict::ReadOnly
-}
-
-fn segment_base(segment: &str) -> String {
-    let tokens = tokenize_shell_words(segment);
-    tokens
-        .first()
-        .map(|token| normalize_shell_word(token))
-        .unwrap_or_default()
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-}
-
-const READ_ONLY_COMMANDS: &str = "\
-systemctl journalctl service ss ps pstree pgrep which whereis type command \
-cat head tail less more rg grep egrep fgrep find fd locate tree \
-df du free ls lsblk blkid findmnt mount stat file lsattr getfacl \
-wc sort uniq cut tr paste column nl tac rev od hexdump strings \
-base64 md5sum sha1sum sha256sum sha512sum cksum echo printf seq sleep true false test [ \
-uname hostname hostnamectl uptime w who whoami id groups last lastlog loginctl \
-dmesg lscpu lsmem lspci lsusb dmidecode sensors \
-ip ifconfig route netstat lsof ping ping6 dig nslookup host traceroute tracepath mtr \
-iostat vmstat mpstat sar pidstat top htop iotop date cal locale printenv \
-realpath readlink basename dirname pwd sed curl dd git";
-
-fn is_known_read_only_command(segment: &str) -> bool {
-    let base = segment_base(segment);
-    READ_ONLY_COMMANDS.split_whitespace().any(|cmd| cmd == base)
 }
 
 /// Returns `true` when the command is classified as read-only.
@@ -1156,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn blocks_unrecognized_commands_and_write_options() {
+    fn blocks_write_options_without_blocking_unknown_read_commands() {
         assert_not_read_only("dd if=/dev/null of=marker status=none");
         assert_read_only("dd if=/dev/null status=none");
         assert_not_read_only("sort -o /tmp/out file");
@@ -1164,7 +1127,8 @@ mod tests {
         assert_not_read_only("git push");
         assert_read_only("git status");
         assert_read_only("git log --oneline -5");
-        assert_not_read_only("totally-unknown-command --flag");
+        assert_read_only("python3 -c 'import os; print(os.uname())'");
+        assert_read_only("import -window root /dev/null");
     }
 
     #[test]
