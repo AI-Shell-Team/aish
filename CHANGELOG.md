@@ -7,6 +7,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.3] - 2026-12-29
+
+### Added
+
+- Full-screen supervisor console with multi-session worker orchestration, live worker turns (streaming, step notices and mid-turn steering), proactive decisions with slow-judge review, autonomous review and acceptance, artifact verification, and plans that survive restarts (#736, #757, #760, #766, #768, #777).
+
+- Unified AI backend daemon and CLI integration framework (`aish-agent`) with a Unix-socket JSON-RPC service, SQLite session, event and approval storage, and automatic backend startup and attachment (#782).
+
+- Optional natural-language auto-detection (`auto_detect_nl`) that routes unmatched natural-language input directly to AI without the `;` prefix; disabled by default (#787).
+
+- Session picker now shows the latest working directory and last input (#790). Added `/supervisor` to open the supervisor console directly, and closing `/proactive` returns to the console (#794).
+
+- Manual `/readonly` mode (`/readonly`, `/readonly exit|quit|off`) with a prompt badge. Read-only mode blocks dedicated write tools, memory mutations and write-capable MCP calls, isolates child sessions, and keeps bash offload preview-only (#778).
+
+### Changed
+
+- Skills hot reload no longer blocks the prompt loop; it resolves relative skill roots, watches missing roots, ignores symlink aliases, refreshes recursive watches after permission changes, and keeps the live catalog consistent.
+
+- Diagnostics distinguish collection timeouts from unreachable hosts and report diagnostic task-save failures.
+
+- Bash and supervisor output truncation is now visible and reachable (#761, #762).
+
+### Fixed
+
+- Completed tool rounds and partial evidence are preserved across cancellation and process termination (#779, #785, #791).
+
+- `/resume` now defaults to the latest session with saved conversation context while keeping empty sessions selectable (#784).
+
+- Secret values in tool outputs are redacted before model requests for local, remote, daemon and worker sessions (#792).
+
+- Remote diagnose permission warnings are preserved when output is truncated (#796).
+
+### Security
+
+- Fixed a local privilege-escalation vulnerability in `aish-sandbox` ([GHSA-697m-c5j4-8f84](https://github.com/AI-Shell-Team/aish/security/advisories/GHSA-697m-c5j4-8f84)). Non-root callers can no longer make the sandbox daemon run privileged `sudo` previews by placing `sudo` in command text: execution identity is derived only from `SO_PEERCRED`, non-root `sudo` previews are rejected and require a one-shot human confirmation, worker privilege drops and supplementary groups are verified from kernel credentials, and supervisor/auto-approval paths cannot bypass the confirmation. Sudo wrapper detection now handles `flock` and bounds recursion. Thanks to Livio Victoriano (@Gammaeater) for the report and reproduction.
+
 ## [1.1.2] - 2026-12-04
 
 ### Added
