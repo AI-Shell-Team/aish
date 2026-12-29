@@ -172,14 +172,25 @@ impl CommandState {
 
     fn take_submission(&mut self, command_seq: Option<i32>) -> Option<CommandSubmission> {
         if let Some(seq) = command_seq {
-            if let Some(sub) = self.submitted_by_seq.remove(&seq) {
-                if self.active_submission.as_ref().map(|s| s.command_seq) == Some(Some(seq)) {
-                    self.active_submission = None;
-                }
-                return Some(sub);
+            let submission = self.submitted_by_seq.remove(&seq);
+            if submission.is_some()
+                && self.active_submission.as_ref().map(|s| s.command_seq) == Some(Some(seq))
+            {
+                self.active_submission = None;
             }
+            return submission;
         }
-        self.active_submission.take()
+        // A null-seq prompt can only complete a user command (also null-seq).
+        // Never attribute a stale restore-line prompt to the active backend
+        // command, whose completion is marked by its own seq.
+        if self
+            .active_submission
+            .as_ref()
+            .is_some_and(|submission| submission.command_seq.is_none())
+        {
+            return self.active_submission.take();
+        }
+        None
     }
 }
 
@@ -255,6 +266,35 @@ mod tests {
             .expect("empty backend command still completes");
         assert_eq!(result.command, "");
         assert_eq!(result.command_seq, Some(-2));
+    }
+
+    #[test]
+    fn test_null_seq_prompt_does_not_complete_active_backend_command() {
+        let mut state = CommandState::new();
+        state.register_command("printf ok", CommandSource::Backend, Some(-3));
+
+        let stale_restore = BackendControlEvent::PromptReady {
+            command_seq: None,
+            exit_code: 0,
+            cwd: "/home".to_string(),
+            interrupted: false,
+        };
+        assert!(
+            state.handle_event(&stale_restore).is_none(),
+            "stale null-seq prompt must not complete a sequenced backend command"
+        );
+
+        let ready = BackendControlEvent::PromptReady {
+            command_seq: Some(-3),
+            exit_code: 0,
+            cwd: "/home".to_string(),
+            interrupted: false,
+        };
+        let result = state
+            .handle_event(&ready)
+            .expect("the command's own seq completes it");
+        assert_eq!(result.command, "printf ok");
+        assert_eq!(result.command_seq, Some(-3));
     }
 
     #[test]

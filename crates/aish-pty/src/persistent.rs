@@ -760,6 +760,10 @@ pub fn pty_exec_active() -> bool {
     PTY_EXEC_ACTIVE.load(Ordering::Acquire)
 }
 
+/// How long a cancelled backend command may take to report its terminal
+/// prompt before the PTY returns control to the caller.
+const CANCEL_PROMPT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Persistent PTY session managing a single long-lived bash process.
 pub struct PersistentPty {
     master_fd: RawFd,
@@ -1049,9 +1053,12 @@ impl PersistentPty {
             drop(command_files);
             return;
         };
-        let mut line = b"\x15".to_vec();
+        // Mark the internal restore line as backend setup so the DEBUG trap
+        // neither re-enables tty echo nor emits a command_started event for
+        // it. Keep a leading space so HISTCONTROL=ignorespace skips it.
+        let mut line = b"\x15 __AISH_BACKEND_SETUP=1; ".to_vec();
         line.extend_from_slice(suffix.as_bytes());
-        line.push(b'\n');
+        line.extend_from_slice(b" __AISH_BACKEND_SETUP=0;\n");
         if self.write_master(&line).is_err() {
             return;
         }
@@ -1203,6 +1210,117 @@ impl PersistentPty {
                 }
             }
         }
+    }
+
+    /// Wait for the cancelled command's own seq-marked prompt_ready while
+    /// continuing to drain PTY output and control events.
+    ///
+    /// Cancellation used to return as soon as the interrupt was sent and the
+    /// foreground group was killed. If bash had not finished unwinding the
+    /// aborted source (or running its PROMPT_COMMAND), the next command was
+    /// injected while tty echo was still enabled, leaking the internal
+    /// backend wrapper into the next tool result and shifting prompt events.
+    fn wait_for_cancelled_prompt(
+        &mut self,
+        seq: i32,
+        timeout: Duration,
+        result_cwd: &mut String,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let wait = remaining.min(Duration::from_millis(100));
+            let mut fds: libc::fd_set = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::FD_ZERO(&mut fds);
+                libc::FD_SET(self.master_fd, &mut fds);
+                libc::FD_SET(self.control_fd, &mut fds);
+            }
+            let max_fd = self.master_fd.max(self.control_fd) + 1;
+            let mut tv = libc::timeval {
+                tv_sec: wait.as_secs() as libc::c_long,
+                tv_usec: wait.subsec_micros() as libc::c_long,
+            };
+            let select_result = unsafe {
+                libc::select(
+                    max_fd,
+                    &mut fds,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut tv,
+                )
+            };
+            if select_result < 0 {
+                let errno = unsafe { *libc::__errno_location() };
+                if errno == libc::EINTR {
+                    continue;
+                }
+                return false;
+            }
+            if select_result == 0 {
+                continue;
+            }
+
+            if unsafe { libc::FD_ISSET(self.master_fd, &fds) } {
+                let mut tmp = [0u8; 8192];
+                let n = unsafe {
+                    libc::read(
+                        self.master_fd,
+                        tmp.as_mut_ptr() as *mut libc::c_void,
+                        tmp.len(),
+                    )
+                };
+                match n {
+                    n if n > 0 && self.exec_mode.load(Ordering::SeqCst) => {
+                        self.exec_buffer
+                            .lock()
+                            .unwrap()
+                            .extend_from_slice(&tmp[..n as usize]);
+                    }
+                    0 => {
+                        self.running.store(false, Ordering::SeqCst);
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+
+            if unsafe { libc::FD_ISSET(self.control_fd, &fds) } {
+                let mut tmp = [0u8; 4096];
+                let n = unsafe {
+                    libc::read(
+                        self.control_fd,
+                        tmp.as_mut_ptr() as *mut libc::c_void,
+                        tmp.len(),
+                    )
+                };
+                match n {
+                    n if n > 0 => {
+                        let events =
+                            decode_control_chunk(&mut self.control_buffer, &tmp[..n as usize]);
+                        for event in &events {
+                            if let BackendControlEvent::ShellExiting { .. } = event {
+                                self.running.store(false, Ordering::SeqCst);
+                            }
+                            if let BackendControlEvent::PromptReady { cwd, .. } = event {
+                                *result_cwd = cwd.clone();
+                            }
+                            if let Some(result) = self.command_state.handle_event(event) {
+                                if result.command_seq == Some(seq) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    0 => {
+                        self.running.store(false, Ordering::SeqCst);
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
     }
 
     /// Interrupt the foreground job and make Bash unwind the active sourced
@@ -1588,6 +1706,12 @@ impl PersistentPty {
             // Drain residual output (job-terminated notices, the restored
             // prompt) into the exec buffer so it is captured rather than
             // leaking into the next command.
+            self.drain_master_to_exec_buffer();
+            // Do not return until the cancelled command's own prompt_ready
+            // has been observed (bounded). Otherwise the next command can be
+            // injected while bash is still unwinding and its echoed wrapper
+            // leaks into the next tool result (issue #741).
+            let _ = self.wait_for_cancelled_prompt(seq, CANCEL_PROMPT_TIMEOUT, &mut result_cwd);
             self.drain_master_to_exec_buffer();
         }
 
@@ -9294,6 +9418,59 @@ mod tests {
         // Check after the shell has returned from the follow-up command so a
         // delayed tail from the cancelled command cannot escape the test.
         assert!(!marker.exists(), "cancelled command executed its tail");
+        pty.stop();
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// After cancellation, the next command must wait until bash has reached
+    /// its own prompt again. A slow PROMPT_COMMAND used to exceed the old
+    /// restore grace period and let the next wrapper echo into the tool result
+    /// (issue #741).
+    #[test]
+    fn test_issue_741_cancel_waits_for_slow_prompt_before_next_command() {
+        let cwd = std::env::temp_dir().join(format!("aish-741-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).expect("create cwd");
+        let mut pty = start_test_pty(cwd.to_str().unwrap());
+        let started = cwd.join("started");
+        let token = std::sync::Arc::new(CancelToken::new());
+        let cancel = std::sync::Arc::clone(&token);
+        let started_for_thread = started.clone();
+        let interrupter = std::thread::spawn(move || {
+            assert!(
+                wait_for_path(&started_for_thread, CANCEL_READY_TIMEOUT),
+                "command never reached its first step within {CANCEL_READY_TIMEOUT:?}"
+            );
+            std::thread::sleep(Duration::from_millis(150));
+            cancel.cancel_as_user_interrupt();
+        });
+
+        let command = format!(
+            "__AISH_ORIGINAL_PROMPT_COMMAND='sleep 1'; : > {}; sleep {CANCEL_HOLD_SECS}",
+            shell_quote_escape(&started.display().to_string())
+        );
+        let result = pty.execute_command(&command, CANCELLED_COMMAND_TIMEOUT, Some(&token), false);
+        interrupter.join().expect("cancellation thread");
+        let (output, exit_code, _) = result.expect("cancelled command must return");
+        assert_eq!(
+            exit_code, -1,
+            "cancelled command returned {exit_code}: {output:?}"
+        );
+
+        let (output, exit_code, _) = pty
+            .execute_command(
+                "printf 'AISH_RECOVERY_%s\\n' OK",
+                CANCEL_READY_TIMEOUT,
+                None,
+                false,
+            )
+            .expect("first command after cancellation");
+        assert_eq!(exit_code, 0, "follow-up failed: {output:?}");
+        assert!(output.contains("AISH_RECOVERY_OK"), "got: {output:?}");
+        assert!(
+            !output.contains("__AISH_ACTIVE_COMMAND_SEQ"),
+            "internal wrapper leaked into follow-up output: {output:?}"
+        );
+
         pty.stop();
         let _ = std::fs::remove_dir_all(&cwd);
     }
