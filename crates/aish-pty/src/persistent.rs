@@ -7062,20 +7062,62 @@ fn pop_last_utf8_from_string(s: &mut String) {
     s.truncate(s.len() - last_char_len);
 }
 
-/// Strip ANSI escapes and trim trailing shell prompt from captured output.
-/// Removes the last non-empty line (typically a prompt like `user@host:~$ `).
+/// Find where a trailing shell prompt begins on `line`, if any.
+fn prompt_suffix_start(line: &str) -> Option<usize> {
+    // Bracket-delimited prompt such as `[user@host dir]$ `.
+    if let Some(pos) = line.rfind('[') {
+        if looks_like_remote_prompt(line[pos..].as_bytes()) {
+            return Some(pos);
+        }
+    }
+    // `user@host:~$ ` prompt, possibly preceded by output on the same line.
+    if let Some(at) = line.rfind('@') {
+        let mut start = at;
+        while start > 0 {
+            let Some(ch) = line[..start].chars().next_back() else {
+                break;
+            };
+            if ch.is_whitespace() || ch == '[' || ch == ']' {
+                break;
+            }
+            start -= ch.len_utf8();
+        }
+        if looks_like_remote_prompt(line[start..].as_bytes()) {
+            return Some(start);
+        }
+    }
+    // Bare zsh/fish prompt token such as `host% `.
+    let token_start = line
+        .trim_end()
+        .rfind(char::is_whitespace)
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    if token_start < line.len() && looks_like_remote_prompt(line[token_start..].as_bytes()) {
+        return Some(token_start);
+    }
+    if looks_like_remote_prompt(line.as_bytes()) {
+        return Some(0);
+    }
+    None
+}
+
+/// Strip ANSI escapes and trim a detected trailing shell prompt from captured
+/// output, preserving all output when no prompt is recognized.
 fn strip_ansi_and_prompt(raw: &str) -> String {
     let clean = strip_ansi_escapes(raw);
-    let mut lines: Vec<&str> = clean.lines().collect();
-    // Remove trailing empty lines
-    while lines.last().is_some_and(|l| l.trim().is_empty()) {
-        lines.pop();
+    let trimmed = clean.trim_end_matches('\n');
+    if trimmed.trim().is_empty() {
+        return String::new();
     }
-    // Remove last non-empty line (shell prompt)
-    if !lines.is_empty() {
-        lines.pop();
-    }
-    lines.join("\n").trim().to_string()
+    let (prefix, last_line) = match trimmed.rfind('\n') {
+        Some(idx) => (&trimmed[..=idx], &trimmed[idx + 1..]),
+        None => ("", trimmed),
+    };
+    let kept = match prompt_suffix_start(last_line) {
+        Some(pos) => format!("{}{}", prefix, &last_line[..pos]),
+        None => trimmed.to_string(),
+    };
+    kept.trim().to_string()
 }
 
 /// Clean PTY output: strip ANSI, command echo, trailing prompt.
@@ -8011,6 +8053,26 @@ mod tests {
     #[test]
     fn test_last_line_is_remote_prompt_plain_prompt() {
         assert!(last_line_is_remote_prompt(b"[root@host ~]# "));
+    }
+
+    #[test]
+    fn test_strip_ansi_and_prompt_preserves_output_without_prompt() {
+        assert_eq!(strip_ansi_and_prompt("file1\nfile2\n"), "file1\nfile2");
+        assert_eq!(strip_ansi_and_prompt("hello world"), "hello world");
+    }
+
+    #[test]
+    fn test_strip_ansi_and_prompt_removes_only_detected_prompt_suffix() {
+        assert_eq!(
+            strip_ansi_and_prompt("file1\nfile2\n[user@host ~]$ \n"),
+            "file1\nfile2"
+        );
+        assert_eq!(
+            strip_ansi_and_prompt("value\r[user@host ~]$ "),
+            "value",
+            "output sharing the line with the prompt must be preserved"
+        );
+        assert_eq!(strip_ansi_and_prompt("[root@host ~]# "), "");
     }
 
     #[test]

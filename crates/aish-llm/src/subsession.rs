@@ -54,6 +54,12 @@ impl SubSession {
     /// - Independent plan state
     pub fn new(parent: &LlmSession, config: SubSessionConfig) -> Self {
         let mut inner = parent.create_subsession();
+        let mut config = config;
+        // A read-only parent must never hand a wider policy to a child.
+        config.write_policy = parent
+            .tool_execution_policy()
+            .write_policy
+            .stricter(config.write_policy);
         inner.set_tool_execution_policy(crate::tool_context::ToolExecutionPolicy {
             write_policy: config.write_policy,
         });
@@ -172,6 +178,18 @@ mod tests {
         // Sub should NOT be cancelled
         assert!(parent.cancellation_token().is_cancelled());
         assert!(!sub.inner().cancellation_token().is_cancelled());
+    }
+
+    #[test]
+    fn test_subsession_preserves_stricter_parent_write_policy() {
+        let mut parent = LlmSession::new("http://localhost", "key", "model", None, None);
+        parent.set_tool_execution_policy(crate::ToolExecutionPolicy::read_only());
+        let sub = SubSession::new(&parent, SubSessionConfig::default());
+        assert_eq!(
+            sub.inner().tool_execution_policy().write_policy,
+            crate::WritePolicy::ReadOnly
+        );
+        assert_eq!(sub.config.write_policy, crate::WritePolicy::ReadOnly);
     }
 
     #[test]

@@ -918,16 +918,36 @@ impl BashOutputOffload {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ops::Deref;
     use std::path::Path;
 
-    /// Helper to create a temporary directory for tests.
-    fn tmp_dir(name: &str) -> PathBuf {
+    /// Temporary test directory that removes itself (and fixes restrictive
+    /// permissions first) when the test scope ends.
+    struct TempTestDir(PathBuf);
+
+    impl Deref for TempTestDir {
+        type Target = PathBuf;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            fix_perms_recursive(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Helper to create an isolated temporary directory for tests.
+    fn tmp_dir(name: &str) -> TempTestDir {
         let dir = std::env::temp_dir().join("aish-pty-test").join(name);
         // Fix permissions before removing (previous tests may have set 0600).
         fix_perms_recursive(&dir);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        TempTestDir(dir)
     }
 
     /// Recursively fix directory permissions to allow deletion.

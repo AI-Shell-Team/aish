@@ -366,7 +366,7 @@ mod tests {
                 &serde_json::json!({"command": "printf x > /tmp/channel-write"}),
                 &confirm_ctx
             ),
-            PreflightResult::Confirm { .. }
+            PreflightResult::WriteConfirm { .. }
         ));
         assert!(matches!(
             tool.preflight_with_context(

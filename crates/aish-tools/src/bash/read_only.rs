@@ -101,7 +101,7 @@ fn confirm_write_result(command: &str, reason: String) -> PreflightResult {
     let mut args = HashMap::new();
     args.insert("reason".to_string(), reason);
     let message = t_with_args("tools.bash.write_confirm.confirm", &args);
-    PreflightResult::Confirm {
+    PreflightResult::WriteConfirm {
         security: Some(PreflightSecurityContext::fallback(
             "bash",
             Some(command.to_string()),
@@ -964,7 +964,7 @@ mod tests {
             Some(PreflightResult::Block { .. })
         ));
         match write_gate("printf x > /tmp/x", WritePolicy::Confirm) {
-            Some(PreflightResult::Confirm { message, security }) => {
+            Some(PreflightResult::WriteConfirm { message, security }) => {
                 assert!(message.contains("requires confirmation"), "{message}");
                 let security = security.expect("confirmation context");
                 assert_eq!(security.mode, SecurityPanelMode::Confirm);

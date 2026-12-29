@@ -18220,7 +18220,10 @@ impl AishShell {
                     }
 
                     // Build AiResponse with followup if another command was suggested
-                    let next_cmd = text.as_ref().and_then(|t| extract_bash_command(t));
+                    let next_cmd = gate_ssh_command(
+                        write_policy_f,
+                        text.as_ref().and_then(|t| extract_bash_command(t)),
+                    );
                     let ai_response = if next_cmd.is_some() {
                         let next_followup = Self::build_followup_closure(
                             &api_base_th,
@@ -19305,7 +19308,7 @@ impl AishShell {
                             }
                         }
                         Some(aish_pty::AiResponse {
-                            command: ec_result.command,
+                            command: gate_ssh_command(write_policy_th, ec_result.command),
                             display_text: String::new(),
                             followup: None,
                             ask_user: None,
@@ -19338,7 +19341,7 @@ impl AishShell {
                             renderer.render_separator();
                             let _ = std::io::stdout().flush();
                         }
-                        let command = extract_bash_command(&t);
+                        let command = gate_ssh_command(write_policy_th, extract_bash_command(&t));
                         let followup = command.as_ref().map(|_cmd| {
                             Self::build_followup_closure(
                                 &api_base_th,
@@ -21978,9 +21981,49 @@ fn extract_bash_command(text: &str) -> Option<String> {
     }
 }
 
+/// Apply the session write policy to a command extracted from an SSH
+/// assistant response before handing it to the PTY for confirmation/execution.
+fn gate_ssh_command(
+    write_policy: aish_llm::WritePolicy,
+    command: Option<String>,
+) -> Option<String> {
+    let command = command?;
+    if let Some(aish_llm::PreflightResult::Block { message, .. }) =
+        aish_tools::bash::write_gate(&command, write_policy)
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), "{}", theme::warning(&message));
+        let _ = std::io::stdout().flush();
+        return None;
+    }
+    Some(command)
+}
+
 #[cfg(test)]
 mod phase_tests {
     use super::*;
+
+    #[test]
+    fn ssh_gate_blocks_write_commands_only_in_read_only_mode() {
+        assert_eq!(
+            gate_ssh_command(aish_llm::WritePolicy::ReadOnly, Some("ls -la".into())),
+            Some("ls -la".into())
+        );
+        assert_eq!(
+            gate_ssh_command(
+                aish_llm::WritePolicy::ReadOnly,
+                Some("printf x > /tmp/x".into())
+            ),
+            None
+        );
+        assert_eq!(
+            gate_ssh_command(
+                aish_llm::WritePolicy::Confirm,
+                Some("printf x > /tmp/x".into())
+            ),
+            Some("printf x > /tmp/x".into())
+        );
+    }
 
     #[test]
     fn test_shell_phase_display() {

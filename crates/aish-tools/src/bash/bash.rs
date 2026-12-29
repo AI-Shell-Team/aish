@@ -1424,7 +1424,7 @@ mod tests {
         let write_cmd = format!("printf x > {}", marker.display());
         match tool.preflight_with_context(&serde_json::json!({"command": write_cmd}), &confirm_ctx)
         {
-            PreflightResult::Confirm { message, security } => {
+            PreflightResult::WriteConfirm { message, security } => {
                 assert!(message.contains("requires confirmation"), "{message}");
                 let security = security.expect("write confirmation context");
                 assert_eq!(security.mode, SecurityPanelMode::Confirm);
@@ -1515,6 +1515,17 @@ mod tests {
             write_policy: WritePolicy::Confirm,
         });
         session.register_tool(Box::new(tool));
+        let command = format!("printf ok > {}", marker.display());
+
+        let no_callback = session
+            .execute_tool_by_name("bash", serde_json::json!({"command": command}))
+            .await
+            .expect("bash tool should be registered");
+        assert!(
+            !no_callback.ok,
+            "write-policy confirmation must fail closed without a callback"
+        );
+        assert!(!marker.exists(), "denied write command must not run");
 
         let seen = Arc::new(Mutex::new(None));
         let seen_cb = seen.clone();
@@ -1522,7 +1533,6 @@ mod tests {
             *seen_cb.lock().unwrap() = Some(ctx.clone());
             ApprovalChoice::Deny
         }));
-        let command = format!("printf ok > {}", marker.display());
         let denied = session
             .execute_tool_by_name("bash", serde_json::json!({"command": command}))
             .await

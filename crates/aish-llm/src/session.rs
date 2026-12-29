@@ -323,6 +323,33 @@ const SHELL_COMMAND_TOOL: &str = "bash";
 /// their block arm, so a remembered "yes" can never outvote `trust: block`.
 const MCP_TOOL_PREFIX: &str = "mcp__";
 
+/// Dedicated tools that mutate files or persistent state without a shell
+/// command for the bash classifier to inspect.
+const DEDICATED_WRITE_TOOLS: &[&str] = &[
+    "write_file",
+    "edit_file",
+    "undo_edit",
+    "python_exec",
+    "skill_install",
+    "skill_trust",
+];
+
+fn is_memory_mutation(tool_name: &str, args: &serde_json::Value) -> bool {
+    tool_name == "memory"
+        && matches!(
+            args.get("action").and_then(|value| value.as_str()),
+            Some("store") | Some("forget")
+        )
+}
+
+fn write_tool_target(args: &serde_json::Value) -> Option<String> {
+    args.get("path")
+        .or_else(|| args.get("file_path"))
+        .or_else(|| args.get("name"))
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+}
+
 const COMPACT_SUMMARY_SYSTEM_PROMPT: &str = "You summarize old AI Shell context for a shell operations assistant. Respond with TEXT ONLY. Do not call tools. Preserve operational facts, commands, failures, important stderr, environment constraints, plan state, and pending user intent. Output a concise <conversation-summary> block with stable section headings.";
 
 /// One request as the model received it, for tests.
@@ -2726,16 +2753,9 @@ impl LlmSession {
         // Read-only sessions must not mutate through dedicated write tools.
         // Bash/ChannelBash enforce the same policy inside their command
         // classification; these tools have no shell command to classify.
-        const READ_ONLY_BLOCKED_TOOLS: &[&str] = &[
-            "write_file",
-            "edit_file",
-            "undo_edit",
-            "python_exec",
-            "skill_install",
-            "skill_trust",
-        ];
+        let memory_mutation = is_memory_mutation(tool_name, args);
         if self.tool_execution_policy.write_policy == crate::WritePolicy::ReadOnly
-            && READ_ONLY_BLOCKED_TOOLS.contains(&tool_name)
+            && (DEDICATED_WRITE_TOOLS.contains(&tool_name) || memory_mutation)
         {
             return Some(ToolResult::error(aish_i18n::t_with_args(
                 "tools.read_only_blocked",
@@ -2799,6 +2819,39 @@ impl LlmSession {
         }
         let ctx = crate::tool_context::ToolContext::for_session(self);
         let preflight = tool.preflight_with_context(args, &ctx);
+        // Under `WritePolicy::Confirm`, dedicated write tools and memory
+        // mutations need explicit approval even when their own preflight
+        // returns Allow (e.g. writing a brand-new file). Convert both Allow
+        // and tool-specific Confirm into a write-policy confirmation so the
+        // session fails closed when no callback is installed.
+        let preflight = if self.tool_execution_policy.write_policy == crate::WritePolicy::Confirm
+            && (DEDICATED_WRITE_TOOLS.contains(&tool_name) || memory_mutation)
+        {
+            match preflight {
+                PreflightResult::Allow => {
+                    let message = format!(
+                        "Tool '{tool_name}' may create or modify files or persistent state. Confirm before executing."
+                    );
+                    PreflightResult::WriteConfirm {
+                        message: message.clone(),
+                        security: Some(PreflightSecurityContext::fallback(
+                            tool_name.to_string(),
+                            write_tool_target(args),
+                            message,
+                            SecurityPanelMode::Confirm,
+                        )),
+                    }
+                }
+                PreflightResult::Confirm { message, security } => {
+                    PreflightResult::WriteConfirm { message, security }
+                }
+                other => other,
+            }
+        } else {
+            preflight
+        };
+        let fail_closed_on_missing_callback =
+            matches!(preflight, PreflightResult::WriteConfirm { .. });
         match preflight {
             PreflightResult::Allow => {
                 self.emit_audit(AuditEvent::security_decision(
@@ -2814,7 +2867,8 @@ impl LlmSession {
                 ));
                 None
             }
-            PreflightResult::Confirm { message, security } => {
+            PreflightResult::Confirm { message, security }
+            | PreflightResult::WriteConfirm { message, security } => {
                 let security = security.unwrap_or_else(|| {
                     PreflightSecurityContext::fallback(
                         tool_name.to_string(),
@@ -2825,6 +2879,8 @@ impl LlmSession {
                 });
                 let choice = if let Some(ref cb) = self.confirmation_callback {
                     cb(&security)
+                } else if fail_closed_on_missing_callback {
+                    ApprovalChoice::Deny
                 } else {
                     // No callback = allow once (backward compatible).
                     ApprovalChoice::Once
@@ -4405,6 +4461,9 @@ mod tests {
         use std::sync::Arc;
 
         let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_confirmation_callback(Arc::new(|_ctx: &PreflightSecurityContext| {
+            ApprovalChoice::Once
+        }));
         let bash_calls = Arc::new(AtomicU32::new(0));
         let write_calls = Arc::new(AtomicU32::new(0));
         let read_calls = Arc::new(AtomicU32::new(0));
@@ -5346,6 +5405,93 @@ mod tests {
             0,
             "dedicated write tools are blocked centrally in read-only mode"
         );
+    }
+
+    #[tokio::test]
+    async fn read_only_policy_blocks_memory_store_and_forget() {
+        for action in ["store", "forget"] {
+            let preflights = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let executes = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+            session.set_tool_execution_policy(crate::ToolExecutionPolicy::read_only());
+            session.register_tool(Box::new(PolicyReportingTool {
+                name: "memory",
+                preflight_calls: preflights.clone(),
+                execute_calls: executes.clone(),
+            }));
+            let result = session
+                .execute_tool_by_name(
+                    "memory",
+                    serde_json::json!({"action": action, "content": "x", "memory_id": 1}),
+                )
+                .await
+                .expect("memory tool should be registered");
+            assert!(!result.ok, "read-only must block memory {action}");
+            assert_eq!(preflights.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(executes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn confirm_policy_requires_approval_when_dedicated_tool_preflight_allows() {
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.register_tool(Box::new(MockTool::new("write_file")));
+        let args = serde_json::json!({"path": "/tmp/new-file", "content": "x"});
+
+        let denied = session
+            .execute_tool_by_name("write_file", args.clone())
+            .await
+            .expect("write_file tool should be registered");
+        assert!(
+            !denied.ok,
+            "allow preflight must still require confirm-policy approval"
+        );
+
+        session.set_confirmation_callback(std::sync::Arc::new(
+            |_ctx: &PreflightSecurityContext| ApprovalChoice::Once,
+        ));
+        let allowed = session
+            .execute_tool_by_name("write_file", args)
+            .await
+            .expect("write_file tool should be registered");
+        assert!(allowed.ok);
+    }
+
+    #[tokio::test]
+    async fn confirm_policy_fails_closed_for_dedicated_write_tools_without_callback() {
+        let preflights = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let executes = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.register_tool(Box::new(PolicyReportingTool {
+            name: "write_file",
+            preflight_calls: preflights.clone(),
+            execute_calls: executes.clone(),
+        }));
+        let args = serde_json::json!({"path": "/tmp/new-file", "content": "x"});
+
+        let denied = session
+            .execute_tool_by_name("write_file", args.clone())
+            .await
+            .expect("write_file tool should be registered");
+        assert!(
+            !denied.ok,
+            "confirm policy must fail closed without a callback"
+        );
+        assert_eq!(
+            executes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "unconfirmed dedicated write must not execute"
+        );
+
+        session.set_confirmation_callback(std::sync::Arc::new(
+            |_ctx: &PreflightSecurityContext| ApprovalChoice::Once,
+        ));
+        let allowed = session
+            .execute_tool_by_name("write_file", args)
+            .await
+            .expect("write_file tool should be registered");
+        assert!(allowed.ok);
+        assert_eq!(executes.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

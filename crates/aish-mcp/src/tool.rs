@@ -33,7 +33,7 @@ use crate::prompt;
 use crate::trust::{self, TrustDecision};
 use crate::types::{
     args_summary, render_tool_result, truncate_utf8, McpError, McpFailureClass, McpToolDefinition,
-    ServerSnapshot, SideEffects, ToolCallResult,
+    ServerSnapshot, SideEffects, ToolCallResult, TrustLevel,
 };
 
 /// Prefix every gateway tool name carries, so a name identifies its origin.
@@ -548,8 +548,14 @@ fn trust_preflight(
     ctx: &ToolContext<'_>,
 ) -> PreflightResult {
     let server = settings.name.clone();
-    let trust_level = settings.effective_trust(tool);
     let effective = trust::combine_side_effects(settings.side_effects, reported);
+    let trust_level = if ctx.policy.write_policy == aish_llm::WritePolicy::ReadOnly
+        && effective != SideEffects::Read
+    {
+        TrustLevel::Block
+    } else {
+        settings.effective_trust(tool)
+    };
     let summary = args_summary(arguments, CONFIRM_ARGS_SUMMARY_LEN);
 
     match trust::evaluate_call_trust(trust_level, effective) {
@@ -1273,7 +1279,8 @@ mod tests {
             );
             match tool.preflight_with_context(&args, &ctx(&session)) {
                 PreflightResult::Allow => assert!(expected_allow, "unexpected allow"),
-                PreflightResult::Confirm { security, .. } => {
+                PreflightResult::Confirm { security, .. }
+                | PreflightResult::WriteConfirm { security, .. } => {
                     assert!(!expected_allow, "unexpected confirm");
                     let security = security.expect("context");
                     assert_eq!(security.mode, SecurityPanelMode::Confirm);
@@ -1435,9 +1442,19 @@ mod tests {
         settings: ServerSettings,
         args: Value,
     ) -> PreflightResult {
+        preflight_with_policy(runtime, settings, args, aish_llm::WritePolicy::Allow)
+    }
+
+    fn preflight_with_policy(
+        runtime: &Arc<FakeRuntime>,
+        settings: ServerSettings,
+        args: Value,
+        write_policy: aish_llm::WritePolicy,
+    ) -> PreflightResult {
         let tool = tool_for(runtime, settings);
         let session = session();
-        tool.preflight_with_context(&args, &ctx(&session))
+        let ctx = ToolContext::with_policy(&session, ToolExecutionPolicy { write_policy });
+        tool.preflight_with_context(&args, &ctx)
     }
 
     fn read_only() -> ToolAnnotations {
@@ -1462,6 +1479,50 @@ mod tests {
             json!({"action": "call", "tool": "read_file", "arguments": {}}),
         );
         assert_eq!(result, PreflightResult::Allow);
+    }
+
+    #[test]
+    fn read_only_policy_blocks_write_capable_mcp_calls() {
+        let settings = ServerSettings {
+            trust: TrustLevel::Allow,
+            side_effects: SideEffects::Read,
+            ..server_settings("srv")
+        };
+        let runtime = FakeRuntime::new(settings.clone());
+        runtime.set_cached(vec![
+            definition("read_file", "reads", read_only()),
+            definition(
+                "write_file",
+                "writes",
+                ToolAnnotations {
+                    read_only_hint: Some(false),
+                    destructive_hint: Some(true),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let read = preflight_with_policy(
+            &runtime,
+            settings.clone(),
+            json!({"action": "call", "tool": "read_file", "arguments": {}}),
+            aish_llm::WritePolicy::ReadOnly,
+        );
+        assert_eq!(read, PreflightResult::Allow);
+
+        let write = preflight_with_policy(
+            &runtime,
+            settings,
+            json!({"action": "call", "tool": "write_file", "arguments": {}}),
+            aish_llm::WritePolicy::ReadOnly,
+        );
+        match write {
+            PreflightResult::Block { security, .. } => {
+                let security = security.expect("block carries a panel context");
+                assert_eq!(security.mode, SecurityPanelMode::Blocked);
+                assert_eq!(security.target.as_deref(), Some("srv/write_file"));
+            }
+            other => panic!("expected Block under ReadOnly, got {other:?}"),
+        }
     }
 
     #[test]

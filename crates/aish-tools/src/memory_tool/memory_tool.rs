@@ -541,7 +541,9 @@ mod wiring_tests {
 
     fn decision_of(result: &PreflightResult) -> Option<&SecurityDecision> {
         match result {
-            PreflightResult::Confirm { security, .. } | PreflightResult::Block { security, .. } => {
+            PreflightResult::Confirm { security, .. }
+            | PreflightResult::WriteConfirm { security, .. }
+            | PreflightResult::Block { security, .. } => {
                 security.as_ref().and_then(|s| s.decision.as_ref())
             }
             PreflightResult::Allow => None,
