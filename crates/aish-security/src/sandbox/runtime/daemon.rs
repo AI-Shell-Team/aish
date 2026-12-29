@@ -663,13 +663,20 @@ where
         match fetch(&mut groups, &mut len) {
             Ok(()) => {
                 let bytes = len as usize;
-                if bytes % GID_BYTES != 0 || bytes / GID_BYTES > groups.len() {
+                if !bytes.is_multiple_of(GID_BYTES) {
                     return Err(SandboxError::with_details(
                         SandboxReason::IdentityValidationFailed,
                         "invalid_peer_groups_length",
                     ));
                 }
-                groups.truncate(bytes / GID_BYTES);
+                let count = bytes / GID_BYTES;
+                if count > groups.len() {
+                    return Err(SandboxError::with_details(
+                        SandboxReason::IdentityValidationFailed,
+                        "invalid_peer_groups_length",
+                    ));
+                }
+                groups.truncate(count);
                 return normalize_peer_groups(groups);
             }
             Err(error) if error.raw_os_error() == Some(libc::ERANGE) => {
@@ -688,13 +695,7 @@ where
 fn normalize_peer_groups(groups: Vec<libc::gid_t>) -> Result<Vec<u32>, SandboxError> {
     let mut out = Vec::with_capacity(groups.len());
     for gid in groups {
-        let gid = u32::try_from(gid).map_err(|_| {
-            SandboxError::with_details(
-                SandboxReason::IdentityValidationFailed,
-                "invalid_peer_groups",
-            )
-        })?;
-        if gid == u32::MAX {
+        if gid == libc::gid_t::MAX {
             return Err(SandboxError::with_details(
                 SandboxReason::IdentityValidationFailed,
                 "invalid_peer_groups",
@@ -1741,10 +1742,7 @@ mod tests {
         let mut raw = vec![0 as libc::gid_t; 256];
         let count = unsafe { libc::getgroups(raw.len() as libc::c_int, raw.as_mut_ptr()) };
         assert!(count >= 0);
-        let mut expected: Vec<u32> = raw[..count as usize]
-            .iter()
-            .map(|gid| *gid as u32)
-            .collect();
+        let mut expected: Vec<u32> = raw[..count as usize].to_vec();
         expected.sort_unstable();
         expected.dedup();
 
