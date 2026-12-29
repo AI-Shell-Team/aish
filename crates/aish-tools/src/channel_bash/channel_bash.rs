@@ -105,7 +105,12 @@ fn channel_bash_preflight(args: &serde_json::Value, write_policy: WritePolicy) -
     let Some(command) = args.get("command").and_then(|value| value.as_str()) else {
         return PreflightResult::Allow;
     };
-    crate::bash::write_gate(command, write_policy).unwrap_or(PreflightResult::Allow)
+    if write_policy == WritePolicy::ReadOnly {
+        return crate::bash::write_gate(command, write_policy).unwrap_or(PreflightResult::Allow);
+    }
+    // Interactive SSH sessions have no LlmSession confirmation callback:
+    // the PTY forwarding loop prompts for command execution itself.
+    PreflightResult::Allow
 }
 
 impl ChannelBashTool {
@@ -317,13 +322,14 @@ mod tests {
             tool.preflight_with_context(&serde_json::json!({"command": "seq 1 3"}), &confirm_ctx),
             PreflightResult::Allow
         );
-        assert!(matches!(
+        assert_eq!(
             tool.preflight_with_context(
                 &serde_json::json!({"command": "printf x > /tmp/channel-write"}),
                 &confirm_ctx
             ),
-            PreflightResult::WriteConfirm { .. }
-        ));
+            PreflightResult::Allow,
+            "SSH command confirmation happens in the PTY forwarding loop"
+        );
         assert!(matches!(
             tool.preflight_with_context(
                 &serde_json::json!({"command": "printf x > /tmp/channel-write"}),
