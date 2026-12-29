@@ -5411,7 +5411,13 @@ mod tests {
             |_ctx: &PreflightSecurityContext| ApprovalChoice::Once,
         ));
         let memory = std::sync::Arc::new(parking_lot::Mutex::new(ApprovalMemory::new()));
-        memory.lock().remember("sudo systemctl restart nginx");
+        {
+            let mut guard = memory.lock();
+            // Avoid the first-preflight policy-epoch invalidation clearing the
+            // seeded approval, so this exercises the sudo-specific guard.
+            guard.policy_fingerprint = Some(aish_security::policy_epoch_fingerprint());
+            guard.remember("sudo systemctl restart nginx");
+        }
         session.set_approval_memory(memory);
 
         let tool_call = ToolCall {

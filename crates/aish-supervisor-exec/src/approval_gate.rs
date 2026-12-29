@@ -257,6 +257,7 @@ mod tests {
             ticket: "tk-1".to_string(),
             tool: "bash".to_string(),
             args_summary: "ls".to_string(),
+            target: "ls".to_string(),
             risk,
             why: "asked".to_string(),
             requires_explicit_confirmation: false,

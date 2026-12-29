@@ -70,7 +70,25 @@ struct BridgeShared {
     pending_prompts: parking_lot::Mutex<VecDeque<PendingPrompt>>,
     adopted_next: parking_lot::Mutex<Option<AdoptedTurn>>,
     current_approval_request: parking_lot::Mutex<Option<String>>,
-    external_approval: parking_lot::Mutex<Option<ApprovalDecision>>,
+    /// A remote decision paired with the request id it answers. The id is part
+    /// of the value so a delayed answer for a superseded request can never
+    /// authorize the current one.
+    external_approval: parking_lot::Mutex<Option<(String, ApprovalDecision)>>,
+}
+
+impl BridgeShared {
+    fn take_external_approval(&self, request_id: &str) -> Option<ApprovalDecision> {
+        let mut slot = self.external_approval.lock();
+        match slot.as_ref() {
+            Some((id, _)) if id == request_id => slot.take().map(|(_, decision)| decision),
+            Some(_) => {
+                // Stale decision for another request: drop it.
+                slot.take();
+                None
+            }
+            None => None,
+        }
+    }
 }
 
 enum BridgeCommand {
@@ -159,9 +177,10 @@ impl AgentBridge {
         self.shared.prompt_idle.store(idle, Ordering::SeqCst);
     }
 
-    /// Consume an approval decision resolved by another connected client.
-    pub fn take_external_approval_decision(&self) -> Option<ApprovalDecision> {
-        self.shared.external_approval.lock().take()
+    /// Consume an approval decision resolved by another connected client for
+    /// this exact request. A decision for another request is discarded.
+    pub fn take_external_approval_decision(&self, request_id: &str) -> Option<ApprovalDecision> {
+        self.shared.take_external_approval(request_id)
     }
 
     /// Whether the bridge currently has a live daemon connection.
@@ -569,7 +588,8 @@ impl Worker {
                     }
                     let current_request = self.shared.current_approval_request.lock().clone();
                     if current_request.as_deref() == Some(approval.request_id.as_str()) {
-                        *self.shared.external_approval.lock() = Some(approval.decision);
+                        *self.shared.external_approval.lock() =
+                            Some((approval.request_id, approval.decision));
                     }
                 }
                 OwnerNotification::Interaction(_) => {}
@@ -835,6 +855,39 @@ mod tests {
         assert!(seen.contains(&AgentEventKind::TurnCompleted));
         drop(bridge);
         handle.shutdown().await;
+    }
+
+    #[test]
+    fn external_approval_is_bound_to_its_request_id() {
+        let shared = BridgeShared {
+            prompt_idle: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
+            pending_prompts: parking_lot::Mutex::new(VecDeque::new()),
+            adopted_next: parking_lot::Mutex::new(None),
+            current_approval_request: parking_lot::Mutex::new(Some("req-b".to_string())),
+            external_approval: parking_lot::Mutex::new(Some((
+                "req-b".to_string(),
+                ApprovalDecision::Approve,
+            ))),
+        };
+
+        // A delayed decision for an older request must not answer B.
+        assert!(shared.take_external_approval("req-a").is_none());
+        assert!(
+            shared.external_approval.lock().is_none(),
+            "the stale decision is discarded"
+        );
+
+        // Simulate A's answer landing after B has already started waiting.
+        *shared.external_approval.lock() = Some(("req-a".to_string(), ApprovalDecision::Approve));
+        assert!(shared.take_external_approval("req-b").is_none());
+
+        // The matching request consumes its own decision.
+        *shared.external_approval.lock() = Some(("req-b".to_string(), ApprovalDecision::Approve));
+        assert_eq!(
+            shared.take_external_approval("req-b"),
+            Some(ApprovalDecision::Approve)
+        );
     }
 
     #[tokio::test]

@@ -371,14 +371,12 @@ pub fn approval_request_for(
         .decision
         .as_ref()
         .is_some_and(|decision| decision.analysis.requires_explicit_confirmation);
+    let target = ctx.target.clone().unwrap_or_else(|| ctx.message.clone());
     ApprovalRequest {
         ticket: String::new(),
         tool: ctx.tool_name.clone(),
-        args_summary: ctx
-            .target
-            .clone()
-            .map(|target| summarize(&target))
-            .unwrap_or_else(|| summarize(&ctx.message)),
+        args_summary: summarize(&target),
+        target,
         risk: risk_tier(ctx),
         why: ctx.message.clone(),
         requires_explicit_confirmation,
@@ -3235,6 +3233,23 @@ mod tests {
                 analysis,
             )),
         }
+    }
+
+    #[test]
+    fn approval_request_preserves_the_lossless_target() {
+        let full = format!("sudo touch '{}  file'", "a".repeat(130));
+        let ctx = explicit_ctx("bash", &full);
+        let request = approval_request_for(&ctx);
+        assert_eq!(request.target, full);
+        assert!(
+            request.args_summary.ends_with('…'),
+            "the display summary is still bounded: {}",
+            request.args_summary
+        );
+        assert!(
+            !request.args_summary.contains("file"),
+            "the summary drops the tail beyond 120 characters"
+        );
     }
 
     #[test]

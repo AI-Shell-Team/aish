@@ -206,6 +206,9 @@ pub enum WorkerEvent {
         tool: String,
         /// One line of arguments.
         args_summary: String,
+        /// Lossless target when the sender knows it; empty for older workers.
+        #[serde(default)]
+        target: String,
         /// `low`, `medium` or `high`.
         risk: RiskTier,
         /// Why the security layer asked.
@@ -681,14 +684,21 @@ impl WorkerChannel {
                     id,
                     tool,
                     args_summary,
+                    target,
                     risk,
                     why,
                     requires_explicit_confirmation,
                 } => {
+                    let target = if target.is_empty() {
+                        args_summary.clone()
+                    } else {
+                        target
+                    };
                     let request = ApprovalRequest {
                         ticket: String::new(),
                         tool,
                         args_summary,
+                        target,
                         risk,
                         why,
                         requires_explicit_confirmation,
@@ -1091,6 +1101,7 @@ impl WorkerClient {
             id,
             tool: request.tool.clone(),
             args_summary: request.args_summary.clone(),
+            target: request.target.clone(),
             risk: request.risk,
             why: request.why.clone(),
             requires_explicit_confirmation: request.requires_explicit_confirmation,
@@ -1399,6 +1410,7 @@ mod tests {
             ticket: "tk-1".to_string(),
             tool: "bash".to_string(),
             args_summary: "rm -rf /tmp/x".to_string(),
+            target: "rm -rf /tmp/x".to_string(),
             risk,
             why: "destructive".to_string(),
             requires_explicit_confirmation: false,
@@ -1684,6 +1696,7 @@ mod tests {
             id: 9,
             tool: "bash".into(),
             args_summary: "sudo id".into(),
+            target: "sudo id --full".into(),
             risk: RiskTier::Medium,
             why: "sudo".into(),
             requires_explicit_confirmation: true,
@@ -1693,9 +1706,10 @@ mod tests {
         assert!(matches!(
             decoded,
             WorkerEvent::Approval {
+                ref target,
                 requires_explicit_confirmation: true,
                 ..
-            }
+            } if target == "sudo id --full"
         ));
 
         let old = r#"{"kind":"approval","id":1,"tool":"bash","args_summary":"echo hi","risk":"medium","why":"asked"}"#;
@@ -1704,8 +1718,9 @@ mod tests {
             decoded,
             WorkerEvent::Approval {
                 requires_explicit_confirmation: false,
+                ref target,
                 ..
-            }
+            } if target.is_empty()
         ));
     }
 
@@ -1716,6 +1731,7 @@ mod tests {
             id: 7,
             tool: "bash".into(),
             args_summary: "ls".into(),
+            target: "ls".into(),
             risk: RiskTier::Low,
             why: "".into(),
             requires_explicit_confirmation: false,

@@ -146,7 +146,7 @@ pub struct ApprovalGrant {
     pub ticket: String,
     /// The tool the person allowed.
     pub tool: String,
-    /// The argument summary the answer was given on; a different command asks.
+    /// The full target the answer was given on; a different command asks.
     pub target: String,
     /// Unix seconds when it was granted.
     pub at: u64,
@@ -172,6 +172,10 @@ pub struct Decision {
     pub tool: String,
     /// One line of arguments, truncated for display.
     pub args_summary: String,
+    /// Lossless target used for grant identity and deduplication; `args_summary`
+    /// stays the display form. Defaulted so older stored decisions still load.
+    #[serde(default)]
+    pub target: String,
     /// How dangerous it is.
     pub risk: RiskTier,
     /// Why it was asked, as the security analysis put it.
@@ -216,6 +220,8 @@ pub struct NewDecision {
     pub tool: String,
     /// One line of arguments.
     pub args_summary: String,
+    /// Lossless target for grant identity and deduplication.
+    pub target: String,
     /// How dangerous it is.
     pub risk: Option<RiskTier>,
     /// Why it was asked.
@@ -246,6 +252,12 @@ impl NewDecision {
         self
     }
 
+    /// The lossless target used for grant identity and deduplication.
+    pub fn with_target(mut self, target: impl Into<String>) -> Self {
+        self.target = target.into();
+        self
+    }
+
     /// Why the question is being asked.
     pub fn why(mut self, why: impl Into<String>) -> Self {
         self.why = why.into();
@@ -271,6 +283,7 @@ impl NewDecision {
             ticket: String::new(),
             tool: spec.name.clone(),
             args_summary: spec.id.clone(),
+            target: String::new(),
             risk: None,
             why: why.into(),
             spec: Some(spec),
@@ -290,6 +303,7 @@ impl NewDecision {
             ticket: String::new(),
             tool: "proactive".to_string(),
             args_summary: summary,
+            target: String::new(),
             risk: None,
             why: why.into(),
             spec: None,
@@ -306,8 +320,11 @@ pub struct ApprovalRequest {
     pub ticket: String,
     /// The tool the worker wants to run.
     pub tool: String,
-    /// One line of arguments.
+    /// One line of arguments, truncated for display.
     pub args_summary: String,
+    /// Lossless target used for standing-grant identity; empty falls back to
+    /// `args_summary` for older workers.
+    pub target: String,
     /// How dangerous it is.
     pub risk: RiskTier,
     /// Why it was asked.
@@ -656,6 +673,7 @@ mod tests {
             ticket: "tk-1".into(),
             tool: tool.into(),
             args_summary: args.into(),
+            target: args.into(),
             risk,
             why: "preflight".into(),
             requires_explicit_confirmation: false,
@@ -909,6 +927,7 @@ mod tests {
             ticket: "tk-1".into(),
             tool: "bash".into(),
             args_summary: "rm -rf /tmp/x".into(),
+            target: "rm -rf /tmp/x".into(),
             risk: RiskTier::High,
             why: "destructive".into(),
             state: DecisionState::Pending,
