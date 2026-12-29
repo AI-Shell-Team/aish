@@ -189,6 +189,10 @@ pub struct Decision {
     /// scopes existed reads as the one-shot answer it was.
     #[serde(default)]
     pub scope: ApprovalScope,
+    /// True when the underlying tool preflight required an explicit human
+    /// confirmation that may never be auto-approved or reused as a grant.
+    #[serde(default)]
+    pub requires_explicit_confirmation: bool,
     /// For a [`DecisionKind::ProactiveAction`]: what approval will perform.
     #[serde(default)]
     pub action: Option<crate::proactive::ProactiveAction>,
@@ -220,6 +224,8 @@ pub struct NewDecision {
     pub spec: Option<crate::watch::WatchSpec>,
     /// The proactive action to perform on approval.
     pub action: Option<crate::proactive::ProactiveAction>,
+    /// An explicit human confirmation is mandatory for this decision.
+    pub requires_explicit_confirmation: bool,
 }
 
 impl NewDecision {
@@ -246,6 +252,12 @@ impl NewDecision {
         self
     }
 
+    /// Mark the decision as requiring an explicit, non-reusable human answer.
+    pub fn with_explicit_confirmation(mut self, required: bool) -> Self {
+        self.requires_explicit_confirmation = required;
+        self
+    }
+
     /// A monitor the supervisor proposes.
     ///
     /// Carries the whole [`WatchSpec`] rather than just its name: the card is
@@ -263,6 +275,7 @@ impl NewDecision {
             why: why.into(),
             spec: Some(spec),
             action: None,
+            requires_explicit_confirmation: false,
         }
     }
 
@@ -281,6 +294,7 @@ impl NewDecision {
             why: why.into(),
             spec: None,
             action: Some(action),
+            requires_explicit_confirmation: false,
         }
     }
 }
@@ -298,6 +312,8 @@ pub struct ApprovalRequest {
     pub risk: RiskTier,
     /// Why it was asked.
     pub why: String,
+    /// True when only a human approval bound to this exact request may run it.
+    pub requires_explicit_confirmation: bool,
 }
 
 /// The answer a worker acts on.
@@ -480,8 +496,8 @@ pub fn auto_verdict_with(
     request: &ApprovalRequest,
     mandate: Option<MandateScope<'_>>,
 ) -> Option<AutoVerdict> {
-    if risk == RiskTier::High {
-        // Every mode defers HIGH to a person, including `auto`.
+    if risk == RiskTier::High || request.requires_explicit_confirmation {
+        // Every mode defers HIGH, and mandatory human confirmations, to a person.
         return None;
     }
     match mode {
@@ -519,6 +535,9 @@ pub fn auto_verdict_for(
     request: &ApprovalRequest,
     mandate: Option<MandateScope<'_>>,
 ) -> Option<AutoVerdict> {
+    if request.requires_explicit_confirmation {
+        return None;
+    }
     match risk {
         RiskTier::High => None,
         RiskTier::Low => Some(AutoVerdict::Approve),
@@ -639,6 +658,22 @@ mod tests {
             args_summary: args.into(),
             risk,
             why: "preflight".into(),
+            requires_explicit_confirmation: false,
+        }
+    }
+
+    #[test]
+    fn explicit_confirmation_is_never_decided_automatically() {
+        let mut req = request("bash", "sudo id", RiskTier::Medium);
+        req.requires_explicit_confirmation = true;
+        let mandate = MandateScope::new("inspect the service");
+
+        assert!(auto_verdict_for(RiskTier::Medium, &req, Some(mandate)).is_none());
+        for mode in [AutonomyMode::Auto, AutonomyMode::Ask, AutonomyMode::Off] {
+            assert!(
+                auto_verdict_with(mode, RiskTier::Medium, &req, Some(mandate)).is_none(),
+                "mode={mode:?}"
+            );
         }
     }
 
@@ -881,6 +916,7 @@ mod tests {
             spec: None,
             scope: ApprovalScope::Once,
             action: None,
+            requires_explicit_confirmation: false,
         };
         assert!(decision.is_pending());
         decision.state = DecisionState::Denied;

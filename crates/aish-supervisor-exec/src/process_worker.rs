@@ -1289,17 +1289,7 @@ pub fn run_child_turn_with(
     let request_client = Arc::clone(&client);
     session.set_confirmation_callback(Arc::new(move |ctx| {
         use aish_llm::ApprovalChoice;
-        let request = aish_supervisor::decision::ApprovalRequest {
-            ticket: String::new(),
-            tool: ctx.tool_name.clone(),
-            args_summary: ctx
-                .target
-                .clone()
-                .map(|target| crate::summarize(&target))
-                .unwrap_or_else(|| crate::summarize(&ctx.message)),
-            risk: crate::risk_tier(ctx),
-            why: ctx.message.clone(),
-        };
+        let request = crate::approval_request_for(ctx);
         match request_client.request_approval(&request, approval_timeout) {
             aish_supervisor::decision::ApprovalOutcome::Approved => ApprovalChoice::Once,
             aish_supervisor::decision::ApprovalOutcome::Denied => ApprovalChoice::Deny,
@@ -2477,6 +2467,60 @@ mod tests {
     }
 
     #[test]
+    fn a_child_explicit_confirmation_is_refused_under_auto_without_a_sink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let program = stub_program(
+            tmp.path(),
+            "#!/usr/bin/env python3\n\
+             import json, os, socket, sys\n\
+             s = socket.socket(socket.AF_UNIX)\n\
+             s.connect(os.environ['AISH_WORKER_CHANNEL'])\n\
+             s.sendall(b'{\"kind\":\"ready\",\"ticket\":\"tk-1\",\"pid\":1}\\n')\n\
+             s.sendall(b'{\"kind\":\"approval\",\"id\":1,\"tool\":\"bash\",\"args_summary\":\"sudo id\",\"risk\":\"medium\",\"why\":\"sudo confirmation\",\"requires_explicit_confirmation\":true}\\n')\n\
+             f = s.makefile('r')\n\
+             verdict = json.loads(f.readline())['approve']\n\
+             s.sendall(json.dumps({\"kind\":\"finished\",\"ok\":verdict,\"text\":\"approve\" if verdict else \"denied\"}).encode()+b'\\n')\n\
+             sys.exit(0 if verdict else 1)\n",
+        );
+        let sessions = aish_supervisor::session::new_table();
+        let token = turn_for(&sessions, "tk-1");
+        let output: WorkerOutput = Arc::new(parking_lot::Mutex::new(Default::default()));
+        let gate = Arc::new(crate::ApprovalGate::new(
+            token.clone(),
+            None,
+            aish_supervisor::decision::AutonomyMode::Auto,
+            None,
+            None,
+        ));
+        let outcome = run_process_turn(ProcessTurn {
+            program: &program,
+            ticket: "tk-1",
+            prompt: "do it",
+            dir: tmp.path(),
+            work_dir: None,
+            max_turns: crate::WORKER_MAX_TURNS,
+            gate,
+            token,
+            output,
+            blocks: None,
+            cancel: &aish_supervisor::runtime::CancelToken::new(),
+            on_spawn: None,
+            converse: false,
+        })
+        .expect("turn runs");
+
+        let failure = outcome.failure.as_deref().unwrap_or_default();
+        assert!(
+            failure.contains("denied"),
+            "an explicit confirmation must not be auto-approved for a child worker: {outcome:?}"
+        );
+        assert!(
+            outcome.text.is_empty(),
+            "a refused explicit confirmation must not deliver text: {outcome:?}"
+        );
+    }
+
+    #[test]
     fn cancellation_reaches_the_child_and_ends_the_turn_promptly() {
         let tmp = tempfile::tempdir().unwrap();
         // A child that connects and then waits forever.
@@ -2601,6 +2645,7 @@ mod tests {
             args_summary: "rm -rf /etc".to_string(),
             risk: RiskTier::High,
             why: "destructive".to_string(),
+            requires_explicit_confirmation: false,
         });
         assert_eq!(outcome, ApprovalOutcome::Denied);
     }
@@ -2621,6 +2666,7 @@ mod tests {
             args_summary: "src/a.rs".to_string(),
             risk: RiskTier::Medium,
             why: "writes".to_string(),
+            requires_explicit_confirmation: false,
         });
         assert_eq!(outcome, ApprovalOutcome::Denied);
     }

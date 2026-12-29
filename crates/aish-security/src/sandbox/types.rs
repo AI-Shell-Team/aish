@@ -147,6 +147,10 @@ pub(crate) struct SandboxRunContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) socket_path: Option<PathBuf>,
     pub(crate) request_identity: RequestIdentity,
+    /// Supplementary groups read from the connected peer via
+    /// `SO_PEERGROUPS`. Root callers may leave this empty because their target
+    /// identity is chosen separately; non-root previews require it.
+    pub(crate) request_groups: Vec<u32>,
     pub(crate) payload_identity: PayloadIdentity,
     pub(crate) resolved_command: String,
 }

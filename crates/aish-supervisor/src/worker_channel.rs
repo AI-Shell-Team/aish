@@ -210,6 +210,9 @@ pub enum WorkerEvent {
         risk: RiskTier,
         /// Why the security layer asked.
         why: String,
+        /// True when the request requires a bounded, non-reusable human answer.
+        #[serde(default)]
+        requires_explicit_confirmation: bool,
     },
     /// The worker needs a person and is ending its turn.
     Question {
@@ -680,6 +683,7 @@ impl WorkerChannel {
                     args_summary,
                     risk,
                     why,
+                    requires_explicit_confirmation,
                 } => {
                     let request = ApprovalRequest {
                         ticket: String::new(),
@@ -687,6 +691,7 @@ impl WorkerChannel {
                         args_summary,
                         risk,
                         why,
+                        requires_explicit_confirmation,
                     };
                     let outcome = host.decide(&request);
                     let _ = self.send(&HostCommand::Approval {
@@ -1088,6 +1093,7 @@ impl WorkerClient {
             args_summary: request.args_summary.clone(),
             risk: request.risk,
             why: request.why.clone(),
+            requires_explicit_confirmation: request.requires_explicit_confirmation,
         });
         if sent.is_err() {
             self.pending.lock().remove(&id);
@@ -1395,6 +1401,7 @@ mod tests {
             args_summary: "rm -rf /tmp/x".to_string(),
             risk,
             why: "destructive".to_string(),
+            requires_explicit_confirmation: false,
         }
     }
 
@@ -1672,6 +1679,37 @@ mod tests {
     }
 
     #[test]
+    fn approval_wire_round_trips_explicit_confirmation_and_defaults_old_payloads() {
+        let line = serde_json::to_string(&WorkerEvent::Approval {
+            id: 9,
+            tool: "bash".into(),
+            args_summary: "sudo id".into(),
+            risk: RiskTier::Medium,
+            why: "sudo".into(),
+            requires_explicit_confirmation: true,
+        })
+        .unwrap();
+        let decoded: WorkerEvent = serde_json::from_str(&line).unwrap();
+        assert!(matches!(
+            decoded,
+            WorkerEvent::Approval {
+                requires_explicit_confirmation: true,
+                ..
+            }
+        ));
+
+        let old = r#"{"kind":"approval","id":1,"tool":"bash","args_summary":"echo hi","risk":"medium","why":"asked"}"#;
+        let decoded: WorkerEvent = serde_json::from_str(old).unwrap();
+        assert!(matches!(
+            decoded,
+            WorkerEvent::Approval {
+                requires_explicit_confirmation: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn protocol_lines_are_tagged_and_readable() {
         // The wire format is a contract with the child binary; pin it.
         let line = serde_json::to_string(&WorkerEvent::Approval {
@@ -1680,6 +1718,7 @@ mod tests {
             args_summary: "ls".into(),
             risk: RiskTier::Low,
             why: "".into(),
+            requires_explicit_confirmation: false,
         })
         .unwrap();
         assert!(line.contains("\"kind\":\"approval\""), "{line}");

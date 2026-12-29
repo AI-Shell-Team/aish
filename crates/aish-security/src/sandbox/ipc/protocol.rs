@@ -23,6 +23,10 @@ pub(crate) struct SandboxIpcRequest {
     pub(crate) request_identity: Option<RequestIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) payload_identity: Option<serde_json::Value>,
+    /// Supplementary groups are read from SO_PEERGROUPS by the daemon; a
+    /// client-supplied value is rejected rather than used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) request_groups: Option<serde_json::Value>,
 }
 
 impl From<SandboxRunRequest> for SandboxIpcRequest {
@@ -38,6 +42,7 @@ impl From<SandboxRunRequest> for SandboxIpcRequest {
             gid: None,
             request_identity: None,
             payload_identity: None,
+            request_groups: None,
         }
     }
 }
@@ -85,6 +90,7 @@ pub(crate) struct ClientIdentityClaims {
     pub(crate) gid: Option<u32>,
     pub(crate) request_identity: Option<RequestIdentity>,
     pub(crate) payload_identity: Option<PayloadIdentityClaim>,
+    pub(crate) request_groups_claimed: bool,
     pub(crate) malformed: Option<&'static str>,
 }
 
@@ -179,6 +185,7 @@ pub(crate) fn decode_request_line_with_claims(
         gid: request.gid,
         request_identity: request.request_identity,
         payload_identity,
+        request_groups_claimed: request.request_groups.is_some(),
         malformed,
     };
     let request = request.into_run_request(limits);
@@ -356,6 +363,7 @@ mod tests {
             gid: None,
             request_identity: None,
             payload_identity: None,
+            request_groups: None,
         }
     }
 
@@ -502,6 +510,17 @@ mod tests {
             Some(super::PayloadIdentityClaim::Root)
         );
         assert!(decoded.identity_claims.malformed.is_none());
+        assert_eq!(decoded.request.command, "echo hi");
+    }
+
+    #[test]
+    fn decode_request_records_client_request_groups_claim() {
+        let raw = br#"{"id":"req-groups","command":"echo hi","cwd":"/tmp","repo_root":"/","client_pid":1,"timeout_s":5,"request_groups":[0,27]}"#;
+        let mut raw = raw.to_vec();
+        raw.push(b'\n');
+
+        let decoded = decode_request_line_with_claims(&raw, SandboxLimits::default()).unwrap();
+        assert!(decoded.identity_claims.request_groups_claimed);
         assert_eq!(decoded.request.command, "echo hi");
     }
 

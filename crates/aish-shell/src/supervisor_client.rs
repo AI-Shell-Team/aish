@@ -1088,6 +1088,7 @@ fn console_from_wire(wire: &ViewWire) -> ConsoleData {
                 // Scopes are an answer's property, not the card's; the panel
                 // renders a pending card the same either way.
                 scope: aish_supervisor::decision::ApprovalScope::Once,
+                requires_explicit_confirmation: decision.requires_explicit_confirmation,
             })
         })
         .collect();
@@ -1110,6 +1111,7 @@ fn console_from_wire(wire: &ViewWire) -> ConsoleData {
                 spec: None,
                 action: None,
                 scope: aish_supervisor::decision::ApprovalScope::Once,
+                requires_explicit_confirmation: false,
             })
         })
         .collect::<Vec<_>>();
@@ -1533,6 +1535,7 @@ mod tests {
                 at: 20,
                 watch: None,
                 action: None,
+                requires_explicit_confirmation: false,
             }],
             auto: vec![aish_supervisor::daemon::AutoWire {
                 id: "au-d-2".into(),

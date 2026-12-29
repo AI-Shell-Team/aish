@@ -493,11 +493,20 @@ impl DaemonState {
                     .supervisor
                     .decide_with_scope(decision, *approve, *scope)
                 {
-                    Ok(()) => self.persisted(ResponseBody::yes(serde_json::json!({
-                        "decision": decision,
-                        "state": if *approve { "approved" } else { "denied" },
-                        "scope": scope.as_str(),
-                    }))),
+                    Ok(()) => {
+                        // An explicit human confirmation is coerced to Once;
+                        // report the scope actually recorded, not the request.
+                        let recorded_scope = self
+                            .supervisor
+                            .decision(decision)
+                            .map(|decision| decision.scope)
+                            .unwrap_or(*scope);
+                        self.persisted(ResponseBody::yes(serde_json::json!({
+                            "decision": decision,
+                            "state": if *approve { "approved" } else { "denied" },
+                            "scope": recorded_scope.as_str(),
+                        })))
+                    }
                     Err(err) => ResponseBody::no(err),
                 }
             }
@@ -841,6 +850,10 @@ pub struct DecisionWire {
     /// The action a `proactive_action` card would perform on approval.
     #[serde(default)]
     pub action: Option<crate::proactive::ProactiveAction>,
+    /// True when this card requires a one-shot human decision and must not
+    /// create a reusable ticket grant.
+    #[serde(default)]
+    pub requires_explicit_confirmation: bool,
 }
 
 impl From<&crate::decision::Decision> for DecisionWire {
@@ -857,6 +870,7 @@ impl From<&crate::decision::Decision> for DecisionWire {
             at: decision.at,
             watch: decision.spec.clone(),
             action: decision.action.clone(),
+            requires_explicit_confirmation: decision.requires_explicit_confirmation,
         }
     }
 }

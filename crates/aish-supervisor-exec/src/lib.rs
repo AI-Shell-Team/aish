@@ -359,6 +359,32 @@ pub fn risk_tier(ctx: &aish_llm::PreflightSecurityContext) -> aish_supervisor::d
     }
 }
 
+/// Build the supervisor approval request for one preflight context.
+///
+/// Both worker transports use this so `requires_explicit_confirmation` travels
+/// identically through the in-process callback and the child-process wire.
+pub fn approval_request_for(
+    ctx: &aish_llm::PreflightSecurityContext,
+) -> aish_supervisor::decision::ApprovalRequest {
+    use aish_supervisor::decision::ApprovalRequest;
+    let requires_explicit_confirmation = ctx
+        .decision
+        .as_ref()
+        .is_some_and(|decision| decision.analysis.requires_explicit_confirmation);
+    ApprovalRequest {
+        ticket: String::new(),
+        tool: ctx.tool_name.clone(),
+        args_summary: ctx
+            .target
+            .clone()
+            .map(|target| summarize(&target))
+            .unwrap_or_else(|| summarize(&ctx.message)),
+        risk: risk_tier(ctx),
+        why: ctx.message.clone(),
+        requires_explicit_confirmation,
+    }
+}
+
 /// One line of tool arguments, truncated for a card.
 ///
 /// The panel shows a row, not a diff: the full text stays in the audit trail
@@ -428,132 +454,27 @@ pub fn install_approval_callback(
     mandate: Option<Arc<aish_supervisor::judge::MandateText>>,
 ) {
     use aish_llm::ApprovalChoice;
-    use aish_supervisor::decision::{ApprovalOutcome, ApprovalRequest};
+    use aish_supervisor::decision::ApprovalOutcome;
 
-    let ticket = turn.ticket().to_string();
+    let gate = Arc::new(ApprovalGate::new(turn, approvals, autonomy, judge, mandate));
     sub.set_confirmation_callback(Arc::new(move |ctx| {
-        let risk = risk_tier(ctx);
-        // The preflight context carries the tool's target (a shell command, a
-        // path), not its raw argument JSON: that is what a person can act on,
-        // and it is already the thing the terminal panel shows.
-        let request = ApprovalRequest {
-            ticket: ticket.clone(),
-            tool: ctx.tool_name.clone(),
-            args_summary: ctx
-                .target
-                .clone()
-                .map(|target| summarize(&target))
-                .unwrap_or_else(|| summarize(&ctx.message)),
-            risk,
-            why: ctx.message.clone(),
-        };
-        // The policy's own verdict: `off` refuses, `ask` has no opinion, and
-        // `auto` approves LOW and — when the mandate says the action belongs to
-        // the task — MEDIUM. The mandate is borrowed here from the owned copy
-        // that travelled with the turn, so `decision` stays free of ownership.
-        let mandate_scope = mandate
-            .as_ref()
-            .map(|owned| aish_supervisor::decision::MandateScope {
-                scope: &owned.scope,
-                acceptance: &owned.acceptance,
-            });
-        if let Some(verdict) =
-            aish_supervisor::decision::auto_verdict_with(autonomy, risk, &request, mandate_scope)
-        {
-            if let Some(sink) = &approvals {
-                let mut recorded = request.clone();
-                let reason = verdict.reason();
-                if !reason.is_empty() {
-                    // The AUTO column must say *why*: a refusal printed as the
-                    // security analysis' text looks like policy, not like an
-                    // operator's switch or a scope decision.
-                    recorded.why = reason.to_string();
-                }
-                sink.record_auto(&recorded, verdict.outcome());
-            }
-            return match verdict.outcome() {
-                ApprovalOutcome::Approved => ApprovalChoice::Once,
-                ApprovalOutcome::Denied => ApprovalChoice::Deny,
-            };
-        }
-        // A person is reachable: that is the answer for the tier the policy
-        // would not decide. The row says what is being waited on, so a person
-        // looking at a stalled session sees the command, not a stuck spinner.
-        let Some(sink) = &approvals else {
-            // Nobody can be asked. Refuse — for every tier, not only HIGH:
-            // removing the channel did not authorize the action.
-            publish_approval(&turn, None);
-            return ApprovalChoice::Deny;
-        };
-        if risk != aish_supervisor::decision::RiskTier::High {
-            // MEDIUM under `auto` (and anything the policy left open) wants a
-            // judgement, not a card, when a judge is available; only the judge's
-            // explicit approval runs it.
-            if let Some(judge) = &judge {
-                let input = match &mandate {
-                    Some(mandate) => aish_supervisor::judge::JudgeInput::new(
-                        mandate.scope.clone(),
-                        mandate.acceptance.clone(),
-                        request.tool.clone(),
-                        aish_supervisor::judge::redact_action(&request.args_summary),
-                        risk,
-                    ),
-                    None => aish_supervisor::judge::JudgeInput::new(
-                        String::new(),
-                        Vec::new(),
-                        request.tool.clone(),
-                        aish_supervisor::judge::redact_action(&request.args_summary),
-                        risk,
-                    ),
-                };
-                match judge.judge(&input) {
-                    Some(aish_supervisor::judge::Judgement::Approve) => {
-                        sink.record_auto(
-                            &request,
-                            aish_supervisor::decision::ApprovalOutcome::Approved,
-                        );
-                        return ApprovalChoice::Once;
-                    }
-                    Some(aish_supervisor::judge::Judgement::Deny { reason }) => {
-                        let mut recorded = request.clone();
-                        recorded.why = reason;
-                        sink.record_auto(
-                            &recorded,
-                            aish_supervisor::decision::ApprovalOutcome::Denied,
-                        );
-                        return ApprovalChoice::Deny;
-                    }
-                    // No trustworthy answer: fall through to the person, who is
-                    // reachable here, rather than guessing either way.
-                    None => {}
-                }
-            }
-        }
-        publish_approval(
-            &turn,
-            Some(format!("{} {}", request.tool, request.args_summary)),
-        );
-        let outcome = sink.ask(request);
-        publish_approval(&turn, None);
-        match outcome {
-            aish_supervisor::decision::ApprovalOutcome::Approved => ApprovalChoice::Once,
-            aish_supervisor::decision::ApprovalOutcome::Denied => ApprovalChoice::Deny,
+        match gate.decide(approval_request_for(ctx)) {
+            ApprovalOutcome::Approved => ApprovalChoice::Once,
+            ApprovalOutcome::Denied => ApprovalChoice::Deny,
         }
     }));
 }
 
 /// Record (or clear) the approval a session is parked on.
 ///
-/// Kept separate from [`SessionGuard`] because the callback runs on the worker
-/// thread inside a tool call, long after the row was opened: it must edit the
-/// row in place without touching the turn's state or its tool list.
+/// Kept for the session-row tests that exercise a late write after a stop; the
+/// approval gate has its own copy for runtime use.
+#[cfg_attr(not(test), allow(dead_code))]
 fn publish_approval(turn: &aish_supervisor::session::TurnToken, approval: Option<String>) {
     turn.edit("", |row| {
         if approval.is_some() {
             row.state = aish_supervisor::session::SessionState::Waiting;
         } else if matches!(row.state, aish_supervisor::session::SessionState::Waiting) {
-            // Answering returns the turn to running; any other state (idle
-            // after a stop) stays as it is.
             row.state = aish_supervisor::session::SessionState::Running;
         }
         row.set_approval(approval);
@@ -3296,6 +3217,78 @@ mod tests {
                 aish_security::SecurityAnalysis::default(),
             )),
         }
+    }
+
+    fn explicit_ctx(tool: &str, target: &str) -> aish_llm::PreflightSecurityContext {
+        let mut analysis = aish_security::SecurityAnalysis {
+            requires_explicit_confirmation: true,
+            ..Default::default()
+        };
+        analysis.sandbox.reason = Some("privileged_preview_unavailable".to_string());
+        aish_llm::PreflightSecurityContext {
+            tool_name: tool.to_string(),
+            target: Some(target.to_string()),
+            message: "sudo confirmation".to_string(),
+            mode: aish_llm::SecurityPanelMode::Confirm,
+            decision: Some(aish_security::SecurityDecision::confirm(
+                aish_security::RiskLevel::Medium,
+                analysis,
+            )),
+        }
+    }
+
+    #[test]
+    fn in_process_explicit_confirmation_requires_a_person_even_under_auto() {
+        use aish_llm::ApprovalChoice;
+        use aish_supervisor::decision::ApprovalOutcome;
+        use aish_supervisor::judge::Judgement;
+
+        let ctx = explicit_ctx("bash", "sudo id");
+        let request = approval_request_for(&ctx);
+        assert!(request.requires_explicit_confirmation);
+
+        // No sink: Auto and an approving judge cannot approve it.
+        let table = aish_supervisor::session::new_table();
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        let judge = Arc::new(FixedJudge {
+            verdict: Some(Judgement::Approve),
+            asked: parking_lot::Mutex::new(Vec::new()),
+        });
+        install_approval_callback(
+            &mut session,
+            turn_token(&table, "tk-explicit"),
+            None,
+            aish_supervisor::decision::AutonomyMode::Auto,
+            Some(judge.clone()),
+            None,
+        );
+        assert_eq!(session.confirm(&ctx), ApprovalChoice::Deny);
+        assert!(judge.asked.lock().is_empty());
+
+        // With a sink, the person is asked and no automatic verdict is recorded.
+        let table = aish_supervisor::session::new_table();
+        let sink = Arc::new(RecordingSink::new(ApprovalOutcome::Approved));
+        let judge = Arc::new(FixedJudge {
+            verdict: Some(Judgement::Approve),
+            asked: parking_lot::Mutex::new(Vec::new()),
+        });
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        install_approval_callback(
+            &mut session,
+            turn_token(&table, "tk-explicit"),
+            Some(sink.clone()),
+            aish_supervisor::decision::AutonomyMode::Auto,
+            Some(judge.clone()),
+            None,
+        );
+        assert_eq!(session.confirm(&ctx), ApprovalChoice::Once);
+        assert_eq!(sink.asked.lock().len(), 1);
+        assert!(sink.asked.lock()[0].requires_explicit_confirmation);
+        assert!(sink.auto.lock().is_empty());
+        assert!(judge.asked.lock().is_empty());
+        // A second confirmation asks again (one-shot).
+        assert_eq!(session.confirm(&ctx), ApprovalChoice::Once);
+        assert_eq!(sink.asked.lock().len(), 2);
     }
 
     #[test]

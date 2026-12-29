@@ -65,6 +65,8 @@ struct AdoptedTurn {
 
 struct BridgeShared {
     prompt_idle: AtomicBool,
+    /// True while the bridge worker holds a live agent-daemon connection.
+    connected: AtomicBool,
     pending_prompts: parking_lot::Mutex<VecDeque<PendingPrompt>>,
     adopted_next: parking_lot::Mutex<Option<AdoptedTurn>>,
     current_approval_request: parking_lot::Mutex<Option<String>>,
@@ -124,6 +126,7 @@ impl AgentBridge {
         let current_turn_id = Arc::new(parking_lot::Mutex::new(None));
         let shared = Arc::new(BridgeShared {
             prompt_idle: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
             pending_prompts: parking_lot::Mutex::new(VecDeque::new()),
             adopted_next: parking_lot::Mutex::new(None),
             current_approval_request: parking_lot::Mutex::new(None),
@@ -159,6 +162,17 @@ impl AgentBridge {
     /// Consume an approval decision resolved by another connected client.
     pub fn take_external_approval_decision(&self) -> Option<ApprovalDecision> {
         self.shared.external_approval.lock().take()
+    }
+
+    /// Whether the bridge currently has a live daemon connection.
+    pub fn is_connected(&self) -> bool {
+        self.shared.connected.load(Ordering::SeqCst)
+    }
+
+    /// Whether a remote client can currently answer an approval request for
+    /// this shell session.
+    pub fn can_receive_approvals(&self) -> bool {
+        self.is_connected() && !self.current_session_id.lock().is_empty()
     }
 
     pub fn set_session(&self, session_id: &str, cwd: &str, model: &str, api_base: &str) {
@@ -513,6 +527,7 @@ impl Worker {
                     rt,
                     client: client_slot,
                     registered_session,
+                    shared,
                     ..
                 } = self;
                 let Some(client) = client_slot.as_mut() else {
@@ -523,6 +538,7 @@ impl Worker {
                     Ok(None) => {
                         *client_slot = None;
                         *registered_session = None;
+                        shared.connected.store(false, Ordering::SeqCst);
                         return;
                     }
                     Err(_) => None,
@@ -651,6 +667,7 @@ impl Worker {
             ));
             if let Ok(client) = connected {
                 self.client = Some(client);
+                self.shared.connected.store(true, Ordering::SeqCst);
                 return true;
             }
             thread::sleep(Duration::from_millis(25));
@@ -683,6 +700,7 @@ impl Worker {
         {
             self.client = None;
             self.registered_session = None;
+            self.shared.connected.store(false, Ordering::SeqCst);
             return false;
         }
         self.registered_session = Some(session_id.to_string());
@@ -709,6 +727,7 @@ impl Worker {
         {
             self.client = None;
             self.registered_session = None;
+            self.shared.connected.store(false, Ordering::SeqCst);
         } else {
             self.registrations.remove(session_id);
             if self.registered_session.as_deref() == Some(session_id) {
@@ -731,6 +750,7 @@ impl Worker {
         {
             self.client = None;
             self.registered_session = None;
+            self.shared.connected.store(false, Ordering::SeqCst);
         }
     }
 }

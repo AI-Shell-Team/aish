@@ -3837,6 +3837,7 @@ impl Supervisor {
             spec: new.spec,
             scope: crate::decision::ApprovalScope::Once,
             action: new.action,
+            requires_explicit_confirmation: new.requires_explicit_confirmation,
         });
         trim_decisions(&mut state.decisions);
         id
@@ -3872,6 +3873,15 @@ impl Supervisor {
             return Err(format!("decision {id} was already answered"));
         }
         let subject_ticket = decision.ticket.clone();
+        let requires_explicit = decision.requires_explicit_confirmation;
+        // A mandatory human confirmation is one-shot: even if a client sends a
+        // ticket-wide scope, it is coerced to Once so it can never become a
+        // reusable grant.
+        let scope = if requires_explicit {
+            crate::decision::ApprovalScope::Once
+        } else {
+            scope
+        };
         decision.state = if approve {
             DecisionState::Approved
         } else {
@@ -3881,6 +3891,7 @@ impl Supervisor {
         // Taken before the borrow below ends: a ticket-scoped answer is the
         // grant, and the decision record keeps only the scope that was chosen.
         let grant = if approve
+            && !requires_explicit
             && scope == crate::decision::ApprovalScope::Ticket
             && decision.kind == crate::decision::DecisionKind::DangerousTool
         {
@@ -4049,6 +4060,7 @@ impl Supervisor {
             spec: new.spec,
             scope: crate::decision::ApprovalScope::Once,
             action: new.action,
+            requires_explicit_confirmation: false,
         });
         trim_decisions(&mut state.decisions);
         id
@@ -4112,6 +4124,7 @@ impl Supervisor {
             spec: decision.spec,
             scope: decision.scope,
             action: decision.action,
+            requires_explicit_confirmation: decision.requires_explicit_confirmation,
         });
         Ok(undo_id)
     }
@@ -4330,6 +4343,7 @@ impl Supervisor {
             spec: Some(candidate.spec.clone()),
             scope: crate::decision::ApprovalScope::Once,
             action: None,
+            requires_explicit_confirmation: false,
         });
         trim_decisions(&mut state.decisions);
         state.explore.record_proposal(
@@ -5568,6 +5582,8 @@ fn new_decision_id(new: &NewDecision) -> String {
     hasher.update(new.tool.as_bytes());
     hasher.update(b"\x00");
     hasher.update(new.args_summary.as_bytes());
+    hasher.update(b"\x00");
+    hasher.update(&[u8::from(new.requires_explicit_confirmation)]);
     let digest = hasher.finalize();
     format!("d-{}", &digest.to_hex()[..12])
 }
@@ -8836,6 +8852,34 @@ mod tests {
         crate::decision::NewDecision::tool(ticket, "bash", crate::decision::RiskTier::High)
             .with_args("kubectl delete secret api-key -n stg")
             .why("destructive")
+    }
+
+    #[test]
+    fn explicit_decision_never_creates_a_standing_grant() {
+        let supervisor = Supervisor::new();
+        let make = || {
+            crate::decision::NewDecision::tool("tk-1", "bash", crate::decision::RiskTier::Medium)
+                .with_args("sudo id")
+                .why("sudo confirmation")
+                .with_explicit_confirmation(true)
+        };
+        let decision = supervisor.request_decision(make());
+        supervisor
+            .decide_with_scope(&decision, true, crate::decision::ApprovalScope::Ticket)
+            .expect("approve");
+        let stored = supervisor.decision(&decision).expect("decision");
+        assert_eq!(stored.scope, crate::decision::ApprovalScope::Once);
+        assert!(
+            !supervisor.approval_granted("tk-1", "bash", "sudo id"),
+            "an explicit sudo confirmation must not become reusable"
+        );
+
+        let repeat = supervisor.request_decision(make());
+        assert_ne!(repeat, decision, "a repeated request needs a fresh card");
+        assert_eq!(
+            supervisor.decision(&repeat).map(|d| d.state),
+            Some(DecisionState::Pending)
+        );
     }
 
     /// A ticket-scoped answer covers the same call and nothing else.

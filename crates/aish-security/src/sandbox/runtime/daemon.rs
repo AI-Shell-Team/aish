@@ -25,6 +25,10 @@ const DEFAULT_READ_BUFFER_BYTES: usize = 64 * 1024;
 const SYSTEMD_SOCKET_ACTIVATION_FD: RawFd = 3;
 const DEFAULT_SOCKET_MODE: u32 = 0o666;
 const ACCEPT_TO_REQUEST_TIMEOUT_SECS: u64 = 5;
+/// Linux `SO_PEERGROUPS`; the libc crate does not expose this constant.
+const SO_PEERGROUPS: libc::c_int = 59;
+const INITIAL_PEER_GROUP_CAPACITY: usize = 64;
+const MAX_PEER_GROUPS: usize = 65_536;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SandboxDaemonOptions {
@@ -47,6 +51,7 @@ impl Default for SandboxDaemonOptions {
 pub(crate) struct SandboxDaemonRequest {
     pub(crate) request: SandboxRunRequest,
     pub(crate) identity: RequestIdentity,
+    pub(crate) peer_groups: Vec<u32>,
 }
 
 pub(crate) fn bind_listener(socket_path: &Path) -> Result<UnixListener, SandboxError> {
@@ -207,6 +212,26 @@ fn handle_stream(
         }
     };
 
+    // Non-root previews must use the connecting process's actual supplementary
+    // groups. Root callers choose a target identity separately, so a missing
+    // SO_PEERGROUPS on an older kernel does not block their existing semantics.
+    let peer_groups = match peer_groups(&stream) {
+        Ok(groups) => groups,
+        Err(error) if identity.uid != 0 => {
+            log_peer_groups_failed(&error);
+            if let Ok(decoded) = read_request(&mut stream, options.limits) {
+                let _ = write_failure_response(
+                    &mut stream,
+                    &decoded.request.id,
+                    &error,
+                    options.limits,
+                );
+            }
+            return Err(error);
+        }
+        Err(_) => Vec::new(),
+    };
+
     let decoded = match read_request(&mut stream, options.limits) {
         Ok(decoded) => decoded,
         Err(error) => {
@@ -220,7 +245,7 @@ fn handle_stream(
         request_timeout(options.limits, decoded.request.timeout_s),
     )?;
 
-    let raw = match execute_request(&decoded, identity, options) {
+    let raw = match execute_request_with_groups(&decoded, identity, peer_groups.clone(), options) {
         Ok(response) => {
             log_request_succeeded(&decoded.request, &identity, &response);
             encode_success_response_line(&decoded.request.id, &response, options.limits)?
@@ -242,6 +267,7 @@ fn handle_stream(
     Ok(SandboxDaemonRequest {
         request: decoded.request,
         identity,
+        peer_groups,
     })
 }
 
@@ -257,18 +283,58 @@ fn write_failure_response(
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn make_run_context(
     request: SandboxRunRequest,
     identity: RequestIdentity,
     options: &SandboxDaemonOptions,
 ) -> Result<SandboxRunContext, SandboxError> {
+    make_run_context_with_claims(
+        request,
+        identity,
+        Vec::new(),
+        options,
+        &ClientIdentityClaims::default(),
+    )
+}
+
+/// Build the internal execution context and validate client identity claims
+/// before command classification can downgrade a conflicting request into a
+/// confirmable failure.
+fn make_run_context_with_claims(
+    request: SandboxRunRequest,
+    identity: RequestIdentity,
+    peer_groups: Vec<u32>,
+    options: &SandboxDaemonOptions,
+    claims: &ClientIdentityClaims,
+) -> Result<SandboxRunContext, SandboxError> {
     validate_request_identity(identity)?;
+    validate_client_identity_claims_independent(claims, identity)?;
+
+    // A non-root caller's execution identity is fixed before command text is
+    // inspected, so a conflicting payload claim must not turn a sudo request
+    // into a confirmable "privileged preview unavailable" result.
+    if identity.uid != 0 {
+        validate_client_payload_claim(
+            claims,
+            PayloadIdentity::User {
+                uid: identity.uid,
+                gid: identity.gid,
+            },
+        )?;
+    }
+
     let (payload_identity, resolved_command) = determine_payload_execution(&request, identity)?;
+    if identity.uid == 0 {
+        validate_client_payload_claim(claims, payload_identity)?;
+    }
+
     Ok(SandboxRunContext {
         request,
         limits: options.limits,
         socket_path: Some(options.socket_path.clone()),
         request_identity: identity,
+        request_groups: peer_groups,
         payload_identity,
         resolved_command,
     })
@@ -335,15 +401,20 @@ fn determine_payload_execution(
     Ok((payload_identity, resolved_command))
 }
 
-fn validate_client_identity_claims(
+fn validate_client_identity_claims_independent(
     claims: &ClientIdentityClaims,
     peer: RequestIdentity,
-    payload: PayloadIdentity,
 ) -> Result<(), SandboxError> {
     if let Some(detail) = claims.malformed {
         return Err(SandboxError::with_details(
             SandboxReason::IdentityValidationFailed,
             detail,
+        ));
+    }
+    if claims.request_groups_claimed {
+        return Err(SandboxError::with_details(
+            SandboxReason::IdentityValidationFailed,
+            "client_groups_not_allowed",
         ));
     }
     if let Some(uid) = claims.uid {
@@ -373,6 +444,13 @@ fn validate_client_identity_claims(
             ));
         }
     }
+    Ok(())
+}
+
+fn validate_client_payload_claim(
+    claims: &ClientIdentityClaims,
+    payload: PayloadIdentity,
+) -> Result<(), SandboxError> {
     if let Some(claimed_payload) = claims.payload_identity {
         if !claimed_payload.matches(payload) {
             return Err(SandboxError::with_details(
@@ -384,13 +462,38 @@ fn validate_client_identity_claims(
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+fn validate_client_identity_claims(
+    claims: &ClientIdentityClaims,
+    peer: RequestIdentity,
+    payload: PayloadIdentity,
+) -> Result<(), SandboxError> {
+    validate_client_identity_claims_independent(claims, peer)?;
+    validate_client_payload_claim(claims, payload)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn execute_request(
     decoded: &DecodedSandboxIpcRequest,
     identity: RequestIdentity,
     options: &SandboxDaemonOptions,
 ) -> Result<SandboxResult, SandboxError> {
-    let context = make_run_context(decoded.request.clone(), identity, options)?;
-    validate_client_identity_claims(&decoded.identity_claims, identity, context.payload_identity)?;
+    execute_request_with_groups(decoded, identity, Vec::new(), options)
+}
+
+fn execute_request_with_groups(
+    decoded: &DecodedSandboxIpcRequest,
+    identity: RequestIdentity,
+    peer_groups: Vec<u32>,
+    options: &SandboxDaemonOptions,
+) -> Result<SandboxResult, SandboxError> {
+    let context = make_run_context_with_claims(
+        decoded.request.clone(),
+        identity,
+        peer_groups,
+        options,
+        &decoded.identity_claims,
+    )?;
 
     match &options.worker_program {
         Some(worker_program) => spawn_worker_process(worker_program, &context),
@@ -522,6 +625,101 @@ fn validate_peer_credentials(cred: libc::ucred) -> Result<RequestIdentity, Sandb
         cred.uid,
         cred.gid,
     ))
+}
+
+/// Read the connecting process's supplementary groups from the same Unix
+/// socket used for `SO_PEERCRED`. The kernel returns the groups captured when
+/// the peer connected, so a restricted process cannot be widened to the
+/// account database's full group list.
+fn peer_groups(stream: &UnixStream) -> Result<Vec<u32>, SandboxError> {
+    let fd = stream.as_raw_fd();
+    read_peer_groups_with(|groups, len| {
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                SO_PEERGROUPS,
+                groups.as_mut_ptr() as *mut libc::c_void,
+                len,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })
+}
+
+fn read_peer_groups_with<F>(mut fetch: F) -> Result<Vec<u32>, SandboxError>
+where
+    F: FnMut(&mut [libc::gid_t], &mut libc::socklen_t) -> std::io::Result<()>,
+{
+    const GID_BYTES: usize = std::mem::size_of::<libc::gid_t>();
+    let mut capacity = INITIAL_PEER_GROUP_CAPACITY;
+    loop {
+        let mut groups = vec![0 as libc::gid_t; capacity];
+        let mut len = (capacity * GID_BYTES) as libc::socklen_t;
+        match fetch(&mut groups, &mut len) {
+            Ok(()) => {
+                let bytes = len as usize;
+                if bytes % GID_BYTES != 0 || bytes / GID_BYTES > groups.len() {
+                    return Err(SandboxError::with_details(
+                        SandboxReason::IdentityValidationFailed,
+                        "invalid_peer_groups_length",
+                    ));
+                }
+                groups.truncate(bytes / GID_BYTES);
+                return normalize_peer_groups(groups);
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ERANGE) => {
+                let required = (len as usize) / GID_BYTES;
+                if required > capacity && required <= MAX_PEER_GROUPS {
+                    capacity = required;
+                    continue;
+                }
+                return Err(peer_groups_error(error));
+            }
+            Err(error) => return Err(peer_groups_error(error)),
+        }
+    }
+}
+
+fn normalize_peer_groups(groups: Vec<libc::gid_t>) -> Result<Vec<u32>, SandboxError> {
+    let mut out = Vec::with_capacity(groups.len());
+    for gid in groups {
+        let gid = u32::try_from(gid).map_err(|_| {
+            SandboxError::with_details(
+                SandboxReason::IdentityValidationFailed,
+                "invalid_peer_groups",
+            )
+        })?;
+        if gid == u32::MAX {
+            return Err(SandboxError::with_details(
+                SandboxReason::IdentityValidationFailed,
+                "invalid_peer_groups",
+            ));
+        }
+        out.push(gid);
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+fn peer_groups_error(error: std::io::Error) -> SandboxError {
+    SandboxError::with_details(
+        SandboxReason::IdentityValidationFailed,
+        format!("peer_groups_unavailable: {error}"),
+    )
+}
+
+fn log_peer_groups_failed(error: &SandboxError) {
+    eprintln!(
+        "sandboxd(pid={}) peer_groups_failed: {}",
+        std::process::id(),
+        error
+    );
 }
 
 fn log_daemon_started(options: &SandboxDaemonOptions, socket_activated: bool) {
@@ -776,9 +974,11 @@ mod tests {
 
     use super::{
         bind_listener, determine_payload_execution, execute_request, format_request_succeeded_log,
-        make_run_context, peer_credentials_from_result, read_request, serve_connection, serve_once,
-        should_use_systemd_socket, validate_client_identity_claims, validate_peer_credentials,
-        SandboxDaemonOptions, DEFAULT_SOCKET_MODE,
+        make_run_context, make_run_context_with_claims, normalize_peer_groups,
+        peer_credentials_from_result, peer_groups, read_peer_groups_with, read_request,
+        serve_connection, serve_once, should_use_systemd_socket, validate_client_identity_claims,
+        validate_peer_credentials, SandboxDaemonOptions, DEFAULT_SOCKET_MODE,
+        INITIAL_PEER_GROUP_CAPACITY,
     };
     use crate::sandbox::error::SandboxReason;
     use crate::sandbox::ipc::protocol::{
@@ -1249,6 +1449,13 @@ mod tests {
                 },
                 "invalid_payload_identity_claim",
             ),
+            (
+                ClientIdentityClaims {
+                    request_groups_claimed: true,
+                    ..Default::default()
+                },
+                "client_groups_not_allowed",
+            ),
         ];
 
         for (claims, expected) in cases {
@@ -1266,6 +1473,7 @@ mod tests {
                 uid: 1000,
                 gid: 1001,
             }),
+            request_groups_claimed: false,
             malformed: None,
         };
         validate_client_identity_claims(&matching, peer, payload).unwrap();
@@ -1398,11 +1606,16 @@ mod tests {
         client.read_to_string(&mut buf).unwrap();
         let _ = handle.join().unwrap();
 
-        assert!(
-            buf.contains("\"reason\":\"privileged_preview_unavailable\""),
-            "{buf}"
-        );
-        assert!(!buf.contains("\"ok\":true"), "{buf}");
+        if unsafe { libc::geteuid() } == 0 {
+            // A root peer keeps the previous root-caller semantics.
+            assert!(buf.contains("\"ok\":true"), "{buf}");
+        } else {
+            assert!(
+                buf.contains("\"reason\":\"privileged_preview_unavailable\""),
+                "{buf}"
+            );
+            assert!(!buf.contains("\"ok\":true"), "{buf}");
+        }
     }
 
     #[test]
@@ -1411,11 +1624,12 @@ mod tests {
         let options = SandboxDaemonOptions::default();
         let handle = thread::spawn(move || serve_connection(server, &options));
 
-        client
-            .write_all(
-                b"{\"id\":\"req-claim\",\"command\":\"echo hi\",\"cwd\":\"/tmp\",\"repo_root\":\"/\",\"client_pid\":123,\"timeout_s\":12,\"uid\":0,\"payload_identity\":\"root\"}\n",
-            )
-            .unwrap();
+        let actual_uid = unsafe { libc::geteuid() };
+        let conflicting_uid = if actual_uid == 0 { 1000 } else { 0 };
+        let body = format!(
+            "{{\"id\":\"req-claim\",\"command\":\"echo hi\",\"cwd\":\"/tmp\",\"repo_root\":\"/\",\"client_pid\":123,\"timeout_s\":12,\"uid\":{conflicting_uid},\"payload_identity\":\"root\"}}\n"
+        );
+        client.write_all(body.as_bytes()).unwrap();
         let _ = client.shutdown(std::net::Shutdown::Write);
         let mut buf = String::new();
         client.read_to_string(&mut buf).unwrap();
@@ -1517,6 +1731,137 @@ mod tests {
         };
         assert!(root_handle.join().unwrap().is_ok());
         assert!(user_handle.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn peer_groups_reads_actual_process_groups() {
+        let (_client, server) = UnixStream::pair().unwrap();
+        let groups = peer_groups(&server).unwrap();
+
+        let mut raw = vec![0 as libc::gid_t; 256];
+        let count = unsafe { libc::getgroups(raw.len() as libc::c_int, raw.as_mut_ptr()) };
+        assert!(count >= 0);
+        let mut expected: Vec<u32> = raw[..count as usize]
+            .iter()
+            .map(|gid| *gid as u32)
+            .collect();
+        expected.sort_unstable();
+        expected.dedup();
+
+        assert_eq!(groups, expected);
+    }
+
+    #[test]
+    fn read_peer_groups_handles_empty_long_and_failed_results() {
+        // Empty group set.
+        let empty = read_peer_groups_with(|_buf, len| {
+            *len = 0;
+            Ok(())
+        })
+        .unwrap();
+        assert!(empty.is_empty());
+
+        // Buffer too small: ERANGE reports the required length, then retry.
+        let mut calls = 0;
+        let long = read_peer_groups_with(|buf, len| {
+            calls += 1;
+            let wanted = 80usize;
+            if buf.len() < wanted {
+                *len = (wanted * std::mem::size_of::<libc::gid_t>()) as libc::socklen_t;
+                return Err(std::io::Error::from_raw_os_error(libc::ERANGE));
+            }
+            for (index, slot) in buf.iter_mut().take(wanted).enumerate() {
+                *slot = (100 + index) as libc::gid_t;
+            }
+            *len = (wanted * std::mem::size_of::<libc::gid_t>()) as libc::socklen_t;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(long.len(), 80);
+        assert_eq!(long[0], 100);
+        assert_eq!(long[79], 179);
+
+        // Unsupported socket option: explicit identity failure.
+        let error = read_peer_groups_with(|_buf, _len| {
+            Err(std::io::Error::from_raw_os_error(libc::ENOPROTOOPT))
+        })
+        .unwrap_err();
+        assert_eq!(error.reason(), SandboxReason::IdentityValidationFailed);
+        assert!(error
+            .details()
+            .is_some_and(|details| details.starts_with("peer_groups_unavailable")));
+
+        // Malformed kernel length and invalid gid sentinel.
+        let error = read_peer_groups_with(|_buf, len| {
+            *len = (INITIAL_PEER_GROUP_CAPACITY as libc::socklen_t + 1)
+                * std::mem::size_of::<libc::gid_t>() as libc::socklen_t;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.details(), Some("invalid_peer_groups_length"));
+
+        let error = normalize_peer_groups(vec![u32::MAX]).unwrap_err();
+        assert_eq!(error.details(), Some("invalid_peer_groups"));
+    }
+
+    #[test]
+    fn run_context_carries_kernel_peer_groups() {
+        let peer = RequestIdentity::from_peer_credentials(123, 1000, 1001);
+        let options = SandboxDaemonOptions::default();
+        let context = make_run_context_with_claims(
+            run_request("echo hi"),
+            peer,
+            vec![7, 27, 100],
+            &options,
+            &ClientIdentityClaims::default(),
+        )
+        .unwrap();
+
+        assert_eq!(context.request_groups, vec![7, 27, 100]);
+    }
+
+    #[test]
+    fn conflicting_claims_beat_privileged_preview_unavailability() {
+        let peer = RequestIdentity::from_peer_credentials(123, 1000, 1001);
+        let options = SandboxDaemonOptions::default();
+
+        let plain_sudo = decoded_request_with_claims("sudo id", ClientIdentityClaims::default());
+        let error = execute_request(&plain_sudo, peer, &options).unwrap_err();
+        assert_eq!(error.reason(), SandboxReason::PrivilegedPreviewUnavailable);
+
+        let uid_conflict = decoded_request_with_claims(
+            "sudo id",
+            ClientIdentityClaims {
+                uid: Some(0),
+                ..Default::default()
+            },
+        );
+        let error = execute_request(&uid_conflict, peer, &options).unwrap_err();
+        assert_eq!(error.reason(), SandboxReason::IdentityValidationFailed);
+        assert_eq!(error.details(), Some("client_uid_mismatch"));
+
+        let payload_conflict = decoded_request_with_claims(
+            "sudo id",
+            ClientIdentityClaims {
+                payload_identity: Some(PayloadIdentityClaim::Root),
+                ..Default::default()
+            },
+        );
+        let error = execute_request(&payload_conflict, peer, &options).unwrap_err();
+        assert_eq!(error.reason(), SandboxReason::IdentityValidationFailed);
+        assert_eq!(error.details(), Some("client_payload_identity_mismatch"));
+
+        let groups_conflict = decoded_request_with_claims(
+            "sudo id",
+            ClientIdentityClaims {
+                request_groups_claimed: true,
+                ..Default::default()
+            },
+        );
+        let error = execute_request(&groups_conflict, peer, &options).unwrap_err();
+        assert_eq!(error.reason(), SandboxReason::IdentityValidationFailed);
+        assert_eq!(error.details(), Some("client_groups_not_allowed"));
     }
 
     #[test]

@@ -72,6 +72,22 @@ impl ApprovalGate {
     /// really does wait. Every wait is bounded — by the judge's own timeout and
     /// by the sink's contract — so this returns.
     pub fn decide(&self, request: ApprovalRequest) -> ApprovalOutcome {
+        let mut request = request;
+        // The gate owns the turn; a child's copied ticket is not trusted for
+        // addressing a card or a standing grant.
+        request.ticket = self.turn.ticket().to_string();
+        if request.requires_explicit_confirmation {
+            // Mandatory human confirmation: bypass standing grants, autonomy
+            // policy, and the AI judge. Without a person the answer is no.
+            let Some(sink) = &self.sink else {
+                self.publish_approval(None);
+                return ApprovalOutcome::Denied;
+            };
+            self.publish_approval(Some(format!("{} {}", request.tool, request.args_summary)));
+            let outcome = sink.ask(request);
+            self.publish_approval(None);
+            return outcome;
+        }
         let risk = request.risk;
         // A standing answer for this ticket comes first: it is an explicit yes
         // for this exact tool and target, which is stronger evidence than the
@@ -243,6 +259,7 @@ mod tests {
             args_summary: "ls".to_string(),
             risk,
             why: "asked".to_string(),
+            requires_explicit_confirmation: false,
         }
     }
 
@@ -260,6 +277,60 @@ mod tests {
             judge,
             None,
         )
+    }
+
+    fn explicit_request(risk: RiskTier) -> ApprovalRequest {
+        let mut req = request(risk);
+        req.requires_explicit_confirmation = true;
+        req
+    }
+
+    #[test]
+    fn explicit_confirmation_requires_a_person_and_bypasses_grants_auto_and_judge() {
+        // No reachable person: even Auto with an approving judge must deny.
+        let judge = Arc::new(Judge(Some(Judgement::Approve)));
+        let gate = make_gate(None, AutonomyMode::Auto, Some(judge));
+        assert_eq!(
+            gate.decide(explicit_request(RiskTier::Medium)),
+            ApprovalOutcome::Denied
+        );
+
+        // A standing grant and an approving judge are both bypassed; the sink
+        // is asked.
+        let sink = Sink::with_grant(ApprovalOutcome::Denied, true);
+        let gate = make_gate(
+            Some(sink.clone() as Arc<dyn ApprovalSink>),
+            AutonomyMode::Auto,
+            Some(Arc::new(Judge(Some(Judgement::Approve)))),
+        );
+        assert_eq!(
+            gate.decide(explicit_request(RiskTier::Medium)),
+            ApprovalOutcome::Denied
+        );
+        assert_eq!(sink.asked.lock().len(), 1);
+        assert!(sink.asked.lock()[0].requires_explicit_confirmation);
+        assert!(
+            sink.auto.lock().is_empty(),
+            "no automatic verdict is recorded"
+        );
+
+        // Human approval allows once, and a repeat still asks again.
+        let sink = Sink::new(ApprovalOutcome::Approved);
+        let gate = make_gate(
+            Some(sink.clone() as Arc<dyn ApprovalSink>),
+            AutonomyMode::Auto,
+            None,
+        );
+        assert_eq!(
+            gate.decide(explicit_request(RiskTier::Medium)),
+            ApprovalOutcome::Approved
+        );
+        assert_eq!(
+            gate.decide(explicit_request(RiskTier::Medium)),
+            ApprovalOutcome::Approved
+        );
+        assert_eq!(sink.asked.lock().len(), 2);
+        assert!(sink.auto.lock().is_empty());
     }
 
     #[test]
