@@ -160,7 +160,7 @@ async fn general_purpose_skill_allowlist_does_not_make_bash_read_only() {
     let request = captured.lock().unwrap().take().expect("spawn request");
     assert_eq!(
         request.definition.tool_execution_policy.write_policy,
-        aish_llm::WritePolicy::Confirm
+        aish_llm::WritePolicy::Allow
     );
 }
 

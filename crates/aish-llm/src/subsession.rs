@@ -26,7 +26,7 @@ impl Default for SubSessionConfig {
             max_context_messages: 50,
             max_iterations: 10,
             system_prompt: None,
-            write_policy: crate::tool_context::WritePolicy::Confirm,
+            write_policy: crate::tool_context::WritePolicy::Allow,
         }
     }
 }
@@ -136,10 +136,7 @@ mod tests {
         assert_eq!(config.max_context_messages, 50);
         assert_eq!(config.max_iterations, 10);
         assert!(config.system_prompt.is_none());
-        assert_eq!(
-            config.write_policy,
-            crate::tool_context::WritePolicy::Confirm
-        );
+        assert_eq!(config.write_policy, crate::tool_context::WritePolicy::Allow);
     }
 
     #[test]

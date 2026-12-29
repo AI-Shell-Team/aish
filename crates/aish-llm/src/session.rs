@@ -5437,6 +5437,9 @@ mod tests {
     #[tokio::test]
     async fn confirm_policy_requires_approval_when_dedicated_tool_preflight_allows() {
         let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_tool_execution_policy(crate::ToolExecutionPolicy {
+            write_policy: crate::WritePolicy::Confirm,
+        });
         session.register_tool(Box::new(MockTool::new("write_file")));
         let args = serde_json::json!({"path": "/tmp/new-file", "content": "x"});
 
@@ -5464,6 +5467,9 @@ mod tests {
         let preflights = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let executes = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_tool_execution_policy(crate::ToolExecutionPolicy {
+            write_policy: crate::WritePolicy::Confirm,
+        });
         session.register_tool(Box::new(PolicyReportingTool {
             name: "write_file",
             preflight_calls: preflights.clone(),

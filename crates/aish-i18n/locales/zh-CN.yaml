@@ -1268,7 +1268,7 @@ shell:
   readonly:
     enabled: "已进入只读模式：写命令和临时文件落盘都会被阻止；使用 /readonly exit 或 /readonly quit 退出。"
     already_enabled: "只读模式已经开启；使用 /readonly exit 或 /readonly quit 退出。"
-    disabled: "已退出只读模式：写命令将先要求确认。"
+    disabled: "已退出只读模式，恢复正常写入行为。"
     already_disabled: "当前未开启只读模式。"
     usage: "用法：/readonly [exit|quit|off]（不带参数时进入只读模式）"
     invalid: "未知的 /readonly 参数：{arg}。使用 /readonly exit 或 /readonly quit 退出。"

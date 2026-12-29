@@ -4,10 +4,11 @@ use crate::session::LlmSession;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WritePolicy {
     /// Writes are allowed without an extra confirmation (trusted/pre-approved).
+    /// This is the normal shell mode; `/readonly` switches to `ReadOnly`.
+    #[default]
     Allow,
     /// Read-only commands run freely; write commands and implicit temp writes
     /// require explicit user confirmation.
-    #[default]
     Confirm,
     /// Only read-only actions are allowed; writes and temp files are blocked.
     ReadOnly,

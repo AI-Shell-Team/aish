@@ -16860,7 +16860,7 @@ impl AishShell {
             }
             ReadOnlyCommandAction::Disable => {
                 let was = self.ai_handler.write_policy() == WritePolicy::ReadOnly;
-                self.ai_handler.set_write_policy(WritePolicy::Confirm);
+                self.ai_handler.set_write_policy(WritePolicy::Allow);
                 let key = if was {
                     "shell.readonly.disabled"
                 } else {
@@ -23737,7 +23737,7 @@ mod model_switch_tests {
         let (_tmp, _env, mut shell) = open_override_shell();
         assert_eq!(
             shell.ai_handler.write_policy(),
-            aish_llm::WritePolicy::Confirm
+            aish_llm::WritePolicy::Allow
         );
         shell.handle_special_command("/readonly");
         assert_eq!(
@@ -23747,7 +23747,7 @@ mod model_switch_tests {
         shell.handle_special_command("/readonly exit");
         assert_eq!(
             shell.ai_handler.write_policy(),
-            aish_llm::WritePolicy::Confirm
+            aish_llm::WritePolicy::Allow
         );
         shell.handle_special_command("/readonly");
         assert_eq!(
@@ -23757,13 +23757,13 @@ mod model_switch_tests {
         shell.handle_special_command("/readonly quit");
         assert_eq!(
             shell.ai_handler.write_policy(),
-            aish_llm::WritePolicy::Confirm
+            aish_llm::WritePolicy::Allow
         );
         shell.handle_special_command("/readonly");
         shell.handle_special_command("/readonly off");
         assert_eq!(
             shell.ai_handler.write_policy(),
-            aish_llm::WritePolicy::Confirm
+            aish_llm::WritePolicy::Allow
         );
         shell.handle_special_command("/readonly");
         shell.handle_special_command("/readonly bogus");

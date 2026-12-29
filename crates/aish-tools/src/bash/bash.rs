@@ -1446,7 +1446,7 @@ mod tests {
 
     #[tokio::test]
     async fn bash_offload_requires_confirmation_and_denied_creates_no_files() {
-        use aish_llm::ApprovalChoice;
+        use aish_llm::{ApprovalChoice, ToolExecutionPolicy, WritePolicy};
         let dir = tempdir().unwrap();
         let base = dir.path().join("offload-base");
         let mut tool = BashTool::new();
@@ -1454,6 +1454,9 @@ mod tests {
         tool.set_offload_base_dir(Some(base.to_string_lossy().to_string()));
 
         let mut session = aish_llm::LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_tool_execution_policy(ToolExecutionPolicy {
+            write_policy: WritePolicy::Confirm,
+        });
         session.register_tool(Box::new(tool));
 
         let first = session
@@ -1507,12 +1510,15 @@ mod tests {
 
     #[tokio::test]
     async fn bash_write_command_confirmation_denies_without_creating_file() {
-        use aish_llm::ApprovalChoice;
+        use aish_llm::{ApprovalChoice, ToolExecutionPolicy, WritePolicy};
         let dir = tempdir().unwrap();
         let marker = dir.path().join("model-write.txt");
         let mut tool = BashTool::new();
         install_allow_only_policy(&mut tool, dir.path());
         let mut session = aish_llm::LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_tool_execution_policy(ToolExecutionPolicy {
+            write_policy: WritePolicy::Confirm,
+        });
         session.register_tool(Box::new(tool));
         let command = format!("printf ok > {}", marker.display());
 

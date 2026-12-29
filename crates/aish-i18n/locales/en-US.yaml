@@ -1268,7 +1268,7 @@ shell:
   readonly:
     enabled: "Read-only mode enabled. Writes and temp-file offloads are blocked; run /readonly exit or /readonly quit to leave."
     already_enabled: "Read-only mode is already active. Run /readonly exit or /readonly quit to leave."
-    disabled: "Read-only mode disabled. Writing commands now ask for confirmation first."
+    disabled: "Read-only mode disabled. Normal write behavior restored."
     already_disabled: "Read-only mode is not active."
     usage: "Usage: /readonly [exit|quit|off]  (bare /readonly enters read-only mode)"
     invalid: "Unknown /readonly argument: {arg}. Use /readonly exit or /readonly quit."
