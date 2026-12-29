@@ -61,7 +61,7 @@ pub use daemon_protocol::{
 pub use executor::PtyExecutor;
 pub use offload::{
     truncate_utf8_safe, BashOffloadResult, BashOffloadSettings, BashOutputOffload, OffloadResult,
-    OffloadState, PtyOutputOffload,
+    OffloadState, OffloadWriteRequest, PtyOutputOffload,
 };
 pub use output_buffer::OutputBuffer;
 pub use persistent::{is_interactive_command, pty_exec_active, shell_quote_escape, PersistentPty};

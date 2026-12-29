@@ -522,6 +522,18 @@ impl AiHandler {
         self.llm_session.plan_state().lock().unwrap().phase.clone()
     }
 
+    /// Current tool write policy (used by the prompt badge and tests).
+    pub fn write_policy(&self) -> aish_llm::WritePolicy {
+        self.llm_session.tool_execution_policy().write_policy
+    }
+
+    /// Set a session-level tool write policy.
+    pub fn set_write_policy(&mut self, policy: aish_llm::WritePolicy) {
+        let mut tool_policy = self.llm_session.tool_execution_policy();
+        tool_policy.write_policy = policy;
+        self.llm_session.set_tool_execution_policy(tool_policy);
+    }
+
     /// Transition to plan mode: set phase to Planning and initialize plan state.
     pub fn enter_plan_mode(&mut self, session_uuid: &str) {
         use aish_core::plan;

@@ -5,7 +5,7 @@
 //! `/diagnose` verify gate, future sub-agents, etc.
 
 use aish_i18n::{t, t_with_args};
-use aish_llm::PreflightResult;
+use aish_llm::{PreflightResult, PreflightSecurityContext, SecurityPanelMode, WritePolicy};
 use aish_security::sudo::strip_sudo_prefix;
 use std::collections::HashMap;
 
@@ -75,6 +75,62 @@ pub fn preflight_enforce(command: &str, enforce: bool) -> Option<PreflightResult
             security: None,
         }),
     }
+}
+
+/// Apply the session write policy to a shell command.
+///
+/// Read-only commands always pass. Under `ReadOnly`, write commands are
+/// blocked; under `Confirm`, they require explicit confirmation with the
+/// command and classification reason shown to the user.
+pub fn write_gate(command: &str, policy: WritePolicy) -> Option<PreflightResult> {
+    match policy {
+        WritePolicy::Allow => None,
+        WritePolicy::ReadOnly => preflight_enforce(command, true),
+        WritePolicy::Confirm => match classify(command) {
+            ReadOnlyVerdict::ReadOnly => None,
+            ReadOnlyVerdict::NotReadOnly { reason } => Some(confirm_write_result(command, reason)),
+            ReadOnlyVerdict::Unparseable => Some(confirm_write_result(
+                command,
+                t("tools.bash.write_confirm.unparseable"),
+            )),
+        },
+    }
+}
+
+fn confirm_write_result(command: &str, reason: String) -> PreflightResult {
+    let mut args = HashMap::new();
+    args.insert("reason".to_string(), reason);
+    let message = t_with_args("tools.bash.write_confirm.confirm", &args);
+    PreflightResult::Confirm {
+        security: Some(PreflightSecurityContext::fallback(
+            "bash",
+            Some(command.to_string()),
+            message.clone(),
+            SecurityPanelMode::Confirm,
+        )),
+        message,
+    }
+}
+
+/// Confirmation context for an implicit bash-output temp file write.
+pub fn offload_confirmation_context(
+    request: &aish_pty::OffloadWriteRequest,
+) -> PreflightSecurityContext {
+    let mut args = HashMap::new();
+    args.insert("path".to_string(), request.dir.display().to_string());
+    args.insert("stdout_bytes".to_string(), request.stdout_bytes.to_string());
+    args.insert("stderr_bytes".to_string(), request.stderr_bytes.to_string());
+    args.insert(
+        "preview_bytes".to_string(),
+        request.preview_bytes.to_string(),
+    );
+    let message = t_with_args("tools.bash.offload_confirm", &args);
+    PreflightSecurityContext::fallback(
+        "bash",
+        Some(request.dir.display().to_string()),
+        message,
+        SecurityPanelMode::Confirm,
+    )
 }
 
 fn block_message(reason: &str) -> String {
@@ -895,5 +951,26 @@ mod tests {
     #[test]
     fn preflight_allows_read_only_when_enforced() {
         assert!(preflight_enforce("systemctl status nginx", true).is_none());
+    }
+
+    #[test]
+    fn write_gate_allows_readonly_and_gates_mutations_by_policy() {
+        assert!(write_gate("seq 1 10", WritePolicy::ReadOnly).is_none());
+        assert!(write_gate("seq 1 10", WritePolicy::Confirm).is_none());
+        assert!(write_gate("printf x > /tmp/x", WritePolicy::Allow).is_none());
+
+        assert!(matches!(
+            write_gate("printf x > /tmp/x", WritePolicy::ReadOnly),
+            Some(PreflightResult::Block { .. })
+        ));
+        match write_gate("printf x > /tmp/x", WritePolicy::Confirm) {
+            Some(PreflightResult::Confirm { message, security }) => {
+                assert!(message.contains("requires confirmation"), "{message}");
+                let security = security.expect("confirmation context");
+                assert_eq!(security.mode, SecurityPanelMode::Confirm);
+                assert_eq!(security.target.as_deref(), Some("printf x > /tmp/x"));
+            }
+            other => panic!("expected Confirm for write command, got {other:?}"),
+        }
     }
 }

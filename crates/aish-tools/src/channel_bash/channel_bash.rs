@@ -17,7 +17,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aish_llm::{CancellationToken, LlmSession, Tool, ToolResult};
+use aish_llm::{
+    ApprovalChoice, CancellationToken, LlmSession, PreflightResult, PreflightSecurityContext, Tool,
+    ToolContext, ToolResult, WritePolicy,
+};
 use aish_pty::{truncate_utf8_safe, AiEvent, BashExecResult};
 
 use super::prompt;
@@ -65,7 +68,7 @@ impl Tool for ChannelBashTool {
     }
 
     fn execute(&self, args: serde_json::Value) -> ToolResult {
-        self.execute_with_redactor(args, None)
+        self.execute_with_redactor(args, None, WritePolicy::Confirm, None)
     }
 
     fn execute_async_in_session<'a>(
@@ -74,12 +77,35 @@ impl Tool for ChannelBashTool {
         session: &'a LlmSession,
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
         Box::pin(async move {
+            let write_policy = session.tool_execution_policy().write_policy;
+            let try_confirm = |ctx: &PreflightSecurityContext| session.try_confirm(ctx);
             self.execute_with_redactor(
                 args,
                 Some(&|text: &str| session.redact_sensitive_text(text)),
+                write_policy,
+                Some(&try_confirm),
             )
         })
     }
+
+    fn preflight(&self, args: &serde_json::Value) -> PreflightResult {
+        channel_bash_preflight(args, WritePolicy::Allow)
+    }
+
+    fn preflight_with_context(
+        &self,
+        args: &serde_json::Value,
+        ctx: &ToolContext<'_>,
+    ) -> PreflightResult {
+        channel_bash_preflight(args, ctx.policy.write_policy)
+    }
+}
+
+fn channel_bash_preflight(args: &serde_json::Value, write_policy: WritePolicy) -> PreflightResult {
+    let Some(command) = args.get("command").and_then(|value| value.as_str()) else {
+        return PreflightResult::Allow;
+    };
+    crate::bash::write_gate(command, write_policy).unwrap_or(PreflightResult::Allow)
 }
 
 impl ChannelBashTool {
@@ -87,6 +113,8 @@ impl ChannelBashTool {
         &self,
         args: serde_json::Value,
         redactor: Option<&dyn Fn(&str) -> String>,
+        write_policy: WritePolicy,
+        confirm: Option<&dyn Fn(&PreflightSecurityContext) -> Option<ApprovalChoice>>,
     ) -> ToolResult {
         let command = match args.get("command").and_then(|v| v.as_str()) {
             Some(c) => c.to_string(),
@@ -195,7 +223,15 @@ impl ChannelBashTool {
             Some(redact) => redact(&result.output),
             None => result.output.clone(),
         };
-        let offload_result = offloader.render(&safe_output, "", &command, 0);
+        let offload_result = crate::bash::render_offload_with_policy(
+            &offloader,
+            &safe_output,
+            "",
+            &command,
+            0,
+            write_policy,
+            confirm,
+        );
 
         let output_text = crate::registry::format_tagged_result(
             &offload_result.stdout_text,
@@ -305,6 +341,67 @@ mod tests {
             result.output
         );
         assert!(!result.output.contains("ah-0123456789"));
+    }
+
+    #[test]
+    fn channel_bash_preflight_honors_write_policy() {
+        use aish_llm::ToolExecutionPolicy;
+        let (tx, _rx) = std::sync::mpsc::channel::<AiEvent>();
+        let tool = ChannelBashTool::new(tx);
+        let session = LlmSession::new("http://localhost", "key", "model", None, None);
+        let confirm_ctx = ToolContext::with_policy(
+            &session,
+            ToolExecutionPolicy {
+                write_policy: WritePolicy::Confirm,
+            },
+        );
+        let readonly_ctx = ToolContext::with_policy(&session, ToolExecutionPolicy::read_only());
+
+        assert_eq!(
+            tool.preflight_with_context(&serde_json::json!({"command": "seq 1 3"}), &confirm_ctx),
+            PreflightResult::Allow
+        );
+        assert!(matches!(
+            tool.preflight_with_context(
+                &serde_json::json!({"command": "printf x > /tmp/channel-write"}),
+                &confirm_ctx
+            ),
+            PreflightResult::Confirm { .. }
+        ));
+        assert!(matches!(
+            tool.preflight_with_context(
+                &serde_json::json!({"command": "printf x > /tmp/channel-write"}),
+                &readonly_ctx
+            ),
+            PreflightResult::Block { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_only_channel_bash_large_output_denies_offload() {
+        use aish_llm::ToolExecutionPolicy;
+        let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
+        std::thread::spawn(move || {
+            if let Ok(AiEvent::BashExec { output_sender, .. }) = rx.recv() {
+                let _ = output_sender.send(BashExecResult {
+                    output: "a".repeat(3000),
+                    offload_path: None,
+                });
+            }
+        });
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_tool_execution_policy(ToolExecutionPolicy::read_only());
+        session.register_tool(Box::new(ChannelBashTool::new(tx)));
+        let result = session
+            .execute_tool_by_name("bash", serde_json::json!({"command": "seq 1 1000"}))
+            .await
+            .expect("channel bash tool should be registered");
+        let payload = result
+            .meta
+            .as_ref()
+            .expect("offload metadata must be present");
+        assert_eq!(payload["status"], "denied");
+        assert!(payload.get("stdout_path").is_none());
     }
 
     /// Issue #551 review: the schema has no upper bound on `timeout`, and

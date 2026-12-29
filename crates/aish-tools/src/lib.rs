@@ -40,8 +40,12 @@ pub mod bash {
     mod prompt;
     mod read_only;
 
+    pub(crate) use self::bash::render_offload_with_policy;
     pub use self::bash::*;
-    pub use self::read_only::{classify, is_read_only, preflight_enforce, ReadOnlyVerdict};
+    pub use self::read_only::{
+        classify, is_read_only, offload_confirmation_context, preflight_enforce, write_gate,
+        ReadOnlyVerdict,
+    };
 }
 
 pub mod channel_ask_user {

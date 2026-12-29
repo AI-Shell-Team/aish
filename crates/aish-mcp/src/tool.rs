@@ -1386,7 +1386,7 @@ mod tests {
         ToolContext::with_policy(
             session,
             ToolExecutionPolicy {
-                enforce_read_only_bash: false,
+                write_policy: aish_llm::WritePolicy::Allow,
             },
         )
     }

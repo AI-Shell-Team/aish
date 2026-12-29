@@ -16,8 +16,8 @@ pub struct SubSessionConfig {
     pub max_iterations: usize,
     /// Optional custom system prompt.
     pub system_prompt: Option<String>,
-    /// When true, bash tool preflight blocks non-read-only commands.
-    pub enforce_read_only_bash: bool,
+    /// Tool write policy inherited by the isolated sub-session.
+    pub write_policy: crate::tool_context::WritePolicy,
 }
 
 impl Default for SubSessionConfig {
@@ -26,7 +26,7 @@ impl Default for SubSessionConfig {
             max_context_messages: 50,
             max_iterations: 10,
             system_prompt: None,
-            enforce_read_only_bash: false,
+            write_policy: crate::tool_context::WritePolicy::Confirm,
         }
     }
 }
@@ -53,7 +53,10 @@ impl SubSession {
     /// - Independent event callbacks
     /// - Independent plan state
     pub fn new(parent: &LlmSession, config: SubSessionConfig) -> Self {
-        let inner = parent.create_subsession();
+        let mut inner = parent.create_subsession();
+        inner.set_tool_execution_policy(crate::tool_context::ToolExecutionPolicy {
+            write_policy: config.write_policy,
+        });
         Self {
             inner,
             config,
@@ -131,7 +134,10 @@ mod tests {
         assert_eq!(config.max_context_messages, 50);
         assert_eq!(config.max_iterations, 10);
         assert!(config.system_prompt.is_none());
-        assert!(!config.enforce_read_only_bash);
+        assert_eq!(
+            config.write_policy,
+            crate::tool_context::WritePolicy::Confirm
+        );
     }
 
     #[test]
@@ -140,12 +146,15 @@ mod tests {
             max_context_messages: 100,
             max_iterations: 20,
             system_prompt: Some("Custom prompt".to_string()),
-            enforce_read_only_bash: true,
+            write_policy: crate::tool_context::WritePolicy::ReadOnly,
         };
         assert_eq!(config.max_context_messages, 100);
         assert_eq!(config.max_iterations, 20);
         assert_eq!(config.system_prompt, Some("Custom prompt".to_string()));
-        assert!(config.enforce_read_only_bash);
+        assert_eq!(
+            config.write_policy,
+            crate::tool_context::WritePolicy::ReadOnly
+        );
     }
 
     #[test]

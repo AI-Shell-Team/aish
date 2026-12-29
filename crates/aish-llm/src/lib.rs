@@ -81,6 +81,6 @@ pub use rotation::{
 pub use session::LlmSession;
 pub use streaming::{SseEvent, StreamParser};
 pub use subsession::{SubSession, SubSessionConfig};
-pub use tool_context::{ToolContext, ToolExecutionPolicy};
+pub use tool_context::{ToolContext, ToolExecutionPolicy, WritePolicy};
 pub use types::*;
 pub use usage::{TokenStats, TokenUsage};

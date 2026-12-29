@@ -592,6 +592,7 @@ shell:
     setup: "Open setup wizard"
     setting: "Open interactive settings panel"
     plan: "Plan mode control"
+    readonly: "Enter read-only mode; /readonly exit|quit leaves it"
     token: "Show token usage"
     resume: "Resume previous session"
     feedback: "Submit feedback"
@@ -637,6 +638,8 @@ shell:
     undo_count: "{count} file change(s) can be undone"
     plan_planning: "Planning"
     plan_normal: "Normal"
+    readonly_active: "read-only"
+    readonly_normal: "writable"
 
   mcp:
     no_servers: "MCP: no servers configured. Add an `mcp.servers` entry to your configuration."
@@ -1262,7 +1265,15 @@ shell:
   hint:
     run_setup: "Type /setup to reconfigure your API Key"
 
+  readonly:
+    enabled: "Read-only mode enabled. Writes and temp-file offloads are blocked; run /readonly exit or /readonly quit to leave."
+    already_enabled: "Read-only mode is already active. Run /readonly exit or /readonly quit to leave."
+    disabled: "Read-only mode disabled. Writing commands now ask for confirmation first."
+    already_disabled: "Read-only mode is not active."
+    usage: "Usage: /readonly [exit|quit|off]  (bare /readonly enters read-only mode)"
+    invalid: "Unknown /readonly argument: {arg}. Use /readonly exit or /readonly quit."
   prompt:
+    readonly_badge: "readonly"
     confirm_execute: "?Execute this command? [y/n]:"
     ai_hint: "Use ';' to ask AI"
 
@@ -1811,6 +1822,7 @@ security:
   command_blocked_with_reason: "Error: Command blocked by the security system: {reason}"
 
 tools:
+  read_only_blocked: "Blocked: read-only mode does not allow tool '{tool}' to create or modify files."
   smart_log:
     summary:
       file: "[FILE] {ident}: matched {matched}/{total} lines\nSample:\n{sample}"
@@ -1830,6 +1842,11 @@ tools:
     read_only:
       blocked: "Blocked: command is not read-only ({reason})"
       unparseable: "Blocked: command could not be analyzed as read-only"
+    write_confirm:
+      confirm: "Non-read-only command requires confirmation ({reason}): it may create or modify files or change host state."
+      unparseable: "Command could not be classified as read-only and may create or modify files or change host state."
+    offload_confirm: "AISH needs to save the full command output as a temporary file.\nPath: {path}\nSize: stdout {stdout_bytes} bytes, stderr {stderr_bytes} bytes\nPurpose: let later analysis read the full output. If denied, only a {preview_bytes}-byte preview is shown and no files are created."
+    offload_denied: "Full output was not saved (read-only mode or write not authorized). Analyze the preview or run a narrower command."
 
   fs:
     read_file:

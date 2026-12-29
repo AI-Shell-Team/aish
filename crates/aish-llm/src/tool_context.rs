@@ -1,10 +1,46 @@
 use crate::session::LlmSession;
 
+/// How the session treats tool actions that may write or mutate state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WritePolicy {
+    /// Writes are allowed without an extra confirmation (trusted/pre-approved).
+    Allow,
+    /// Read-only commands run freely; write commands and implicit temp writes
+    /// require explicit user confirmation.
+    #[default]
+    Confirm,
+    /// Only read-only actions are allowed; writes and temp files are blocked.
+    ReadOnly,
+}
+
+impl WritePolicy {
+    /// The more restrictive of two policies.
+    pub fn stricter(self, other: Self) -> Self {
+        let rank = |policy: Self| match policy {
+            Self::Allow => 0,
+            Self::Confirm => 1,
+            Self::ReadOnly => 2,
+        };
+        if rank(self) >= rank(other) {
+            self
+        } else {
+            other
+        }
+    }
+}
+
 /// Tool execution policy for the current session context.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ToolExecutionPolicy {
-    /// When true, bash preflight blocks commands that are not read-only.
-    pub enforce_read_only_bash: bool,
+    pub write_policy: WritePolicy,
+}
+
+impl ToolExecutionPolicy {
+    pub fn read_only() -> Self {
+        Self {
+            write_policy: WritePolicy::ReadOnly,
+        }
+    }
 }
 
 /// Context passed to tools during preflight and execution.

@@ -2,10 +2,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use aish_llm::{CancellationToken, LlmSession, Tool, ToolContext, ToolResult};
+use aish_llm::{CancellationToken, LlmSession, Tool, ToolContext, ToolResult, WritePolicy};
 use aish_security::SecurityDecision;
 
-use crate::bash::{preflight_enforce, PtySlot};
+use crate::bash::{write_gate, PtySlot};
 
 /// Type of the security check callback.
 type SecurityCheckFn = Box<dyn Fn(&str) -> SecurityDecision + Send + Sync>;
@@ -117,7 +117,7 @@ impl Tool for SecureBashTool {
     }
 
     fn preflight(&self, args: &serde_json::Value) -> aish_llm::PreflightResult {
-        secure_bash_preflight(self, args, false)
+        secure_bash_preflight(self, args, WritePolicy::Allow)
     }
 
     fn preflight_with_context(
@@ -125,7 +125,7 @@ impl Tool for SecureBashTool {
         args: &serde_json::Value,
         ctx: &ToolContext<'_>,
     ) -> aish_llm::PreflightResult {
-        secure_bash_preflight(self, args, ctx.policy.enforce_read_only_bash)
+        secure_bash_preflight(self, args, ctx.policy.write_policy)
     }
 
     fn execute(&self, args: serde_json::Value) -> ToolResult {
@@ -145,7 +145,7 @@ impl Tool for SecureBashTool {
 fn secure_bash_preflight(
     tool: &SecureBashTool,
     args: &serde_json::Value,
-    enforce_read_only_bash: bool,
+    write_policy: WritePolicy,
 ) -> aish_llm::PreflightResult {
     let command = match args.get("command").and_then(|c| c.as_str()) {
         Some(cmd) => cmd,
@@ -154,8 +154,10 @@ fn secure_bash_preflight(
 
     let effective_command = strip_sudo(command);
 
-    if let Some(result) = preflight_enforce(effective_command, enforce_read_only_bash) {
-        return result;
+    if write_policy == WritePolicy::ReadOnly {
+        if let Some(result) = write_gate(effective_command, write_policy) {
+            return result;
+        }
     }
 
     if let Some(ref check) = tool.security_check {
@@ -166,26 +168,26 @@ fn secure_bash_preflight(
                 .confirm_message
                 .clone()
                 .unwrap_or_else(|| decision.analysis.impact_description.clone());
-            aish_llm::PreflightResult::Block {
+            return aish_llm::PreflightResult::Block {
                 message: reason,
                 security: None,
-            }
+            };
         } else if decision.require_confirmation {
             let reason = decision
                 .analysis
                 .confirm_message
                 .clone()
                 .unwrap_or_else(|| decision.analysis.impact_description.clone());
-            aish_llm::PreflightResult::Confirm {
+            return aish_llm::PreflightResult::Confirm {
                 message: reason,
                 security: None,
-            }
-        } else {
-            aish_llm::PreflightResult::Allow
+            };
         }
-    } else {
-        aish_llm::PreflightResult::Allow
     }
+    if let Some(result) = write_gate(effective_command, write_policy) {
+        return result;
+    }
+    aish_llm::PreflightResult::Allow
 }
 
 #[cfg(test)]

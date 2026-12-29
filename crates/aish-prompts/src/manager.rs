@@ -233,7 +233,9 @@ Follow each tool's description in the tool list for routing and delegation. Do n
 - Long shell output may be offloaded to the filesystem; you will see this in the output (offload tags). When you need full details, read the corresponding offload file.
 - `<stdout>`/`<stderr>` may be previews, not the full output.
 - When `<offload>` has `status` `offloaded`, full output was written to a file; prefer `stdout_clean_path`/`stderr_clean_path`, and if those are missing or unavailable fall back to `stdout_path`/`stderr_path` (read `meta_path` if needed) rather than concluding from the preview alone.
+- When `<offload>` has `status` `denied`, no temp file was created; work from the preview and say the full output was not saved. Never claim a file exists for a denied write.
 - When `status` is `inline`, treat in-tag content as the primary output; when `failed`, analyze from the preview and note the offload failure.
+- When the session is in read-only mode (`/readonly`), use read-only probes only. Never create temp/offload files or propose state-changing commands; if a write is essential, explain its purpose, exact path, and impact and let the user leave read-only mode explicitly with `/readonly exit` first.
 
 
 ## Bounded commands that need brief non-secret terminal input
@@ -414,6 +416,14 @@ mod tests {
         assert!(
             result.contains("Follow each tool's description"),
             "oracle should delegate routing to tool descriptions"
+        );
+        assert!(
+            result.contains("When the session is in read-only mode (`/readonly`)"),
+            "oracle should tell the model to respect manual read-only mode"
+        );
+        assert!(
+            result.contains("When `<offload>` has `status` `denied`"),
+            "oracle should explain denied offload results"
         );
         assert!(
             result.contains("For a finite command the user explicitly asked you to run"),

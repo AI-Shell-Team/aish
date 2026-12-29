@@ -412,11 +412,15 @@ pub fn render_prompt(
         prompt.push_str(&format!("{} ", theme::error("⏺")));
     }
 
-    // Mode badge (accent for aish, warning for plan)
-    let badge = if mode == "plan" {
-        theme::warning(&format!("{} {}", theme::MODE_ICON, mode))
-    } else {
-        theme::accent(&format!("{} {}", theme::MODE_ICON, mode))
+    // Mode badge (accent for aish, warning for plan/read-only)
+    let badge = match mode {
+        "plan" => theme::warning(&format!("{} {}", theme::MODE_ICON, mode)),
+        "readonly" => theme::warning(&format!(
+            "{} {}",
+            theme::MODE_ICON,
+            aish_i18n::t("shell.prompt.readonly_badge")
+        )),
+        _ => theme::accent(&format!("{} {}", theme::MODE_ICON, mode)),
     };
     prompt.push_str(&format!("{} ", badge));
 
@@ -1040,6 +1044,27 @@ mod tests {
             ReasoningEffort::Auto,
         );
         assert!(result.contains("◆ plan"), "should show plan mode badge");
+    }
+
+    #[test]
+    fn test_render_prompt_readonly_mode_badge() {
+        let result = render_prompt(
+            "/tmp",
+            "test-model",
+            0,
+            "readonly",
+            false,
+            None,
+            ReasoningEffort::Auto,
+        );
+        assert!(
+            result.contains("◆ ") && !result.contains("◆ aish"),
+            "should show read-only mode badge: {result}"
+        );
+        assert!(
+            result.contains(&aish_i18n::t("shell.prompt.readonly_badge")),
+            "badge should use localized read-only label: {result}"
+        );
     }
 
     #[test]

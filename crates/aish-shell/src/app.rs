@@ -2496,6 +2496,27 @@ enum AutoNlRoute {
     Shell,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadOnlyCommandAction {
+    Enable,
+    Disable,
+    Help,
+    Invalid,
+}
+
+/// Parse `/readonly [exit|quit|off|--help]`. Bare `/readonly` enters read-only
+/// mode; explicit exit/quit/off leaves it.
+fn parse_readonly_command(parts: &[&str]) -> ReadOnlyCommandAction {
+    match parts.get(1).map(|arg| arg.to_ascii_lowercase()) {
+        None => ReadOnlyCommandAction::Enable,
+        Some(arg) if matches!(arg.as_str(), "exit" | "quit" | "off") => {
+            ReadOnlyCommandAction::Disable
+        }
+        Some(arg) if matches!(arg.as_str(), "--help" | "-h") => ReadOnlyCommandAction::Help,
+        Some(_) => ReadOnlyCommandAction::Invalid,
+    }
+}
+
 /// Main shell application that ties together the REPL loop, command routing,
 /// AI handler, security manager, session store, skill manager, and memory manager.
 pub struct AishShell {
@@ -6394,6 +6415,19 @@ impl AishShell {
                     reason: String::new(),
                 };
             }
+            "/readonly" => {
+                let active = self.ai_handler.write_policy() == aish_llm::WritePolicy::ReadOnly;
+                let status_text = if active {
+                    aish_i18n::t("shell.slash_status.readonly_active")
+                } else {
+                    aish_i18n::t("shell.slash_status.readonly_normal")
+                };
+                return aish_ui::SlashCommandStatus {
+                    enabled: true,
+                    status_text,
+                    reason: String::new(),
+                };
+            }
             "/live_sessions" | "/kill_live_sessions" if !self.config.pty_daemon_enabled => Some(
                 aish_i18n::t("shell.slash_status.reason_pty_daemon_disabled"),
             ),
@@ -8721,6 +8755,11 @@ impl AishShell {
             // Render prompt and read input via rustyline
             let mode = match self.ai_handler.plan_phase() {
                 aish_core::PlanPhase::Planning => "plan",
+                aish_core::PlanPhase::Normal
+                    if self.ai_handler.write_policy() == aish_llm::WritePolicy::ReadOnly =>
+                {
+                    "readonly"
+                }
                 aish_core::PlanPhase::Normal => "aish",
             };
             let recording = self
@@ -9951,6 +9990,7 @@ impl AishShell {
             Some("/setting") | Some("/settings") => self.handle_setting_command(),
             Some("/setup") => self.run_setup_wizard(),
             Some("/plan") => self.handle_plan_command(&parts),
+            Some("/readonly") => self.handle_readonly_command(&parts),
             Some("/compact") => self.handle_compact_command(&parts),
             Some("/token") => self.handle_token_command(),
             Some("/resume") => {
@@ -16804,6 +16844,47 @@ impl AishShell {
         true
     }
 
+    /// Handle `/readonly [exit|quit|off]` — manual read-only mode control.
+    fn handle_readonly_command(&mut self, parts: &[&str]) {
+        use aish_llm::WritePolicy;
+        match parse_readonly_command(parts) {
+            ReadOnlyCommandAction::Enable => {
+                let already = self.ai_handler.write_policy() == WritePolicy::ReadOnly;
+                self.ai_handler.set_write_policy(WritePolicy::ReadOnly);
+                let key = if already {
+                    "shell.readonly.already_enabled"
+                } else {
+                    "shell.readonly.enabled"
+                };
+                println!("{}", theme::accent(&aish_i18n::t(key)));
+            }
+            ReadOnlyCommandAction::Disable => {
+                let was = self.ai_handler.write_policy() == WritePolicy::ReadOnly;
+                self.ai_handler.set_write_policy(WritePolicy::Confirm);
+                let key = if was {
+                    "shell.readonly.disabled"
+                } else {
+                    "shell.readonly.already_disabled"
+                };
+                println!("{}", theme::warning(&aish_i18n::t(key)));
+            }
+            ReadOnlyCommandAction::Help => {
+                println!("{}", theme::accent(&aish_i18n::t("shell.readonly.usage")));
+            }
+            ReadOnlyCommandAction::Invalid => {
+                let mut args = std::collections::HashMap::new();
+                args.insert(
+                    "arg".to_string(),
+                    parts.get(1).copied().unwrap_or("").to_string(),
+                );
+                eprintln!(
+                    "{}",
+                    theme::error(&aish_i18n::t_with_args("shell.readonly.invalid", &args))
+                );
+            }
+        }
+    }
+
     /// Handle `/plan [start|status|exit|review]` — plan mode lifecycle.
     fn handle_plan_command(&mut self, parts: &[&str]) {
         use aish_core::PlanPhase;
@@ -17136,6 +17217,7 @@ impl AishShell {
                 self.audit_user.clone(),
                 Some(self.usage_merge_slot.clone()),
                 self.security_manager.secret_scanner().clone(),
+                self.ai_handler.write_policy(),
             );
             let on_output: Option<Box<dyn Fn(&str) + Send>> = if is_session {
                 let recorder = self.shared_recorder.clone();
@@ -17749,6 +17831,7 @@ impl AishShell {
         shared_recorder: crate::recorder::SharedRecorder,
         usage_merge: Option<Arc<dyn Fn(&aish_llm::TokenStats) + Send + Sync>>,
         secret_scanner: aish_security::secret::SecretScanner,
+        write_policy: aish_llm::WritePolicy,
     ) -> Box<aish_pty::FollowupCallback> {
         let api_base_f = api_base.to_string();
         let api_key_f = api_key.to_string();
@@ -17761,6 +17844,7 @@ impl AishShell {
         let history_f = history.clone();
         let shared_host_f = shared_host.clone();
         let shared_recorder = shared_recorder.clone();
+        let write_policy_f = write_policy;
 
         Box::new(
             move |output: &str, _offload_path: Option<&str>| -> Option<aish_pty::AiResponse> {
@@ -17850,6 +17934,9 @@ impl AishShell {
                         temperature,
                         max_tokens,
                     );
+                    session.set_tool_execution_policy(aish_llm::ToolExecutionPolicy {
+                        write_policy: write_policy_f,
+                    });
                     session.set_tool_output_scanner(secret_scanner_th.clone());
                     // Send cancellation token to main thread
                     let _ = token_tx.send(session.cancellation_token_arc());
@@ -18151,6 +18238,7 @@ impl AishShell {
                             shared_recorder_th.clone(),
                             usage_merge_th.clone(),
                             secret_scanner_th.clone(),
+                            write_policy_f,
                         );
                         Some(aish_pty::AiResponse {
                             command: next_cmd,
@@ -18552,6 +18640,7 @@ impl AishShell {
         audit_user: Option<String>,
         usage_merge: Option<Arc<dyn Fn(&aish_llm::TokenStats) + Send + Sync>>,
         secret_scanner: aish_security::secret::SecretScanner,
+        write_policy: aish_llm::WritePolicy,
     ) -> Option<Box<aish_pty::AiCallback>> {
         let api_base = config.api_base.clone();
         let api_key = config.api_key.clone();
@@ -18815,6 +18904,7 @@ impl AishShell {
             let usage_merge_th = usage_merge_cb.clone();
             let secret_scanner_th = secret_scanner.clone();
             let history_committed_th = history_committed.clone();
+            let write_policy_th = write_policy;
 
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Runtime::new().unwrap();
@@ -18830,6 +18920,9 @@ impl AishShell {
                         Some(temperature),
                         max_tokens,
                     );
+                    session.set_tool_execution_policy(aish_llm::ToolExecutionPolicy {
+                        write_policy: write_policy_th,
+                    });
                     session.set_tool_output_scanner(secret_scanner_th.clone());
 
                     if let Some(ref sink) = audit_sink_th {
@@ -19263,6 +19356,7 @@ impl AishShell {
                                 shared_recorder_th.clone(),
                                 usage_merge_th.clone(),
                                 secret_scanner_th.clone(),
+                                write_policy_th,
                             )
                         });
                         Some(aish_pty::AiResponse {
@@ -23634,6 +23728,78 @@ mod model_switch_tests {
         // A disabled account must not be picked up as the display name.
         shell.config.api_accounts[0].disabled = true;
         assert_eq!(shell.primary_display_name(), "primary");
+    }
+
+    #[test]
+    fn readonly_command_enters_and_exits_manual_mode() {
+        let _lock = crate::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (_tmp, _env, mut shell) = open_override_shell();
+        assert_eq!(
+            shell.ai_handler.write_policy(),
+            aish_llm::WritePolicy::Confirm
+        );
+        shell.handle_special_command("/readonly");
+        assert_eq!(
+            shell.ai_handler.write_policy(),
+            aish_llm::WritePolicy::ReadOnly
+        );
+        shell.handle_special_command("/readonly exit");
+        assert_eq!(
+            shell.ai_handler.write_policy(),
+            aish_llm::WritePolicy::Confirm
+        );
+        shell.handle_special_command("/readonly");
+        assert_eq!(
+            shell.ai_handler.write_policy(),
+            aish_llm::WritePolicy::ReadOnly
+        );
+        shell.handle_special_command("/readonly quit");
+        assert_eq!(
+            shell.ai_handler.write_policy(),
+            aish_llm::WritePolicy::Confirm
+        );
+        shell.handle_special_command("/readonly");
+        shell.handle_special_command("/readonly off");
+        assert_eq!(
+            shell.ai_handler.write_policy(),
+            aish_llm::WritePolicy::Confirm
+        );
+        shell.handle_special_command("/readonly");
+        shell.handle_special_command("/readonly bogus");
+        assert_eq!(
+            shell.ai_handler.write_policy(),
+            aish_llm::WritePolicy::ReadOnly
+        );
+    }
+
+    #[test]
+    fn readonly_command_parser_accepts_exit_variants() {
+        assert_eq!(
+            parse_readonly_command(&["/readonly"]),
+            ReadOnlyCommandAction::Enable
+        );
+        assert_eq!(
+            parse_readonly_command(&["/readonly", "exit"]),
+            ReadOnlyCommandAction::Disable
+        );
+        assert_eq!(
+            parse_readonly_command(&["/readonly", "quit"]),
+            ReadOnlyCommandAction::Disable
+        );
+        assert_eq!(
+            parse_readonly_command(&["/readonly", "off"]),
+            ReadOnlyCommandAction::Disable
+        );
+        assert_eq!(
+            parse_readonly_command(&["/readonly", "--help"]),
+            ReadOnlyCommandAction::Help
+        );
+        assert_eq!(
+            parse_readonly_command(&["/readonly", "bogus"]),
+            ReadOnlyCommandAction::Invalid
+        );
     }
 
     #[test]

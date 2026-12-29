@@ -204,7 +204,12 @@ where
     let allowed_specs = resolve_tools_for_agent(def, &parent_tools, parent_has_skill);
     let inherited_tools =
         parent.shared_tools_by_names(allowed_specs.iter().map(|spec| spec.function.name.as_str()));
-    let tool_execution_policy = def.tool_execution_policy;
+    let mut tool_execution_policy = def.tool_execution_policy;
+    // A read-only parent must never hand a wider policy to a child.
+    tool_execution_policy.write_policy = parent
+        .tool_execution_policy()
+        .write_policy
+        .stricter(tool_execution_policy.write_policy);
     let max_turns = effective_max_turns(def.max_turns);
     let spawn_id = Uuid::new_v4().to_string();
     let agent_type = def.subagent_type.clone();
@@ -546,9 +551,7 @@ mod tests {
                 "read_file".to_string(),
                 "skill".to_string(),
             ]),
-            tool_execution_policy: crate::tool_context::ToolExecutionPolicy {
-                enforce_read_only_bash: true,
-            },
+            tool_execution_policy: crate::tool_context::ToolExecutionPolicy::read_only(),
         });
 
         let result = spawn_builtin(

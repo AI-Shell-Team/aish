@@ -51,9 +51,7 @@ For open-ended host/system health diagnosis prefer troubleshoot."
             system_prompt: EXPLORE_SYSTEM_PROMPT.to_string(),
             max_turns: 15,
             tool_strategy: ToolStrategy::Allowlist(read_only_allowlist()),
-            tool_execution_policy: ToolExecutionPolicy {
-                enforce_read_only_bash: true,
-            },
+            tool_execution_policy: ToolExecutionPolicy::read_only(),
         }
     }
 
@@ -67,9 +65,7 @@ returned as one conclusion — NOT for enter_plan_mode or writing `.aish/plans/`
             system_prompt: PLAN_SYSTEM_PROMPT.to_string(),
             max_turns: 20,
             tool_strategy: ToolStrategy::Allowlist(read_only_allowlist()),
-            tool_execution_policy: ToolExecutionPolicy {
-                enforce_read_only_bash: true,
-            },
+            tool_execution_policy: ToolExecutionPolicy::read_only(),
         }
     }
 
@@ -99,9 +95,7 @@ multiple probes; do not use for last-failed-command slash /diagnose."
             system_prompt: TROUBLESHOOT_SYSTEM_PROMPT.to_string(),
             max_turns: 15,
             tool_strategy: ToolStrategy::Allowlist(allowlist),
-            tool_execution_policy: ToolExecutionPolicy {
-                enforce_read_only_bash: true,
-            },
+            tool_execution_policy: ToolExecutionPolicy::read_only(),
         }
     }
 
@@ -113,9 +107,7 @@ multiple probes; do not use for last-failed-command slash /diagnose."
             system_prompt,
             max_turns: 10,
             tool_strategy: ToolStrategy::Allowlist(read_only_allowlist()),
-            tool_execution_policy: ToolExecutionPolicy {
-                enforce_read_only_bash: true,
-            },
+            tool_execution_policy: ToolExecutionPolicy::read_only(),
         }
     }
 }

@@ -1770,8 +1770,6 @@ impl PersistentPty {
         let mut pending_followup: Option<Box<crate::FollowupCallback>> = None;
         let mut followup_captured: Vec<u8> = Vec::new();
         let mut followup_capturing = false;
-        // Offloader for followup output (created when capturing starts)
-        let mut followup_offloader: Option<crate::PtyOutputOffload> = None;
         // Set to true when output that looks like a remote shell prompt
         // (ending with "# " or "$ ") is seen during followup_capturing.
         // Once detected the idle threshold is reduced so the followup
@@ -2135,28 +2133,15 @@ impl PersistentPty {
                                 });
                             }
                             followup_captured.clear();
-                            // Clean up offloader
-                            if let Some(offloader) = followup_offloader.take() {
-                                offloader.cancel();
-                            }
                         } else {
                             followup_capturing = false;
-                            // Finalize offloader and get path
-                            let offload_path = if let Some(offloader) = followup_offloader.take() {
-                                let result = offloader.finalize(&[], &[], 0);
-                                if result.stdout.status == "offloaded" {
-                                    result.stdout.path.clone()
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
                             if let Some(followup) = pending_followup.take() {
                                 let output =
                                     String::from_utf8_lossy(&followup_captured).to_string();
                                 let clean = strip_ansi_and_prompt(&output);
-                                let next_response = followup(&clean, offload_path.as_deref());
+                                // Full output is passed in memory; offload temp
+                                // files are created only by the tool's gated path.
+                                let next_response = followup(&clean, None);
                                 if let Some(resp) = next_response {
                                     pending_response = Some(resp);
                                 } else {
@@ -2351,17 +2336,6 @@ impl PersistentPty {
                                 followup_capturing = true;
                                 followup_prompt_seen = false;
                                 pending_followup = response.followup;
-                                // Create offloader for followup output
-                                let session_uuid = uuid::Uuid::new_v4().to_string();
-                                let base_dir =
-                                    std::env::temp_dir().to_str().unwrap_or("/tmp").to_string();
-                                followup_offloader = Some(crate::PtyOutputOffload::new(
-                                    &safe_cmd,
-                                    &session_uuid,
-                                    "",
-                                    1024,
-                                    &base_dir,
-                                ));
                                 // Reset idle counter so the new command
                                 // gets a fresh grace period instead of
                                 // inheriting the stale count from the
@@ -2693,9 +2667,6 @@ impl PersistentPty {
                                                     let _ =
                                                         followup("Command cancelled by user", None);
                                                 });
-                                            }
-                                            if let Some(offloader) = followup_offloader.take() {
-                                                offloader.cancel();
                                             }
                                             let cancel_msg = format!(
                                                 "\r\n\x1b[33m{}\x1b[0m\r\n",
@@ -3442,11 +3413,6 @@ impl PersistentPty {
                             // Capture output for followup analysis
                             if followup_capturing {
                                 followup_captured.extend_from_slice(data);
-                                // Stream to followup offloader if active
-                                if let Some(ref mut offloader) = followup_offloader {
-                                    offloader
-                                        .append_overflow(crate::types::StreamName::Stdout, data);
-                                }
                                 // Detect remote shell prompt to speed up
                                 // followup completion.  After the command
                                 // finishes the shell prints a prompt (e.g.
@@ -4193,17 +4159,6 @@ impl PersistentPty {
                             followup_capturing = true;
                             followup_prompt_seen = false;
                             pending_followup = response.followup;
-                            // Create offloader for followup output
-                            let session_uuid = uuid::Uuid::new_v4().to_string();
-                            let base_dir =
-                                std::env::temp_dir().to_str().unwrap_or("/tmp").to_string();
-                            followup_offloader = Some(crate::PtyOutputOffload::new(
-                                &safe_cmd,
-                                &session_uuid,
-                                "",
-                                1024,
-                                &base_dir,
-                            ));
                             // Reset idle counter for the new command
                             // (see the other injection site for rationale).
                             idle_poll_count = 0;
@@ -5951,16 +5906,6 @@ fn handle_ask_user_interaction(
                             inject.len(),
                         );
                     }
-                    // Create local offloader for streaming output capture
-                    let session_uuid = uuid::Uuid::new_v4().to_string();
-                    let base_dir = std::env::temp_dir().to_str().unwrap_or("/tmp").to_string();
-                    let mut offloader = crate::PtyOutputOffload::new(
-                        &command,
-                        &session_uuid,
-                        "",
-                        1024, // keep_bytes - data below this stays in memory
-                        &base_dir,
-                    );
                     // Wait for command output. Long-running commands are
                     // supported — prompt detection fires quickly when the
                     // shell returns to an idle prompt, otherwise a 5 s grace
@@ -6022,9 +5967,6 @@ fn handle_ask_user_interaction(
                                 n if n > 0 => {
                                     let data = &tmp[..n as usize];
                                     captured.extend_from_slice(data);
-                                    // Stream to local offloader
-                                    offloader
-                                        .append_overflow(crate::types::StreamName::Stdout, data);
                                     unsafe {
                                         libc::write(
                                             libc::STDOUT_FILENO,
@@ -6061,8 +6003,6 @@ fn handle_ask_user_interaction(
                     }
                     if hard_abort {
                         // Ctrl+C during execution — cancel all tool chaining
-                        // Clean up any temp files created by offloader
-                        offloader.cancel();
                         let cancel_msg = format!(
                             "\x1b[33m{}\x1b[0m\r\n",
                             aish_i18n::t("shell.command_cancelled")
@@ -6083,23 +6023,9 @@ fn handle_ask_user_interaction(
                     let output = String::from_utf8_lossy(&captured).to_string();
                     let clean = strip_ansi_and_prompt(&output);
 
-                    // Finalize local offload
-                    let offload_result = offloader.finalize(&[], &[], 0);
-                    // Prefer clean_path (ANSI-stripped, valid UTF-8) over raw
-                    // path so read_file can decode it correctly.
-                    let offload_path = if offload_result.stdout.status == "offloaded" {
-                        offload_result
-                            .stdout
-                            .clean_path
-                            .clone()
-                            .or(offload_result.stdout.path.clone())
-                    } else {
-                        None
-                    };
-
                     let _ = output_sender.send(crate::session_interceptor::BashExecResult {
                         output: clean,
-                        offload_path,
+                        offload_path: None,
                     });
                 } else if hard_abort {
                     // Ctrl+C hard abort: signal caller to stop all tool chaining

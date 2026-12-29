@@ -151,6 +151,9 @@ pub fn build_tools(
     if let Some(vault) = &slots.vault {
         bash.set_secret_vault(Arc::clone(vault));
     }
+    if let Some(offload) = &config.bash_output_offload {
+        bash.set_offload_base_dir(offload.base_dir.clone());
+    }
     tools.push(Box::new(bash));
 
     let snapshots = slots.snapshots_or_default();
