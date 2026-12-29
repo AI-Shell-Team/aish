@@ -7066,7 +7066,7 @@ fn pop_last_utf8_from_string(s: &mut String) {
 fn prompt_suffix_start(line: &str) -> Option<usize> {
     // Bracket-delimited prompt such as `[user@host dir]$ `.
     if let Some(pos) = line.rfind('[') {
-        if looks_like_remote_prompt(line[pos..].as_bytes()) {
+        if looks_like_remote_prompt(&line.as_bytes()[pos..]) {
             return Some(pos);
         }
     }
@@ -7082,7 +7082,7 @@ fn prompt_suffix_start(line: &str) -> Option<usize> {
             }
             start -= ch.len_utf8();
         }
-        if looks_like_remote_prompt(line[start..].as_bytes()) {
+        if looks_like_remote_prompt(&line.as_bytes()[start..]) {
             return Some(start);
         }
     }
@@ -7092,7 +7092,7 @@ fn prompt_suffix_start(line: &str) -> Option<usize> {
         .rfind(char::is_whitespace)
         .map(|idx| idx + 1)
         .unwrap_or(0);
-    if token_start < line.len() && looks_like_remote_prompt(line[token_start..].as_bytes()) {
+    if token_start < line.len() && looks_like_remote_prompt(&line.as_bytes()[token_start..]) {
         return Some(token_start);
     }
     if looks_like_remote_prompt(line.as_bytes()) {
