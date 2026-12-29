@@ -2,10 +2,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use aish_llm::{CancellationToken, LlmSession, Tool, ToolContext, ToolResult, WritePolicy};
+use aish_llm::{CancellationToken, LlmSession, Tool, ToolContext, ToolResult};
 use aish_security::SecurityDecision;
 
-use crate::bash::{merge_write_gate, write_gate, PtySlot};
+use crate::bash::PtySlot;
 
 /// Type of the security check callback.
 type SecurityCheckFn = Box<dyn Fn(&str) -> SecurityDecision + Send + Sync>;
@@ -117,15 +117,15 @@ impl Tool for SecureBashTool {
     }
 
     fn preflight(&self, args: &serde_json::Value) -> aish_llm::PreflightResult {
-        secure_bash_preflight(self, args, WritePolicy::Allow)
+        secure_bash_preflight(self, args)
     }
 
     fn preflight_with_context(
         &self,
         args: &serde_json::Value,
-        ctx: &ToolContext<'_>,
+        _ctx: &ToolContext<'_>,
     ) -> aish_llm::PreflightResult {
-        secure_bash_preflight(self, args, ctx.policy.write_policy)
+        secure_bash_preflight(self, args)
     }
 
     fn execute(&self, args: serde_json::Value) -> ToolResult {
@@ -145,7 +145,6 @@ impl Tool for SecureBashTool {
 fn secure_bash_preflight(
     tool: &SecureBashTool,
     args: &serde_json::Value,
-    write_policy: WritePolicy,
 ) -> aish_llm::PreflightResult {
     let command = match args.get("command").and_then(|c| c.as_str()) {
         Some(cmd) => cmd,
@@ -153,12 +152,6 @@ fn secure_bash_preflight(
     };
 
     let effective_command = strip_sudo(command);
-
-    if write_policy == WritePolicy::ReadOnly {
-        if let Some(result) = write_gate(effective_command, write_policy) {
-            return result;
-        }
-    }
 
     if let Some(ref check) = tool.security_check {
         let decision = check(effective_command);
@@ -178,21 +171,13 @@ fn secure_bash_preflight(
                 .confirm_message
                 .clone()
                 .unwrap_or_else(|| decision.analysis.impact_description.clone());
-            return merge_write_gate(
-                effective_command,
-                write_policy,
-                aish_llm::PreflightResult::Confirm {
-                    message: reason,
-                    security: None,
-                },
-            );
+            return aish_llm::PreflightResult::Confirm {
+                message: reason,
+                security: None,
+            };
         }
     }
-    merge_write_gate(
-        effective_command,
-        write_policy,
-        aish_llm::PreflightResult::Allow,
-    )
+    aish_llm::PreflightResult::Allow
 }
 
 #[cfg(test)]

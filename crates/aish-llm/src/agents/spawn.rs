@@ -210,7 +210,11 @@ where
     let max_turns = effective_max_turns(def.max_turns);
     let spawn_id = Uuid::new_v4().to_string();
     let agent_type = def.subagent_type.clone();
-    let system_prompt = def.system_prompt.clone();
+    let mut system_prompt = def.system_prompt.clone();
+    if tool_execution_policy.write_policy == crate::WritePolicy::ReadOnly {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(crate::READ_ONLY_MODE_REMINDER);
+    }
     let skill_name = request.labels.skill_name;
 
     spawn(

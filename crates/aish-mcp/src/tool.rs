@@ -622,19 +622,15 @@ fn trust_preflight(
                     ("args", summary.as_str()),
                 ]),
             );
-            let security = Some(PreflightSecurityContext {
-                tool_name: registry_name.to_string(),
-                target: Some(format!("{server}/{tool}")),
+            PreflightResult::Confirm {
                 message: message.clone(),
-                mode: SecurityPanelMode::Confirm,
-                decision: Some(SecurityDecision::confirm(risk, analysis)),
-            });
-            if ctx.policy.write_policy == aish_llm::WritePolicy::Confirm
-                && matches!(effective, SideEffects::Write | SideEffects::Unknown)
-            {
-                PreflightResult::WriteConfirm { message, security }
-            } else {
-                PreflightResult::Confirm { message, security }
+                security: Some(PreflightSecurityContext {
+                    tool_name: registry_name.to_string(),
+                    target: Some(format!("{server}/{tool}")),
+                    message,
+                    mode: SecurityPanelMode::Confirm,
+                    decision: Some(SecurityDecision::confirm(risk, analysis)),
+                }),
             }
         }
     }
@@ -1283,8 +1279,7 @@ mod tests {
             );
             match tool.preflight_with_context(&args, &ctx(&session)) {
                 PreflightResult::Allow => assert!(expected_allow, "unexpected allow"),
-                PreflightResult::Confirm { security, .. }
-                | PreflightResult::WriteConfirm { security, .. } => {
+                PreflightResult::Confirm { security, .. } => {
                     assert!(!expected_allow, "unexpected confirm");
                     let security = security.expect("context");
                     assert_eq!(security.mode, SecurityPanelMode::Confirm);
@@ -1527,17 +1522,6 @@ mod tests {
             }
             other => panic!("expected Block under ReadOnly, got {other:?}"),
         }
-
-        let confirm_write = preflight_with_policy(
-            &runtime,
-            settings,
-            json!({"action": "call", "tool": "write_file", "arguments": {}}),
-            aish_llm::WritePolicy::Confirm,
-        );
-        assert!(
-            matches!(confirm_write, PreflightResult::WriteConfirm { .. }),
-            "Confirm policy must fail closed for write-capable MCP calls, got {confirm_write:?}"
-        );
     }
 
     #[test]

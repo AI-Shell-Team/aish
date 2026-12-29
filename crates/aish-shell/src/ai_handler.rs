@@ -534,6 +534,27 @@ impl AiHandler {
         self.llm_session.set_tool_execution_policy(tool_policy);
     }
 
+    /// Append the current write-mode reminder as a deduped system context
+    /// block. Bash/python_exec are constrained by this prompt rather than by
+    /// command-text classification. When `/readonly` is exited, an INACTIVE
+    /// block supersedes the still-present ACTIVE block in append-only history.
+    fn sync_write_mode_notice(&mut self) {
+        if self.write_policy() == aish_llm::WritePolicy::ReadOnly {
+            self.context_manager
+                .append_dedupe_system("**Mode Update:**", aish_llm::READ_ONLY_MODE_REMINDER);
+            return;
+        }
+        let had_active = self.context_manager.messages_snapshot().iter().any(|m| {
+            m.role == "system"
+                && m.content.contains("**Mode Update:**")
+                && m.content.contains("Read-only mode is ACTIVE")
+        });
+        if had_active {
+            self.context_manager
+                .append_dedupe_system("**Mode Update:**", aish_llm::WRITABLE_MODE_REMINDER);
+        }
+    }
+
     /// Transition to plan mode: set phase to Planning and initialize plan state.
     pub fn enter_plan_mode(&mut self, session_uuid: &str) {
         use aish_core::plan;
@@ -708,6 +729,12 @@ impl AiHandler {
             let registered = tool.for_sub_session(&sub).unwrap_or(tool);
             sub.register_shared_tool(registered);
         }
+        let mut system_message =
+            aish_supervisor::card::worker_system_message(&self.supervisor_memory_block());
+        if sub.tool_execution_policy().write_policy == aish_llm::WritePolicy::ReadOnly {
+            system_message.push_str("\n\n");
+            system_message.push_str(aish_llm::READ_ONLY_MODE_REMINDER);
+        }
         let config = ToolLoopConfig {
             max_turns,
             // An empty *present* system message, not `None`: the prompt
@@ -719,9 +746,7 @@ impl AiHandler {
             // one dispatched ticket, no follow-up questions, the final reply is
             // the bounded result card — is the base, with the board's standing
             // rules appended when any exist.
-            system_message: Some(aish_supervisor::card::worker_system_message(
-                &self.supervisor_memory_block(),
-            )),
+            system_message: Some(system_message),
             prompt_context: PromptContext::MainChat,
             // `aish --exec` may be watched (the supervisor's panel reads its
             // blocks and lines), so its turn streams like every other worker.
@@ -1019,6 +1044,7 @@ impl AiHandler {
         // turn position.
         self.context_manager
             .append_dedupe_system("**Environment Update:**", &env_block);
+        self.sync_write_mode_notice();
 
         // The project-instructions block rides as an APPENDED context
         // message (same append-dedupe contract as the env block above).
@@ -3274,23 +3300,42 @@ mod tests {
     }
 
     #[test]
-    fn test_readonly_command_guard() {
-        use aish_tools::bash::{BashTool, ReadOnlyVerdict};
+    fn test_readonly_mode_reminder_switches_with_policy() {
+        use aish_llm::WritePolicy;
 
-        assert!(BashTool::is_read_only("systemctl status nginx"));
-        assert_eq!(
-            BashTool::classify_read_only("systemctl status nginx"),
-            ReadOnlyVerdict::ReadOnly
+        let mut handler = test_handler();
+        handler.set_write_policy(WritePolicy::ReadOnly);
+        handler.sync_write_mode_notice();
+        let messages = handler.context_manager.messages_snapshot();
+        assert!(
+            messages
+                .iter()
+                .any(|m| { m.role == "system" && m.content == aish_llm::READ_ONLY_MODE_REMINDER }),
+            "entering read-only mode must append the prompt reminder"
         );
-        assert!(BashTool::is_read_only("which foo"));
-        assert!(matches!(
-            BashTool::classify_read_only("systemctl restart nginx"),
-            ReadOnlyVerdict::NotReadOnly { .. }
-        ));
-        assert!(matches!(
-            BashTool::classify_read_only("rm -rf /"),
-            ReadOnlyVerdict::NotReadOnly { .. }
-        ));
+
+        handler.set_write_policy(WritePolicy::Allow);
+        handler.sync_write_mode_notice();
+        let messages = handler.context_manager.messages_snapshot();
+        let last_mode = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "system" && m.content.contains("**Mode Update:**"))
+            .expect("mode reminder present");
+        assert_eq!(last_mode.content, aish_llm::WRITABLE_MODE_REMINDER);
+        assert!(
+            last_mode.content.contains("INACTIVE"),
+            "leaving read-only mode must supersede the stale ACTIVE block"
+        );
+
+        handler.sync_write_mode_notice();
+        let mode_count = handler
+            .context_manager
+            .messages_snapshot()
+            .iter()
+            .filter(|m| m.role == "system" && m.content.contains("**Mode Update:**"))
+            .count();
+        assert_eq!(mode_count, 2, "identical mode notices must dedupe");
     }
 
     #[test]

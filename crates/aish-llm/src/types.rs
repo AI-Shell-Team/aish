@@ -541,14 +541,6 @@ pub enum PreflightResult {
         message: String,
         security: Option<PreflightSecurityContext>,
     },
-    /// Confirmation required by the session's `WritePolicy::Confirm`.
-    ///
-    /// Unlike a tool-specific `Confirm`, this fails closed when no confirmation
-    /// callback is installed: the write policy promises explicit approval.
-    WriteConfirm {
-        message: String,
-        security: Option<PreflightSecurityContext>,
-    },
     /// Execution is blocked.
     Block {
         message: String,

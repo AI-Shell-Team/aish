@@ -235,7 +235,7 @@ Follow each tool's description in the tool list for routing and delegation. Do n
 - When `<offload>` has `status` `offloaded`, full output was written to a file; prefer `stdout_clean_path`/`stderr_clean_path`, and if those are missing or unavailable fall back to `stdout_path`/`stderr_path` (read `meta_path` if needed) rather than concluding from the preview alone.
 - When `<offload>` has `status` `denied`, no temp file was created; work from the preview and say the full output was not saved. Never claim a file exists for a denied write.
 - When `status` is `inline`, treat in-tag content as the primary output; when `failed`, analyze from the preview and note the offload failure.
-- When the session is in read-only mode (`/readonly`), use read-only probes only. Never create temp/offload files or propose state-changing commands; if a write is essential, explain its purpose, exact path, and impact and let the user leave read-only mode explicitly with `/readonly exit` first.
+- When the session is in read-only mode (`/readonly`), use read-only probes only. Do not call `write_file`, `edit_file`, `undo_edit`, or any file-mutating tool. Do not create, modify, or delete files or temporary files through `bash` or `python_exec`. If a write is essential, explain its purpose, exact path, and impact and let the user leave read-only mode explicitly with `/readonly exit` first.
 
 
 ## Bounded commands that need brief non-secret terminal input
@@ -291,7 +291,7 @@ You should be concise, direct, and to the point. Response in {{output_language}}
 ## Task
 Given a failed command (return code != 0) and its output, analyze why it failed and provide an accurate fix. If there is no suitable fix, return an empty command string.
 
-You are in **read-only diagnosis mode** (issue #545): use only read-only probes (grep, glob, read_file, `which`, `ls`, `cat`, `systemctl status`, etc.). **Never** execute the failed command again, and never run installs, writes, service changes, or any other state-mutating command — the suggested fix is executed by the user only after explicit confirmation.
+You are in **read-only diagnosis mode** (issue #545): use only read-only probes (grep, glob, read_file, `which`, `ls`, `cat`, `systemctl status`, etc.). **Never** execute the failed command again, and never create, modify, or delete files or temporary files (including through `bash` or `python_exec`), run installs, service changes, or any other state-mutating command — the suggested fix is executed by the user only after explicit confirmation.
 
 Command exit code: {{exit_code}}
 
@@ -329,7 +329,8 @@ You should be concise, direct, and to the point. Response in {{output_language}}
 ## Task
 The previous shell command failed. You are in **read-only diagnosis mode**:
 - Use grep, glob, read_file, and bash to gather evidence (e.g. which, journalctl, systemctl status)
-- **Do not** write files, change configuration, install software, start/stop services, or otherwise mutate system state
+- Do not call write_file, edit_file, undo_edit, or any file-mutating tool
+- **Do not** create, modify, or delete files or temporary files (including through bash or python_exec), change configuration, install software, start/stop services, or otherwise mutate system state
 - When done, stop tool use and respond with the diagnosis report JSON in your **final assistant message**
 
 ## Failure context
@@ -420,6 +421,11 @@ mod tests {
         assert!(
             result.contains("When the session is in read-only mode (`/readonly`)"),
             "oracle should tell the model to respect manual read-only mode"
+        );
+        assert!(
+            result.contains("`write_file`, `edit_file`, `undo_edit`")
+                && result.contains("temporary files through `bash` or `python_exec`"),
+            "oracle readonly rule should explicitly cover file tools, bash, and python_exec"
         );
         assert!(
             result.contains("When `<offload>` has `status` `denied`"),

@@ -1266,7 +1266,7 @@ shell:
     run_setup: "输入 /setup 重新配置 API Key"
 
   readonly:
-    enabled: "已进入只读模式：写命令和临时文件落盘都会被阻止；使用 /readonly exit 或 /readonly quit 退出。"
+    enabled: "已进入只读模式：write_file/edit_file 等写文件工具会被拦截；bash/python_exec 会通过提示词和当前模式提醒要求不创建、修改或删除任何文件及临时文件，输出临时文件落盘已禁用；使用 /readonly exit 或 /readonly quit 退出。"
     already_enabled: "只读模式已经开启；使用 /readonly exit 或 /readonly quit 退出。"
     disabled: "已退出只读模式，恢复正常写入行为。"
     already_disabled: "当前未开启只读模式。"
@@ -1838,14 +1838,7 @@ tools:
     execute_failed: "执行失败: {error}"
     output_truncated: "[...截断了 {bytes} 字节...]\n{tail}"
     truncated_notice: "[...截断了 {bytes} 字节...]"
-    read_only:
-      blocked: "已拦截：命令不是只读操作（{reason}）"
-      unparseable: "已拦截：无法将该命令判定为只读"
-    write_confirm:
-      confirm: "非只读命令需要确认（{reason}）：可能创建、修改文件或改变主机状态。"
-      unparseable: "无法判定该命令为只读操作，可能创建、修改文件或改变主机状态。"
-    offload_confirm: "AISH 需要把完整命令输出保存为临时文件。\n路径：{path}\n大小：标准输出 {stdout_bytes} 字节，标准错误 {stderr_bytes} 字节\n用途：让后续分析读取完整输出；拒绝时只显示 {preview_bytes} 字节预览，并且不创建文件。"
-    offload_denied: "完整输出未保存（只读模式或未授权写入）。请根据预览分析或改用更窄的查询命令。"
+    offload_denied: "完整输出未保存（只读模式）。请根据预览分析或改用更窄的查询命令。"
 
   fs:
     read_file:

@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use aish_i18n;
 use aish_llm::{
-    ApprovalChoice, CancellationToken, LlmSession, PreflightResult, PreflightSecurityContext,
-    SecurityPanelMode, Tool, ToolContext, ToolResult, WritePolicy,
+    CancellationToken, LlmSession, PreflightResult, PreflightSecurityContext, SecurityPanelMode,
+    Tool, ToolContext, ToolResult, WritePolicy,
 };
 use aish_pty::{
     BashOffloadResult, BashOffloadSettings, BashOutputOffload, CancelToken, PtyExecutor,
@@ -19,7 +19,6 @@ use aish_security::{
 };
 
 use super::prompt;
-use super::read_only::{self, offload_confirmation_context, write_gate, ReadOnlyVerdict};
 use crate::working_dir::cd_prefix;
 
 /// Large keep_bytes for the silent PTY executor to capture full command output.
@@ -206,11 +205,7 @@ fn security_preflight_with_policy(
     PreflightResult::Allow
 }
 
-fn bash_preflight(
-    tool: &BashTool,
-    args: &serde_json::Value,
-    write_policy: WritePolicy,
-) -> PreflightResult {
+fn bash_preflight(tool: &BashTool, args: &serde_json::Value) -> PreflightResult {
     let Some(command) = args.get("command").and_then(|c| c.as_str()) else {
         return PreflightResult::Allow;
     };
@@ -218,32 +213,20 @@ fn bash_preflight(
     // Restore secret placeholders so security checks run on the actual command.
     let (command, _) = tool.restore_secrets(command);
 
-    // In read-only sessions, reject mutated commands before any policy rule.
-    if write_policy == WritePolicy::ReadOnly {
-        if let Some(result) = write_gate(&command, write_policy) {
-            return result;
-        }
-    }
-
     let cwd = tool
         .working_dir
         .clone()
         .or_else(|| std::env::current_dir().ok());
-    let security_result = if let Some(policy) = tool.live_policy() {
+    if let Some(policy) = tool.live_policy() {
         security_preflight_with_policy(&command, cwd.as_deref(), policy, None)
     } else {
         // No live slot (standalone/tests) — load from disk SSOT.
         security_preflight(&command, cwd.as_deref(), None)
-    };
-
-    // Existing policy Block decisions always win; under Confirm, a security
-    // Confirm is converted to WriteConfirm when the command also writes.
-    read_only::merge_write_gate(&command, write_policy, security_result)
+    }
 }
 
 /// Decide whether an implicit temp-file write may proceed and render the
-/// offload result accordingly. `Confirm` asks the session callback (if any);
-/// denial or absence of an interactive callback produces a `denied` preview
+/// offload result accordingly. ReadOnly returns a preview with `denied`
 /// without touching the filesystem.
 pub(crate) fn render_offload_with_policy(
     offloader: &BashOutputOffload,
@@ -252,29 +235,13 @@ pub(crate) fn render_offload_with_policy(
     command: &str,
     return_code: i32,
     write_policy: WritePolicy,
-    confirm: Option<&dyn Fn(&PreflightSecurityContext) -> Option<ApprovalChoice>>,
 ) -> BashOffloadResult {
-    let request = offloader.plan_offload(stdout.len(), stderr.len());
-    let allow_disk_write = match write_policy {
-        WritePolicy::Allow => true,
-        WritePolicy::ReadOnly => false,
-        WritePolicy::Confirm => request.as_ref().is_some_and(|request| {
-            let context = offload_confirmation_context(request);
-            confirm.and_then(|cb| cb(&context)).is_some_and(|choice| {
-                matches!(
-                    choice,
-                    ApprovalChoice::Once | ApprovalChoice::RememberSession
-                )
-            })
-        }),
-    };
-    offloader.render_with_plan(
+    offloader.render(
         stdout,
         stderr,
         command,
         return_code,
-        request,
-        allow_disk_write,
+        write_policy != WritePolicy::ReadOnly,
     )
 }
 
@@ -417,16 +384,6 @@ impl BashTool {
         settings
     }
 
-    /// Whether a command is read-only in the literal shell sense.
-    pub fn is_read_only(command: &str) -> bool {
-        read_only::is_read_only(command)
-    }
-
-    /// Classify a command for read-only semantics.
-    pub fn classify_read_only(command: &str) -> ReadOnlyVerdict {
-        read_only::classify(command)
-    }
-
     /// Set the shared cancellation token from the AI handler.
     /// This allows Ctrl+C during AI processing to cancel in-progress tool execution.
     pub fn set_cancellation_token(&mut self, token: Arc<CancellationToken>) {
@@ -563,7 +520,6 @@ impl BashTool {
         pty_arc: Arc<Mutex<aish_pty::PersistentPty>>,
         redactor: Option<&dyn Fn(&str) -> String>,
         write_policy: WritePolicy,
-        confirm: Option<&dyn Fn(&PreflightSecurityContext) -> Option<ApprovalChoice>>,
     ) -> ToolResult {
         let interactive = needs_interactive(command);
         let cancel_token = Arc::new(CancelToken::new());
@@ -663,7 +619,6 @@ impl BashTool {
                     command,
                     exit_code,
                     write_policy,
-                    confirm,
                 );
 
                 let output_text = crate::registry::format_tagged_result(
@@ -707,12 +662,10 @@ impl BashTool {
         timeout_secs: Option<u64>,
         redactor: Option<&dyn Fn(&str) -> String>,
         write_policy: WritePolicy,
-        confirm: Option<&dyn Fn(&PreflightSecurityContext) -> Option<ApprovalChoice>>,
     ) -> ToolResult {
         let interactive = needs_interactive(command);
-        // Only an explicitly trusted policy may write overflow temp files
-        // during execution; Confirm/ReadOnly keep the in-memory tail and ask
-        // later for the bounded preview if a temp file is needed.
+        // ReadOnly keeps the in-memory tail only; only Allow may create
+        // overflow temp files.
         let disk_offload = write_policy == WritePolicy::Allow;
         let executor = if interactive {
             PtyExecutor::new(CAPTURE_KEEP_BYTES).with_disk_offload(disk_offload)
@@ -779,7 +732,6 @@ impl BashTool {
                     command,
                     result.exit_code,
                     write_policy,
-                    confirm,
                 );
 
                 let output = crate::registry::format_tagged_result(
@@ -834,7 +786,7 @@ impl Tool for BashTool {
     }
 
     fn execute(&self, args: serde_json::Value) -> ToolResult {
-        self.execute_with_redactor(args, None, WritePolicy::Confirm, None)
+        self.execute_with_redactor(args, None, WritePolicy::Allow)
     }
 
     fn execute_async_in_session<'a>(
@@ -844,26 +796,24 @@ impl Tool for BashTool {
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
         Box::pin(async move {
             let write_policy = session.tool_execution_policy().write_policy;
-            let try_confirm = |ctx: &PreflightSecurityContext| session.try_confirm(ctx);
             self.execute_with_redactor(
                 args,
                 Some(&|text: &str| session.redact_sensitive_text(text)),
                 write_policy,
-                Some(&try_confirm),
             )
         })
     }
 
     fn preflight(&self, args: &serde_json::Value) -> PreflightResult {
-        bash_preflight(self, args, WritePolicy::Allow)
+        bash_preflight(self, args)
     }
 
     fn preflight_with_context(
         &self,
         args: &serde_json::Value,
-        ctx: &ToolContext<'_>,
+        _ctx: &ToolContext<'_>,
     ) -> PreflightResult {
-        bash_preflight(self, args, ctx.policy.write_policy)
+        bash_preflight(self, args)
     }
 
     fn for_sub_session(&self, sub: &aish_llm::LlmSession) -> Option<std::sync::Arc<dyn Tool>> {
@@ -882,7 +832,6 @@ impl BashTool {
         args: serde_json::Value,
         redactor: Option<&dyn Fn(&str) -> String>,
         write_policy: WritePolicy,
-        confirm: Option<&dyn Fn(&PreflightSecurityContext) -> Option<ApprovalChoice>>,
     ) -> ToolResult {
         let raw_command = match args.get("command").and_then(|c| c.as_str()) {
             Some(cmd) => cmd,
@@ -906,17 +855,10 @@ impl BashTool {
             guard.clone()
         };
         if let Some(pty_arc) = pty_arc {
-            self.execute_via_persistent_pty(
-                &command,
-                timeout_secs,
-                pty_arc,
-                redactor,
-                write_policy,
-                confirm,
-            )
+            self.execute_via_persistent_pty(&command, timeout_secs, pty_arc, redactor, write_policy)
         } else {
             // Fallback: one-shot PtyExecutor.
-            self.execute_via_pty_executor(&command, timeout_secs, redactor, write_policy, confirm)
+            self.execute_via_pty_executor(&command, timeout_secs, redactor, write_policy)
         }
     }
 }
@@ -985,7 +927,7 @@ mod tests {
         let mut tool = BashTool::new();
         let args = serde_json::json!({"command": "rm -rf /etc"});
         assert_eq!(
-            bash_preflight(&tool, &args, WritePolicy::Allow),
+            bash_preflight(&tool, &args),
             PreflightResult::Allow,
             "disk policy alone should allow"
         );
@@ -1000,7 +942,7 @@ mod tests {
         .unwrap();
         BashTool::publish_live_policy(&slot, load_policy(Some(live_path.as_path())));
 
-        match bash_preflight(&tool, &args, WritePolicy::Allow) {
+        match bash_preflight(&tool, &args) {
             PreflightResult::Block { message, .. } => {
                 assert!(message.contains("live policy blocks etc"), "{message}");
             }
@@ -1172,9 +1114,6 @@ mod tests {
         let command = format!("printf '%1634s%s tail%400s\\n' '' '{secret}' ''");
         let mut session = aish_llm::LlmSession::new("http://localhost", "key", "model", None, None);
         session.set_tool_output_scanner(aish_security::secret::SecretScanner::new(&[]));
-        session.set_confirmation_callback(std::sync::Arc::new(
-            |_ctx: &PreflightSecurityContext| ApprovalChoice::Once,
-        ));
         session.register_tool(Box::new(BashTool::new()));
         let result = session
             .execute_tool_by_name("bash", serde_json::json!({"command": command}))
@@ -1357,28 +1296,23 @@ mod tests {
     }
 
     #[test]
-    fn test_bash_tool_preflight_blocks_non_readonly_when_enforced() {
-        let tool = BashTool::new();
+    fn test_bash_tool_preflight_has_no_textual_readonly_classification() {
+        let dir = tempdir().unwrap();
+        let mut tool = BashTool::new();
+        install_allow_only_policy(&mut tool, dir.path());
         let session = aish_llm::LlmSession::new("http://localhost", "key", "model", None, None);
-        let ctx = aish_llm::ToolContext::with_policy(
+        let readonly_ctx = aish_llm::ToolContext::with_policy(
             &session,
             aish_llm::ToolExecutionPolicy::read_only(),
         );
-        let result = tool.preflight_with_context(&serde_json::json!({"command": "rm -rf /"}), &ctx);
-        assert!(matches!(result, PreflightResult::Block { .. }));
-    }
-
-    #[tokio::test]
-    async fn test_execute_tool_by_name_blocks_non_readonly_when_enforced() {
-        let mut session = aish_llm::LlmSession::new("http://localhost", "key", "model", None, None);
-        session.set_tool_execution_policy(aish_llm::ToolExecutionPolicy::read_only());
-        session.register_tool(Box::new(BashTool::new()));
-        let result = session
-            .execute_tool_by_name("bash", serde_json::json!({"command": "rm -rf /"}))
-            .await
-            .expect("bash tool should be registered");
-        assert!(!result.ok);
-        assert!(result.output.contains("Blocked by security policy"));
+        let marker = dir.path().join("gate.txt");
+        let write_cmd = format!("printf x > {}", marker.display());
+        assert_eq!(
+            tool.preflight_with_context(&serde_json::json!({"command": write_cmd}), &readonly_ctx),
+            PreflightResult::Allow,
+            "read-only bash commands are constrained by the prompt, not text classification"
+        );
+        assert!(!marker.exists());
     }
 
     fn install_allow_only_policy(tool: &mut BashTool, dir: &std::path::Path) {
@@ -1393,167 +1327,10 @@ mod tests {
         BashTool::publish_live_policy(&slot, load_policy(Some(path.as_path())));
     }
 
-    #[test]
-    fn test_bash_tool_write_policy_gate_matrix() {
-        use aish_llm::{ToolContext, ToolExecutionPolicy, WritePolicy};
-        let dir = tempdir().unwrap();
-        let mut tool = BashTool::new();
-        install_allow_only_policy(&mut tool, dir.path());
-        let session = aish_llm::LlmSession::new("http://localhost", "key", "model", None, None);
-        let confirm_ctx = ToolContext::with_policy(
-            &session,
-            ToolExecutionPolicy {
-                write_policy: WritePolicy::Confirm,
-            },
-        );
-        let readonly_ctx = ToolContext::with_policy(&session, ToolExecutionPolicy::read_only());
-
-        assert_eq!(
-            tool.preflight_with_context(&serde_json::json!({"command": "seq 1 3"}), &confirm_ctx),
-            PreflightResult::Allow
-        );
-        assert_eq!(
-            tool.preflight_with_context(&serde_json::json!({"command": "seq 1 3"}), &readonly_ctx),
-            PreflightResult::Allow
-        );
-
-        let marker = dir.path().join("gate.txt");
-        let write_cmd = format!("printf x > {}", marker.display());
-        match tool.preflight_with_context(&serde_json::json!({"command": write_cmd}), &confirm_ctx)
-        {
-            PreflightResult::WriteConfirm { message, security } => {
-                assert!(message.contains("requires confirmation"), "{message}");
-                let security = security.expect("write confirmation context");
-                assert_eq!(security.mode, SecurityPanelMode::Confirm);
-                assert_eq!(security.target.as_deref(), Some(write_cmd.as_str()));
-            }
-            other => panic!("expected Confirm for write command, got {other:?}"),
-        }
-        match tool.preflight_with_context(&serde_json::json!({"command": write_cmd}), &readonly_ctx)
-        {
-            PreflightResult::Block { .. } => {}
-            other => panic!("expected Block in read-only mode, got {other:?}"),
-        }
-    }
-
     #[tokio::test]
-    async fn bash_offload_requires_confirmation_and_denied_creates_no_files() {
-        use aish_llm::{ApprovalChoice, ToolExecutionPolicy, WritePolicy};
+    async fn read_only_session_denies_offload_without_asking() {
+        use aish_llm::ToolExecutionPolicy;
         let dir = tempdir().unwrap();
-        let base = dir.path().join("offload-base");
-        let mut tool = BashTool::new();
-        install_allow_only_policy(&mut tool, dir.path());
-        tool.set_offload_base_dir(Some(base.to_string_lossy().to_string()));
-
-        let mut session = aish_llm::LlmSession::new("http://localhost", "key", "model", None, None);
-        session.set_tool_execution_policy(ToolExecutionPolicy {
-            write_policy: WritePolicy::Confirm,
-        });
-        session.register_tool(Box::new(tool));
-
-        let first = session
-            .execute_tool_by_name("bash", serde_json::json!({"command": "seq 1 1000"}))
-            .await
-            .expect("bash tool should be registered");
-        let first_payload = first
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get("offload"))
-            .expect("offload metadata");
-        assert_eq!(first_payload["status"], "denied");
-        assert!(first_payload.get("stdout_path").is_none());
-        assert!(
-            !base.join("aish-offload").exists(),
-            "unconfirmed offload must not create any directory or file"
-        );
-
-        let seen = Arc::new(Mutex::new(None));
-        let seen_cb = seen.clone();
-        session.set_confirmation_callback(Arc::new(move |ctx| {
-            *seen_cb.lock().unwrap() = Some(ctx.clone());
-            ApprovalChoice::Once
-        }));
-        let second = session
-            .execute_tool_by_name("bash", serde_json::json!({"command": "seq 1 1000"}))
-            .await
-            .expect("bash tool should be registered");
-        let second_payload = second
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get("offload"))
-            .expect("offload metadata");
-        assert_eq!(second_payload["status"], "offloaded");
-        let stdout_path = second_payload["stdout_path"].as_str().expect("stdout path");
-        assert!(stdout_path.starts_with(&base.to_string_lossy().to_string()));
-        assert!(fs::metadata(stdout_path).unwrap().len() > 1900);
-
-        let ctx = seen
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("offload confirmation must show context");
-        assert_eq!(ctx.mode, SecurityPanelMode::Confirm);
-        assert!(ctx.message.contains("temporary file"), "{}", ctx.message);
-        assert!(ctx
-            .target
-            .as_deref()
-            .is_some_and(|p| p.contains("aish-offload")));
-    }
-
-    #[tokio::test]
-    async fn bash_write_command_confirmation_denies_without_creating_file() {
-        use aish_llm::{ApprovalChoice, ToolExecutionPolicy, WritePolicy};
-        let dir = tempdir().unwrap();
-        let marker = dir.path().join("model-write.txt");
-        let mut tool = BashTool::new();
-        install_allow_only_policy(&mut tool, dir.path());
-        let mut session = aish_llm::LlmSession::new("http://localhost", "key", "model", None, None);
-        session.set_tool_execution_policy(ToolExecutionPolicy {
-            write_policy: WritePolicy::Confirm,
-        });
-        session.register_tool(Box::new(tool));
-        let command = format!("printf ok > {}", marker.display());
-
-        let no_callback = session
-            .execute_tool_by_name("bash", serde_json::json!({"command": command}))
-            .await
-            .expect("bash tool should be registered");
-        assert!(
-            !no_callback.ok,
-            "write-policy confirmation must fail closed without a callback"
-        );
-        assert!(!marker.exists(), "denied write command must not run");
-
-        let seen = Arc::new(Mutex::new(None));
-        let seen_cb = seen.clone();
-        session.set_confirmation_callback(Arc::new(move |ctx| {
-            *seen_cb.lock().unwrap() = Some(ctx.clone());
-            ApprovalChoice::Deny
-        }));
-        let denied = session
-            .execute_tool_by_name("bash", serde_json::json!({"command": command}))
-            .await
-            .expect("bash tool should be registered");
-        assert!(!denied.ok);
-        assert!(!marker.exists(), "denied write command must not run");
-        let ctx = seen.lock().unwrap().clone().expect("confirmation context");
-        assert_eq!(ctx.mode, SecurityPanelMode::Confirm);
-        assert_eq!(ctx.target.as_deref(), Some(command.as_str()));
-
-        session.set_confirmation_callback(Arc::new(|_ctx| ApprovalChoice::Once));
-        let allowed = session
-            .execute_tool_by_name("bash", serde_json::json!({"command": command}))
-            .await
-            .expect("bash tool should be registered");
-        assert!(allowed.ok);
-        assert!(marker.exists());
-    }
-
-    #[tokio::test]
-    async fn read_only_session_blocks_writes_and_offload_without_asking() {
-        use aish_llm::{ApprovalChoice, ToolExecutionPolicy};
-        let dir = tempdir().unwrap();
-        let marker = dir.path().join("readonly-write.txt");
         let base = dir.path().join("readonly-offload");
         let mut tool = BashTool::new();
         install_allow_only_policy(&mut tool, dir.path());
@@ -1561,22 +1338,7 @@ mod tests {
 
         let mut session = aish_llm::LlmSession::new("http://localhost", "key", "model", None, None);
         session.set_tool_execution_policy(ToolExecutionPolicy::read_only());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_cb = calls.clone();
-        session.set_confirmation_callback(Arc::new(move |_ctx| {
-            calls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            ApprovalChoice::Once
-        }));
         session.register_tool(Box::new(tool));
-
-        let write_cmd = format!("printf ok > {}", marker.display());
-        let blocked = session
-            .execute_tool_by_name("bash", serde_json::json!({"command": write_cmd}))
-            .await
-            .expect("bash tool should be registered");
-        assert!(!blocked.ok);
-        assert!(blocked.output.contains("Blocked"));
-        assert!(!marker.exists());
 
         let large = session
             .execute_tool_by_name("bash", serde_json::json!({"command": "seq 1 1000"}))
@@ -1589,11 +1351,6 @@ mod tests {
             .expect("offload metadata");
         assert_eq!(payload["status"], "denied");
         assert!(!base.join("aish-offload").exists());
-        assert_eq!(
-            calls.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "read-only mode must not ask for offload/write consent"
-        );
     }
 
     #[test]

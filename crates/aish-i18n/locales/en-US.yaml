@@ -1266,7 +1266,7 @@ shell:
     run_setup: "Type /setup to reconfigure your API Key"
 
   readonly:
-    enabled: "Read-only mode enabled. Writes and temp-file offloads are blocked; run /readonly exit or /readonly quit to leave."
+    enabled: "Read-only mode enabled. write_file/edit_file and other file-mutating tools are blocked; bash/python_exec are told in the prompt not to create, modify, or delete files or temp files, and offload temp files are denied. Run /readonly exit or /readonly quit to leave."
     already_enabled: "Read-only mode is already active. Run /readonly exit or /readonly quit to leave."
     disabled: "Read-only mode disabled. Normal write behavior restored."
     already_disabled: "Read-only mode is not active."
@@ -1839,14 +1839,7 @@ tools:
     execute_failed: "Failed to execute: {error}"
     output_truncated: "[...{bytes} bytes truncated...]\n{tail}"
     truncated_notice: "[...{bytes} bytes truncated...]"
-    read_only:
-      blocked: "Blocked: command is not read-only ({reason})"
-      unparseable: "Blocked: command could not be analyzed as read-only"
-    write_confirm:
-      confirm: "Non-read-only command requires confirmation ({reason}): it may create or modify files or change host state."
-      unparseable: "Command could not be classified as read-only and may create or modify files or change host state."
-    offload_confirm: "AISH needs to save the full command output as a temporary file.\nPath: {path}\nSize: stdout {stdout_bytes} bytes, stderr {stderr_bytes} bytes\nPurpose: let later analysis read the full output. If denied, only a {preview_bytes}-byte preview is shown and no files are created."
-    offload_denied: "Full output was not saved (read-only mode or write not authorized). Analyze the preview or run a narrower command."
+    offload_denied: "Full output was not saved (read-only mode). Analyze the preview or run a narrower command."
 
   fs:
     read_file:

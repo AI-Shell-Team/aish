@@ -13105,7 +13105,6 @@ impl AishShell {
             FailureDiagnoseConclusion, VerifyOutcome, VerifyStepResult,
         };
         use aish_i18n::{t, t_with_args};
-        use aish_tools::bash::{BashTool, ReadOnlyVerdict};
         use std::collections::HashMap;
 
         if !self.state.can_correct_error {
@@ -13220,33 +13219,6 @@ impl AishShell {
             println!("{}", t("shell.failure_diagnose.verifying"));
             let mut steps = Vec::new();
             for verify_cmd in &report.verify_commands {
-                let verdict = BashTool::classify_read_only(verify_cmd);
-                if !matches!(verdict, ReadOnlyVerdict::ReadOnly) {
-                    let reason = match verdict {
-                        ReadOnlyVerdict::NotReadOnly { reason } => reason,
-                        ReadOnlyVerdict::Unparseable => "unparseable command".to_string(),
-                        ReadOnlyVerdict::ReadOnly => unreachable!(),
-                    };
-                    println!(
-                        "{}",
-                        t_with_args(
-                            "shell.failure_diagnose.verify_blocked",
-                            &HashMap::from([
-                                ("command".to_string(), verify_cmd.clone()),
-                                ("reason".to_string(), reason.clone()),
-                            ])
-                        )
-                    );
-                    steps.push(VerifyStepResult {
-                        command: verify_cmd.clone(),
-                        output: String::new(),
-                        exit_code: -1,
-                        outcome: VerifyOutcome::Blocked,
-                        block_reason: Some(reason),
-                    });
-                    continue;
-                }
-
                 if !self.screen_shell_command(verify_cmd) {
                     steps.push(VerifyStepResult {
                         command: verify_cmd.clone(),
@@ -18203,10 +18175,7 @@ impl AishShell {
                 }
 
                 // Build AiResponse with followup if another command was suggested
-                let next_cmd = gate_ssh_command(
-                    write_policy,
-                    text.as_ref().and_then(|t| extract_bash_command(t)),
-                );
+                let next_cmd = text.as_ref().and_then(|t| extract_bash_command(t));
                 let ai_response = if next_cmd.is_some() {
                     let next_followup = Self::build_followup_closure(
                         &api_base_th,
@@ -18707,6 +18676,11 @@ impl AishShell {
             // This ensures nested SSH host changes are reflected immediately.
             let current_host = dossier_host.lock().unwrap().clone();
             let mut system_msg_with_dossier = system_msg_base.clone();
+            let remote_file_guidance = if write_policy == aish_llm::WritePolicy::ReadOnly {
+                "- **For reading/searching files on the REMOTE host:** use `bash` tool with `cat`, `head`, `tail`, `grep`, `find`, `awk`, etc. Do not write files.".to_string()
+            } else {
+                "- **For reading/writing/searching files on the REMOTE host:** use `bash` tool with `cat`, `head`, `tail`, `echo`, `tee`, `grep`, `find`, `awk`, etc.\n- **For editing remote files:** use `bash` with `sed -i` for replacements, or `bash` with heredoc (`cat > file << 'EOF'`) for creating/overwriting files.".to_string()
+            };
             if let Some(ref host) = current_host {
                 system_msg_with_dossier.push_str(&format!(
                     "\n\n**SSH Remote Session Context (overrides tool list above):** \
@@ -18735,10 +18709,7 @@ impl AishShell {
                      Skills configured with `context: subagent` run in an isolated sub-agent automatically. \
                      Use `Agent(subagent_type=troubleshoot)` for open-ended remote system diagnosis when no more specific skill applies. \
                      \n- **Available skills:**\n{ssh_skills_description} \
-                     \n- **For reading/writing/searching files on the REMOTE host:** use `bash` tool with \
-                     `cat`, `head`, `tail`, `echo`, `tee`, `grep`, `find`, `awk`, etc. \
-                     \n- **For editing remote files:** use `bash` with `sed -i` for replacements, \
-                     or `bash` with heredoc (`cat > file << 'EOF'`) for creating/overwriting files. \
+                     \n{remote_file_guidance}\
                      \n- **IMPORTANT about offload:** when bash output is offloaded (status=offloaded), \
                      the file path is on the LOCAL machine. You MUST use `read_file` tool to read it. \
                      NEVER use `bash` to cat/wc/tail an offload path — that file does NOT exist on the remote host. \
@@ -18754,6 +18725,10 @@ impl AishShell {
                         system_msg_with_dossier.push_str(&format!("\n\n{}", dossier));
                     }
                 }
+            }
+            if write_policy == aish_llm::WritePolicy::ReadOnly {
+                system_msg_with_dossier.push_str("\n\n");
+                system_msg_with_dossier.push_str(aish_llm::READ_ONLY_MODE_REMINDER);
             }
 
             let (context, effective_system_msg) = if is_error_correction {
@@ -18784,7 +18759,11 @@ impl AishShell {
                 };
                 ec_vars.insert("remote_env_info".to_string(), remote_env_info);
 
-                let sys = pm.render("cmd_error", &ec_vars);
+                let mut sys = pm.render("cmd_error", &ec_vars);
+                if write_policy == aish_llm::WritePolicy::ReadOnly {
+                    sys.push_str("\n\n");
+                    sys.push_str(aish_llm::READ_ONLY_MODE_REMINDER);
+                }
 
                 // Include recent_output in the user message so LLM has the actual error
                 let ctx = format!(
@@ -19268,7 +19247,7 @@ impl AishShell {
                             }
                         }
                         Some(aish_pty::AiResponse {
-                            command: gate_ssh_command(write_policy, ec_result.command),
+                            command: ec_result.command,
                             display_text: String::new(),
                             followup: None,
                             ask_user: None,
@@ -19301,7 +19280,7 @@ impl AishShell {
                             renderer.render_separator();
                             let _ = std::io::stdout().flush();
                         }
-                        let command = gate_ssh_command(write_policy, extract_bash_command(&t));
+                        let command = extract_bash_command(&t);
                         let followup = command.as_ref().map(|_cmd| {
                             Self::build_followup_closure(
                                 &api_base_th,
@@ -21937,49 +21916,9 @@ fn extract_bash_command(text: &str) -> Option<String> {
     }
 }
 
-/// Apply the session write policy to a command extracted from an SSH
-/// assistant response before handing it to the PTY for confirmation/execution.
-fn gate_ssh_command(
-    write_policy: aish_llm::WritePolicy,
-    command: Option<String>,
-) -> Option<String> {
-    let command = command?;
-    if let Some(aish_llm::PreflightResult::Block { message, .. }) =
-        aish_tools::bash::write_gate(&command, write_policy)
-    {
-        use std::io::Write;
-        let _ = writeln!(std::io::stdout(), "{}", theme::warning(&message));
-        let _ = std::io::stdout().flush();
-        return None;
-    }
-    Some(command)
-}
-
 #[cfg(test)]
 mod phase_tests {
     use super::*;
-
-    #[test]
-    fn ssh_gate_blocks_write_commands_only_in_read_only_mode() {
-        assert_eq!(
-            gate_ssh_command(aish_llm::WritePolicy::ReadOnly, Some("ls -la".into())),
-            Some("ls -la".into())
-        );
-        assert_eq!(
-            gate_ssh_command(
-                aish_llm::WritePolicy::ReadOnly,
-                Some("printf x > /tmp/x".into())
-            ),
-            None
-        );
-        assert_eq!(
-            gate_ssh_command(
-                aish_llm::WritePolicy::Confirm,
-                Some("printf x > /tmp/x".into())
-            ),
-            Some("printf x > /tmp/x".into())
-        );
-    }
 
     #[test]
     fn test_shell_phase_display() {

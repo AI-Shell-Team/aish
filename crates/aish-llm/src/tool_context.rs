@@ -1,5 +1,15 @@
 use crate::session::LlmSession;
 
+/// Mode notice appended as a dynamic context block while `/readonly` is
+/// active. Bash and python_exec are constrained by this prompt (not by
+/// static command classification); dedicated write tools are blocked at the
+/// session layer.
+pub const READ_ONLY_MODE_REMINDER: &str = "**Mode Update:**\n- Read-only mode is ACTIVE for this session (this supersedes earlier mode notices).\n- Do not call write_file, edit_file, undo_edit, skill_install, skill_trust, or any file-mutating tool.\n- Do not create, modify, or delete files or temporary files through bash or python_exec. Use only read/inspection operations.\n- If a write is essential, explain its purpose, exact path, and impact, and let the user leave read-only mode with `/readonly exit` first.";
+
+/// Mode notice appended after leaving `/readonly`, superseding the stale
+/// ACTIVE notice still present in append-only history.
+pub const WRITABLE_MODE_REMINDER: &str = "**Mode Update:**\n- Read-only mode is INACTIVE for this session (this supersedes earlier mode notices).\n- Normal write rules apply; file-mutating tools remain subject to normal security checks.";
+
 /// How the session treats tool actions that may write or mutate state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WritePolicy {
@@ -7,10 +17,9 @@ pub enum WritePolicy {
     /// This is the normal shell mode; `/readonly` switches to `ReadOnly`.
     #[default]
     Allow,
-    /// Read-only commands run freely; write commands and implicit temp writes
-    /// require explicit user confirmation.
-    Confirm,
-    /// Only read-only actions are allowed; writes and temp files are blocked.
+    /// Dedicated file-mutating tools are blocked; bash/python_exec are
+    /// constrained by the read-only prompt reminder; offload temp files are
+    /// denied.
     ReadOnly,
 }
 
@@ -19,8 +28,7 @@ impl WritePolicy {
     pub fn stricter(self, other: Self) -> Self {
         let rank = |policy: Self| match policy {
             Self::Allow => 0,
-            Self::Confirm => 1,
-            Self::ReadOnly => 2,
+            Self::ReadOnly => 1,
         };
         if rank(self) >= rank(other) {
             self

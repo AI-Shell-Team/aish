@@ -638,18 +638,6 @@ pub struct BashOffloadResult {
     pub offload_payload: Option<serde_json::Value>,
 }
 
-/// Planned file write for a threshold-exceeding bash output offload.
-#[derive(Debug, Clone)]
-pub struct OffloadWriteRequest {
-    pub dir: PathBuf,
-    pub stdout_path: PathBuf,
-    pub stderr_path: PathBuf,
-    pub meta_path: PathBuf,
-    pub stdout_bytes: usize,
-    pub stderr_bytes: usize,
-    pub preview_bytes: usize,
-}
-
 /// Threshold-based output offload for bash (non-PTY) commands.
 ///
 /// If stdout or stderr exceeds `threshold_bytes`, writes the full output to
@@ -673,33 +661,6 @@ impl BashOutputOffload {
     fn base_dir(&self) -> PathBuf {
         let default_dir = std::env::temp_dir().to_string_lossy().to_string();
         PathBuf::from(self.settings.base_dir.as_deref().unwrap_or(&default_dir))
-    }
-
-    /// Plan a temp-file write when the output exceeds the inline threshold.
-    pub fn plan_offload(
-        &self,
-        stdout_bytes: usize,
-        stderr_bytes: usize,
-    ) -> Option<OffloadWriteRequest> {
-        let should_offload = self.settings.enabled
-            && (stdout_bytes > self.settings.threshold_bytes
-                || stderr_bytes > self.settings.threshold_bytes);
-        if !should_offload {
-            return None;
-        }
-        let dir = self
-            .base_dir()
-            .join("aish-offload")
-            .join(&self.session_uuid);
-        Some(OffloadWriteRequest {
-            stdout_path: dir.join("stdout.txt"),
-            stderr_path: dir.join("stderr.txt"),
-            meta_path: dir.join("result.json"),
-            dir,
-            stdout_bytes,
-            stderr_bytes,
-            preview_bytes: self.settings.preview_bytes,
-        })
     }
 
     fn previews(&self, stdout: &str, stderr: &str) -> (String, String, bool, bool) {
@@ -732,32 +693,12 @@ impl BashOutputOffload {
         return_code: i32,
         allow_disk_write: bool,
     ) -> BashOffloadResult {
-        let request = self.plan_offload(stdout.len(), stderr.len());
-        self.render_with_plan(
-            stdout,
-            stderr,
-            command,
-            return_code,
-            request,
-            allow_disk_write,
-        )
-    }
-
-    /// Render using a previously planned write request. Reusing the plan avoids
-    /// recomputing threshold and path decisions after confirmation.
-    pub fn render_with_plan(
-        &self,
-        stdout: &str,
-        stderr: &str,
-        command: &str,
-        return_code: i32,
-        request: Option<OffloadWriteRequest>,
-        allow_disk_write: bool,
-    ) -> BashOffloadResult {
         let stdout_bytes_len = stdout.len();
         let stderr_bytes_len = stderr.len();
-        let Some(request) = request else {
-            // Below threshold: return full output with inline status.
+        let should_offload = self.settings.enabled
+            && (stdout_bytes_len > self.settings.threshold_bytes
+                || stderr_bytes_len > self.settings.threshold_bytes);
+        if !should_offload {
             return BashOffloadResult {
                 stdout_text: stdout.to_string(),
                 stderr_text: stderr.to_string(),
@@ -767,7 +708,7 @@ impl BashOutputOffload {
                     "reason": "below_threshold"
                 })),
             };
-        };
+        }
 
         let (stdout_preview_str, stderr_preview_str, stdout_truncated, stderr_truncated) =
             self.previews(stdout, stderr);
@@ -787,13 +728,13 @@ impl BashOutputOffload {
             };
         }
 
-        let OffloadWriteRequest {
-            dir: offload_dir,
-            stdout_path,
-            stderr_path,
-            meta_path,
-            ..
-        } = request;
+        let offload_dir = self
+            .base_dir()
+            .join("aish-offload")
+            .join(&self.session_uuid);
+        let stdout_path = offload_dir.join("stdout.txt");
+        let stderr_path = offload_dir.join("stderr.txt");
+        let meta_path = offload_dir.join("result.json");
 
         // Create directory.
         if let Err(e) = fs::create_dir_all(&offload_dir) {
