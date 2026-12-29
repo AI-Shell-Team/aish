@@ -785,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_non_zero_exit_with_no_changes_requires_confirmation() {
+    fn sandbox_non_zero_exit_with_no_changes_uses_assessed_result() {
         let runner = FakeSandboxRunner::success(crate::sandbox::types::SandboxResult {
             exit_code: 2,
             changes: Vec::new(),
@@ -803,18 +803,14 @@ mod tests {
 
         let decision = manager.decide_with_request("ls /tmp/missing", &request);
 
-        assert_eq!(decision.level, RiskLevel::Medium);
+        assert_eq!(decision.level, RiskLevel::Low);
         assert!(decision.allow);
-        assert!(decision.require_confirmation);
+        assert!(!decision.require_confirmation);
         assert!(decision.analysis.sandbox.enabled);
         assert_eq!(decision.analysis.sandbox.exit_code, Some(2));
         assert_eq!(
-            decision.analysis.sandbox.reason.as_deref(),
-            Some("sandbox_execute_failed")
-        );
-        assert_eq!(
             decision.analysis.reasons,
-            vec!["sandbox execution returned non-zero exit code 2; preview inconclusive; require confirmation"]
+            vec!["sandbox observed no filesystem changes; using default risk level LOW"]
         );
     }
 

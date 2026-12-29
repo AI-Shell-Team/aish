@@ -3,7 +3,7 @@ use std::future::Future;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aish_config::ConfigModel;
 use aish_core::{AuditEventType, AuditSink, LlmEvent, LlmEventType, MemoryScope};
@@ -4868,14 +4868,29 @@ impl AishShell {
                 approve: bool,
                 scope: aish_supervisor::decision::ApprovalScope,
             ) -> String {
-                let verdict = match (approve, scope) {
+                // A mandatory human confirmation is one-shot; pressing `Y` on
+                // such a card must not turn it into a reusable ticket grant.
+                let requires_explicit =
+                    self.console_state().1.decisions.iter().any(|decision| {
+                        decision.id == card && decision.requires_explicit_confirmation
+                    });
+                let effective_scope = if requires_explicit
+                    && scope == aish_supervisor::decision::ApprovalScope::Ticket
+                {
+                    aish_supervisor::decision::ApprovalScope::Once
+                } else {
+                    scope
+                };
+                let verdict = match (approve, effective_scope) {
                     (false, _) => "✗ 已拒绝",
                     (true, aish_supervisor::decision::ApprovalScope::Ticket) => {
                         "✓ 已批准（本任务）"
                     }
                     (true, aish_supervisor::decision::ApprovalScope::Once) => "✓ 已批准",
                 };
-                match self.client_command(|client| client.decide_scoped(card, approve, scope)) {
+                match self
+                    .client_command(|client| client.decide_scoped(card, approve, effective_scope))
+                {
                     Ok(()) => {
                         self.note(format!("{verdict} {card}"));
                         // A verdict is one of the four facts this memory keeps:
@@ -21514,6 +21529,66 @@ fn read_raw_confirmation() -> bool {
     approved
 }
 
+/// How long a privileged confirmation that can only be answered remotely may
+/// wait before the shell refuses it.
+const EXPLICIT_REMOTE_APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Where an explicit confirmation may read its human answer from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExplicitApprovalInput {
+    LocalOrRemote,
+    RemoteOnly,
+    Deny,
+}
+
+/// A local terminal can answer an explicit confirmation only when stdin is a
+/// tty and belongs to the current foreground process group.
+fn explicit_local_terminal_available() -> bool {
+    let fd = libc::STDIN_FILENO;
+    if unsafe { libc::isatty(fd) } != 1 {
+        return false;
+    }
+    let foreground = unsafe { libc::tcgetpgrp(fd) };
+    let current = unsafe { libc::getpgrp() };
+    foreground >= 0 && foreground == current
+}
+
+fn explicit_approval_input(
+    requires_explicit: bool,
+    local_terminal: bool,
+    raw_mode_ready: bool,
+    remote_available: bool,
+) -> ExplicitApprovalInput {
+    if !requires_explicit {
+        return ExplicitApprovalInput::LocalOrRemote;
+    }
+    if local_terminal && raw_mode_ready {
+        ExplicitApprovalInput::LocalOrRemote
+    } else if remote_available {
+        ExplicitApprovalInput::RemoteOnly
+    } else {
+        ExplicitApprovalInput::Deny
+    }
+}
+
+fn map_remote_approval_decision(
+    decision: aish_agent::ApprovalDecision,
+    requires_explicit: bool,
+) -> (u8, aish_llm::ApprovalChoice) {
+    match decision {
+        aish_agent::ApprovalDecision::Approve => (b'y', aish_llm::ApprovalChoice::Once),
+        aish_agent::ApprovalDecision::RememberSession if requires_explicit => {
+            // Privileged-preview confirmations are one-shot.
+            (b'y', aish_llm::ApprovalChoice::Once)
+        }
+        aish_agent::ApprovalDecision::RememberSession => {
+            (b'a', aish_llm::ApprovalChoice::RememberSession)
+        }
+        aish_agent::ApprovalDecision::ReplyToAi => (b'r', aish_llm::ApprovalChoice::ReplyToAi),
+        aish_agent::ApprovalDecision::Deny => (b'n', aish_llm::ApprovalChoice::Deny),
+    }
+}
+
 /// Read a single-byte approval choice from stdin in raw mode.
 ///
 /// Returns the raw byte the user pressed plus the mapped [`ApprovalChoice`].
@@ -21521,42 +21596,70 @@ fn read_raw_confirmation() -> bool {
 /// inside the confirmation panel. Reads exactly one byte, then drains any
 /// trailing bytes (e.g. \r after 'y') with a short timeout, like
 /// [`read_raw_confirmation`].
+///
+/// Explicit confirmations (for example an unpreviewed sudo command) are only
+/// read from a foreground local terminal; piped or background stdin is never
+/// interpreted as consent. Without a terminal, only a request-bound remote
+/// human decision is accepted, and timeout/disconnect denies.
 fn read_approval_choice(
     remote_bridge: Option<&crate::agent_bridge::AgentBridge>,
     requires_explicit: bool,
 ) -> (u8, aish_llm::ApprovalChoice, bool) {
     let _ig = aish_tools::bash::acquire_interactive_input_guard();
-    // Actually enter input-raw mode for the read. Without this the terminal
-    // may be in cooked mode (echo on, line-buffered): it echoes the pressed
-    // key itself and waits for Enter, which duplicates our manual echo below
-    // and moves the cursor to column 0 — so the echoed char lands on its own
-    // line instead of after the prompt. Disabling ECHO/ICANON/ISIG makes the
-    // manual echo the only echo and returns the byte immediately. Falls back
-    // to the inherited mode when stdin isn't a tty (e.g. piped input).
-    let _raw = crate::keyboard::InputRawGuard::enter().ok();
+    let local_terminal = if requires_explicit {
+        explicit_local_terminal_available()
+    } else {
+        true
+    };
+    // Enter input-raw mode only when there is a real local channel. For an
+    // explicit confirmation the terminal must be usable and foreground; a
+    // failed or ignored raw-mode setup must not fall back to reading stdin.
+    let _raw = if requires_explicit && !local_terminal {
+        None
+    } else {
+        crate::keyboard::InputRawGuard::enter().ok()
+    };
+    let remote_available =
+        remote_bridge.is_some_and(crate::agent_bridge::AgentBridge::can_receive_approvals);
+
+    match explicit_approval_input(
+        requires_explicit,
+        local_terminal,
+        _raw.is_some(),
+        remote_available,
+    ) {
+        ExplicitApprovalInput::Deny => {
+            return (0, aish_llm::ApprovalChoice::Deny, false);
+        }
+        ExplicitApprovalInput::RemoteOnly => {
+            let deadline = Instant::now() + EXPLICIT_REMOTE_APPROVAL_TIMEOUT;
+            loop {
+                if let Some(decision) = remote_bridge
+                    .and_then(crate::agent_bridge::AgentBridge::take_external_approval_decision)
+                {
+                    let (pressed, choice) =
+                        map_remote_approval_decision(decision, requires_explicit);
+                    return (pressed, choice, true);
+                }
+                if !remote_bridge.is_some_and(|bridge| bridge.can_receive_approvals())
+                    || Instant::now() >= deadline
+                {
+                    return (0, aish_llm::ApprovalChoice::Deny, false);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        ExplicitApprovalInput::LocalOrRemote => {}
+    }
 
     let mut byte = [0u8; 1];
     let stdin_fd = libc::STDIN_FILENO;
     let (pressed, choice, from_remote) = loop {
-        if let Some(decision) =
-            remote_bridge.and_then(|bridge| bridge.take_external_approval_decision())
+        if let Some(decision) = remote_bridge
+            .and_then(crate::agent_bridge::AgentBridge::take_external_approval_decision)
         {
-            break match decision {
-                aish_agent::ApprovalDecision::Approve => {
-                    (b'y', aish_llm::ApprovalChoice::Once, true)
-                }
-                aish_agent::ApprovalDecision::RememberSession if requires_explicit => {
-                    // Privileged-preview confirmations are one-shot.
-                    (b'y', aish_llm::ApprovalChoice::Once, true)
-                }
-                aish_agent::ApprovalDecision::RememberSession => {
-                    (b'a', aish_llm::ApprovalChoice::RememberSession, true)
-                }
-                aish_agent::ApprovalDecision::ReplyToAi => {
-                    (b'r', aish_llm::ApprovalChoice::ReplyToAi, true)
-                }
-                aish_agent::ApprovalDecision::Deny => (b'n', aish_llm::ApprovalChoice::Deny, true),
-            };
+            let (pressed, choice) = map_remote_approval_decision(decision, requires_explicit);
+            break (pressed, choice, true);
         }
         let mut fds: libc::fd_set = unsafe { std::mem::zeroed() };
         unsafe {
@@ -24478,6 +24581,7 @@ mod proactive_board_tests {
             spec: None,
             scope: aish_supervisor::decision::ApprovalScope::Once,
             action,
+            requires_explicit_confirmation: false,
         }
     }
 
@@ -24635,6 +24739,60 @@ mod planner_memory_source_tests {
         assert_eq!(
             planner_memory_source("nightly 构建", ""),
             MemorySource::Planner
+        );
+    }
+}
+
+#[cfg(test)]
+mod explicit_approval_input_tests {
+    use super::{explicit_approval_input, map_remote_approval_decision, ExplicitApprovalInput};
+    use aish_llm::ApprovalChoice;
+
+    #[test]
+    fn explicit_confirmation_never_reads_noninteractive_stdin() {
+        // Pipe/file/background/raw-mode failure without a remote human: deny.
+        assert_eq!(
+            explicit_approval_input(true, false, false, false),
+            ExplicitApprovalInput::Deny
+        );
+        assert_eq!(
+            explicit_approval_input(true, true, false, false),
+            ExplicitApprovalInput::Deny
+        );
+        // No local terminal, but a live remote channel: remote-only wait.
+        assert_eq!(
+            explicit_approval_input(true, false, false, true),
+            ExplicitApprovalInput::RemoteOnly
+        );
+        assert_eq!(
+            explicit_approval_input(true, true, false, true),
+            ExplicitApprovalInput::RemoteOnly
+        );
+        // Foreground local terminal still asks normally.
+        assert_eq!(
+            explicit_approval_input(true, true, true, false),
+            ExplicitApprovalInput::LocalOrRemote
+        );
+        // Ordinary confirmations keep the legacy input path.
+        assert_eq!(
+            explicit_approval_input(false, false, false, false),
+            ExplicitApprovalInput::LocalOrRemote
+        );
+    }
+
+    #[test]
+    fn explicit_remote_remember_is_downgraded_to_once() {
+        assert_eq!(
+            map_remote_approval_decision(aish_agent::ApprovalDecision::RememberSession, true),
+            (b'y', ApprovalChoice::Once)
+        );
+        assert_eq!(
+            map_remote_approval_decision(aish_agent::ApprovalDecision::RememberSession, false),
+            (b'a', ApprovalChoice::RememberSession)
+        );
+        assert_eq!(
+            map_remote_approval_decision(aish_agent::ApprovalDecision::Deny, true),
+            (b'n', ApprovalChoice::Deny)
         );
     }
 }

@@ -1859,6 +1859,7 @@ mod tests {
             spec: None,
             scope: crate::decision::ApprovalScope::Once,
             action: None,
+            requires_explicit_confirmation: false,
         }];
         let mut watch = WatchItem::sample(
             &crate::watch::WatchSpec::new(
@@ -2225,6 +2226,7 @@ mod tests {
             spec: None,
             scope: crate::decision::ApprovalScope::Once,
             action: None,
+            requires_explicit_confirmation: false,
         }];
         persisted.timers = vec![TimerSpec {
             id: "t1".to_string(),

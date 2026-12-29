@@ -12,6 +12,7 @@ fn card(req: &ApprovalRequest) -> NewDecision {
     NewDecision::tool(&req.ticket, &req.tool, req.risk)
         .with_args(&req.args_summary)
         .why(&req.why)
+        .with_explicit_confirmation(req.requires_explicit_confirmation)
 }
 
 impl ApprovalSink for SupervisorApprovals {
@@ -29,6 +30,9 @@ impl ApprovalSink for SupervisorApprovals {
     }
 
     fn granted(&self, req: &ApprovalRequest) -> bool {
+        if req.requires_explicit_confirmation {
+            return false;
+        }
         self.supervisor
             .approval_granted(&req.ticket, &req.tool, &req.args_summary)
     }
