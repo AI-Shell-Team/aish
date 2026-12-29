@@ -17,8 +17,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aish_llm::{CancellationToken, LlmSession, Tool, ToolResult};
-use aish_pty::{truncate_utf8_safe, AiEvent, BashExecResult};
+use aish_llm::{
+    CancellationToken, LlmSession, PreflightResult, Tool, ToolContext, ToolResult, WritePolicy,
+};
+use aish_pty::{AiEvent, BashExecResult};
 
 use super::prompt;
 
@@ -65,7 +67,7 @@ impl Tool for ChannelBashTool {
     }
 
     fn execute(&self, args: serde_json::Value) -> ToolResult {
-        self.execute_with_redactor(args, None)
+        self.execute_with_redactor(args, None, WritePolicy::Allow)
     }
 
     fn execute_async_in_session<'a>(
@@ -74,11 +76,27 @@ impl Tool for ChannelBashTool {
         session: &'a LlmSession,
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
         Box::pin(async move {
+            let write_policy = session.tool_execution_policy().write_policy;
             self.execute_with_redactor(
                 args,
                 Some(&|text: &str| session.redact_sensitive_text(text)),
+                write_policy,
             )
         })
+    }
+
+    fn preflight(&self, _args: &serde_json::Value) -> PreflightResult {
+        PreflightResult::Allow
+    }
+
+    fn preflight_with_context(
+        &self,
+        _args: &serde_json::Value,
+        _ctx: &ToolContext<'_>,
+    ) -> PreflightResult {
+        // Interactive SSH sessions have no LlmSession confirmation callback:
+        // the PTY forwarding loop prompts for command execution itself.
+        PreflightResult::Allow
     }
 }
 
@@ -87,6 +105,7 @@ impl ChannelBashTool {
         &self,
         args: serde_json::Value,
         redactor: Option<&dyn Fn(&str) -> String>,
+        write_policy: WritePolicy,
     ) -> ToolResult {
         let command = match args.get("command").and_then(|v| v.as_str()) {
             Some(c) => c.to_string(),
@@ -142,48 +161,7 @@ impl ChannelBashTool {
             }
         };
 
-        // If output was offloaded to a local file, return preview with the path.
-        if let Some(ref raw_offload_path) = result.offload_path {
-            // Prefer .clean (ANSI-stripped, valid UTF-8) over .raw for
-            // read_file compatibility.
-            let offload_path = {
-                let p = std::path::PathBuf::from(raw_offload_path);
-                if p.extension().is_some_and(|ext| ext == "raw") {
-                    let clean = p.with_extension("clean");
-                    if clean.exists() {
-                        clean.to_str().unwrap_or(raw_offload_path).to_string()
-                    } else {
-                        raw_offload_path.clone()
-                    }
-                } else {
-                    raw_offload_path.clone()
-                }
-            };
-            let safe_output = match redactor {
-                Some(redact) => redact(&result.output),
-                None => result.output.clone(),
-            };
-            let preview = if safe_output.len() > 1024 {
-                let (truncated, _) = truncate_utf8_safe(safe_output.as_bytes(), 1024);
-                String::from_utf8_lossy(&truncated).to_string()
-            } else {
-                safe_output
-            };
-            let offload_payload = serde_json::json!({
-                "status": "offloaded",
-                "stdout_path": offload_path,
-                "hint": "Use read_file tool to read the offload path for full output (file is on the LOCAL machine)"
-            });
-            let output_text =
-                crate::registry::format_tagged_result(&preview, "", 0, Some(&offload_payload));
-            return ToolResult {
-                ok: true,
-                output: output_text,
-                meta: Some(offload_payload),
-            };
-        }
-
-        // No remote offload — apply local BashOutputOffload for preview.
+        // Apply local BashOutputOffload for preview.
         let session_uuid = uuid::Uuid::new_v4().to_string();
         let cwd = std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
@@ -195,7 +173,14 @@ impl ChannelBashTool {
             Some(redact) => redact(&result.output),
             None => result.output.clone(),
         };
-        let offload_result = offloader.render(&safe_output, "", &command, 0);
+        let offload_result = crate::bash::render_offload_with_policy(
+            &offloader,
+            &safe_output,
+            "",
+            &command,
+            0,
+            write_policy,
+        );
 
         let output_text = crate::registry::format_tagged_result(
             &offload_result.stdout_text,
@@ -280,13 +265,10 @@ mod tests {
     async fn offload_preview_is_redacted_before_truncation() {
         let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
         let secret = "ah-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let output = format!("{}{} tail", " ".repeat(958), secret);
+        let output = format!("{}{}{}", " ".repeat(1680), secret, " ".repeat(300));
         std::thread::spawn(move || {
             if let Ok(AiEvent::BashExec { output_sender, .. }) = rx.recv() {
-                let _ = output_sender.send(BashExecResult {
-                    output,
-                    offload_path: Some("/tmp/offload-clean.txt".to_string()),
-                });
+                let _ = output_sender.send(BashExecResult { output });
             }
         });
 
@@ -305,6 +287,54 @@ mod tests {
             result.output
         );
         assert!(!result.output.contains("ah-0123456789"));
+    }
+
+    #[test]
+    fn channel_bash_preflight_defers_to_prompt_and_pty_confirmation() {
+        use aish_llm::ToolExecutionPolicy;
+        let (tx, _rx) = std::sync::mpsc::channel::<AiEvent>();
+        let tool = ChannelBashTool::new(tx);
+        let session = LlmSession::new("http://localhost", "key", "model", None, None);
+        let readonly_ctx = ToolContext::with_policy(&session, ToolExecutionPolicy::read_only());
+
+        assert_eq!(
+            tool.preflight_with_context(&serde_json::json!({"command": "seq 1 3"}), &readonly_ctx),
+            PreflightResult::Allow
+        );
+        assert_eq!(
+            tool.preflight_with_context(
+                &serde_json::json!({"command": "printf x > /tmp/channel-write"}),
+                &readonly_ctx
+            ),
+            PreflightResult::Allow,
+            "read-only SSH bash is constrained by the prompt reminder, not text classification"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_channel_bash_large_output_denies_offload() {
+        use aish_llm::ToolExecutionPolicy;
+        let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
+        std::thread::spawn(move || {
+            if let Ok(AiEvent::BashExec { output_sender, .. }) = rx.recv() {
+                let _ = output_sender.send(BashExecResult {
+                    output: "a".repeat(3000),
+                });
+            }
+        });
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_tool_execution_policy(ToolExecutionPolicy::read_only());
+        session.register_tool(Box::new(ChannelBashTool::new(tx)));
+        let result = session
+            .execute_tool_by_name("bash", serde_json::json!({"command": "seq 1 1000"}))
+            .await
+            .expect("channel bash tool should be registered");
+        let payload = result
+            .meta
+            .as_ref()
+            .expect("offload metadata must be present");
+        assert_eq!(payload["status"], "denied");
+        assert!(payload.get("stdout_path").is_none());
     }
 
     /// Issue #551 review: the schema has no upper bound on `timeout`, and

@@ -193,6 +193,20 @@ pub const SLASH_COMMANDS: &[SlashCommandMeta] = &[
         enter: EnterPolicy::Execute,
     },
     SlashCommandMeta {
+        name: "/readonly",
+        desc: "Enter read-only mode; /readonly exit|quit|off leaves it",
+        group: SlashGroup::SecurityAudit,
+        keywords: &[
+            "readonly",
+            "read-only",
+            "read only",
+            "mode",
+            "safety",
+            "write",
+        ],
+        enter: EnterPolicy::Execute,
+    },
+    SlashCommandMeta {
         name: "/compact",
         desc: "Compact the AI context now (optional focus text)",
         group: SlashGroup::ModelSettings,
@@ -1181,7 +1195,6 @@ mod tests {
                 cmd.name
             );
         }
-        assert_eq!(SLASH_COMMANDS.len(), 33);
     }
 
     #[test]

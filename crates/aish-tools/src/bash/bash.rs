@@ -8,16 +8,17 @@ use std::time::Duration;
 use aish_i18n;
 use aish_llm::{
     CancellationToken, LlmSession, PreflightResult, PreflightSecurityContext, SecurityPanelMode,
-    Tool, ToolContext, ToolResult,
+    Tool, ToolContext, ToolResult, WritePolicy,
 };
-use aish_pty::{BashOffloadSettings, BashOutputOffload, CancelToken, PtyExecutor};
+use aish_pty::{
+    BashOffloadResult, BashOffloadSettings, BashOutputOffload, CancelToken, PtyExecutor,
+};
 use aish_security::{
     load_policy, secret::SecretVault, SecurityDecision, SecurityManager, SecurityPolicy,
     SecurityRequest,
 };
 
 use super::prompt;
-use super::read_only::{self, preflight_enforce, ReadOnlyVerdict};
 use crate::working_dir::cd_prefix;
 
 /// Large keep_bytes for the silent PTY executor to capture full command output.
@@ -128,6 +129,8 @@ pub struct BashTool {
     policy_slot: PolicySlot,
     /// Per-session working directory for shared-process executors.
     working_dir: Option<PathBuf>,
+    /// Optional configured base directory for bash output offload files.
+    offload_base_dir: Option<String>,
 }
 
 fn timeout_secs(args: &serde_json::Value) -> Result<Option<u64>, ToolResult> {
@@ -202,21 +205,13 @@ fn security_preflight_with_policy(
     PreflightResult::Allow
 }
 
-fn bash_preflight(
-    tool: &BashTool,
-    args: &serde_json::Value,
-    enforce_read_only_bash: bool,
-) -> PreflightResult {
+fn bash_preflight(tool: &BashTool, args: &serde_json::Value) -> PreflightResult {
     let Some(command) = args.get("command").and_then(|c| c.as_str()) else {
         return PreflightResult::Allow;
     };
 
     // Restore secret placeholders so security checks run on the actual command.
     let (command, _) = tool.restore_secrets(command);
-
-    if let Some(result) = preflight_enforce(&command, enforce_read_only_bash) {
-        return result;
-    }
 
     let cwd = tool
         .working_dir
@@ -228,6 +223,26 @@ fn bash_preflight(
         // No live slot (standalone/tests) — load from disk SSOT.
         security_preflight(&command, cwd.as_deref(), None)
     }
+}
+
+/// Decide whether an implicit temp-file write may proceed and render the
+/// offload result accordingly. ReadOnly returns a preview with `denied`
+/// without touching the filesystem.
+pub(crate) fn render_offload_with_policy(
+    offloader: &BashOutputOffload,
+    stdout: &str,
+    stderr: &str,
+    command: &str,
+    return_code: i32,
+    write_policy: WritePolicy,
+) -> BashOffloadResult {
+    offloader.render(
+        stdout,
+        stderr,
+        command,
+        return_code,
+        write_policy != WritePolicy::ReadOnly,
+    )
 }
 
 fn format_security_message(decision: &SecurityDecision) -> String {
@@ -354,17 +369,19 @@ impl BashTool {
             secret_vault: Arc::new(Mutex::new(None)),
             policy_slot: Arc::new(Mutex::new(None)),
             working_dir: None,
+            offload_base_dir: None,
         }
     }
 
-    /// Whether a command is read-only in the literal shell sense.
-    pub fn is_read_only(command: &str) -> bool {
-        read_only::is_read_only(command)
+    /// Configure the base directory for bash output offload temp files.
+    pub fn set_offload_base_dir(&mut self, base_dir: Option<String>) {
+        self.offload_base_dir = base_dir;
     }
 
-    /// Classify a command for read-only semantics.
-    pub fn classify_read_only(command: &str) -> ReadOnlyVerdict {
-        read_only::classify(command)
+    fn offload_settings(&self) -> BashOffloadSettings {
+        let mut settings = BashOffloadSettings::default();
+        settings.base_dir = self.offload_base_dir.clone();
+        settings
     }
 
     /// Set the shared cancellation token from the AI handler.
@@ -381,6 +398,7 @@ impl BashTool {
         bash.set_secret_vault(Arc::clone(&self.secret_vault));
         bash.set_policy_slot(Arc::clone(&self.policy_slot));
         bash.set_working_dir(self.working_dir.clone());
+        bash.set_offload_base_dir(self.offload_base_dir.clone());
         bash
     }
 
@@ -501,6 +519,7 @@ impl BashTool {
         timeout_secs: Option<u64>,
         pty_arc: Arc<Mutex<aish_pty::PersistentPty>>,
         redactor: Option<&dyn Fn(&str) -> String>,
+        write_policy: WritePolicy,
     ) -> ToolResult {
         let interactive = needs_interactive(command);
         let cancel_token = Arc::new(CancelToken::new());
@@ -591,9 +610,16 @@ impl BashTool {
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default();
 
-                let settings = BashOffloadSettings::default();
+                let settings = self.offload_settings();
                 let offloader = BashOutputOffload::new(&session_uuid, &cwd, settings);
-                let offload_result = offloader.render(&safe_output, &"", command, exit_code);
+                let offload_result = render_offload_with_policy(
+                    &offloader,
+                    &safe_output,
+                    "",
+                    command,
+                    exit_code,
+                    write_policy,
+                );
 
                 let output_text = crate::registry::format_tagged_result(
                     &offload_result.stdout_text,
@@ -635,12 +661,16 @@ impl BashTool {
         command: &str,
         timeout_secs: Option<u64>,
         redactor: Option<&dyn Fn(&str) -> String>,
+        write_policy: WritePolicy,
     ) -> ToolResult {
         let interactive = needs_interactive(command);
+        // ReadOnly keeps the in-memory tail only; only Allow may create
+        // overflow temp files.
+        let disk_offload = write_policy == WritePolicy::Allow;
         let executor = if interactive {
-            PtyExecutor::new(CAPTURE_KEEP_BYTES)
+            PtyExecutor::new(CAPTURE_KEEP_BYTES).with_disk_offload(disk_offload)
         } else {
-            PtyExecutor::new_silent(CAPTURE_KEEP_BYTES)
+            PtyExecutor::new_silent(CAPTURE_KEEP_BYTES).with_disk_offload(disk_offload)
         };
         let cancel_token = Arc::new(CancelToken::new());
 
@@ -693,10 +723,16 @@ impl BashTool {
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default();
 
-                let settings = BashOffloadSettings::default();
+                let settings = self.offload_settings();
                 let offloader = BashOutputOffload::new(&session_uuid, &cwd, settings);
-                let offload_result =
-                    offloader.render(&safe_stdout, &safe_stderr, command, result.exit_code);
+                let offload_result = render_offload_with_policy(
+                    &offloader,
+                    &safe_stdout,
+                    &safe_stderr,
+                    command,
+                    result.exit_code,
+                    write_policy,
+                );
 
                 let output = crate::registry::format_tagged_result(
                     &offload_result.stdout_text,
@@ -750,7 +786,7 @@ impl Tool for BashTool {
     }
 
     fn execute(&self, args: serde_json::Value) -> ToolResult {
-        self.execute_with_redactor(args, None)
+        self.execute_with_redactor(args, None, WritePolicy::Allow)
     }
 
     fn execute_async_in_session<'a>(
@@ -759,23 +795,25 @@ impl Tool for BashTool {
         session: &'a LlmSession,
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
         Box::pin(async move {
+            let write_policy = session.tool_execution_policy().write_policy;
             self.execute_with_redactor(
                 args,
                 Some(&|text: &str| session.redact_sensitive_text(text)),
+                write_policy,
             )
         })
     }
 
     fn preflight(&self, args: &serde_json::Value) -> PreflightResult {
-        bash_preflight(self, args, false)
+        bash_preflight(self, args)
     }
 
     fn preflight_with_context(
         &self,
         args: &serde_json::Value,
-        ctx: &ToolContext<'_>,
+        _ctx: &ToolContext<'_>,
     ) -> PreflightResult {
-        bash_preflight(self, args, ctx.policy.enforce_read_only_bash)
+        bash_preflight(self, args)
     }
 
     fn for_sub_session(&self, sub: &aish_llm::LlmSession) -> Option<std::sync::Arc<dyn Tool>> {
@@ -793,6 +831,7 @@ impl BashTool {
         &self,
         args: serde_json::Value,
         redactor: Option<&dyn Fn(&str) -> String>,
+        write_policy: WritePolicy,
     ) -> ToolResult {
         let raw_command = match args.get("command").and_then(|c| c.as_str()) {
             Some(cmd) => cmd,
@@ -816,10 +855,10 @@ impl BashTool {
             guard.clone()
         };
         if let Some(pty_arc) = pty_arc {
-            self.execute_via_persistent_pty(&command, timeout_secs, pty_arc, redactor)
+            self.execute_via_persistent_pty(&command, timeout_secs, pty_arc, redactor, write_policy)
         } else {
             // Fallback: one-shot PtyExecutor.
-            self.execute_via_pty_executor(&command, timeout_secs, redactor)
+            self.execute_via_pty_executor(&command, timeout_secs, redactor, write_policy)
         }
     }
 }
@@ -888,7 +927,7 @@ mod tests {
         let mut tool = BashTool::new();
         let args = serde_json::json!({"command": "rm -rf /etc"});
         assert_eq!(
-            bash_preflight(&tool, &args, false),
+            bash_preflight(&tool, &args),
             PreflightResult::Allow,
             "disk policy alone should allow"
         );
@@ -903,7 +942,7 @@ mod tests {
         .unwrap();
         BashTool::publish_live_policy(&slot, load_policy(Some(live_path.as_path())));
 
-        match bash_preflight(&tool, &args, false) {
+        match bash_preflight(&tool, &args) {
             PreflightResult::Block { message, .. } => {
                 assert!(message.contains("live policy blocks etc"), "{message}");
             }
@@ -1257,32 +1296,61 @@ mod tests {
     }
 
     #[test]
-    fn test_bash_tool_preflight_blocks_non_readonly_when_enforced() {
-        let tool = BashTool::new();
+    fn test_bash_tool_preflight_has_no_textual_readonly_classification() {
+        let dir = tempdir().unwrap();
+        let mut tool = BashTool::new();
+        install_allow_only_policy(&mut tool, dir.path());
         let session = aish_llm::LlmSession::new("http://localhost", "key", "model", None, None);
-        let ctx = aish_llm::ToolContext::with_policy(
+        let readonly_ctx = aish_llm::ToolContext::with_policy(
             &session,
-            aish_llm::ToolExecutionPolicy {
-                enforce_read_only_bash: true,
-            },
+            aish_llm::ToolExecutionPolicy::read_only(),
         );
-        let result = tool.preflight_with_context(&serde_json::json!({"command": "rm -rf /"}), &ctx);
-        assert!(matches!(result, PreflightResult::Block { .. }));
+        let marker = dir.path().join("gate.txt");
+        let write_cmd = format!("printf x > {}", marker.display());
+        assert_eq!(
+            tool.preflight_with_context(&serde_json::json!({"command": write_cmd}), &readonly_ctx),
+            PreflightResult::Allow,
+            "read-only bash commands are constrained by the prompt, not text classification"
+        );
+        assert!(!marker.exists());
+    }
+
+    fn install_allow_only_policy(tool: &mut BashTool, dir: &std::path::Path) {
+        let path = dir.join("security_policy.yaml");
+        fs::write(
+            &path,
+            "global:\n  enable_sandbox: false\n  sandbox_off_action: ALLOW\n  default_risk_level: LOW\nrules: []\n",
+        )
+        .unwrap();
+        let slot: PolicySlot = Arc::new(Mutex::new(None));
+        tool.set_policy_slot(slot.clone());
+        BashTool::publish_live_policy(&slot, load_policy(Some(path.as_path())));
     }
 
     #[tokio::test]
-    async fn test_execute_tool_by_name_blocks_non_readonly_when_enforced() {
+    async fn read_only_session_denies_offload_without_asking() {
+        use aish_llm::ToolExecutionPolicy;
+        let dir = tempdir().unwrap();
+        let base = dir.path().join("readonly-offload");
+        let mut tool = BashTool::new();
+        install_allow_only_policy(&mut tool, dir.path());
+        tool.set_offload_base_dir(Some(base.to_string_lossy().to_string()));
+
         let mut session = aish_llm::LlmSession::new("http://localhost", "key", "model", None, None);
-        session.set_tool_execution_policy(aish_llm::ToolExecutionPolicy {
-            enforce_read_only_bash: true,
-        });
-        session.register_tool(Box::new(BashTool::new()));
-        let result = session
-            .execute_tool_by_name("bash", serde_json::json!({"command": "rm -rf /"}))
+        session.set_tool_execution_policy(ToolExecutionPolicy::read_only());
+        session.register_tool(Box::new(tool));
+
+        let large = session
+            .execute_tool_by_name("bash", serde_json::json!({"command": "seq 1 1000"}))
             .await
             .expect("bash tool should be registered");
-        assert!(!result.ok);
-        assert!(result.output.contains("Blocked by security policy"));
+        let payload = large
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("offload"))
+            .expect("offload metadata");
+        assert_eq!(payload["status"], "denied");
+        assert!(!base.join("aish-offload").exists());
     }
 
     #[test]

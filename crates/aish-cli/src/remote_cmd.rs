@@ -1937,11 +1937,11 @@ fn compose_diagnose_summary(stdout: &str, stderr: &str) -> (String, bool) {
     (body.trim_end().to_string(), truncated)
 }
 
-/// `--remote-diagnose --checks <list>`: run whitelisted read-only checks and
-/// print one JSON line per check result. The whitelist is enforced here
-/// regardless of what the coordinator requested.
+/// `--remote-diagnose --checks <list>`: run the fixed check table and print
+/// one JSON line per check result. Unknown check names are denied; the table
+/// itself defines the read-only probes and has no free-form command input.
 pub fn agent_diagnose(checks: &str, enforce_read_only: bool) {
-    let _ = enforce_read_only; // read-only is structural via the whitelist
+    let _ = enforce_read_only; // checks are fixed read-only probes
     for check in checks.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let command = match check {
             "svc" => {
@@ -1955,21 +1955,11 @@ pub fn agent_diagnose(checks: &str, enforce_read_only: bool) {
                 // Unknown check: report denial, never execute.
                 println!(
                     "{}",
-                    serde_json::json!({"check": other, "denied": true, "reason": "check not in whitelist"})
+                    serde_json::json!({"check": other, "denied": true, "reason": "unknown check"})
                 );
                 continue;
             }
         };
-
-        // Double-guard: even whitelisted commands are classified read-only
-        // before execution (defense in depth against future edits).
-        if !aish_tools::bash::is_read_only(command) {
-            println!(
-                "{}",
-                serde_json::json!({"check": check, "denied": true, "reason": "command classified not read-only"})
-            );
-            continue;
-        }
 
         let output = std::process::Command::new("sh")
             .arg("-c")

@@ -323,6 +323,39 @@ const SHELL_COMMAND_TOOL: &str = "bash";
 /// their block arm, so a remembered "yes" can never outvote `trust: block`.
 const MCP_TOOL_PREFIX: &str = "mcp__";
 
+/// Dedicated tools that mutate files or persistent state without a shell
+/// command. ReadOnly blocks these structurally; bash/python_exec are instead
+/// constrained by the read-only prompt reminder.
+const DEDICATED_WRITE_TOOLS: &[&str] = &[
+    "write_file",
+    "edit_file",
+    "undo_edit",
+    "skill_install",
+    "skill_trust",
+];
+
+fn is_memory_mutation(tool_name: &str, args: &serde_json::Value) -> bool {
+    tool_name == "memory"
+        && matches!(
+            args.get("action").and_then(|value| value.as_str()),
+            Some("store") | Some("forget")
+        )
+}
+
+fn is_host_note_mutation(tool_name: &str, args: &serde_json::Value) -> bool {
+    tool_name == "host_note"
+        && matches!(
+            args.get("action").and_then(|value| value.as_str()),
+            Some("store") | Some("forget")
+        )
+}
+
+fn is_policy_guarded_mutation(tool_name: &str, args: &serde_json::Value) -> bool {
+    DEDICATED_WRITE_TOOLS.contains(&tool_name)
+        || is_memory_mutation(tool_name, args)
+        || is_host_note_mutation(tool_name, args)
+}
+
 const COMPACT_SUMMARY_SYSTEM_PROMPT: &str = "You summarize old AI Shell context for a shell operations assistant. Respond with TEXT ONLY. Do not call tools. Preserve operational facts, commands, failures, important stderr, environment constraints, plan state, and pending user intent. Output a concise <conversation-summary> block with stable section headings.";
 
 /// One request as the model received it, for tests.
@@ -567,6 +600,11 @@ impl LlmSession {
         self.tool_execution_policy
     }
 
+    /// Narrow a child's requested write policy so it never widens the parent.
+    pub fn child_write_policy(&self, requested: crate::WritePolicy) -> crate::WritePolicy {
+        self.tool_execution_policy.write_policy.stricter(requested)
+    }
+
     pub fn set_tool_execution_policy(&mut self, policy: crate::tool_context::ToolExecutionPolicy) {
         self.tool_execution_policy = policy;
     }
@@ -665,12 +703,16 @@ impl LlmSession {
     /// remembered "yes" from the main chat must not bypass the sub-agent's
     /// read-only bash enforcement (issue #545).
     pub fn is_approval_remembered(&self, tool_name: &str, target: &str) -> bool {
-        if self.is_sub_agent {
+        if self.approval_memory_disabled() {
             return false;
         }
         self.approval_memory
             .as_ref()
             .is_some_and(|memory| memory.lock().is_target_allowed(tool_name, target))
+    }
+
+    fn approval_memory_disabled(&self) -> bool {
+        self.is_sub_agent || self.tool_execution_policy.write_policy == crate::WritePolicy::ReadOnly
     }
 
     /// Set the callback invoked when a tool's preflight returns a display-only security notice.
@@ -2714,6 +2756,19 @@ impl LlmSession {
             )));
         }
 
+        // Read-only sessions must not mutate through dedicated write tools.
+        // Bash/ChannelBash enforce the same policy inside their command
+        // classification; these tools have no shell command to classify.
+        let policy_guarded_mutation = is_policy_guarded_mutation(tool_name, args);
+        if self.tool_execution_policy.write_policy == crate::WritePolicy::ReadOnly
+            && policy_guarded_mutation
+        {
+            return Some(ToolResult::error(aish_i18n::t_with_args(
+                "tools.read_only_blocked",
+                &std::collections::HashMap::from([("tool".to_string(), tool_name.to_string())]),
+            )));
+        }
+
         let plan_state = self.plan_state.lock().unwrap().clone();
         let working_directory = std::env::current_dir().ok();
         let plan_mode_block =
@@ -2740,7 +2795,7 @@ impl LlmSession {
         //     user-approved sudo command with no prompt).
         let memory_command = args.get("command").and_then(|value| value.as_str());
         let memory_target = tool.approval_memory_key(args);
-        let memory_allowed = !self.is_sub_agent
+        let memory_allowed = !self.approval_memory_disabled()
             && !tool_name.starts_with(MCP_TOOL_PREFIX)
             && ((tool_name == SHELL_COMMAND_TOOL
                 && memory_command.is_some_and(|command| {
@@ -4269,11 +4324,12 @@ mod tests {
     #[test]
     fn test_create_subsession_inherits_tool_execution_policy() {
         let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
-        session.set_tool_execution_policy(crate::ToolExecutionPolicy {
-            enforce_read_only_bash: true,
-        });
+        session.set_tool_execution_policy(crate::ToolExecutionPolicy::read_only());
         let sub = session.create_subsession();
-        assert!(sub.tool_execution_policy().enforce_read_only_bash);
+        assert_eq!(
+            sub.tool_execution_policy().write_policy,
+            crate::WritePolicy::ReadOnly
+        );
     }
 
     #[test]
@@ -4374,6 +4430,9 @@ mod tests {
         use std::sync::Arc;
 
         let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_confirmation_callback(Arc::new(|_ctx: &PreflightSecurityContext| {
+            ApprovalChoice::Once
+        }));
         let bash_calls = Arc::new(AtomicU32::new(0));
         let write_calls = Arc::new(AtomicU32::new(0));
         let read_calls = Arc::new(AtomicU32::new(0));
@@ -5233,6 +5292,177 @@ mod tests {
             1,
             "remembered command must skip preflight entirely"
         );
+    }
+
+    struct PolicyReportingTool {
+        name: &'static str,
+        preflight_calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        execute_calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl Tool for PolicyReportingTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "policy reporting test tool"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn preflight_with_context(
+            &self,
+            _args: &serde_json::Value,
+            ctx: &crate::tool_context::ToolContext<'_>,
+        ) -> PreflightResult {
+            self.preflight_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if ctx.policy.write_policy == crate::WritePolicy::ReadOnly {
+                PreflightResult::Block {
+                    message: "read-only policy blocks write".to_string(),
+                    security: None,
+                }
+            } else {
+                PreflightResult::Confirm {
+                    message: "test confirmation".to_string(),
+                    security: None,
+                }
+            }
+        }
+        fn execute(&self, _args: serde_json::Value) -> crate::types::ToolResult {
+            self.execute_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::types::ToolResult::success("ok")
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_policy_leaves_python_exec_to_prompt_reminder() {
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_tool_execution_policy(crate::ToolExecutionPolicy::read_only());
+        session.register_tool(Box::new(MockTool::new("python_exec")));
+        let result = session
+            .execute_tool_by_name("python_exec", serde_json::json!({"code": "print(1)"}))
+            .await
+            .expect("python_exec tool should be registered");
+        assert!(
+            result.ok,
+            "python_exec stays available in ReadOnly and is constrained by the prompt reminder"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_policy_blocks_dedicated_write_tools_before_execution() {
+        let preflights = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let executes = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.set_tool_execution_policy(crate::ToolExecutionPolicy::read_only());
+        session.register_tool(Box::new(PolicyReportingTool {
+            name: "write_file",
+            preflight_calls: preflights.clone(),
+            execute_calls: executes.clone(),
+        }));
+        let result = session
+            .execute_tool_by_name(
+                "write_file",
+                serde_json::json!({"path": "/tmp/never", "content": "x"}),
+            )
+            .await
+            .expect("write_file tool should be registered");
+        assert!(!result.ok);
+        assert!(result.output.contains("read-only"), "{}", result.output);
+        assert_eq!(
+            executes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "read-only block must happen before execution"
+        );
+        assert_eq!(
+            preflights.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "dedicated write tools are blocked centrally in read-only mode"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_policy_blocks_memory_and_host_note_mutations() {
+        for (tool, action) in [
+            ("memory", "store"),
+            ("memory", "forget"),
+            ("host_note", "store"),
+            ("host_note", "forget"),
+        ] {
+            let preflights = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let executes = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+            session.set_tool_execution_policy(crate::ToolExecutionPolicy::read_only());
+            session.register_tool(Box::new(PolicyReportingTool {
+                name: tool,
+                preflight_calls: preflights.clone(),
+                execute_calls: executes.clone(),
+            }));
+            let result = session
+                .execute_tool_by_name(
+                    tool,
+                    serde_json::json!({"action": action, "content": "x", "memory_id": 1}),
+                )
+                .await
+                .expect("tool should be registered");
+            assert!(!result.ok, "read-only must block {tool} {action}");
+            assert_eq!(preflights.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(executes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn remembered_command_cannot_bypass_read_only_policy() {
+        let preflights = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let executes = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+        session.register_tool(Box::new(PolicyReportingTool {
+            name: "bash",
+            preflight_calls: preflights.clone(),
+            execute_calls: executes.clone(),
+        }));
+        session.set_confirmation_callback(std::sync::Arc::new(
+            |_ctx: &PreflightSecurityContext| ApprovalChoice::RememberSession,
+        ));
+        session.set_approval_memory(std::sync::Arc::new(parking_lot::Mutex::new(
+            ApprovalMemory::new(),
+        )));
+        let tool_call = ToolCall {
+            id: "call_1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": "systemctl restart nginx" }).to_string(),
+            provider_metadata: None,
+        };
+        assert!(session.execute_tool_external(&tool_call).await.ok);
+        assert_eq!(preflights.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(executes.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Enter read-only mode; the remembered command must not skip the block.
+        session.set_tool_execution_policy(crate::ToolExecutionPolicy::read_only());
+        let panels = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let panels_cb = panels.clone();
+        session.set_confirmation_callback(std::sync::Arc::new(move |_ctx| {
+            panels_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ApprovalChoice::Once
+        }));
+        let second = ToolCall {
+            id: "call_2".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": "systemctl restart nginx" }).to_string(),
+            provider_metadata: None,
+        };
+        let result = session.execute_tool_external(&second).await;
+        assert!(!result.ok);
+        assert!(result.output.contains("read-only policy blocks write"));
+        assert_eq!(
+            preflights.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "read-only mode must not consult remembered approval memory"
+        );
+        assert_eq!(executes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(panels.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// The remembered-command shortcut keys on `args["command"]`, which is a

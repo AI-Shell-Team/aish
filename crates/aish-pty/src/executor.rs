@@ -34,6 +34,9 @@ pub struct PtyExecutor {
     /// Whether to write output to the real terminal in real-time.
     /// When false, output is only captured in buffers (for AI tool use).
     display_output: bool,
+    /// Whether overflow may be written to temp files. Callers enforcing a
+    /// read-only or unconfirmed write policy disable this.
+    disk_offload: bool,
 }
 
 impl PtyExecutor {
@@ -41,6 +44,7 @@ impl PtyExecutor {
         Self {
             keep_bytes,
             display_output: true,
+            disk_offload: true,
         }
     }
 
@@ -50,7 +54,14 @@ impl PtyExecutor {
         Self {
             keep_bytes,
             display_output: false,
+            disk_offload: true,
         }
+    }
+
+    /// Control whether overflow may be written to temp files.
+    pub fn with_disk_offload(mut self, enabled: bool) -> Self {
+        self.disk_offload = enabled;
+        self
     }
 
     /// Execute a command with full PTY support.
@@ -269,7 +280,8 @@ impl PtyExecutor {
         command: &str,
     ) -> aish_core::Result<CommandResult> {
         let mut offload =
-            PtyOutputOffload::new(command, session_uuid, "", self.keep_bytes, base_dir);
+            PtyOutputOffload::new(command, session_uuid, "", self.keep_bytes, base_dir)
+                .with_disk_offload(self.disk_offload);
 
         let mut stdout_buf: Vec<u8> = Vec::new();
         let mut stderr_buf: Vec<u8> = Vec::new();
@@ -417,7 +429,8 @@ impl PtyExecutor {
         command: &str,
     ) -> aish_core::Result<CommandResult> {
         let mut offload =
-            PtyOutputOffload::new(command, session_uuid, "", self.keep_bytes, base_dir);
+            PtyOutputOffload::new(command, session_uuid, "", self.keep_bytes, base_dir)
+                .with_disk_offload(self.disk_offload);
 
         let mut stdout_buf: Vec<u8> = Vec::new();
         let mut stderr_buf: Vec<u8> = Vec::new();

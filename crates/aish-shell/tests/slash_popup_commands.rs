@@ -61,7 +61,13 @@ fn each_builtin_command_enter_executes() {
 fn slash_commands_table_has_expected_count() {
     // Guards against a command silently disappearing from the popup. Bump this
     // when adding one, together with the i18n key it needs.
-    assert_eq!(SLASH_COMMANDS.len(), 33);
+    assert_eq!(SLASH_COMMANDS.len(), 34);
+    let readonly = SLASH_COMMANDS
+        .iter()
+        .find(|c| c.name == "/readonly")
+        .expect("/readonly command registered");
+    assert_eq!(readonly.group, SlashGroup::SecurityAudit);
+    assert!(matches!(readonly.enter, EnterPolicy::Execute));
 }
 
 #[test]

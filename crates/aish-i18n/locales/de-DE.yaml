@@ -397,6 +397,7 @@ shell:
     setup: "Setup-Assistenten öffnen"
     setting: "Interaktiven Einstellungsbereich öffnen"
     plan: "Planmodus steuern"
+    readonly: "Nur-Lese-Modus aktivieren; /readonly exit|quit|off beendet ihn"
     token: "Token-Nutzung anzeigen"
     resume: "Vorherige Sitzung fortsetzen"
     feedback: "Feedback geben"

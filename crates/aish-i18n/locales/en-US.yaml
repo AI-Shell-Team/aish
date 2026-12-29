@@ -592,6 +592,7 @@ shell:
     setup: "Open setup wizard"
     setting: "Open interactive settings panel"
     plan: "Plan mode control"
+    readonly: "Enter read-only mode; /readonly exit|quit|off leaves it"
     token: "Show token usage"
     resume: "Resume previous session"
     feedback: "Submit feedback"
@@ -637,6 +638,8 @@ shell:
     undo_count: "{count} file change(s) can be undone"
     plan_planning: "Planning"
     plan_normal: "Normal"
+    readonly_active: "read-only"
+    readonly_normal: "writable"
 
   mcp:
     no_servers: "MCP: no servers configured. Add an `mcp.servers` entry to your configuration."
@@ -1262,7 +1265,15 @@ shell:
   hint:
     run_setup: "Type /setup to reconfigure your API Key"
 
+  readonly:
+    enabled: "Read-only mode enabled. write_file/edit_file and other file-mutating tools are blocked; bash/python_exec are told in the prompt not to create, modify, or delete files or temp files, and offload temp files are denied. Run /readonly exit or /readonly quit to leave."
+    already_enabled: "Read-only mode is already active. Run /readonly exit or /readonly quit to leave."
+    disabled: "Read-only mode disabled. Normal write behavior restored."
+    already_disabled: "Read-only mode is not active."
+    usage: "Usage: /readonly [exit|quit|off]  (bare /readonly enters read-only mode)"
+    invalid: "Unknown /readonly argument: {arg}. Use /readonly exit or /readonly quit."
   prompt:
+    readonly_badge: "readonly"
     confirm_execute: "?Execute this command? [y/n]:"
     ai_hint: "Use ';' to ask AI"
 
@@ -1811,6 +1822,7 @@ security:
   command_blocked_with_reason: "Error: Command blocked by the security system: {reason}"
 
 tools:
+  read_only_blocked: "Blocked: read-only mode does not allow tool '{tool}' to create or modify files."
   smart_log:
     summary:
       file: "[FILE] {ident}: matched {matched}/{total} lines\nSample:\n{sample}"
@@ -1827,9 +1839,7 @@ tools:
     execute_failed: "Failed to execute: {error}"
     output_truncated: "[...{bytes} bytes truncated...]\n{tail}"
     truncated_notice: "[...{bytes} bytes truncated...]"
-    read_only:
-      blocked: "Blocked: command is not read-only ({reason})"
-      unparseable: "Blocked: command could not be analyzed as read-only"
+    offload_denied: "Full output was not saved (read-only mode). Analyze the preview or run a narrower command."
 
   fs:
     read_file:

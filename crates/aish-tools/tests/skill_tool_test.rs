@@ -106,11 +106,9 @@ async fn subagent_skill_spawns_with_builtin_and_intersected_tools() {
     assert_eq!(request.prompt, "check disk pressure");
     assert_eq!(request.skill_name, "host-diagnose");
     assert_eq!(request.context_messages.len(), 1);
-    assert!(
-        request
-            .definition
-            .tool_execution_policy
-            .enforce_read_only_bash
+    assert_eq!(
+        request.definition.tool_execution_policy.write_policy,
+        aish_llm::WritePolicy::ReadOnly
     );
     assert_eq!(request.context_messages[0].role, "user");
     assert!(request.context_messages[0]
@@ -160,11 +158,9 @@ async fn general_purpose_skill_allowlist_does_not_make_bash_read_only() {
 
     assert!(result.ok);
     let request = captured.lock().unwrap().take().expect("spawn request");
-    assert!(
-        !request
-            .definition
-            .tool_execution_policy
-            .enforce_read_only_bash
+    assert_eq!(
+        request.definition.tool_execution_policy.write_policy,
+        aish_llm::WritePolicy::Allow
     );
 }
 

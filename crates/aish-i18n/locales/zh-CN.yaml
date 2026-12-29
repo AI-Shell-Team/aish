@@ -592,6 +592,7 @@ shell:
     setup: "打开设置向导"
     setting: "打开交互式设置面板"
     plan: "计划模式控制"
+    readonly: "进入只读模式；/readonly exit|quit|off 退出只读"
     token: "显示令牌用量"
     resume: "恢复之前的会话"
     feedback: "提交反馈"
@@ -637,6 +638,8 @@ shell:
     undo_count: "可撤销 {count} 项"
     plan_planning: "规划中"
     plan_normal: "普通模式"
+    readonly_active: "只读"
+    readonly_normal: "可写（写操作需确认）"
 
   mcp:
     no_servers: "MCP：未配置任何 server。请在配置中加入 `mcp.servers`。"
@@ -1262,7 +1265,15 @@ shell:
   hint:
     run_setup: "输入 /setup 重新配置 API Key"
 
+  readonly:
+    enabled: "已进入只读模式：write_file/edit_file 等写文件工具会被拦截；bash/python_exec 会通过提示词和当前模式提醒要求不创建、修改或删除任何文件及临时文件，输出临时文件落盘已禁用；使用 /readonly exit 或 /readonly quit 退出。"
+    already_enabled: "只读模式已经开启；使用 /readonly exit 或 /readonly quit 退出。"
+    disabled: "已退出只读模式，恢复正常写入行为。"
+    already_disabled: "当前未开启只读模式。"
+    usage: "用法：/readonly [exit|quit|off]（不带参数时进入只读模式）"
+    invalid: "未知的 /readonly 参数：{arg}。使用 /readonly exit 或 /readonly quit 退出。"
   prompt:
+    readonly_badge: "只读"
     confirm_execute: "?是否执行此命令? [y/n]: "
     ai_hint: "';' Ask AI ..."
 
@@ -1810,6 +1821,7 @@ security:
   command_blocked_with_reason: "错误：命令被安全系统拦截：{reason}"
 
 tools:
+  read_only_blocked: "已拦截：只读模式不允许工具 '{tool}' 创建或修改文件"
   smart_log:
     summary:
       file: "[文件] {ident}：匹配 {matched}/{total} 行\n示例：\n{sample}"
@@ -1826,9 +1838,7 @@ tools:
     execute_failed: "执行失败: {error}"
     output_truncated: "[...截断了 {bytes} 字节...]\n{tail}"
     truncated_notice: "[...截断了 {bytes} 字节...]"
-    read_only:
-      blocked: "已拦截：命令不是只读操作（{reason}）"
-      unparseable: "已拦截：无法将该命令判定为只读"
+    offload_denied: "完整输出未保存（只读模式）。请根据预览分析或改用更窄的查询命令。"
 
   fs:
     read_file:

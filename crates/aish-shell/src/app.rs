@@ -2496,6 +2496,27 @@ enum AutoNlRoute {
     Shell,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadOnlyCommandAction {
+    Enable,
+    Disable,
+    Help,
+    Invalid,
+}
+
+/// Parse `/readonly [exit|quit|off|--help]`. Bare `/readonly` enters read-only
+/// mode; explicit exit/quit/off leaves it.
+fn parse_readonly_command(parts: &[&str]) -> ReadOnlyCommandAction {
+    match parts.get(1).map(|arg| arg.to_ascii_lowercase()) {
+        None => ReadOnlyCommandAction::Enable,
+        Some(arg) if matches!(arg.as_str(), "exit" | "quit" | "off") => {
+            ReadOnlyCommandAction::Disable
+        }
+        Some(arg) if matches!(arg.as_str(), "--help" | "-h") => ReadOnlyCommandAction::Help,
+        Some(_) => ReadOnlyCommandAction::Invalid,
+    }
+}
+
 /// Main shell application that ties together the REPL loop, command routing,
 /// AI handler, security manager, session store, skill manager, and memory manager.
 pub struct AishShell {
@@ -6394,6 +6415,19 @@ impl AishShell {
                     reason: String::new(),
                 };
             }
+            "/readonly" => {
+                let active = self.ai_handler.write_policy() == aish_llm::WritePolicy::ReadOnly;
+                let status_text = if active {
+                    aish_i18n::t("shell.slash_status.readonly_active")
+                } else {
+                    aish_i18n::t("shell.slash_status.readonly_normal")
+                };
+                return aish_ui::SlashCommandStatus {
+                    enabled: true,
+                    status_text,
+                    reason: String::new(),
+                };
+            }
             "/live_sessions" | "/kill_live_sessions" if !self.config.pty_daemon_enabled => Some(
                 aish_i18n::t("shell.slash_status.reason_pty_daemon_disabled"),
             ),
@@ -8721,6 +8755,11 @@ impl AishShell {
             // Render prompt and read input via rustyline
             let mode = match self.ai_handler.plan_phase() {
                 aish_core::PlanPhase::Planning => "plan",
+                aish_core::PlanPhase::Normal
+                    if self.ai_handler.write_policy() == aish_llm::WritePolicy::ReadOnly =>
+                {
+                    "readonly"
+                }
                 aish_core::PlanPhase::Normal => "aish",
             };
             let recording = self
@@ -9951,6 +9990,7 @@ impl AishShell {
             Some("/setting") | Some("/settings") => self.handle_setting_command(),
             Some("/setup") => self.run_setup_wizard(),
             Some("/plan") => self.handle_plan_command(&parts),
+            Some("/readonly") => self.handle_readonly_command(&parts),
             Some("/compact") => self.handle_compact_command(&parts),
             Some("/token") => self.handle_token_command(),
             Some("/resume") => {
@@ -13065,7 +13105,6 @@ impl AishShell {
             FailureDiagnoseConclusion, VerifyOutcome, VerifyStepResult,
         };
         use aish_i18n::{t, t_with_args};
-        use aish_tools::bash::{BashTool, ReadOnlyVerdict};
         use std::collections::HashMap;
 
         if !self.state.can_correct_error {
@@ -13180,33 +13219,6 @@ impl AishShell {
             println!("{}", t("shell.failure_diagnose.verifying"));
             let mut steps = Vec::new();
             for verify_cmd in &report.verify_commands {
-                let verdict = BashTool::classify_read_only(verify_cmd);
-                if !matches!(verdict, ReadOnlyVerdict::ReadOnly) {
-                    let reason = match verdict {
-                        ReadOnlyVerdict::NotReadOnly { reason } => reason,
-                        ReadOnlyVerdict::Unparseable => "unparseable command".to_string(),
-                        ReadOnlyVerdict::ReadOnly => unreachable!(),
-                    };
-                    println!(
-                        "{}",
-                        t_with_args(
-                            "shell.failure_diagnose.verify_blocked",
-                            &HashMap::from([
-                                ("command".to_string(), verify_cmd.clone()),
-                                ("reason".to_string(), reason.clone()),
-                            ])
-                        )
-                    );
-                    steps.push(VerifyStepResult {
-                        command: verify_cmd.clone(),
-                        output: String::new(),
-                        exit_code: -1,
-                        outcome: VerifyOutcome::Blocked,
-                        block_reason: Some(reason),
-                    });
-                    continue;
-                }
-
                 if !self.screen_shell_command(verify_cmd) {
                     steps.push(VerifyStepResult {
                         command: verify_cmd.clone(),
@@ -16804,6 +16816,47 @@ impl AishShell {
         true
     }
 
+    /// Handle `/readonly [exit|quit|off]` — manual read-only mode control.
+    fn handle_readonly_command(&mut self, parts: &[&str]) {
+        use aish_llm::WritePolicy;
+        match parse_readonly_command(parts) {
+            ReadOnlyCommandAction::Enable => {
+                let already = self.ai_handler.write_policy() == WritePolicy::ReadOnly;
+                self.ai_handler.set_write_policy(WritePolicy::ReadOnly);
+                let key = if already {
+                    "shell.readonly.already_enabled"
+                } else {
+                    "shell.readonly.enabled"
+                };
+                println!("{}", theme::accent(&aish_i18n::t(key)));
+            }
+            ReadOnlyCommandAction::Disable => {
+                let was = self.ai_handler.write_policy() == WritePolicy::ReadOnly;
+                self.ai_handler.set_write_policy(WritePolicy::Allow);
+                let key = if was {
+                    "shell.readonly.disabled"
+                } else {
+                    "shell.readonly.already_disabled"
+                };
+                println!("{}", theme::warning(&aish_i18n::t(key)));
+            }
+            ReadOnlyCommandAction::Help => {
+                println!("{}", theme::accent(&aish_i18n::t("shell.readonly.usage")));
+            }
+            ReadOnlyCommandAction::Invalid => {
+                let mut args = std::collections::HashMap::new();
+                args.insert(
+                    "arg".to_string(),
+                    parts.get(1).copied().unwrap_or("").to_string(),
+                );
+                eprintln!(
+                    "{}",
+                    theme::error(&aish_i18n::t_with_args("shell.readonly.invalid", &args))
+                );
+            }
+        }
+    }
+
     /// Handle `/plan [start|status|exit|review]` — plan mode lifecycle.
     fn handle_plan_command(&mut self, parts: &[&str]) {
         use aish_core::PlanPhase;
@@ -17136,6 +17189,7 @@ impl AishShell {
                 self.audit_user.clone(),
                 Some(self.usage_merge_slot.clone()),
                 self.security_manager.secret_scanner().clone(),
+                self.ai_handler.write_policy(),
             );
             let on_output: Option<Box<dyn Fn(&str) + Send>> = if is_session {
                 let recorder = self.shared_recorder.clone();
@@ -17749,6 +17803,7 @@ impl AishShell {
         shared_recorder: crate::recorder::SharedRecorder,
         usage_merge: Option<Arc<dyn Fn(&aish_llm::TokenStats) + Send + Sync>>,
         secret_scanner: aish_security::secret::SecretScanner,
+        write_policy: aish_llm::WritePolicy,
     ) -> Box<aish_pty::FollowupCallback> {
         let api_base_f = api_base.to_string();
         let api_key_f = api_key.to_string();
@@ -17762,72 +17817,285 @@ impl AishShell {
         let shared_host_f = shared_host.clone();
         let shared_recorder = shared_recorder.clone();
 
-        Box::new(
-            move |output: &str, _offload_path: Option<&str>| -> Option<aish_pty::AiResponse> {
-                let followup_prompt = format!(
-                    "I ran the command on the remote host. Here is the output:\n\
+        Box::new(move |output: &str| -> Option<aish_pty::AiResponse> {
+            let followup_prompt = format!(
+                "I ran the command on the remote host. Here is the output:\n\
                 ```\n{}\n```\n\n\
                 Original question: {}\n\
                 Please analyze the command output. If further action is needed, \
                 suggest the next bash command in a ```bash code block. \
                 If no further action is needed, just provide a summary.",
-                    output, question_f
+                output, question_f
+            );
+
+            // Channel for ask_user communication
+            let (event_tx, event_rx) = std::sync::mpsc::channel::<aish_pty::AiEvent>();
+            let (answer_tx, answer_rx) = std::sync::mpsc::channel::<aish_pty::AskUserAnswer>();
+
+            // Done signal: LLM thread sends when all rendering is complete.
+            let (llm_done_tx, llm_done_rx) = std::sync::mpsc::channel::<()>();
+
+            // Cancellation support for Ctrl+C
+            let (token_tx, token_rx) =
+                std::sync::mpsc::channel::<std::sync::Arc<CancellationToken>>();
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancelled_cb = cancelled.clone();
+            let cancelled_fu = cancelled.clone();
+            let cancelled_th = cancelled.clone();
+            let history_committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let history_committed_th = history_committed.clone();
+
+            // Shared reasoning state for cleanup after cancellation
+            let reasoning_active_main =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reasoning_lines_main = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let reasoning_active_cb = reasoning_active_main.clone();
+            let reasoning_lines_cb = reasoning_lines_main.clone();
+
+            let followup_start = std::time::Instant::now();
+
+            anim_f.start(&t("shell.status.thinking"));
+            let history_snapshot = history_f.lock().unwrap().clone();
+
+            let usage_merge_th = usage_merge.clone();
+            let api_base_th = api_base_f.clone();
+            let api_th = api_f;
+            let codex_auth_path_th = codex_auth_path_f.clone();
+            let api_key_th = api_key_f.clone();
+            let model_th = model_f.clone();
+            let system_msg_th = system_msg_f.clone();
+            let anim_th = anim_f.clone();
+            let followup_prompt_th = followup_prompt.clone();
+            let question_th = question_f.clone();
+            let conversation_history_th = history_f.clone();
+            let shared_host_th_f = shared_host_f.clone();
+            let shared_recorder_th = shared_recorder.clone();
+            let secret_scanner_th = secret_scanner.clone();
+
+            std::thread::spawn(move || {
+                let rt = match tokio::runtime::Runtime::new() {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = event_tx.send(aish_pty::AiEvent::Done(None));
+                        let msg = format!(
+                            "\r\n{}\r\n",
+                            theme::error(&format!("Followup error: {}", e))
+                        );
+                        unsafe {
+                            nix::libc::write(
+                                nix::libc::STDOUT_FILENO,
+                                msg.as_ptr() as *const nix::libc::c_void,
+                                msg.len(),
+                            );
+                        }
+                        return;
+                    }
+                };
+                let mut session = LlmSession::with_context(
+                    stream_context_from_parts(
+                        &api_base_th,
+                        &api_key_th,
+                        &model_th,
+                        codex_auth_path_th.as_deref(),
+                        api_th,
+                    ),
+                    temperature,
+                    max_tokens,
                 );
-
-                // Channel for ask_user communication
-                let (event_tx, event_rx) = std::sync::mpsc::channel::<aish_pty::AiEvent>();
-                let (answer_tx, answer_rx) = std::sync::mpsc::channel::<aish_pty::AskUserAnswer>();
-
-                // Done signal: LLM thread sends when all rendering is complete.
-                let (llm_done_tx, llm_done_rx) = std::sync::mpsc::channel::<()>();
-
-                // Cancellation support for Ctrl+C
-                let (token_tx, token_rx) =
-                    std::sync::mpsc::channel::<std::sync::Arc<CancellationToken>>();
-                let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let cancelled_cb = cancelled.clone();
-                let cancelled_fu = cancelled.clone();
-                let cancelled_th = cancelled.clone();
-                let history_committed =
+                session.set_tool_execution_policy(aish_llm::ToolExecutionPolicy { write_policy });
+                session.set_tool_output_scanner(secret_scanner_th.clone());
+                // Send cancellation token to main thread
+                let _ = token_tx.send(session.cancellation_token_arc());
+                let channel_cancel_token = session.cancellation_token_arc();
+                let anim = anim_th.clone();
+                let reasoning_active = reasoning_active_cb.clone();
+                let reasoning_frame = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let reasoning_lines_displayed = reasoning_lines_cb.clone();
+                let reasoning_buf = std::sync::Mutex::new(String::new());
+                let compaction_active =
                     std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let history_committed_th = history_committed.clone();
-
-                // Shared reasoning state for cleanup after cancellation
-                let reasoning_active_main =
+                let compaction_notice_shown =
                     std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let reasoning_lines_main =
-                    std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let reasoning_active_cb = reasoning_active_main.clone();
-                let reasoning_lines_cb = reasoning_lines_main.clone();
-
-                let followup_start = std::time::Instant::now();
-
-                anim_f.start(&t("shell.status.thinking"));
-                let history_snapshot = history_f.lock().unwrap().clone();
-
-                let usage_merge_th = usage_merge.clone();
-                let api_base_th = api_base_f.clone();
-                let api_th = api_f;
-                let codex_auth_path_th = codex_auth_path_f.clone();
-                let api_key_th = api_key_f.clone();
-                let model_th = model_f.clone();
-                let system_msg_th = system_msg_f.clone();
-                let anim_th = anim_f.clone();
-                let followup_prompt_th = followup_prompt.clone();
-                let question_th = question_f.clone();
-                let conversation_history_th = history_f.clone();
-                let shared_host_th_f = shared_host_f.clone();
-                let shared_recorder_th = shared_recorder.clone();
-                let secret_scanner_th = secret_scanner.clone();
-
-                std::thread::spawn(move || {
-                    let rt = match tokio::runtime::Runtime::new() {
-                        Ok(rt) => rt,
-                        Err(e) => {
-                            let _ = event_tx.send(aish_pty::AiEvent::Done(None));
+                let thinking_start_followup =
+                    std::sync::Arc::new(std::sync::Mutex::new(Some(std::time::Instant::now())));
+                session.set_event_callback(std::sync::Arc::new(move |event| {
+                    // Helper: clear reasoning overlay from terminal
+                    let clear_reasoning = || {
+                        if reasoning_active.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            let prev = reasoning_lines_displayed
+                                .swap(0, std::sync::atomic::Ordering::SeqCst);
+                            if prev > 0 {
+                                use std::io::Write;
+                                print!("\x1b[{}A", prev);
+                                for _ in 0..prev {
+                                    print!("\r\x1b[K\n");
+                                }
+                                print!("\x1b[{}A", prev);
+                                let _ = std::io::stdout().flush();
+                            }
+                            reasoning_buf.lock().unwrap().clear();
+                        }
+                    };
+                    // Bail out if cancelled
+                    if cancelled_cb.load(std::sync::atomic::Ordering::SeqCst) {
+                        anim.stop();
+                        clear_reasoning();
+                        return None;
+                    }
+                    use aish_core::LlmEventType;
+                    match event.event_type {
+                        LlmEventType::ContextCompactionStart
+                            if !compaction_active
+                                .swap(true, std::sync::atomic::Ordering::SeqCst) =>
+                        {
+                            anim.start(&t("shell.status.compacting_context"));
+                        }
+                        LlmEventType::ContextCompactionStart => {}
+                        LlmEventType::ContextCompactionEnd => {
+                            compaction_active.store(false, std::sync::atomic::Ordering::SeqCst);
+                            anim.stop();
+                            if !compaction_notice_shown
+                                .swap(true, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                if let Some(message) = context_compaction_notice(&event) {
+                                    println!("{}", theme::faint(&message));
+                                }
+                            }
+                        }
+                        LlmEventType::GenerationStart if react_agent_llm_event(&event) => {}
+                        LlmEventType::GenerationStart
+                            if crate::llm_event_ui::sub_agent_llm_event(&event) =>
+                        {
+                            crate::llm_event_ui::print_sub_agent_generation_start(&event);
+                        }
+                        LlmEventType::GenerationStart => {
+                            compaction_active.store(false, std::sync::atomic::Ordering::SeqCst);
+                            anim.stop();
+                            reasoning_active.store(false, std::sync::atomic::Ordering::SeqCst);
+                            reasoning_frame.store(0, std::sync::atomic::Ordering::SeqCst);
+                            reasoning_lines_displayed.store(0, std::sync::atomic::Ordering::SeqCst);
+                            reasoning_buf.lock().unwrap().clear();
+                            anim.start(&t("shell.status.thinking"));
+                        }
+                        LlmEventType::GenerationEnd if react_agent_llm_event(&event) => {}
+                        LlmEventType::GenerationEnd
+                            if crate::llm_event_ui::sub_agent_llm_event(&event) => {}
+                        LlmEventType::GenerationEnd => {
+                            anim.stop();
+                            clear_reasoning();
+                        }
+                        LlmEventType::ContentDelta
+                            if crate::llm_event_ui::sub_agent_llm_event(&event) => {}
+                        LlmEventType::ContentDelta => {
+                            if let Some(delta) = event.data.get("delta").and_then(|d| d.as_str()) {
+                                if !delta.is_empty() {
+                                    anim.stop();
+                                    clear_reasoning();
+                                }
+                            }
+                        }
+                        LlmEventType::ReasoningDelta => {
+                            if let Some(delta) = event.data.get("delta").and_then(|d| d.as_str()) {
+                                if !delta.is_empty() {
+                                    anim.stop();
+                                    if !reasoning_active.load(std::sync::atomic::Ordering::SeqCst) {
+                                        reasoning_active
+                                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                                    }
+                                    let mut buf = reasoning_buf.lock().unwrap();
+                                    buf.push_str(delta);
+                                    let all_lines: Vec<&str> =
+                                        buf.lines().filter(|l| !l.trim().is_empty()).collect();
+                                    let display_lines: Vec<&str> = all_lines
+                                        .iter()
+                                        .rev()
+                                        .take(2)
+                                        .collect::<Vec<_>>()
+                                        .into_iter()
+                                        .rev()
+                                        .copied()
+                                        .collect();
+                                    let max_cols = 76usize;
+                                    let frame = reasoning_frame
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    let spinner = crate::theme::spinner_frame(
+                                        crate::theme::SPINNER_STATUS,
+                                        frame,
+                                    );
+                                    let spinner = crate::theme::accent(spinner);
+                                    let elapsed_str = thinking_start_followup
+                                        .lock()
+                                        .unwrap()
+                                        .map(|s| {
+                                            let e = s.elapsed().as_secs_f64();
+                                            if e >= 1.0 {
+                                                let mut args = std::collections::HashMap::new();
+                                                args.insert(
+                                                    "elapsed".to_string(),
+                                                    format!("{:.1}", e),
+                                                );
+                                                format!(
+                                                    " {}",
+                                                    aish_i18n::t_with_args(
+                                                        "shell.session.thinking_elapsed",
+                                                        &args
+                                                    )
+                                                )
+                                            } else {
+                                                format!(
+                                                    " {}",
+                                                    aish_i18n::t("shell.session.thinking")
+                                                )
+                                            }
+                                        })
+                                        .unwrap_or_else(|| {
+                                            format!(" {}", aish_i18n::t("shell.session.thinking"))
+                                        });
+                                    let prev = reasoning_lines_displayed
+                                        .load(std::sync::atomic::Ordering::SeqCst);
+                                    let new_count = 1 + display_lines.len();
+                                    if prev > 0 {
+                                        print!("\x1b[{}A", prev);
+                                    }
+                                    if display_lines.is_empty() {
+                                        print!("\r\x1b[K{}{}...\n", spinner, elapsed_str);
+                                    } else {
+                                        print!("\r\x1b[K{}{}\n", spinner, elapsed_str);
+                                    }
+                                    for line in &display_lines {
+                                        let truncated =
+                                            truncate_display_width(line.trim(), max_cols);
+                                        print!("\r\x1b[K{}\n", crate::theme::muted(&truncated));
+                                    }
+                                    for _ in new_count..prev {
+                                        print!("\r\x1b[K\n");
+                                    }
+                                    if prev > new_count {
+                                        print!("\x1b[{}A", prev - new_count);
+                                    }
+                                    reasoning_lines_displayed
+                                        .store(new_count, std::sync::atomic::Ordering::SeqCst);
+                                    reasoning_active
+                                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                                    let _ = std::io::stdout().flush();
+                                }
+                            }
+                        }
+                        LlmEventType::ReasoningEnd => {
+                            clear_reasoning();
+                        }
+                        LlmEventType::Error => {
+                            anim.stop();
+                            clear_reasoning();
+                            let err = event
+                                .data
+                                .get("error")
+                                .or_else(|| event.data.get("error_message"))
+                                .and_then(|e| e.as_str())
+                                .unwrap_or("Unknown error");
                             let msg = format!(
                                 "\r\n{}\r\n",
-                                theme::error(&format!("Followup error: {}", e))
+                                theme::error(&format!("Followup LLM error: {}", err))
                             );
                             unsafe {
                                 nix::libc::write(
@@ -17836,372 +18104,145 @@ impl AishShell {
                                     msg.len(),
                                 );
                             }
-                            return;
                         }
-                    };
-                    let mut session = LlmSession::with_context(
-                        stream_context_from_parts(
-                            &api_base_th,
-                            &api_key_th,
-                            &model_th,
-                            codex_auth_path_th.as_deref(),
-                            api_th,
-                        ),
+                        _ => {}
+                    }
+                    None
+                }));
+                // Register channel-based tools for SSH followup
+                session.register_tool(Box::new(
+                    aish_tools::ChannelBashTool::new(event_tx.clone())
+                        .with_cancellation_token(std::sync::Arc::clone(&channel_cancel_token)),
+                ));
+                session.register_tool(Box::new(aish_tools::ChannelAskUserTool::new(
+                    event_tx.clone(),
+                    answer_rx,
+                )));
+                // Register host_note tool for SSH followup sessions
+                session.register_tool(Self::make_host_note_tool(shared_host_th_f.clone()));
+                let result = rt.block_on(async {
+                    let user_msg = ChatMessage::user(&followup_prompt_th);
+                    session
+                        .process_input(&user_msg, &history_snapshot, Some(&system_msg_th), true)
+                        .await
+                });
+                // Report this auxiliary session's cumulative usage so the
+                // main-session footer reflects the real consumption.
+                let fu_stats = session.token_stats();
+                if let Some(merge) = &usage_merge_th {
+                    merge(&fu_stats);
+                }
+                let process_result = result.ok();
+                let text = process_result.as_ref().map(|r| r.text.clone());
+                let partial = session.take_last_partial_turn();
+
+                // Update conversation history
+                {
+                    let mut h = conversation_history_th.lock().unwrap();
+                    h.push(ChatMessage::user(&followup_prompt));
+                    if let Some(pr) = &process_result {
+                        h.extend(pr.new_messages.clone());
+                        if pr.new_messages.is_empty() {
+                            h.push(ChatMessage::assistant(&pr.text));
+                        }
+                    } else if !partial.is_empty() {
+                        let tail = Self::partial_tail(&partial);
+                        h.extend_from_slice(tail);
+                        if !tail.is_empty() {
+                            h.push(ChatMessage::assistant(
+                                if cancelled_th.load(std::sync::atomic::Ordering::SeqCst) {
+                                    crate::ai_handler::TURN_NOTE_CANCELLED
+                                } else {
+                                    crate::ai_handler::TURN_NOTE_PROVIDER_ERROR
+                                },
+                            ));
+                        }
+                    }
+                    truncate_ssh_history(&mut h);
+                }
+                history_committed_th.store(true, std::sync::atomic::Ordering::SeqCst);
+
+                // Render analysis
+                if let Some(ref t) = text {
+                    if !t.trim().is_empty() {
+                        let _ = std::io::stdout().flush();
+                        let mut renderer = crate::renderer::ShellRenderer::new();
+                        renderer.set_shared_recorder(shared_recorder_th.clone());
+                        renderer.render_separator();
+                        renderer.render_markdown(t);
+                        let _ = std::io::stdout().flush();
+                    }
+                }
+
+                // Build AiResponse with followup if another command was suggested
+                let next_cmd = text.as_ref().and_then(|t| extract_bash_command(t));
+                let ai_response = if next_cmd.is_some() {
+                    let next_followup = Self::build_followup_closure(
+                        &api_base_th,
+                        &api_key_th,
+                        &model_th,
+                        codex_auth_path_th.as_deref(),
+                        api_th,
                         temperature,
                         max_tokens,
+                        &system_msg_th,
+                        &question_th,
+                        &anim_th,
+                        &conversation_history_th,
+                        shared_host_th_f.clone(),
+                        shared_recorder_th.clone(),
+                        usage_merge_th.clone(),
+                        secret_scanner_th.clone(),
+                        write_policy,
                     );
-                    session.set_tool_output_scanner(secret_scanner_th.clone());
-                    // Send cancellation token to main thread
-                    let _ = token_tx.send(session.cancellation_token_arc());
-                    let channel_cancel_token = session.cancellation_token_arc();
-                    let anim = anim_th.clone();
-                    let reasoning_active = reasoning_active_cb.clone();
-                    let reasoning_frame =
-                        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                    let reasoning_lines_displayed = reasoning_lines_cb.clone();
-                    let reasoning_buf = std::sync::Mutex::new(String::new());
-                    let compaction_active =
-                        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let compaction_notice_shown =
-                        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let thinking_start_followup =
-                        std::sync::Arc::new(std::sync::Mutex::new(Some(std::time::Instant::now())));
-                    session.set_event_callback(std::sync::Arc::new(move |event| {
-                        // Helper: clear reasoning overlay from terminal
-                        let clear_reasoning = || {
-                            if reasoning_active.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                                let prev = reasoning_lines_displayed
-                                    .swap(0, std::sync::atomic::Ordering::SeqCst);
-                                if prev > 0 {
-                                    use std::io::Write;
-                                    print!("\x1b[{}A", prev);
-                                    for _ in 0..prev {
-                                        print!("\r\x1b[K\n");
-                                    }
-                                    print!("\x1b[{}A", prev);
-                                    let _ = std::io::stdout().flush();
-                                }
-                                reasoning_buf.lock().unwrap().clear();
-                            }
-                        };
-                        // Bail out if cancelled
-                        if cancelled_cb.load(std::sync::atomic::Ordering::SeqCst) {
-                            anim.stop();
-                            clear_reasoning();
-                            return None;
-                        }
-                        use aish_core::LlmEventType;
-                        match event.event_type {
-                            LlmEventType::ContextCompactionStart
-                                if !compaction_active
-                                    .swap(true, std::sync::atomic::Ordering::SeqCst) =>
-                            {
-                                anim.start(&t("shell.status.compacting_context"));
-                            }
-                            LlmEventType::ContextCompactionStart => {}
-                            LlmEventType::ContextCompactionEnd => {
-                                compaction_active.store(false, std::sync::atomic::Ordering::SeqCst);
-                                anim.stop();
-                                if !compaction_notice_shown
-                                    .swap(true, std::sync::atomic::Ordering::SeqCst)
-                                {
-                                    if let Some(message) = context_compaction_notice(&event) {
-                                        println!("{}", theme::faint(&message));
-                                    }
-                                }
-                            }
-                            LlmEventType::GenerationStart if react_agent_llm_event(&event) => {}
-                            LlmEventType::GenerationStart
-                                if crate::llm_event_ui::sub_agent_llm_event(&event) =>
-                            {
-                                crate::llm_event_ui::print_sub_agent_generation_start(&event);
-                            }
-                            LlmEventType::GenerationStart => {
-                                compaction_active.store(false, std::sync::atomic::Ordering::SeqCst);
-                                anim.stop();
-                                reasoning_active.store(false, std::sync::atomic::Ordering::SeqCst);
-                                reasoning_frame.store(0, std::sync::atomic::Ordering::SeqCst);
-                                reasoning_lines_displayed
-                                    .store(0, std::sync::atomic::Ordering::SeqCst);
-                                reasoning_buf.lock().unwrap().clear();
-                                anim.start(&t("shell.status.thinking"));
-                            }
-                            LlmEventType::GenerationEnd if react_agent_llm_event(&event) => {}
-                            LlmEventType::GenerationEnd
-                                if crate::llm_event_ui::sub_agent_llm_event(&event) => {}
-                            LlmEventType::GenerationEnd => {
-                                anim.stop();
-                                clear_reasoning();
-                            }
-                            LlmEventType::ContentDelta
-                                if crate::llm_event_ui::sub_agent_llm_event(&event) => {}
-                            LlmEventType::ContentDelta => {
-                                if let Some(delta) =
-                                    event.data.get("delta").and_then(|d| d.as_str())
-                                {
-                                    if !delta.is_empty() {
-                                        anim.stop();
-                                        clear_reasoning();
-                                    }
-                                }
-                            }
-                            LlmEventType::ReasoningDelta => {
-                                if let Some(delta) =
-                                    event.data.get("delta").and_then(|d| d.as_str())
-                                {
-                                    if !delta.is_empty() {
-                                        anim.stop();
-                                        if !reasoning_active
-                                            .load(std::sync::atomic::Ordering::SeqCst)
-                                        {
-                                            reasoning_active
-                                                .store(true, std::sync::atomic::Ordering::SeqCst);
-                                        }
-                                        let mut buf = reasoning_buf.lock().unwrap();
-                                        buf.push_str(delta);
-                                        let all_lines: Vec<&str> =
-                                            buf.lines().filter(|l| !l.trim().is_empty()).collect();
-                                        let display_lines: Vec<&str> = all_lines
-                                            .iter()
-                                            .rev()
-                                            .take(2)
-                                            .collect::<Vec<_>>()
-                                            .into_iter()
-                                            .rev()
-                                            .copied()
-                                            .collect();
-                                        let max_cols = 76usize;
-                                        let frame = reasoning_frame
-                                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                        let spinner = crate::theme::spinner_frame(
-                                            crate::theme::SPINNER_STATUS,
-                                            frame,
-                                        );
-                                        let spinner = crate::theme::accent(spinner);
-                                        let elapsed_str = thinking_start_followup
-                                            .lock()
-                                            .unwrap()
-                                            .map(|s| {
-                                                let e = s.elapsed().as_secs_f64();
-                                                if e >= 1.0 {
-                                                    let mut args = std::collections::HashMap::new();
-                                                    args.insert(
-                                                        "elapsed".to_string(),
-                                                        format!("{:.1}", e),
-                                                    );
-                                                    format!(
-                                                        " {}",
-                                                        aish_i18n::t_with_args(
-                                                            "shell.session.thinking_elapsed",
-                                                            &args
-                                                        )
-                                                    )
-                                                } else {
-                                                    format!(
-                                                        " {}",
-                                                        aish_i18n::t("shell.session.thinking")
-                                                    )
-                                                }
-                                            })
-                                            .unwrap_or_else(|| {
-                                                format!(
-                                                    " {}",
-                                                    aish_i18n::t("shell.session.thinking")
-                                                )
-                                            });
-                                        let prev = reasoning_lines_displayed
-                                            .load(std::sync::atomic::Ordering::SeqCst);
-                                        let new_count = 1 + display_lines.len();
-                                        if prev > 0 {
-                                            print!("\x1b[{}A", prev);
-                                        }
-                                        if display_lines.is_empty() {
-                                            print!("\r\x1b[K{}{}...\n", spinner, elapsed_str);
-                                        } else {
-                                            print!("\r\x1b[K{}{}\n", spinner, elapsed_str);
-                                        }
-                                        for line in &display_lines {
-                                            let truncated =
-                                                truncate_display_width(line.trim(), max_cols);
-                                            print!("\r\x1b[K{}\n", crate::theme::muted(&truncated));
-                                        }
-                                        for _ in new_count..prev {
-                                            print!("\r\x1b[K\n");
-                                        }
-                                        if prev > new_count {
-                                            print!("\x1b[{}A", prev - new_count);
-                                        }
-                                        reasoning_lines_displayed
-                                            .store(new_count, std::sync::atomic::Ordering::SeqCst);
-                                        reasoning_active
-                                            .store(true, std::sync::atomic::Ordering::SeqCst);
-                                        let _ = std::io::stdout().flush();
-                                    }
-                                }
-                            }
-                            LlmEventType::ReasoningEnd => {
-                                clear_reasoning();
-                            }
-                            LlmEventType::Error => {
-                                anim.stop();
-                                clear_reasoning();
-                                let err = event
-                                    .data
-                                    .get("error")
-                                    .or_else(|| event.data.get("error_message"))
-                                    .and_then(|e| e.as_str())
-                                    .unwrap_or("Unknown error");
-                                let msg = format!(
-                                    "\r\n{}\r\n",
-                                    theme::error(&format!("Followup LLM error: {}", err))
-                                );
-                                unsafe {
-                                    nix::libc::write(
-                                        nix::libc::STDOUT_FILENO,
-                                        msg.as_ptr() as *const nix::libc::c_void,
-                                        msg.len(),
-                                    );
-                                }
-                            }
-                            _ => {}
-                        }
-                        None
-                    }));
-                    // Register channel-based tools for SSH followup
-                    session.register_tool(Box::new(
-                        aish_tools::ChannelBashTool::new(event_tx.clone())
-                            .with_cancellation_token(std::sync::Arc::clone(&channel_cancel_token)),
-                    ));
-                    session.register_tool(Box::new(aish_tools::ChannelAskUserTool::new(
-                        event_tx.clone(),
-                        answer_rx,
-                    )));
-                    // Register host_note tool for SSH followup sessions
-                    session.register_tool(Self::make_host_note_tool(shared_host_th_f.clone()));
-                    let result = rt.block_on(async {
-                        let user_msg = ChatMessage::user(&followup_prompt_th);
-                        session
-                            .process_input(&user_msg, &history_snapshot, Some(&system_msg_th), true)
-                            .await
-                    });
-                    // Report this auxiliary session's cumulative usage so the
-                    // main-session footer reflects the real consumption.
-                    let fu_stats = session.token_stats();
-                    if let Some(merge) = &usage_merge_th {
-                        merge(&fu_stats);
-                    }
-                    let process_result = result.ok();
-                    let text = process_result.as_ref().map(|r| r.text.clone());
-                    let partial = session.take_last_partial_turn();
+                    Some(aish_pty::AiResponse {
+                        command: next_cmd,
+                        display_text: String::new(),
+                        followup: Some(next_followup),
+                        ask_user: None,
+                    })
+                } else {
+                    None
+                };
+                let _ = event_tx.send(aish_pty::AiEvent::Done(ai_response));
+                let _ = llm_done_tx.send(()); // signal rendering complete
+            });
 
-                    // Update conversation history
-                    {
-                        let mut h = conversation_history_th.lock().unwrap();
-                        h.push(ChatMessage::user(&followup_prompt));
-                        if let Some(pr) = &process_result {
-                            h.extend(pr.new_messages.clone());
-                            if pr.new_messages.is_empty() {
-                                h.push(ChatMessage::assistant(&pr.text));
-                            }
-                        } else if !partial.is_empty() {
-                            let tail = Self::partial_tail(&partial);
-                            h.extend_from_slice(tail);
-                            if !tail.is_empty() {
-                                h.push(ChatMessage::assistant(
-                                    if cancelled_th.load(std::sync::atomic::Ordering::SeqCst) {
-                                        crate::ai_handler::TURN_NOTE_CANCELLED
-                                    } else {
-                                        crate::ai_handler::TURN_NOTE_PROVIDER_ERROR
-                                    },
-                                ));
-                            }
-                        }
-                        truncate_ssh_history(&mut h);
+            // Wait for result with Ctrl+C cancellation support
+            let session_cancel_token = token_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .ok();
+            let result = loop {
+                match event_rx.try_recv() {
+                    Ok(aish_pty::AiEvent::Done(ai_response)) => {
+                        break ai_response;
                     }
-                    history_committed_th.store(true, std::sync::atomic::Ordering::SeqCst);
-
-                    // Render analysis
-                    if let Some(ref t) = text {
-                        if !t.trim().is_empty() {
-                            let _ = std::io::stdout().flush();
-                            let mut renderer = crate::renderer::ShellRenderer::new();
-                            renderer.set_shared_recorder(shared_recorder_th.clone());
-                            renderer.render_separator();
-                            renderer.render_markdown(t);
-                            let _ = std::io::stdout().flush();
-                        }
-                    }
-
-                    // Build AiResponse with followup if another command was suggested
-                    let next_cmd = text.as_ref().and_then(|t| extract_bash_command(t));
-                    let ai_response = if next_cmd.is_some() {
-                        let next_followup = Self::build_followup_closure(
-                            &api_base_th,
-                            &api_key_th,
-                            &model_th,
-                            codex_auth_path_th.as_deref(),
-                            api_th,
-                            temperature,
-                            max_tokens,
-                            &system_msg_th,
-                            &question_th,
-                            &anim_th,
-                            &conversation_history_th,
-                            shared_host_th_f.clone(),
-                            shared_recorder_th.clone(),
-                            usage_merge_th.clone(),
-                            secret_scanner_th.clone(),
-                        );
-                        Some(aish_pty::AiResponse {
-                            command: next_cmd,
+                    Ok(aish_pty::AiEvent::AskUser(request)) => {
+                        break Some(aish_pty::AiResponse {
+                            command: None,
                             display_text: String::new(),
-                            followup: Some(next_followup),
-                            ask_user: None,
-                        })
-                    } else {
-                        None
-                    };
-                    let _ = event_tx.send(aish_pty::AiEvent::Done(ai_response));
-                    let _ = llm_done_tx.send(()); // signal rendering complete
-                });
-
-                // Wait for result with Ctrl+C cancellation support
-                let session_cancel_token = token_rx
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .ok();
-                let result = loop {
-                    match event_rx.try_recv() {
-                        Ok(aish_pty::AiEvent::Done(ai_response)) => {
-                            break ai_response;
-                        }
-                        Ok(aish_pty::AiEvent::AskUser(request)) => {
-                            break Some(aish_pty::AiResponse {
-                                command: None,
-                                display_text: String::new(),
-                                followup: None,
-                                ask_user: Some((
-                                    request,
-                                    aish_pty::AskUserChannel {
-                                        answer_sender: answer_tx.clone(),
-                                        event_receiver: event_rx,
-                                    },
-                                )),
-                            });
-                        }
-                        Ok(aish_pty::AiEvent::BashExec {
-                            command,
-                            output_sender,
-                        }) => {
-                            let osender = output_sender.clone();
-                            let done_rx = std::sync::Mutex::new(llm_done_rx);
-                            let cancelled_f = cancelled_fu.clone();
-                            let history_committed_fu = history_committed.clone();
-                            let session_cancel_token_f = session_cancel_token.clone();
-                            let anim_fu = anim_f.clone();
-                            let followup: Box<aish_pty::FollowupCallback> = Box::new(
-                            move |captured_output: &str,
-                                  offload_path: Option<&str>|
-                                  -> Option<aish_pty::AiResponse> {
+                            followup: None,
+                            ask_user: Some((
+                                request,
+                                aish_pty::AskUserChannel {
+                                    answer_sender: answer_tx.clone(),
+                                    event_receiver: event_rx,
+                                },
+                            )),
+                        });
+                    }
+                    Ok(aish_pty::AiEvent::BashExec {
+                        command,
+                        output_sender,
+                    }) => {
+                        let osender = output_sender.clone();
+                        let done_rx = std::sync::Mutex::new(llm_done_rx);
+                        let cancelled_f = cancelled_fu.clone();
+                        let history_committed_fu = history_committed.clone();
+                        let session_cancel_token_f = session_cancel_token.clone();
+                        let anim_fu = anim_f.clone();
+                        let followup: Box<aish_pty::FollowupCallback> = Box::new(
+                            move |captured_output: &str| -> Option<aish_pty::AiResponse> {
                                 // When the forwarding loop hard-aborts a
                                 // followup (Ctrl+C during bashexec), it
                                 // passes "Command cancelled by user".  Set
@@ -18213,34 +18254,22 @@ impl AishShell {
                                 }
                                 let _ = osender.send(aish_pty::BashExecResult {
                                     output: captured_output.to_string(),
-                                    offload_path: offload_path
-                                        .map(|p| p.to_string()),
                                 });
                                 // Wait for LLM thread to finish rendering,
                                 // monitoring stdin for Ctrl+C/ESC.
                                 let wait_start = std::time::Instant::now();
-                                let wait_timeout =
-                                    std::time::Duration::from_secs(120);
+                                let wait_timeout = std::time::Duration::from_secs(120);
                                 loop {
-                                    if done_rx
-                                        .lock()
-                                        .unwrap()
-                                        .try_recv()
-                                        .is_ok()
-                                    {
+                                    if done_rx.lock().unwrap().try_recv().is_ok() {
                                         break;
                                     }
                                     if wait_start.elapsed() >= wait_timeout {
                                         break;
                                     }
-                                    let mut rfds: nix::libc::fd_set =
-                                        unsafe { std::mem::zeroed() };
+                                    let mut rfds: nix::libc::fd_set = unsafe { std::mem::zeroed() };
                                     unsafe {
                                         nix::libc::FD_ZERO(&mut rfds);
-                                        nix::libc::FD_SET(
-                                            nix::libc::STDIN_FILENO,
-                                            &mut rfds,
-                                        );
+                                        nix::libc::FD_SET(nix::libc::STDIN_FILENO, &mut rfds);
                                     }
                                     let mut tv = nix::libc::timeval {
                                         tv_sec: 0,
@@ -18260,8 +18289,7 @@ impl AishShell {
                                         if unsafe {
                                             nix::libc::read(
                                                 nix::libc::STDIN_FILENO,
-                                                byte.as_mut_ptr()
-                                                    as *mut nix::libc::c_void,
+                                                byte.as_mut_ptr() as *mut nix::libc::c_void,
                                                 1,
                                             )
                                         } == 1
@@ -18271,9 +18299,7 @@ impl AishShell {
                                                     true,
                                                     std::sync::atomic::Ordering::SeqCst,
                                                 );
-                                                if let Some(ref token) =
-                                                    session_cancel_token_f
-                                                {
+                                                if let Some(ref token) = session_cancel_token_f {
                                                     token.cancel();
                                                 }
                                                 anim_fu.stop();
@@ -18284,8 +18310,7 @@ impl AishShell {
                                                 unsafe {
                                                     nix::libc::write(
                                                         nix::libc::STDOUT_FILENO,
-                                                        msg.as_ptr()
-                                                            as *mut nix::libc::c_void,
+                                                        msg.as_ptr() as *mut nix::libc::c_void,
                                                         msg.len(),
                                                     );
                                                 }
@@ -18318,21 +18343,21 @@ impl AishShell {
                                                         true,
                                                         std::sync::atomic::Ordering::SeqCst,
                                                     );
-                                                    if let Some(ref token) =
-                                                        session_cancel_token_f
+                                                    if let Some(ref token) = session_cancel_token_f
                                                     {
                                                         token.cancel();
                                                     }
                                                     anim_fu.stop();
                                                     let msg = format!(
                                                         "\r{}\r\n",
-                                                        theme::warning(&t("shell.command_cancelled"))
+                                                        theme::warning(&t(
+                                                            "shell.command_cancelled"
+                                                        ))
                                                     );
                                                     unsafe {
                                                         nix::libc::write(
                                                             nix::libc::STDOUT_FILENO,
-                                                            msg.as_ptr()
-                                                                as *mut nix::libc::c_void,
+                                                            msg.as_ptr() as *mut nix::libc::c_void,
                                                             msg.len(),
                                                         );
                                                     }
@@ -18357,51 +18382,89 @@ impl AishShell {
                                 None
                             },
                         );
-                            break Some(aish_pty::AiResponse {
-                                command: Some(command),
-                                display_text: String::new(),
-                                followup: Some(followup),
-                                ask_user: None,
-                            });
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break None,
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        break Some(aish_pty::AiResponse {
+                            command: Some(command),
+                            display_text: String::new(),
+                            followup: Some(followup),
+                            ask_user: None,
+                        });
                     }
-                    if aish_tools::bash::interactive_input_active() {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                        continue;
-                    }
-                    // Check for Ctrl+C on stdin (non-blocking)
-                    let mut rfds: nix::libc::fd_set = unsafe { std::mem::zeroed() };
-                    unsafe {
-                        nix::libc::FD_ZERO(&mut rfds);
-                        nix::libc::FD_SET(nix::libc::STDIN_FILENO, &mut rfds);
-                    }
-                    let mut tv = nix::libc::timeval {
-                        tv_sec: 0,
-                        tv_usec: 100_000,
-                    };
-                    let sel = unsafe {
-                        nix::libc::select(
-                            nix::libc::STDIN_FILENO + 1,
-                            &mut rfds,
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            &mut tv,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break None,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+                if aish_tools::bash::interactive_input_active() {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
+                // Check for Ctrl+C on stdin (non-blocking)
+                let mut rfds: nix::libc::fd_set = unsafe { std::mem::zeroed() };
+                unsafe {
+                    nix::libc::FD_ZERO(&mut rfds);
+                    nix::libc::FD_SET(nix::libc::STDIN_FILENO, &mut rfds);
+                }
+                let mut tv = nix::libc::timeval {
+                    tv_sec: 0,
+                    tv_usec: 100_000,
+                };
+                let sel = unsafe {
+                    nix::libc::select(
+                        nix::libc::STDIN_FILENO + 1,
+                        &mut rfds,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut tv,
+                    )
+                };
+                if sel > 0 {
+                    let mut byte = [0u8; 1];
+                    if unsafe {
+                        nix::libc::read(
+                            nix::libc::STDIN_FILENO,
+                            byte.as_mut_ptr() as *mut nix::libc::c_void,
+                            1,
                         )
-                    };
-                    if sel > 0 {
-                        let mut byte = [0u8; 1];
-                        if unsafe {
-                            nix::libc::read(
-                                nix::libc::STDIN_FILENO,
-                                byte.as_mut_ptr() as *mut nix::libc::c_void,
-                                1,
-                            )
-                        } == 1
-                        {
-                            if byte[0] == 0x03 {
-                                // Ctrl+C — cancel
+                    } == 1
+                    {
+                        if byte[0] == 0x03 {
+                            // Ctrl+C — cancel
+                            cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                            if let Some(ref token) = session_cancel_token {
+                                token.cancel();
+                            }
+                            anim_f.stop();
+                            let msg =
+                                format!("\r{}\r\n", theme::warning(&t("shell.command_cancelled")));
+                            unsafe {
+                                nix::libc::write(
+                                    nix::libc::STDOUT_FILENO,
+                                    msg.as_ptr() as *mut nix::libc::c_void,
+                                    msg.len(),
+                                );
+                            }
+                            break None;
+                        } else if byte[0] == 0x1b {
+                            // ESC — check for follow-up bytes to
+                            // distinguish from arrow/function keys.
+                            let mut ffds: nix::libc::fd_set = unsafe { std::mem::zeroed() };
+                            unsafe {
+                                nix::libc::FD_ZERO(&mut ffds);
+                                nix::libc::FD_SET(nix::libc::STDIN_FILENO, &mut ffds);
+                            }
+                            let mut ftv = nix::libc::timeval {
+                                tv_sec: 0,
+                                tv_usec: 50_000,
+                            };
+                            let fsel = unsafe {
+                                nix::libc::select(
+                                    nix::libc::STDIN_FILENO + 1,
+                                    &mut ffds,
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    &mut ftv,
+                                )
+                            };
+                            if fsel == 0 {
+                                // Standalone ESC — cancel
                                 cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
                                 if let Some(ref token) = session_cancel_token {
                                     token.cancel();
@@ -18419,99 +18482,58 @@ impl AishShell {
                                     );
                                 }
                                 break None;
-                            } else if byte[0] == 0x1b {
-                                // ESC — check for follow-up bytes to
-                                // distinguish from arrow/function keys.
-                                let mut ffds: nix::libc::fd_set = unsafe { std::mem::zeroed() };
-                                unsafe {
-                                    nix::libc::FD_ZERO(&mut ffds);
-                                    nix::libc::FD_SET(nix::libc::STDIN_FILENO, &mut ffds);
-                                }
-                                let mut ftv = nix::libc::timeval {
-                                    tv_sec: 0,
-                                    tv_usec: 50_000,
-                                };
-                                let fsel = unsafe {
-                                    nix::libc::select(
-                                        nix::libc::STDIN_FILENO + 1,
-                                        &mut ffds,
-                                        std::ptr::null_mut(),
-                                        std::ptr::null_mut(),
-                                        &mut ftv,
-                                    )
-                                };
-                                if fsel == 0 {
-                                    // Standalone ESC — cancel
-                                    cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
-                                    if let Some(ref token) = session_cancel_token {
-                                        token.cancel();
-                                    }
-                                    anim_f.stop();
-                                    let msg = format!(
-                                        "\r{}\r\n",
-                                        theme::warning(&t("shell.command_cancelled"))
-                                    );
-                                    unsafe {
-                                        nix::libc::write(
-                                            nix::libc::STDOUT_FILENO,
-                                            msg.as_ptr() as *mut nix::libc::c_void,
-                                            msg.len(),
-                                        );
-                                    }
-                                    break None;
-                                }
-                                // Follow-up bytes exist (ANSI escape
-                                // sequence) — consume and discard them.
-                                let mut discard = [0u8; 16];
-                                unsafe {
-                                    nix::libc::read(
-                                        nix::libc::STDIN_FILENO,
-                                        discard.as_mut_ptr() as *mut nix::libc::c_void,
-                                        discard.len(),
-                                    );
-                                }
+                            }
+                            // Follow-up bytes exist (ANSI escape
+                            // sequence) — consume and discard them.
+                            let mut discard = [0u8; 16];
+                            unsafe {
+                                nix::libc::read(
+                                    nix::libc::STDIN_FILENO,
+                                    discard.as_mut_ptr() as *mut nix::libc::c_void,
+                                    discard.len(),
+                                );
                             }
                         }
                     }
-                    // Check timeout (60s)
-                    if followup_start.elapsed() > std::time::Duration::from_secs(60) {
-                        anim_f.stop();
-                        let msg = format!("\r\n{}\r\n", theme::error("LLM timeout (60s)"));
-                        unsafe {
-                            nix::libc::write(
-                                nix::libc::STDOUT_FILENO,
-                                msg.as_ptr() as *const nix::libc::c_void,
-                                msg.len(),
-                            );
-                        }
-                        break None;
-                    }
-                };
-
-                anim_f.stop();
-
-                // Clear residual reasoning overlay
-                if reasoning_active_main.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                    let prev = reasoning_lines_main.load(std::sync::atomic::Ordering::SeqCst);
-                    if prev > 0 {
-                        use std::io::Write;
-                        print!("\x1b[{}A", prev);
-                        for _ in 0..prev {
-                            print!("\r\x1b[K\n");
-                        }
-                        print!("\x1b[{}A", prev);
-                        reasoning_lines_main.store(0, std::sync::atomic::Ordering::SeqCst);
-                        let _ = std::io::stdout().flush();
-                    }
                 }
-
-                if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-                    Self::wait_for_remote_history_commit(&history_committed);
+                // Check timeout (60s)
+                if followup_start.elapsed() > std::time::Duration::from_secs(60) {
+                    anim_f.stop();
+                    let msg = format!("\r\n{}\r\n", theme::error("LLM timeout (60s)"));
+                    unsafe {
+                        nix::libc::write(
+                            nix::libc::STDOUT_FILENO,
+                            msg.as_ptr() as *const nix::libc::c_void,
+                            msg.len(),
+                        );
+                    }
+                    break None;
                 }
+            };
 
-                result
-            },
-        )
+            anim_f.stop();
+
+            // Clear residual reasoning overlay
+            if reasoning_active_main.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let prev = reasoning_lines_main.load(std::sync::atomic::Ordering::SeqCst);
+                if prev > 0 {
+                    use std::io::Write;
+                    print!("\x1b[{}A", prev);
+                    for _ in 0..prev {
+                        print!("\r\x1b[K\n");
+                    }
+                    print!("\x1b[{}A", prev);
+                    reasoning_lines_main.store(0, std::sync::atomic::Ordering::SeqCst);
+                    let _ = std::io::stdout().flush();
+                }
+            }
+
+            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                Self::wait_for_remote_history_commit(&history_committed);
+            }
+
+            result
+        })
     }
 
     /// Build a closure that checks AI input for secrets.
@@ -18552,6 +18574,7 @@ impl AishShell {
         audit_user: Option<String>,
         usage_merge: Option<Arc<dyn Fn(&aish_llm::TokenStats) + Send + Sync>>,
         secret_scanner: aish_security::secret::SecretScanner,
+        write_policy: aish_llm::WritePolicy,
     ) -> Option<Box<aish_pty::AiCallback>> {
         let api_base = config.api_base.clone();
         let api_key = config.api_key.clone();
@@ -18653,6 +18676,11 @@ impl AishShell {
             // This ensures nested SSH host changes are reflected immediately.
             let current_host = dossier_host.lock().unwrap().clone();
             let mut system_msg_with_dossier = system_msg_base.clone();
+            let remote_file_guidance = if write_policy == aish_llm::WritePolicy::ReadOnly {
+                "- **For reading/searching files on the REMOTE host:** use `bash` tool with `cat`, `head`, `tail`, `grep`, `find`, `awk`, etc. Do not write files.".to_string()
+            } else {
+                "- **For reading/writing/searching files on the REMOTE host:** use `bash` tool with `cat`, `head`, `tail`, `echo`, `tee`, `grep`, `find`, `awk`, etc.\n- **For editing remote files:** use `bash` with `sed -i` for replacements, or `bash` with heredoc (`cat > file << 'EOF'`) for creating/overwriting files.".to_string()
+            };
             if let Some(ref host) = current_host {
                 system_msg_with_dossier.push_str(&format!(
                     "\n\n**SSH Remote Session Context (overrides tool list above):** \
@@ -18681,10 +18709,7 @@ impl AishShell {
                      Skills configured with `context: subagent` run in an isolated sub-agent automatically. \
                      Use `Agent(subagent_type=troubleshoot)` for open-ended remote system diagnosis when no more specific skill applies. \
                      \n- **Available skills:**\n{ssh_skills_description} \
-                     \n- **For reading/writing/searching files on the REMOTE host:** use `bash` tool with \
-                     `cat`, `head`, `tail`, `echo`, `tee`, `grep`, `find`, `awk`, etc. \
-                     \n- **For editing remote files:** use `bash` with `sed -i` for replacements, \
-                     or `bash` with heredoc (`cat > file << 'EOF'`) for creating/overwriting files. \
+                     \n{remote_file_guidance}\
                      \n- **IMPORTANT about offload:** when bash output is offloaded (status=offloaded), \
                      the file path is on the LOCAL machine. You MUST use `read_file` tool to read it. \
                      NEVER use `bash` to cat/wc/tail an offload path — that file does NOT exist on the remote host. \
@@ -18700,6 +18725,10 @@ impl AishShell {
                         system_msg_with_dossier.push_str(&format!("\n\n{}", dossier));
                     }
                 }
+            }
+            if write_policy == aish_llm::WritePolicy::ReadOnly {
+                system_msg_with_dossier.push_str("\n\n");
+                system_msg_with_dossier.push_str(aish_llm::READ_ONLY_MODE_REMINDER);
             }
 
             let (context, effective_system_msg) = if is_error_correction {
@@ -18730,7 +18759,11 @@ impl AishShell {
                 };
                 ec_vars.insert("remote_env_info".to_string(), remote_env_info);
 
-                let sys = pm.render("cmd_error", &ec_vars);
+                let mut sys = pm.render("cmd_error", &ec_vars);
+                if write_policy == aish_llm::WritePolicy::ReadOnly {
+                    sys.push_str("\n\n");
+                    sys.push_str(aish_llm::READ_ONLY_MODE_REMINDER);
+                }
 
                 // Include recent_output in the user message so LLM has the actual error
                 let ctx = format!(
@@ -18830,6 +18863,8 @@ impl AishShell {
                         Some(temperature),
                         max_tokens,
                     );
+                    session
+                        .set_tool_execution_policy(aish_llm::ToolExecutionPolicy { write_policy });
                     session.set_tool_output_scanner(secret_scanner_th.clone());
 
                     if let Some(ref sink) = audit_sink_th {
@@ -19263,6 +19298,7 @@ impl AishShell {
                                 shared_recorder_th.clone(),
                                 usage_merge_th.clone(),
                                 secret_scanner_th.clone(),
+                                write_policy,
                             )
                         });
                         Some(aish_pty::AiResponse {
@@ -19479,9 +19515,7 @@ impl AishShell {
                         animation: std::sync::Arc<crate::animation::SharedAnimation>,
                     ) -> Box<aish_pty::FollowupCallback> {
                         Box::new(
-                            move |captured_output: &str,
-                                  offload_path: Option<&str>|
-                                  -> Option<aish_pty::AiResponse> {
+                            move |captured_output: &str| -> Option<aish_pty::AiResponse> {
                                 // When the forwarding loop hard-aborts (Ctrl+C
                                 // during bashexec) or the user rejects the
                                 // command, cancel the LLM session and stop
@@ -19492,7 +19526,6 @@ impl AishShell {
                                     cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
                                     let _ = output_sender.send(aish_pty::BashExecResult {
                                         output: captured_output.to_string(),
-                                        offload_path: offload_path.map(|p| p.to_string()),
                                     });
                                     if let Some(ref token) = cancel_token {
                                         token.cancel();
@@ -19507,7 +19540,6 @@ impl AishShell {
                                 }
                                 let _ = output_sender.send(aish_pty::BashExecResult {
                                     output: captured_output.to_string(),
-                                    offload_path: offload_path.map(|p| p.to_string()),
                                 });
 
                                 let rx = match event_rx.lock().unwrap().take() {
@@ -23634,6 +23666,54 @@ mod model_switch_tests {
         // A disabled account must not be picked up as the display name.
         shell.config.api_accounts[0].disabled = true;
         assert_eq!(shell.primary_display_name(), "primary");
+    }
+
+    #[test]
+    fn readonly_command_enters_and_exits_manual_mode() {
+        let _lock = crate::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (_tmp, _env, mut shell) = open_override_shell();
+        assert_eq!(
+            shell.ai_handler.write_policy(),
+            aish_llm::WritePolicy::Allow
+        );
+        shell.handle_special_command("/readonly");
+        assert_eq!(
+            shell.ai_handler.write_policy(),
+            aish_llm::WritePolicy::ReadOnly
+        );
+        shell.handle_special_command("/readonly exit");
+        assert_eq!(
+            shell.ai_handler.write_policy(),
+            aish_llm::WritePolicy::Allow
+        );
+        shell.handle_special_command("/readonly");
+        assert_eq!(
+            shell.ai_handler.write_policy(),
+            aish_llm::WritePolicy::ReadOnly
+        );
+        shell.handle_special_command("/readonly quit");
+        assert_eq!(
+            shell.ai_handler.write_policy(),
+            aish_llm::WritePolicy::Allow
+        );
+        shell.handle_special_command("/readonly");
+        shell.handle_special_command("/readonly off");
+        assert_eq!(
+            shell.ai_handler.write_policy(),
+            aish_llm::WritePolicy::Allow
+        );
+        shell.handle_special_command("/readonly");
+        shell.handle_special_command("/readonly bogus");
+        assert_eq!(
+            shell.ai_handler.write_policy(),
+            aish_llm::WritePolicy::ReadOnly
+        );
+        assert!(matches!(
+            parse_readonly_command(&["/readonly", "--help"]),
+            ReadOnlyCommandAction::Help
+        ));
     }
 
     #[test]

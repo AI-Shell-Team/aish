@@ -200,7 +200,7 @@ fn test_subsession_custom_config() {
         max_context_messages: 100,
         max_iterations: 20,
         system_prompt: Some("Custom system prompt".to_string()),
-        enforce_read_only_bash: false,
+        write_policy: aish_llm::WritePolicy::ReadOnly,
     };
     assert_eq!(config.max_context_messages, 100);
     assert_eq!(config.max_iterations, 20);

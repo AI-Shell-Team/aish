@@ -63,6 +63,9 @@ pub struct PtyOutputOffload {
 
     command: String,
     started_at: std::time::Instant,
+    /// When false, overflow is dropped from the in-memory tail and no temp
+    /// directory or files are created.
+    disk_offload: bool,
 }
 
 impl PtyOutputOffload {
@@ -84,7 +87,14 @@ impl PtyOutputOffload {
             stderr_overflow_path: None,
             command: command.to_string(),
             started_at: std::time::Instant::now(),
+            disk_offload: true,
         }
+    }
+
+    /// Disable disk backing while keeping only the in-memory tail.
+    pub fn with_disk_offload(mut self, enabled: bool) -> Self {
+        self.disk_offload = enabled;
+        self
     }
 
     // -- helpers -----------------------------------------------------------
@@ -166,6 +176,16 @@ impl PtyOutputOffload {
     /// Data that exceeds `keep_bytes` in the internal ring is written to the
     /// temp file.  The buffer always retains the most recent `keep_bytes`.
     pub fn append_overflow(&mut self, stream: StreamName, data: &[u8]) {
+        if !self.disk_offload {
+            let keep = self.keep_bytes;
+            let buf = self.get_buf(stream);
+            buf.extend_from_slice(data);
+            if buf.len() > keep {
+                let excess = buf.len() - keep;
+                buf.drain(..excess);
+            }
+            return;
+        }
         // Get the current buffer length for this stream.
         let buf_len = match stream {
             StreamName::Stdout => self.stdout_buf.len(),
@@ -214,22 +234,6 @@ impl PtyOutputOffload {
         buf.extend_from_slice(data);
     }
 
-    /// Cancel offload and clean up any temporary files.
-    /// Call this when the command is aborted (e.g., Ctrl+C) to prevent
-    /// temp file leaks. After calling this, the offloader should be dropped.
-    pub fn cancel(self) {
-        // Remove any overflow files that were created
-        if let Some(ref path) = self.stdout_overflow_path {
-            let _ = fs::remove_file(path);
-        }
-        if let Some(ref path) = self.stderr_overflow_path {
-            let _ = fs::remove_file(path);
-        }
-        // Remove the offload directory if it exists and is empty
-        let dir = self.offload_dir();
-        let _ = fs::remove_dir(&dir);
-    }
-
     /// Read the full contents of an overflow file.
     fn read_overflow(&self, path: &Option<PathBuf>) -> Vec<u8> {
         match path {
@@ -245,7 +249,9 @@ impl PtyOutputOffload {
         stderr_tail: &[u8],
         return_code: i32,
     ) -> OffloadResult {
-        let _ = self.ensure_offload_dir();
+        if self.disk_offload {
+            let _ = self.ensure_offload_dir();
+        }
 
         // Combine internal buffers with external tails.
         // stdout_buf holds the most recent keep_bytes retained in memory;
@@ -291,51 +297,58 @@ impl PtyOutputOffload {
         let stdout_state = build_state(&self.stdout_overflow_path, &stdout_combined);
         let stderr_state = build_state(&self.stderr_overflow_path, &stderr_combined);
 
-        // Enriched meta.json — always write even when no overflow occurred.
-        let offload_dir = self.offload_dir();
-        let _ = fs::create_dir_all(&offload_dir);
-        let meta_path = offload_dir.join("meta.json");
-        let meta = serde_json::json!({
-            "version": 1,
-            "kind": "pty_command_output",
-            "session_uuid": self.session_uuid,
-            "exec_id": exec_id,
-            "exit_code": return_code,
-            "stdout_bytes": self.stdout_buf.len(),
-            "stderr_bytes": self.stderr_buf.len(),
-            "command": self.command,
-            "command_hash": command_hash,
-            "duration_ms": duration_ms,
-            "stdout_hash": stdout_hash,
-            "stderr_hash": stderr_hash,
-            "stdout_preview": stdout_preview,
-            "stderr_preview": stderr_preview,
-            "stdout": {
-                "status": stdout_state.status,
-                "path": stdout_state.path,
-                "clean_path": stdout_state.clean_path,
-                "error": stdout_state.error,
-                "clean_error": stdout_state.clean_error,
-            },
-            "stderr": {
-                "status": stderr_state.status,
-                "path": stderr_state.path,
-                "clean_path": stderr_state.clean_path,
-                "error": stderr_state.error,
-                "clean_error": stderr_state.clean_error,
-            },
-        });
-        if let Ok(json) = serde_json::to_string_pretty(&meta) {
-            let _ = fs::write(&meta_path, json);
-        }
+        // Enriched meta.json is written only when disk offload is enabled.
+        let meta_path: Option<PathBuf> = if self.disk_offload {
+            let offload_dir = self.offload_dir();
+            let _ = fs::create_dir_all(&offload_dir);
+            let meta_path = offload_dir.join("meta.json");
+            let meta = serde_json::json!({
+                "version": 1,
+                "kind": "pty_command_output",
+                "session_uuid": self.session_uuid,
+                "exec_id": exec_id,
+                "exit_code": return_code,
+                "stdout_bytes": self.stdout_buf.len(),
+                "stderr_bytes": self.stderr_buf.len(),
+                "command": self.command,
+                "command_hash": command_hash,
+                "duration_ms": duration_ms,
+                "stdout_hash": stdout_hash,
+                "stderr_hash": stderr_hash,
+                "stdout_preview": stdout_preview,
+                "stderr_preview": stderr_preview,
+                "stdout": {
+                    "status": stdout_state.status,
+                    "path": stdout_state.path,
+                    "clean_path": stdout_state.clean_path,
+                    "error": stdout_state.error,
+                    "clean_error": stdout_state.clean_error,
+                },
+                "stderr": {
+                    "status": stderr_state.status,
+                    "path": stderr_state.path,
+                    "clean_path": stderr_state.clean_path,
+                    "error": stderr_state.error,
+                    "clean_error": stderr_state.clean_error,
+                },
+            });
+            if let Ok(json) = serde_json::to_string_pretty(&meta) {
+                let _ = fs::write(&meta_path, json);
+            }
+            Some(meta_path)
+        } else {
+            None
+        };
 
         // Set 0600 permissions on directory and files.
-        set_permissions_0600(&self.offload_dir(), &stdout_state, &stderr_state);
+        if self.disk_offload {
+            set_permissions_0600(&self.offload_dir(), &stdout_state, &stderr_state);
+        }
 
         OffloadResult {
             stdout: stdout_state,
             stderr: stderr_state,
-            meta_path: meta_path.to_str().map(|s| s.to_string()),
+            meta_path: meta_path.and_then(|p| p.to_str().map(|s| s.to_string())),
             stdout_hash,
             stderr_hash,
             stdout_preview,
@@ -628,7 +641,8 @@ pub struct BashOffloadResult {
 /// Threshold-based output offload for bash (non-PTY) commands.
 ///
 /// If stdout or stderr exceeds `threshold_bytes`, writes the full output to
-/// disk and returns a preview (first `preview_bytes` bytes, UTF-8 safe).
+/// disk when permitted and returns a preview (first `preview_bytes` bytes,
+/// UTF-8 safe).
 pub struct BashOutputOffload {
     session_uuid: String,
     cwd: String,
@@ -644,10 +658,32 @@ impl BashOutputOffload {
         }
     }
 
-    /// Render bash output, offloading to disk if thresholds exceeded.
-    /// Returns an AI-friendly offload payload matching Python's format:
+    fn base_dir(&self) -> PathBuf {
+        let default_dir = std::env::temp_dir().to_string_lossy().to_string();
+        PathBuf::from(self.settings.base_dir.as_deref().unwrap_or(&default_dir))
+    }
+
+    fn previews(&self, stdout: &str, stderr: &str) -> (String, String, bool, bool) {
+        let (stdout_preview, stdout_truncated) =
+            truncate_utf8_safe(stdout.as_bytes(), self.settings.preview_bytes);
+        let (stderr_preview, stderr_truncated) =
+            truncate_utf8_safe(stderr.as_bytes(), self.settings.preview_bytes);
+        (
+            String::from_utf8_lossy(&stdout_preview).to_string(),
+            String::from_utf8_lossy(&stderr_preview).to_string(),
+            stdout_truncated,
+            stderr_truncated,
+        )
+    }
+
+    /// Render bash output, offloading to disk only when `allow_disk_write` is
+    /// true. Denied writes return the bounded preview and a `denied` status
+    /// without creating any directory or file.
+    ///
+    /// Returns an AI-friendly offload payload:
     ///   - below threshold: `{"status": "inline", "reason": "below_threshold"}`
-    ///   - offloaded: `{"status": "offloaded", "stdout_path": "...", "stderr_path": "...", "hint": "..."}`
+    ///   - offloaded: `{"status": "offloaded", "stdout_path": "...", ...}`
+    ///   - denied: `{"status": "denied", "reason": "write_not_authorized", ...}`
     ///   - failed: `{"status": "failed", "hint": "Output shown as preview only"}`
     pub fn render(
         &self,
@@ -655,15 +691,14 @@ impl BashOutputOffload {
         stderr: &str,
         command: &str,
         return_code: i32,
+        allow_disk_write: bool,
     ) -> BashOffloadResult {
         let stdout_bytes_len = stdout.len();
         let stderr_bytes_len = stderr.len();
         let should_offload = self.settings.enabled
             && (stdout_bytes_len > self.settings.threshold_bytes
                 || stderr_bytes_len > self.settings.threshold_bytes);
-
         if !should_offload {
-            // Below threshold: return full output with inline status
             return BashOffloadResult {
                 stdout_text: stdout.to_string(),
                 stderr_text: stderr.to_string(),
@@ -675,24 +710,38 @@ impl BashOutputOffload {
             };
         }
 
-        // Determine base directory.
-        let default_dir = std::env::temp_dir().to_str().unwrap_or("/tmp").to_string();
-        let base_dir = self.settings.base_dir.as_deref().unwrap_or(&default_dir);
-        let offload_dir = PathBuf::from(base_dir)
+        let (stdout_preview_str, stderr_preview_str, stdout_truncated, stderr_truncated) =
+            self.previews(stdout, stderr);
+        if !allow_disk_write {
+            return BashOffloadResult {
+                stdout_text: stdout_preview_str.clone(),
+                stderr_text: stderr_preview_str.clone(),
+                offloaded: false,
+                offload_payload: Some(serde_json::json!({
+                    "status": "denied",
+                    "reason": "write_not_authorized",
+                    "stdout_bytes": stdout_bytes_len,
+                    "stderr_bytes": stderr_bytes_len,
+                    "preview_bytes": self.settings.preview_bytes,
+                    "hint": aish_i18n::t("tools.bash.offload_denied"),
+                })),
+            };
+        }
+
+        let offload_dir = self
+            .base_dir()
             .join("aish-offload")
             .join(&self.session_uuid);
+        let stdout_path = offload_dir.join("stdout.txt");
+        let stderr_path = offload_dir.join("stderr.txt");
+        let meta_path = offload_dir.join("result.json");
 
         // Create directory.
         if let Err(e) = fs::create_dir_all(&offload_dir) {
             tracing::warn!("failed to create offload dir: {e}");
-            // Offload failed: return preview with failed status
-            let (stdout_preview, _) =
-                truncate_utf8_safe(stdout.as_bytes(), self.settings.preview_bytes);
-            let (stderr_preview, _) =
-                truncate_utf8_safe(stderr.as_bytes(), self.settings.preview_bytes);
             return BashOffloadResult {
-                stdout_text: String::from_utf8_lossy(&stdout_preview).to_string(),
-                stderr_text: String::from_utf8_lossy(&stderr_preview).to_string(),
+                stdout_text: stdout_preview_str.clone(),
+                stderr_text: stderr_preview_str.clone(),
                 offloaded: false,
                 offload_payload: Some(serde_json::json!({
                     "status": "failed",
@@ -715,11 +764,7 @@ impl BashOutputOffload {
         let uid = generate_uid(&uid_seed);
 
         // Write stdout file.
-        let stdout_path = offload_dir.join("stdout.txt");
         let stdout_hash = hash_string(stdout);
-        let (stdout_preview, stdout_truncated) =
-            truncate_utf8_safe(stdout.as_bytes(), self.settings.preview_bytes);
-        let stdout_preview_str = String::from_utf8_lossy(&stdout_preview).to_string();
         let mut write_error = None;
         if let Err(e) = fs::write(&stdout_path, stdout.as_bytes()) {
             tracing::warn!("failed to write stdout offload: {e}");
@@ -727,11 +772,7 @@ impl BashOutputOffload {
         }
 
         // Write stderr file.
-        let stderr_path = offload_dir.join("stderr.txt");
         let stderr_hash = hash_string(stderr);
-        let (stderr_preview, stderr_truncated) =
-            truncate_utf8_safe(stderr.as_bytes(), self.settings.preview_bytes);
-        let stderr_preview_str = String::from_utf8_lossy(&stderr_preview).to_string();
         if let Err(e) = fs::write(&stderr_path, stderr.as_bytes()) {
             tracing::warn!("failed to write stderr offload: {e}");
             if write_error.is_none() {
@@ -741,8 +782,8 @@ impl BashOutputOffload {
 
         if let Some(error) = write_error {
             return BashOffloadResult {
-                stdout_text: stdout_preview_str,
-                stderr_text: stderr_preview_str,
+                stdout_text: stdout_preview_str.clone(),
+                stderr_text: stderr_preview_str.clone(),
                 offloaded: false,
                 offload_payload: Some(serde_json::json!({
                     "status": "failed",
@@ -784,7 +825,6 @@ impl BashOutputOffload {
             },
         });
 
-        let meta_path = offload_dir.join("result.json");
         if let Ok(json) = serde_json::to_string_pretty(&meta) {
             let _ = fs::write(&meta_path, json);
         }
@@ -825,16 +865,43 @@ impl BashOutputOffload {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ops::Deref;
     use std::path::Path;
 
-    /// Helper to create a temporary directory for tests.
-    fn tmp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join("aish-pty-test").join(name);
+    /// Temporary test directory that removes itself (and fixes restrictive
+    /// permissions first) when the test scope ends.
+    struct TempTestDir(PathBuf);
+
+    impl Deref for TempTestDir {
+        type Target = PathBuf;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            fix_perms_recursive(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Helper to create an isolated temporary directory for tests.
+    fn tmp_dir(name: &str) -> TempTestDir {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let unique = format!(
+            "{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = std::env::temp_dir().join("aish-pty-test").join(unique);
         // Fix permissions before removing (previous tests may have set 0600).
         fix_perms_recursive(&dir);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        TempTestDir(dir)
     }
 
     /// Recursively fix directory permissions to allow deletion.
@@ -1174,7 +1241,7 @@ mod tests {
             base_dir: Some(dir.to_str().unwrap().to_string()),
         };
         let offload = BashOutputOffload::new("test-session", "/tmp", settings);
-        let result = offload.render("small output", "small error", "echo hi", 0);
+        let result = offload.render("small output", "small error", "echo hi", 0, true);
         assert!(!result.offloaded);
         assert_eq!(result.stdout_text, "small output");
         assert_eq!(result.stderr_text, "small error");
@@ -1195,7 +1262,7 @@ mod tests {
         };
         let offload = BashOutputOffload::new("test-session", "/tmp", settings);
         let long_output = "a".repeat(100);
-        let result = offload.render(&long_output, "err", "echo test", 0);
+        let result = offload.render(&long_output, "err", "echo test", 0, true);
         assert!(result.offloaded);
         // Preview should be truncated to 5 bytes
         assert_eq!(result.stdout_text.len(), 5);
@@ -1234,7 +1301,7 @@ mod tests {
         // Worst-case inline result with both streams exactly at the threshold.
         let stream = "a".repeat(settings.threshold_bytes);
         let offloader = BashOutputOffload::new("inline-budget", "/tmp", settings.clone());
-        let result = offloader.render(&stream, &stream, "cmd", -1);
+        let result = offloader.render(&stream, &stream, "cmd", -1, true);
         let full = tagged(
             &result.stdout_text,
             &result.stderr_text,
@@ -1251,7 +1318,7 @@ mod tests {
         };
         let offloader = BashOutputOffload::new("offload-budget", "/tmp", settings.clone());
         let long = "b".repeat(6 * 1024);
-        let result = offloader.render(&long, &long, "cmd", 1);
+        let result = offloader.render(&long, &long, "cmd", 1, true);
         let full = tagged(
             &result.stdout_text,
             &result.stderr_text,
@@ -1273,7 +1340,7 @@ mod tests {
         };
         let offload = BashOutputOffload::new("test-session", "/tmp", settings);
         let long_output = "a".repeat(100);
-        let result = offload.render(&long_output, "", "echo test", 0);
+        let result = offload.render(&long_output, "", "echo test", 0, true);
         assert!(!result.offloaded);
         assert_eq!(result.stdout_text, long_output);
     }
@@ -1288,7 +1355,7 @@ mod tests {
             base_dir: Some(dir.to_str().unwrap().to_string()),
         };
         let offload = BashOutputOffload::new("test-session-meta", "/home/user", settings);
-        let result = offload.render("long output here", "short", "ls -la", 0);
+        let result = offload.render("long output here", "short", "ls -la", 0, true);
 
         assert!(result.offloaded);
 
@@ -1320,7 +1387,7 @@ mod tests {
             base_dir: Some(dir.to_str().unwrap().to_string()),
         };
         let offload = BashOutputOffload::new("test-session-write-fail", "/home/user", settings);
-        let result = offload.render("long output here", "", "ls -la", 0);
+        let result = offload.render("long output here", "", "ls -la", 0, true);
 
         assert!(!result.offloaded);
         let payload = result.offload_payload.expect("failed offload payload");
@@ -1329,6 +1396,49 @@ mod tests {
             .as_str()
             .is_some_and(|error| !error.is_empty()));
         assert_eq!(payload["hint"], "Output shown as preview only");
+    }
+
+    #[test]
+    fn test_bash_offload_denied_creates_no_files() {
+        let dir = tmp_dir("bash_denied");
+        let settings = BashOffloadSettings {
+            enabled: true,
+            threshold_bytes: 5,
+            preview_bytes: 10,
+            base_dir: Some(dir.to_str().unwrap().to_string()),
+        };
+        let offload = BashOutputOffload::new("denied-session", "/tmp", settings);
+        let long_output = "a".repeat(100);
+        let result = offload.render(&long_output, "err", "seq 1 100", 0, false);
+
+        assert!(!result.offloaded);
+        assert_eq!(result.stdout_text.len(), 10);
+        assert_eq!(result.stderr_text, "err");
+        let payload = result.offload_payload.expect("denied offload payload");
+        assert_eq!(payload["status"], "denied");
+        assert_eq!(payload["reason"], "write_not_authorized");
+        assert_eq!(payload["stdout_bytes"], 100);
+        assert!(payload.get("stdout_path").is_none());
+        assert!(payload.get("stderr_path").is_none());
+        assert!(
+            !dir.join("aish-offload").exists(),
+            "denied offload must not create the directory or any file"
+        );
+    }
+
+    #[test]
+    fn test_pty_offload_disk_disabled_creates_no_files() {
+        let dir = tmp_dir("pty_no_disk");
+        let mut offload =
+            PtyOutputOffload::new("echo big", "no-disk-uuid", "", 5, dir.to_str().unwrap())
+                .with_disk_offload(false);
+        offload.append_overflow(StreamName::Stdout, b"line 1\nline 2\nline 3\n");
+        let result = offload.finalize(b"tail", b"", 0);
+
+        assert_eq!(result.stdout.status, "inline");
+        assert!(result.stdout.path.is_none());
+        assert!(result.meta_path.is_none());
+        assert!(!dir.join("aish-offload").exists());
     }
 
     #[test]

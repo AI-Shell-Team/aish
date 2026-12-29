@@ -70,10 +70,6 @@ pub enum AskUserAnswer {
 pub struct BashExecResult {
     /// The captured command output (cleaned of ANSI/prompt).
     pub output: String,
-    /// If the output exceeded the offload threshold, this is the local path
-    /// where the full output was written
-    /// (e.g. "/tmp/aish-offload/{uuid}/stdout.raw").
-    pub offload_path: Option<String>,
 }
 
 /// Event from the LLM thread to the forwarding loop.
@@ -100,11 +96,10 @@ pub struct AskUserChannel {
 }
 
 /// Second-stage callback invoked after the injected command finishes on
-/// the remote host.  Receives the captured command output and an optional
-/// remote offload path, streams the AI analysis to the terminal, and
-/// optionally returns a new `AiResponse` to chain another command
-/// execution (multi-round tool use).
-pub type FollowupCallback = dyn Fn(&str, Option<&str>) -> Option<AiResponse> + Send + Sync;
+/// the remote host. Receives the captured command output, streams the AI
+/// analysis to the terminal, and optionally returns a new `AiResponse` to
+/// chain another command execution (multi-round tool use).
+pub type FollowupCallback = dyn Fn(&str) -> Option<AiResponse> + Send + Sync;
 
 /// AI callback type: receives an AiQuery and returns an optional AiResponse.
 pub type AiCallback = dyn Fn(AiQuery) -> Option<AiResponse> + Send + Sync;

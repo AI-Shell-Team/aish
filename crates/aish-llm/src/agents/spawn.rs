@@ -204,11 +204,17 @@ where
     let allowed_specs = resolve_tools_for_agent(def, &parent_tools, parent_has_skill);
     let inherited_tools =
         parent.shared_tools_by_names(allowed_specs.iter().map(|spec| spec.function.name.as_str()));
-    let tool_execution_policy = def.tool_execution_policy;
+    let mut tool_execution_policy = def.tool_execution_policy;
+    tool_execution_policy.write_policy =
+        parent.child_write_policy(tool_execution_policy.write_policy);
     let max_turns = effective_max_turns(def.max_turns);
     let spawn_id = Uuid::new_v4().to_string();
     let agent_type = def.subagent_type.clone();
-    let system_prompt = def.system_prompt.clone();
+    let mut system_prompt = def.system_prompt.clone();
+    if tool_execution_policy.write_policy == crate::WritePolicy::ReadOnly {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(crate::READ_ONLY_MODE_REMINDER);
+    }
     let skill_name = request.labels.skill_name;
 
     spawn(
@@ -546,9 +552,7 @@ mod tests {
                 "read_file".to_string(),
                 "skill".to_string(),
             ]),
-            tool_execution_policy: crate::tool_context::ToolExecutionPolicy {
-                enforce_read_only_bash: true,
-            },
+            tool_execution_policy: crate::tool_context::ToolExecutionPolicy::read_only(),
         });
 
         let result = spawn_builtin(
