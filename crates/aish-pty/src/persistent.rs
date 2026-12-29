@@ -1703,15 +1703,13 @@ impl PersistentPty {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            // Drain residual output (job-terminated notices, the restored
-            // prompt) into the exec buffer so it is captured rather than
-            // leaking into the next command.
-            self.drain_master_to_exec_buffer();
             // Do not return until the cancelled command's own prompt_ready
-            // has been observed (bounded). Otherwise the next command can be
+            // has been observed (bounded). The wait loop also drains PTY
+            // output while bash unwinds; otherwise the next command can be
             // injected while bash is still unwinding and its echoed wrapper
             // leaks into the next tool result (issue #741).
             let _ = self.wait_for_cancelled_prompt(seq, CANCEL_PROMPT_TIMEOUT, &mut result_cwd);
+            // Capture any output that arrived after the prompt event.
             self.drain_master_to_exec_buffer();
         }
 
