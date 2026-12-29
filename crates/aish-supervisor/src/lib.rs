@@ -3830,6 +3830,7 @@ impl Supervisor {
             ticket: new.ticket,
             tool: new.tool,
             args_summary: new.args_summary,
+            target: new.target,
             risk: new.risk.unwrap_or(crate::decision::RiskTier::Low),
             why: new.why,
             state: DecisionState::Pending,
@@ -3895,10 +3896,17 @@ impl Supervisor {
             && scope == crate::decision::ApprovalScope::Ticket
             && decision.kind == crate::decision::DecisionKind::DangerousTool
         {
+            // The grant is keyed on the lossless target. Old records that
+            // predate `target` fall back to the display summary.
+            let target = if decision.target.is_empty() {
+                decision.args_summary.clone()
+            } else {
+                decision.target.clone()
+            };
             Some(crate::decision::ApprovalGrant {
                 ticket: subject_ticket.clone(),
                 tool: decision.tool.clone(),
-                target: decision.args_summary.clone(),
+                target,
                 at: now_secs(),
             })
         } else {
@@ -4049,6 +4057,7 @@ impl Supervisor {
             ticket: new.ticket,
             tool: new.tool,
             args_summary: new.args_summary,
+            target: new.target,
             risk: new.risk.unwrap_or(crate::decision::RiskTier::Low),
             why: new.why,
             state: if outcome.is_approved() {
@@ -4117,6 +4126,7 @@ impl Supervisor {
             ticket: decision.ticket,
             tool: decision.tool,
             args_summary: decision.args_summary,
+            target: decision.target,
             risk: decision.risk,
             why: format!("undo of {}", decision.id),
             state: DecisionState::Pending,
@@ -4336,6 +4346,7 @@ impl Supervisor {
             ticket: String::new(),
             tool: candidate.spec.name.clone(),
             args_summary: candidate.spec.id.clone(),
+            target: String::new(),
             risk: crate::decision::RiskTier::Low,
             why: new.why,
             state: DecisionState::Pending,
@@ -5582,6 +5593,8 @@ fn new_decision_id(new: &NewDecision) -> String {
     hasher.update(new.tool.as_bytes());
     hasher.update(b"\x00");
     hasher.update(new.args_summary.as_bytes());
+    hasher.update(b"\x00");
+    hasher.update(new.target.as_bytes());
     hasher.update(b"\x00");
     hasher.update(&[u8::from(new.requires_explicit_confirmation)]);
     let digest = hasher.finalize();
@@ -8880,6 +8893,50 @@ mod tests {
             supervisor.decision(&repeat).map(|d| d.state),
             Some(DecisionState::Pending)
         );
+    }
+
+    #[test]
+    fn a_standing_grant_keys_on_the_lossless_target() {
+        let supervisor = Supervisor::new();
+        let decision = supervisor.request_decision(
+            crate::decision::NewDecision::tool("tk-1", "bash", crate::decision::RiskTier::Medium)
+                .with_args("touch 'a b'")
+                .with_target("touch 'a  b'")
+                .why("writes a file"),
+        );
+        supervisor
+            .decide_with_scope(&decision, true, crate::decision::ApprovalScope::Ticket)
+            .expect("approve");
+
+        assert!(supervisor.approval_granted("tk-1", "bash", "touch 'a  b'"));
+        assert!(
+            !supervisor.approval_granted("tk-1", "bash", "touch 'a b'"),
+            "a different command with the same display summary must ask again"
+        );
+    }
+
+    #[test]
+    fn explicit_decisions_distinguish_commands_with_the_same_summary() {
+        let supervisor = Supervisor::new();
+        let summary = "sudo echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…";
+        let make = |target: String| {
+            crate::decision::NewDecision::tool("tk-1", "bash", crate::decision::RiskTier::Medium)
+                .with_args(summary)
+                .with_target(target)
+                .why("sudo confirmation")
+                .with_explicit_confirmation(true)
+        };
+
+        let first =
+            supervisor.request_decision(make(format!("sudo echo {} tail-one", "a".repeat(130))));
+        let second =
+            supervisor.request_decision(make(format!("sudo echo {} tail-two", "a".repeat(130))));
+
+        assert_ne!(
+            first, second,
+            "different full targets must not share an explicit card"
+        );
+        assert_eq!(supervisor.pending_decisions().len(), 2);
     }
 
     /// A ticket-scoped answer covers the same call and nothing else.

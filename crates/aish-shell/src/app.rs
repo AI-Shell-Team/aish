@@ -7850,8 +7850,12 @@ impl AishShell {
             let request_id = agent_bridge_confirm
                 .as_ref()
                 .map(|bridge| bridge.request_approval(ctx));
-            let (choice, from_external) =
-                render_security_context_panel(ctx, true, agent_bridge_confirm.as_deref());
+            let (choice, from_external) = render_security_context_panel(
+                ctx,
+                true,
+                agent_bridge_confirm.as_deref(),
+                request_id.as_deref(),
+            );
             if !from_external {
                 if let (Some(bridge), Some(request_id)) =
                     (agent_bridge_confirm.as_ref(), request_id.as_deref())
@@ -7875,7 +7879,7 @@ impl AishShell {
         let security_notice_callback: Arc<
             dyn Fn(&aish_llm::PreflightSecurityContext) + Send + Sync,
         > = Arc::new(|ctx: &aish_llm::PreflightSecurityContext| {
-            let _ = render_security_context_panel(ctx, false, None);
+            let _ = render_security_context_panel(ctx, false, None, None);
         });
 
         llm_session.set_confirmation_callback(confirmation_callback);
@@ -20629,6 +20633,7 @@ fn render_security_context_panel(
     ctx: &aish_llm::PreflightSecurityContext,
     interactive: bool,
     remote_bridge: Option<&crate::agent_bridge::AgentBridge>,
+    approval_request_id: Option<&str>,
 ) -> (aish_llm::ApprovalChoice, bool) {
     let panel = build_security_panel(ctx);
     let rows = security_panel_rows(ctx);
@@ -20750,7 +20755,8 @@ fn render_security_context_panel(
         crossterm::cursor::MoveToColumn(col),
     );
     let _ = std::io::stdout().flush();
-    let (pressed, choice, from_remote) = read_approval_choice(remote_bridge, requires_explicit);
+    let (pressed, choice, from_remote) =
+        read_approval_choice(remote_bridge, requires_explicit, approval_request_id);
     let echo_ch = match pressed {
         b'\r' | b'\n' => '↵',
         0 => '?',
@@ -21601,9 +21607,19 @@ fn map_remote_approval_decision(
 /// read from a foreground local terminal; piped or background stdin is never
 /// interpreted as consent. Without a terminal, only a request-bound remote
 /// human decision is accepted, and timeout/disconnect denies.
+fn take_remote_approval_decision(
+    remote_bridge: Option<&crate::agent_bridge::AgentBridge>,
+    approval_request_id: Option<&str>,
+) -> Option<aish_agent::ApprovalDecision> {
+    let bridge = remote_bridge?;
+    let request_id = approval_request_id?;
+    bridge.take_external_approval_decision(request_id)
+}
+
 fn read_approval_choice(
     remote_bridge: Option<&crate::agent_bridge::AgentBridge>,
     requires_explicit: bool,
+    approval_request_id: Option<&str>,
 ) -> (u8, aish_llm::ApprovalChoice, bool) {
     let _ig = aish_tools::bash::acquire_interactive_input_guard();
     let local_terminal = if requires_explicit {
@@ -21619,8 +21635,8 @@ fn read_approval_choice(
     } else {
         crate::keyboard::InputRawGuard::enter().ok()
     };
-    let remote_available =
-        remote_bridge.is_some_and(crate::agent_bridge::AgentBridge::can_receive_approvals);
+    let remote_available = approval_request_id.is_some()
+        && remote_bridge.is_some_and(crate::agent_bridge::AgentBridge::can_receive_approvals);
 
     match explicit_approval_input(
         requires_explicit,
@@ -21634,14 +21650,15 @@ fn read_approval_choice(
         ExplicitApprovalInput::RemoteOnly => {
             let deadline = Instant::now() + EXPLICIT_REMOTE_APPROVAL_TIMEOUT;
             loop {
-                if let Some(decision) = remote_bridge
-                    .and_then(crate::agent_bridge::AgentBridge::take_external_approval_decision)
+                if let Some(decision) =
+                    take_remote_approval_decision(remote_bridge, approval_request_id)
                 {
                     let (pressed, choice) =
                         map_remote_approval_decision(decision, requires_explicit);
                     return (pressed, choice, true);
                 }
-                if !remote_bridge.is_some_and(|bridge| bridge.can_receive_approvals())
+                if approval_request_id.is_none()
+                    || !remote_bridge.is_some_and(|bridge| bridge.can_receive_approvals())
                     || Instant::now() >= deadline
                 {
                     return (0, aish_llm::ApprovalChoice::Deny, false);
@@ -21655,9 +21672,7 @@ fn read_approval_choice(
     let mut byte = [0u8; 1];
     let stdin_fd = libc::STDIN_FILENO;
     let (pressed, choice, from_remote) = loop {
-        if let Some(decision) = remote_bridge
-            .and_then(crate::agent_bridge::AgentBridge::take_external_approval_decision)
-        {
+        if let Some(decision) = take_remote_approval_decision(remote_bridge, approval_request_id) {
             let (pressed, choice) = map_remote_approval_decision(decision, requires_explicit);
             break (pressed, choice, true);
         }
@@ -24574,6 +24589,7 @@ mod proactive_board_tests {
             ticket: String::new(),
             tool: "proactive".to_string(),
             args_summary: String::new(),
+            target: String::new(),
             risk: aish_supervisor::decision::RiskTier::Low,
             why: String::new(),
             state: aish_supervisor::decision::DecisionState::Pending,

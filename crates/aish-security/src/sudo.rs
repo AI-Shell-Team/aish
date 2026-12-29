@@ -326,6 +326,12 @@ pub fn command_contains_sudo(command: &str) -> bool {
     contains_sudo_inner(command, 0)
 }
 
+/// Maximum nesting depth for command substitutions, shell scripts and wrappers.
+///
+/// Exceeding it fails closed: such a command is treated as possibly invoking
+/// sudo, which only disables sandbox preflight / requires explicit confirmation.
+const MAX_SUDO_NESTING_DEPTH: usize = 8;
+
 /// Split a shell command into normalized simple-command segments for static
 /// policy evaluation (without executing or expanding anything).
 pub fn shell_command_segments(command: &str) -> Vec<String> {
@@ -335,8 +341,8 @@ pub fn shell_command_segments(command: &str) -> Vec<String> {
 }
 
 fn contains_sudo_inner(command: &str, depth: usize) -> bool {
-    if depth > 8 {
-        return false;
+    if depth > MAX_SUDO_NESTING_DEPTH {
+        return true;
     }
 
     let lexed = tokenize_shell_tokens(command);
@@ -480,13 +486,17 @@ fn is_leading_reserved_word(word: &str) -> bool {
 }
 
 fn command_word_contains_sudo(word: &str, args: &[ShellToken], depth: usize) -> bool {
+    if depth > MAX_SUDO_NESTING_DEPTH {
+        return true;
+    }
     let base = command_basename(word);
     if base == "sudo" || base == "sudoedit" {
         return true;
     }
 
     match base {
-        "env" => command_after_wrapper(args, &["-u", "--unset", "-C", "--chdir"]).unwrap_or(false),
+        "env" => command_after_wrapper(args, &["-u", "--unset", "-C", "--chdir"], depth + 1)
+            .unwrap_or(false),
         "command" => {
             let mut index = 0;
             while index < args.len() {
@@ -498,21 +508,22 @@ fn command_word_contains_sudo(word: &str, args: &[ShellToken], depth: usize) -> 
                     _ => break,
                 }
             }
-            command_after_wrapper(args, &[]).unwrap_or(false)
+            command_after_wrapper(args, &[], depth + 1).unwrap_or(false)
         }
-        "exec" => command_after_wrapper(args, &["-a"]).unwrap_or(false),
-        "nohup" | "setsid" => command_after_wrapper(args, &[]).unwrap_or(false),
-        "nice" => command_after_wrapper(args, &["-n", "--adjustment"]).unwrap_or(false),
-        "ionice" => {
-            command_after_wrapper(args, &["-c", "--class", "-n", "--classdata"]).unwrap_or(false)
-        }
-        "stdbuf" => {
-            command_after_wrapper(args, &["-i", "-o", "-e", "--input", "--output", "--error"])
-                .unwrap_or(false)
-        }
+        "exec" => command_after_wrapper(args, &["-a"], depth + 1).unwrap_or(false),
+        "nohup" | "setsid" => command_after_wrapper(args, &[], depth + 1).unwrap_or(false),
+        "nice" => command_after_wrapper(args, &["-n", "--adjustment"], depth + 1).unwrap_or(false),
+        "ionice" => command_after_wrapper(args, &["-c", "--class", "-n", "--classdata"], depth + 1)
+            .unwrap_or(false),
+        "stdbuf" => command_after_wrapper(
+            args,
+            &["-i", "-o", "-e", "--input", "--output", "--error"],
+            depth + 1,
+        )
+        .unwrap_or(false),
         "timeout" => {
             let rest = skip_wrapper_positional(args, &["-s", "--signal", "-k", "--kill-after"]);
-            command_after_wrapper(&rest, &[]).unwrap_or(false)
+            command_after_wrapper(&rest, &[], depth + 1).unwrap_or(false)
         }
         "xargs" => command_after_wrapper(
             args,
@@ -533,21 +544,29 @@ fn command_word_contains_sudo(word: &str, args: &[ShellToken], depth: usize) -> 
                 "--max-procs",
                 "--max-chars",
             ],
+            depth + 1,
         )
         .unwrap_or(false),
         "watch" => command_after_wrapper(
             args,
             &["-n", "--interval", "-d", "--differences", "-g", "--chgexit"],
+            depth + 1,
         )
         .unwrap_or(false),
         "flock" => {
             // flock [options] <file> <command...>
+            // flock [options] <file> -c <command>
             let rest =
                 skip_wrapper_positional(args, &["-w", "--timeout", "-E", "--conflict-exit-code"]);
-            if let Some((_, after_lock)) = split_first_word(&rest) {
-                command_word_contains_command(&after_lock, depth)
-            } else {
-                false
+            match rest.first() {
+                Some(ShellToken::Word(word)) if word == "-c" || word == "--command" => {
+                    match rest.get(1) {
+                        Some(ShellToken::Word(script)) => contains_sudo_inner(script, depth + 1),
+                        _ => false,
+                    }
+                }
+                Some(ShellToken::Word(_)) => command_word_contains_command(&rest, depth + 1),
+                _ => false,
             }
         }
         "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" => shell_script_contains_sudo(args, depth),
@@ -566,7 +585,11 @@ fn command_word_contains_sudo(word: &str, args: &[ShellToken], depth: usize) -> 
     }
 }
 
-fn command_after_wrapper(args: &[ShellToken], value_options: &[&str]) -> Option<bool> {
+fn command_after_wrapper(
+    args: &[ShellToken],
+    value_options: &[&str],
+    depth: usize,
+) -> Option<bool> {
     let mut index = 0;
     while index < args.len() {
         match &args[index] {
@@ -598,7 +621,7 @@ fn command_after_wrapper(args: &[ShellToken], value_options: &[&str]) -> Option<
                     // -S/--split-string for env is a command string, not a flag.
                     if word == "-S" || word == "--split-string" {
                         if let Some(ShellToken::Word(script)) = args.get(index + 1) {
-                            if contains_sudo_inner(script, 1) {
+                            if contains_sudo_inner(script, depth) {
                                 return Some(true);
                             }
                             index += 2;
@@ -615,7 +638,7 @@ fn command_after_wrapper(args: &[ShellToken], value_options: &[&str]) -> Option<
 
     // Re-slice from the command word, then inspect it as a command position.
     let rest = &args[index.min(args.len())..];
-    Some(command_word_contains_command(rest, 0))
+    Some(command_word_contains_command(rest, depth))
 }
 
 fn skip_wrapper_positional(args: &[ShellToken], value_options: &[&str]) -> Vec<ShellToken> {
@@ -655,11 +678,6 @@ fn command_word_contains_command(rest: &[ShellToken], depth: usize) -> bool {
         return false;
     };
     command_word_contains_sudo(word, &rest[1..], depth)
-}
-
-fn split_first_word(tokens: &[ShellToken]) -> Option<(&ShellToken, Vec<ShellToken>)> {
-    let first = tokens.first()?;
-    Some((first, tokens[1..].to_vec()))
 }
 
 fn shell_script_contains_sudo(args: &[ShellToken], depth: usize) -> bool {
@@ -1084,6 +1102,9 @@ mod tests {
             "nohup sudo id",
             "nice -n 10 sudo id",
             "timeout 5 sudo id",
+            "flock /tmp/lock sudo id",
+            "flock -w 1 /tmp/lock sudo id",
+            "flock /tmp/lock -c 'sudo id'",
             "xargs -0 sudo id",
             "eval 'sudo id'",
             "if true; then sudo id; fi",
@@ -1113,12 +1134,24 @@ mod tests {
             "echo $((1 + 2))",
             "printf '%s\\n' sudo",
             "grep -n sudo /etc/sudoers",
+            "flock /tmp/lock id",
+            "flock /tmp/lock -c 'id'",
+            "env FOO=bar echo hi",
+            "timeout 5 ls",
         ] {
             assert!(
                 !command_contains_sudo(command),
                 "unexpected sudo detection: {command}"
             );
         }
+    }
+
+    #[test]
+    fn command_contains_sudo_bounds_wrapper_recursion() {
+        // Deeply nested wrappers must not exhaust the stack. Failing closed
+        // (treating the command as potentially privileged) is the safe answer.
+        let command = format!("{}sudo id", "env ".repeat(5_000));
+        assert!(command_contains_sudo(&command));
     }
 
     #[test]
