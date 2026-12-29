@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "aish-agent"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-config",
  "aish-core",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "aish-cli"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-agent",
  "aish-config",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "aish-config"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-core",
  "dirs 5.0.1",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "aish-context"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-core",
  "serde",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "aish-core"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "aish-hosts"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "aish-i18n"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-core",
  "dirs 5.0.1",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "aish-llm"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-config",
  "aish-context",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "aish-mcp"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-config",
  "aish-core",
@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "aish-md-render"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-md-table",
  "pulldown-cmark",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "aish-md-table"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "richrs",
  "unicode-width",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "aish-memory"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-config",
  "aish-core",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "aish-prompts"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "dirs 5.0.1",
  "tempfile",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "aish-pty"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-config",
  "aish-core",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "aish-scripts"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "dirs 5.0.1",
  "regex",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "aish-security"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-i18n",
  "libc",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "aish-session"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-core",
  "chrono",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "aish-shell"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-agent",
  "aish-config",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "aish-skills"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-core",
  "dirs 5.0.1",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "aish-supervisor"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-core",
  "aish-security",
@@ -414,7 +414,7 @@ dependencies = [
 
 [[package]]
 name = "aish-supervisor-exec"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-config",
  "aish-context",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "aish-tools"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-config",
  "aish-core",
@@ -463,7 +463,7 @@ dependencies = [
 
 [[package]]
 name = "aish-tui"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aish-core",
  "aish-i18n",
@@ -478,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "aish-ui"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "crossterm 0.28.1",
  "ratatui",
