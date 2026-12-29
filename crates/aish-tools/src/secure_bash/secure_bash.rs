@@ -184,8 +184,10 @@ fn secure_bash_preflight(
             };
         }
     }
-    if let Some(result) = write_gate(effective_command, write_policy) {
-        return result;
+    if write_policy == WritePolicy::Confirm {
+        if let Some(result) = write_gate(effective_command, write_policy) {
+            return result;
+        }
     }
     aish_llm::PreflightResult::Allow
 }

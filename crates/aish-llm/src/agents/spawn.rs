@@ -205,11 +205,8 @@ where
     let inherited_tools =
         parent.shared_tools_by_names(allowed_specs.iter().map(|spec| spec.function.name.as_str()));
     let mut tool_execution_policy = def.tool_execution_policy;
-    // A read-only parent must never hand a wider policy to a child.
-    tool_execution_policy.write_policy = parent
-        .tool_execution_policy()
-        .write_policy
-        .stricter(tool_execution_policy.write_policy);
+    tool_execution_policy.write_policy =
+        parent.child_write_policy(tool_execution_policy.write_policy);
     let max_turns = effective_max_turns(def.max_turns);
     let spawn_id = Uuid::new_v4().to_string();
     let agent_type = def.subagent_type.clone();

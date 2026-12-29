@@ -592,7 +592,7 @@ shell:
     setup: "打开设置向导"
     setting: "打开交互式设置面板"
     plan: "计划模式控制"
-    readonly: "进入只读模式；/readonly exit|quit 退出只读"
+    readonly: "进入只读模式；/readonly exit|quit|off 退出只读"
     token: "显示令牌用量"
     resume: "恢复之前的会话"
     feedback: "提交反馈"

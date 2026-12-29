@@ -397,7 +397,7 @@ shell:
     setup: "セットアップウィザードを開く"
     setting: "対話型設定パネルを開く"
     plan: "プランモードの制御"
-    readonly: "読み取り専用モードに入る；/readonly exit|quit で解除"
+    readonly: "読み取り専用モードに入る；/readonly exit|quit|off で解除"
     token: "トークン使用量を表示"
     resume: "前回のセッションを再開"
     feedback: "フィードバックを送信"

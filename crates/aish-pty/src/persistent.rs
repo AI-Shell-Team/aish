@@ -2129,7 +2129,7 @@ impl PersistentPty {
                             // instead of "Channel closed".
                             if let Some(followup) = pending_followup.take() {
                                 std::thread::spawn(move || {
-                                    let _ = followup("", None);
+                                    let _ = followup("");
                                 });
                             }
                             followup_captured.clear();
@@ -2141,7 +2141,7 @@ impl PersistentPty {
                                 let clean = strip_ansi_and_prompt(&output);
                                 // Full output is passed in memory; offload temp
                                 // files are created only by the tool's gated path.
-                                let next_response = followup(&clean, None);
+                                let next_response = followup(&clean);
                                 if let Some(resp) = next_response {
                                     pending_response = Some(resp);
                                 } else {
@@ -2171,7 +2171,7 @@ impl PersistentPty {
                     if let Some(response) = pending_response.take() {
                         if let Some(followup) = response.followup {
                             std::thread::spawn(move || {
-                                let _ = followup("Command cancelled by user", None);
+                                let _ = followup("Command cancelled by user");
                             });
                         }
                         skip_leading_newline = true;
@@ -2277,7 +2277,7 @@ impl PersistentPty {
                             {
                                 if let Some(followup) = response.followup {
                                     std::thread::spawn(move || {
-                                        let _ = followup("Command cancelled by user", None);
+                                        let _ = followup("Command cancelled by user");
                                     });
                                 }
                                 ai_cancelled = true;
@@ -2360,7 +2360,7 @@ impl PersistentPty {
                             }
                             if let Some(followup) = response.followup {
                                 std::thread::spawn(move || {
-                                    let _ = followup("Command cancelled by user", None);
+                                    let _ = followup("Command cancelled by user");
                                 });
                             }
                             skip_leading_newline = true;
@@ -2384,7 +2384,7 @@ impl PersistentPty {
                             // closed" when the sender is dropped.
                             if let Some(followup) = response.followup {
                                 std::thread::spawn(move || {
-                                    let _ = followup("Command rejected by user. Stop calling bash tools and adjust your approach.", None);
+                                    let _ = followup("Command rejected by user. Stop calling bash tools and adjust your approach.");
                                 });
                             }
                             skip_leading_newline = true;
@@ -2624,7 +2624,7 @@ impl PersistentPty {
                                         followup_captured.clear();
                                         if let Some(followup) = pending_followup.take() {
                                             std::thread::spawn(move || {
-                                                let _ = followup("Command cancelled by user", None);
+                                                let _ = followup("Command cancelled by user");
                                             });
                                         }
                                         // Forward Ctrl+C to remote PTY
@@ -2664,8 +2664,7 @@ impl PersistentPty {
                                             followup_captured.clear();
                                             if let Some(followup) = pending_followup.take() {
                                                 std::thread::spawn(move || {
-                                                    let _ =
-                                                        followup("Command cancelled by user", None);
+                                                    let _ = followup("Command cancelled by user");
                                                 });
                                             }
                                             let cancel_msg = format!(
@@ -4008,7 +4007,7 @@ impl PersistentPty {
                 if ai_cancelled {
                     if let Some(followup) = response.followup {
                         std::thread::spawn(move || {
-                            let _ = followup("Command cancelled by user", None);
+                            let _ = followup("Command cancelled by user");
                         });
                     }
                     skip_leading_newline = true;
@@ -4107,7 +4106,7 @@ impl PersistentPty {
                         if !screen_injected_command(&interceptor, stdin_fd, self.master_fd, cmd) {
                             if let Some(followup) = response.followup {
                                 std::thread::spawn(move || {
-                                    let _ = followup("Command cancelled by user", None);
+                                    let _ = followup("Command cancelled by user");
                                 });
                             }
                             ai_cancelled = true;
@@ -4177,7 +4176,7 @@ impl PersistentPty {
                         }
                         if let Some(followup) = response.followup {
                             std::thread::spawn(move || {
-                                let _ = followup("Command cancelled by user", None);
+                                let _ = followup("Command cancelled by user");
                             });
                         }
                         skip_leading_newline = true;
@@ -4196,7 +4195,7 @@ impl PersistentPty {
                         // "Channel closed".
                         if let Some(followup) = response.followup {
                             std::thread::spawn(move || {
-                                let _ = followup("Command rejected by user. Stop calling bash tools and adjust your approach.", None);
+                                let _ = followup("Command rejected by user. Stop calling bash tools and adjust your approach.");
                             });
                         }
                         skip_leading_newline = true;
@@ -5880,7 +5879,6 @@ fn handle_ask_user_interaction(
                         }
                         let _ = output_sender.send(crate::session_interceptor::BashExecResult {
                             output: format!("(cancelled: {})", command),
-                            offload_path: None,
                         });
                         return true;
                     }
@@ -6016,17 +6014,14 @@ fn handle_ask_user_interaction(
                         }
                         let _ = output_sender.send(crate::session_interceptor::BashExecResult {
                             output: format!("(cancelled: {})", command),
-                            offload_path: None,
                         });
                         return true;
                     }
                     let output = String::from_utf8_lossy(&captured).to_string();
                     let clean = strip_ansi_and_prompt(&output);
 
-                    let _ = output_sender.send(crate::session_interceptor::BashExecResult {
-                        output: clean,
-                        offload_path: None,
-                    });
+                    let _ = output_sender
+                        .send(crate::session_interceptor::BashExecResult { output: clean });
                 } else if hard_abort {
                     // Ctrl+C hard abort: signal caller to stop all tool chaining
                     let cancel_msg = format!(
@@ -6042,7 +6037,6 @@ fn handle_ask_user_interaction(
                     }
                     let _ = output_sender.send(crate::session_interceptor::BashExecResult {
                         output: format!("(cancelled: {})", command),
-                        offload_path: None,
                     });
                     return true;
                 } else {
@@ -6059,7 +6053,6 @@ fn handle_ask_user_interaction(
                     }
                     let _ = output_sender.send(crate::session_interceptor::BashExecResult {
                         output: format!("(cancelled: {})", command),
-                        offload_path: None,
                     });
                 }
                 continue;

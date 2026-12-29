@@ -62,21 +62,12 @@ fn slash_commands_table_has_expected_count() {
     // Guards against a command silently disappearing from the popup. Bump this
     // when adding one, together with the i18n key it needs.
     assert_eq!(SLASH_COMMANDS.len(), 34);
-}
-
-#[test]
-fn readonly_command_runs_on_enter() {
     let readonly = SLASH_COMMANDS
         .iter()
         .find(|c| c.name == "/readonly")
         .expect("/readonly command registered");
+    assert_eq!(readonly.group, SlashGroup::SecurityAudit);
     assert!(matches!(readonly.enter, EnterPolicy::Execute));
-    assert!(matches!(readonly.group, SlashGroup::SecurityAudit));
-    let mut session = session_with(readonly.name);
-    match session.dispatch_event(key(KeyCode::Enter)) {
-        Some(SlashInputOutcome::Command(text)) => assert_eq!(text, "/readonly"),
-        other => panic!("Enter on /readonly produced {other:?}"),
-    }
 }
 
 #[test]

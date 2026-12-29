@@ -55,11 +55,7 @@ impl SubSession {
     pub fn new(parent: &LlmSession, config: SubSessionConfig) -> Self {
         let mut inner = parent.create_subsession();
         let mut config = config;
-        // A read-only parent must never hand a wider policy to a child.
-        config.write_policy = parent
-            .tool_execution_policy()
-            .write_policy
-            .stricter(config.write_policy);
+        config.write_policy = parent.child_write_policy(config.write_policy);
         inner.set_tool_execution_policy(crate::tool_context::ToolExecutionPolicy {
             write_policy: config.write_policy,
         });

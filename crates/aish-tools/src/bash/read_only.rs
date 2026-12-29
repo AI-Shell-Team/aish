@@ -58,25 +58,6 @@ pub fn is_read_only(command: &str) -> bool {
     matches!(classify(command), ReadOnlyVerdict::ReadOnly)
 }
 
-/// When `enforce` is true, return a preflight block for non-read-only commands.
-pub fn preflight_enforce(command: &str, enforce: bool) -> Option<PreflightResult> {
-    if !enforce {
-        return None;
-    }
-
-    match classify(command) {
-        ReadOnlyVerdict::ReadOnly => None,
-        ReadOnlyVerdict::NotReadOnly { reason } => Some(PreflightResult::Block {
-            message: block_message(&reason),
-            security: None,
-        }),
-        ReadOnlyVerdict::Unparseable => Some(PreflightResult::Block {
-            message: t("tools.bash.read_only.unparseable"),
-            security: None,
-        }),
-    }
-}
-
 /// Apply the session write policy to a shell command.
 ///
 /// Read-only commands always pass. Under `ReadOnly`, write commands are
@@ -85,7 +66,17 @@ pub fn preflight_enforce(command: &str, enforce: bool) -> Option<PreflightResult
 pub fn write_gate(command: &str, policy: WritePolicy) -> Option<PreflightResult> {
     match policy {
         WritePolicy::Allow => None,
-        WritePolicy::ReadOnly => preflight_enforce(command, true),
+        WritePolicy::ReadOnly => match classify(command) {
+            ReadOnlyVerdict::ReadOnly => None,
+            ReadOnlyVerdict::NotReadOnly { reason } => Some(PreflightResult::Block {
+                message: block_message(&reason),
+                security: None,
+            }),
+            ReadOnlyVerdict::Unparseable => Some(PreflightResult::Block {
+                message: t("tools.bash.read_only.unparseable"),
+                security: None,
+            }),
+        },
         WritePolicy::Confirm => match classify(command) {
             ReadOnlyVerdict::ReadOnly => None,
             ReadOnlyVerdict::NotReadOnly { reason } => Some(confirm_write_result(command, reason)),
@@ -113,7 +104,7 @@ fn confirm_write_result(command: &str, reason: String) -> PreflightResult {
 }
 
 /// Confirmation context for an implicit bash-output temp file write.
-pub fn offload_confirmation_context(
+pub(crate) fn offload_confirmation_context(
     request: &aish_pty::OffloadWriteRequest,
 ) -> PreflightSecurityContext {
     let mut args = HashMap::new();
@@ -933,24 +924,6 @@ mod tests {
         let segments = split_compound_segments(r#"echo 'a;b' && ls"#);
         assert_eq!(segments.len(), 2);
         assert!(segments[0].contains("'a;b'"));
-    }
-
-    #[test]
-    fn preflight_skips_when_not_enforced() {
-        assert!(preflight_enforce("rm -rf /", false).is_none());
-    }
-
-    #[test]
-    fn preflight_blocks_when_enforced() {
-        assert!(matches!(
-            preflight_enforce("rm -rf /", true),
-            Some(PreflightResult::Block { .. })
-        ));
-    }
-
-    #[test]
-    fn preflight_allows_read_only_when_enforced() {
-        assert!(preflight_enforce("systemctl status nginx", true).is_none());
     }
 
     #[test]

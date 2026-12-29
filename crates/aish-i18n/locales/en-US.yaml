@@ -592,7 +592,7 @@ shell:
     setup: "Open setup wizard"
     setting: "Open interactive settings panel"
     plan: "Plan mode control"
-    readonly: "Enter read-only mode; /readonly exit|quit leaves it"
+    readonly: "Enter read-only mode; /readonly exit|quit|off leaves it"
     token: "Show token usage"
     resume: "Resume previous session"
     feedback: "Submit feedback"

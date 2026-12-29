@@ -342,6 +342,10 @@ fn is_memory_mutation(tool_name: &str, args: &serde_json::Value) -> bool {
         )
 }
 
+fn is_policy_guarded_mutation(tool_name: &str, args: &serde_json::Value) -> bool {
+    DEDICATED_WRITE_TOOLS.contains(&tool_name) || is_memory_mutation(tool_name, args)
+}
+
 fn write_tool_target(args: &serde_json::Value) -> Option<String> {
     args.get("path")
         .or_else(|| args.get("file_path"))
@@ -594,6 +598,11 @@ impl LlmSession {
         self.tool_execution_policy
     }
 
+    /// Narrow a child's requested write policy so it never widens the parent.
+    pub fn child_write_policy(&self, requested: crate::WritePolicy) -> crate::WritePolicy {
+        self.tool_execution_policy.write_policy.stricter(requested)
+    }
+
     pub fn set_tool_execution_policy(&mut self, policy: crate::tool_context::ToolExecutionPolicy) {
         self.tool_execution_policy = policy;
     }
@@ -699,14 +708,16 @@ impl LlmSession {
     /// remembered "yes" from the main chat must not bypass the sub-agent's
     /// read-only bash enforcement (issue #545).
     pub fn is_approval_remembered(&self, tool_name: &str, target: &str) -> bool {
-        if self.is_sub_agent
-            || self.tool_execution_policy.write_policy == crate::WritePolicy::ReadOnly
-        {
+        if self.approval_memory_disabled() {
             return false;
         }
         self.approval_memory
             .as_ref()
             .is_some_and(|memory| memory.lock().is_target_allowed(tool_name, target))
+    }
+
+    fn approval_memory_disabled(&self) -> bool {
+        self.is_sub_agent || self.tool_execution_policy.write_policy == crate::WritePolicy::ReadOnly
     }
 
     /// Set the callback invoked when a tool's preflight returns a display-only security notice.
@@ -2753,9 +2764,9 @@ impl LlmSession {
         // Read-only sessions must not mutate through dedicated write tools.
         // Bash/ChannelBash enforce the same policy inside their command
         // classification; these tools have no shell command to classify.
-        let memory_mutation = is_memory_mutation(tool_name, args);
+        let policy_guarded_mutation = is_policy_guarded_mutation(tool_name, args);
         if self.tool_execution_policy.write_policy == crate::WritePolicy::ReadOnly
-            && (DEDICATED_WRITE_TOOLS.contains(&tool_name) || memory_mutation)
+            && policy_guarded_mutation
         {
             return Some(ToolResult::error(aish_i18n::t_with_args(
                 "tools.read_only_blocked",
@@ -2789,8 +2800,7 @@ impl LlmSession {
         //     user-approved sudo command with no prompt).
         let memory_command = args.get("command").and_then(|value| value.as_str());
         let memory_target = tool.approval_memory_key(args);
-        let memory_allowed = !self.is_sub_agent
-            && self.tool_execution_policy.write_policy != crate::WritePolicy::ReadOnly
+        let memory_allowed = !self.approval_memory_disabled()
             && !tool_name.starts_with(MCP_TOOL_PREFIX)
             && ((tool_name == SHELL_COMMAND_TOOL
                 && memory_command.is_some_and(|command| {
@@ -2825,7 +2835,7 @@ impl LlmSession {
         // and tool-specific Confirm into a write-policy confirmation so the
         // session fails closed when no callback is installed.
         let preflight = if self.tool_execution_policy.write_policy == crate::WritePolicy::Confirm
-            && (DEDICATED_WRITE_TOOLS.contains(&tool_name) || memory_mutation)
+            && policy_guarded_mutation
         {
             match preflight {
                 PreflightResult::Allow => {
@@ -5340,14 +5350,6 @@ mod tests {
         }
         fn parameters(&self) -> serde_json::Value {
             serde_json::json!({"type": "object", "properties": {}})
-        }
-        fn preflight(&self, _args: &serde_json::Value) -> PreflightResult {
-            self.preflight_calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            PreflightResult::Confirm {
-                message: "test confirmation".to_string(),
-                security: None,
-            }
         }
         fn preflight_with_context(
             &self,

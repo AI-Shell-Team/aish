@@ -21,7 +21,7 @@ use aish_llm::{
     ApprovalChoice, CancellationToken, LlmSession, PreflightResult, PreflightSecurityContext, Tool,
     ToolContext, ToolResult, WritePolicy,
 };
-use aish_pty::{truncate_utf8_safe, AiEvent, BashExecResult};
+use aish_pty::{AiEvent, BashExecResult};
 
 use super::prompt;
 
@@ -170,48 +170,7 @@ impl ChannelBashTool {
             }
         };
 
-        // If output was offloaded to a local file, return preview with the path.
-        if let Some(ref raw_offload_path) = result.offload_path {
-            // Prefer .clean (ANSI-stripped, valid UTF-8) over .raw for
-            // read_file compatibility.
-            let offload_path = {
-                let p = std::path::PathBuf::from(raw_offload_path);
-                if p.extension().is_some_and(|ext| ext == "raw") {
-                    let clean = p.with_extension("clean");
-                    if clean.exists() {
-                        clean.to_str().unwrap_or(raw_offload_path).to_string()
-                    } else {
-                        raw_offload_path.clone()
-                    }
-                } else {
-                    raw_offload_path.clone()
-                }
-            };
-            let safe_output = match redactor {
-                Some(redact) => redact(&result.output),
-                None => result.output.clone(),
-            };
-            let preview = if safe_output.len() > 1024 {
-                let (truncated, _) = truncate_utf8_safe(safe_output.as_bytes(), 1024);
-                String::from_utf8_lossy(&truncated).to_string()
-            } else {
-                safe_output
-            };
-            let offload_payload = serde_json::json!({
-                "status": "offloaded",
-                "stdout_path": offload_path,
-                "hint": "Use read_file tool to read the offload path for full output (file is on the LOCAL machine)"
-            });
-            let output_text =
-                crate::registry::format_tagged_result(&preview, "", 0, Some(&offload_payload));
-            return ToolResult {
-                ok: true,
-                output: output_text,
-                meta: Some(offload_payload),
-            };
-        }
-
-        // No remote offload — apply local BashOutputOffload for preview.
+        // Apply local BashOutputOffload for preview.
         let session_uuid = uuid::Uuid::new_v4().to_string();
         let cwd = std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
@@ -316,13 +275,10 @@ mod tests {
     async fn offload_preview_is_redacted_before_truncation() {
         let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
         let secret = "ah-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let output = format!("{}{} tail", " ".repeat(958), secret);
+        let output = format!("{}{}{}", " ".repeat(1680), secret, " ".repeat(300));
         std::thread::spawn(move || {
             if let Ok(AiEvent::BashExec { output_sender, .. }) = rx.recv() {
-                let _ = output_sender.send(BashExecResult {
-                    output,
-                    offload_path: Some("/tmp/offload-clean.txt".to_string()),
-                });
+                let _ = output_sender.send(BashExecResult { output });
             }
         });
 
@@ -385,7 +341,6 @@ mod tests {
             if let Ok(AiEvent::BashExec { output_sender, .. }) = rx.recv() {
                 let _ = output_sender.send(BashExecResult {
                     output: "a".repeat(3000),
-                    offload_path: None,
                 });
             }
         });
