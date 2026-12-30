@@ -88,7 +88,7 @@ fn short_title(title: &str) -> String {
 /// The short label is what the fullscreen panel stamps on the same card, so
 /// the reminder and the panel agree on the name; the raw ticket id stays in
 /// the label map, not on the line.
-fn ticket_what(row: &TicketRow, labels: &mut crate::app::SessionLabels) -> String {
+fn ticket_what(row: &TicketRow, labels: &mut crate::supervisor_client::SessionLabels) -> String {
     format!("{} {}", labels.assign(&row.id), short_title(&row.title))
 }
 
@@ -97,7 +97,10 @@ fn ticket_what(row: &TicketRow, labels: &mut crate::app::SessionLabels) -> Strin
 ///
 /// A watch proposal carries no ticket (it is board-level), so the condition's
 /// name is the whole subject there.
-fn decision_what(decision: &Decision, labels: &mut crate::app::SessionLabels) -> String {
+fn decision_what(
+    decision: &Decision,
+    labels: &mut crate::supervisor_client::SessionLabels,
+) -> String {
     let subject = if decision.args_summary.is_empty() {
         decision.tool.clone()
     } else {
@@ -125,7 +128,7 @@ fn decision_what(decision: &Decision, labels: &mut crate::app::SessionLabels) ->
 fn reminders(
     view: &View,
     decisions: &[Decision],
-    labels: &mut crate::app::SessionLabels,
+    labels: &mut crate::supervisor_client::SessionLabels,
 ) -> Vec<Reminder> {
     for row in view.rows() {
         labels.assign(&row.id);
@@ -209,7 +212,7 @@ fn render(reminder: &Reminder) -> String {
 /// same work identically, whichever front saw the ticket first.
 pub(crate) fn refresh(
     client: &dyn SupervisorClient,
-    labels: &parking_lot::Mutex<crate::app::SessionLabels>,
+    labels: &parking_lot::Mutex<crate::supervisor_client::SessionLabels>,
 ) -> Option<String> {
     let mut announced = ANNOUNCED.lock();
     refresh_with(&mut announced, client, labels)
@@ -223,7 +226,7 @@ pub(crate) fn refresh(
 fn refresh_with(
     announced: &mut HashSet<String>,
     client: &dyn SupervisorClient,
-    labels: &parking_lot::Mutex<crate::app::SessionLabels>,
+    labels: &parking_lot::Mutex<crate::supervisor_client::SessionLabels>,
 ) -> Option<String> {
     let (view, console) = client.console_state().ok()?;
     let pending = {
@@ -303,12 +306,12 @@ mod tests {
     }
 
     /// A fresh label table per call, so a test never races another's map.
-    fn labels() -> crate::app::SessionLabels {
-        crate::app::SessionLabels::default()
+    fn labels() -> crate::supervisor_client::SessionLabels {
+        crate::supervisor_client::SessionLabels::default()
     }
 
-    fn label_table() -> parking_lot::Mutex<crate::app::SessionLabels> {
-        parking_lot::Mutex::new(crate::app::SessionLabels::default())
+    fn label_table() -> parking_lot::Mutex<crate::supervisor_client::SessionLabels> {
+        parking_lot::Mutex::new(crate::supervisor_client::SessionLabels::default())
     }
 
     /// Make `trigger_id`'s ticket need a person: start its assignment, then
@@ -344,7 +347,7 @@ mod tests {
         supervisor.receive(&trigger("1", "rotate tokens"));
         raise_question(&supervisor, "1", "which tokens?");
 
-        let shared = parking_lot::Mutex::new(crate::app::SessionLabels::default());
+        let shared = parking_lot::Mutex::new(crate::supervisor_client::SessionLabels::default());
         let line = refresh_with(&mut HashSet::new(), &client, &shared).expect("reminder");
         assert!(line.contains("s1"), "panel label on the line: {line:?}");
 

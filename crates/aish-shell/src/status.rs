@@ -42,6 +42,24 @@ const MONITORED_SERVICES: &[&str] = &[
     "cron",
 ];
 
+/// Extract the first non-loopback IPv4 address from `ip addr` output.
+pub(super) fn parse_ip(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let line = line.trim();
+        if line.contains("inet ") && !line.contains("127.0.0.1") {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 {
+                let cidr = parts[1];
+                let ip = cidr.split('/').next()?;
+                if !ip.is_empty() {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Run the environment status scan and display results.
 pub fn run_status(
     pty: &Mutex<aish_pty::PersistentPty>,

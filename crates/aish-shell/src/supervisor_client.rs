@@ -12,6 +12,8 @@
 //! Switching between them happens once, at shell startup (see
 //! `AishShell::build_supervisor_client`); everything downstream is the trait.
 
+use std::collections::HashMap;
+
 use aish_supervisor::daemon::DaemonClient as IpcClient;
 use aish_supervisor::decision::Decision as DecisionRecord;
 use aish_supervisor::domain::Trigger;
@@ -1207,6 +1209,69 @@ fn console_from_wire(wire: &ViewWire) -> ConsoleData {
         // shell's probe is never taken in daemon mode.
         backends: wire.backends.clone(),
         proactive: wire.proactive.clone(),
+    }
+}
+
+/// Ticket id → the console's short session label, and back.
+///
+/// Both directions are needed: the board draws `s1` and the supervisor's API
+/// speaks ticket ids, so a key press has to cross back. A label is assigned on
+/// first sight and never moves afterwards: renumbering when a session ends
+/// would point `s1` at different work from one frame to the next, which is
+/// exactly what a person reading the board cannot afford.
+#[derive(Debug, Default)]
+pub(crate) struct SessionLabels {
+    by_ticket: HashMap<String, String>,
+    /// The next number to hand out; monotonic within one panel.
+    next: usize,
+}
+
+impl SessionLabels {
+    /// The label for `ticket`, minting one on first sight.
+    pub(crate) fn assign(&mut self, ticket: &str) -> String {
+        if let Some(label) = self.by_ticket.get(ticket) {
+            return label.clone();
+        }
+        self.next += 1;
+        let label = format!("s{}", self.next);
+        self.by_ticket.insert(ticket.to_string(), label.clone());
+        label
+    }
+
+    /// The ticket a label stands for.
+    pub(crate) fn ticket_of(&self, label: &str) -> Option<&str> {
+        self.by_ticket
+            .iter()
+            .find(|(_, minted)| minted.as_str() == label)
+            .map(|(ticket, _)| ticket.as_str())
+    }
+
+    /// Mint labels for every ticket on the board, in the order the board lists
+    /// them, so the numbering follows what a person watches appear.
+    pub(crate) fn prime(
+        &mut self,
+        view: &aish_supervisor::View,
+        console: &crate::supervisor_client::ConsoleData,
+    ) {
+        for row in console.sessions.iter() {
+            self.assign(&row.ticket);
+        }
+        for row in view.rows() {
+            self.assign(&row.id);
+        }
+        for decision in console.decisions.iter() {
+            if !decision.ticket.is_empty() {
+                self.assign(&decision.ticket);
+            }
+        }
+    }
+
+    /// Forget labels nothing on the board refers to any more.
+    ///
+    /// A finished session is gone from every later frame, so remembering it
+    /// would only grow the map for the life of the panel.
+    pub(crate) fn retain(&mut self, alive: impl Fn(&str) -> bool) {
+        self.by_ticket.retain(|ticket, _| alive(ticket));
     }
 }
 

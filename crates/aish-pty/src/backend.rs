@@ -18,6 +18,8 @@ pub enum PtyEvent {
     Control(BackendControlEvent),
     /// Role arbitration notification from the daemon (controller/observer).
     RoleNotice(crate::daemon_protocol::ClientRole, String),
+    /// Daemon asks the current controller to approve an input takeover.
+    TakeoverRequest(crate::daemon_protocol::TakeoverRequest),
 }
 
 /// Abstraction over PTY I/O for both direct ownership and daemon-attached modes.
@@ -168,6 +170,7 @@ use crate::daemon_protocol::{
     encode_frame, AttachRequest, Frame, FrameReader, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION,
     TYPE_ATTACH_ACK, TYPE_CONTROL_EVENT, TYPE_DAEMON_ERROR, TYPE_EXIT_NOTICE, TYPE_PTY_OUTPUT,
     TYPE_ROLE_NOTIFY, TYPE_SCROLLBACK, TYPE_SCROLLBACK_END, TYPE_SESSION_INFO,
+    TYPE_TAKEOVER_REQUEST,
 };
 
 /// Default deadline for the whole attach handshake (attach + scrollback replay).
@@ -300,6 +303,12 @@ impl AttachedBackend {
                                         tracing::warn!(error = %e, "malformed role notify frame")
                                     }
                                 },
+                                TYPE_TAKEOVER_REQUEST => match frame.as_takeover_request() {
+                                    Ok(req) => pending_events.push(PtyEvent::TakeoverRequest(req)),
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "malformed takeover request frame")
+                                    }
+                                },
                                 TYPE_PTY_OUTPUT | TYPE_SCROLLBACK if !frame.payload.is_empty() => {
                                     pending_events.push(PtyEvent::Output(frame.payload));
                                 }
@@ -368,6 +377,26 @@ impl AttachedBackend {
     /// Ask the daemon to kill the bash session and shut down.
     pub fn kill_session(&mut self) -> Result<()> {
         let encoded = encode_frame(&Frame::kill_session());
+        write_all_nonblocking(&mut self.stream, &encoded, Duration::from_secs(2))
+    }
+
+    /// Request input control for this client (CLAIM_INPUT frame).
+    ///
+    /// Granted immediately when no live controller exists (for example after
+    /// the previous controller detached); forwarded as a takeover request to
+    /// the live controller otherwise.
+    pub fn claim_input(&mut self) -> Result<()> {
+        let encoded = encode_frame(&Frame::claim_input());
+        write_all_nonblocking(&mut self.stream, &encoded, Duration::from_secs(2))
+    }
+
+    /// Answer a takeover request received as [`PtyEvent::TakeoverRequest`].
+    pub fn confirm_takeover(&mut self, request_id: &str, approved: bool) -> Result<()> {
+        let confirm = crate::daemon_protocol::TakeoverConfirm {
+            request_id: request_id.to_string(),
+            approved,
+        };
+        let encoded = encode_frame(&Frame::takeover_confirm(&confirm));
         write_all_nonblocking(&mut self.stream, &encoded, Duration::from_secs(2))
     }
 
@@ -462,6 +491,10 @@ impl PtyBackend for AttachedBackend {
                 TYPE_ROLE_NOTIFY => match frame.as_role_notify() {
                     Ok(notify) => events.push(PtyEvent::RoleNotice(notify.role, notify.message)),
                     Err(e) => tracing::warn!(error = %e, "malformed role notify frame"),
+                },
+                TYPE_TAKEOVER_REQUEST => match frame.as_takeover_request() {
+                    Ok(req) => events.push(PtyEvent::TakeoverRequest(req)),
+                    Err(e) => tracing::warn!(error = %e, "malformed takeover request frame"),
                 },
                 TYPE_ATTACH_ACK | TYPE_SCROLLBACK_END => {
                     // Handshake frames must not arrive in live mode.
