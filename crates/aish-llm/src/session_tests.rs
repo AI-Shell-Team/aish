@@ -1626,6 +1626,7 @@ impl Tool for ExplicitConfirmTool {
                 message: "sudo confirmation".to_string(),
                 mode: SecurityPanelMode::Confirm,
                 decision: Some(decision),
+                rememberable: false,
             }),
         }
     }
@@ -1782,6 +1783,43 @@ async fn approval_memory_skips_preflight_on_remembered_command() {
         counter.load(std::sync::atomic::Ordering::SeqCst),
         1,
         "remembered command must skip preflight entirely"
+    );
+}
+
+#[tokio::test]
+async fn shell_confirmation_is_rememberable_except_for_sudo_commands() {
+    let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    session.register_tool(Box::new(ConfirmCountingTool::new(counter)));
+    let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let recorder = seen.clone();
+    session.set_confirmation_callback(std::sync::Arc::new(
+        move |ctx: &PreflightSecurityContext| {
+            recorder.lock().push(ctx.rememberable);
+            ApprovalChoice::Once
+        },
+    ));
+    session.set_approval_memory(std::sync::Arc::new(parking_lot::Mutex::new(
+        ApprovalMemory::new(),
+    )));
+
+    for (id, command) in [
+        ("call_rememberable", "systemctl restart nginx"),
+        ("call_sudo", "sudo systemctl restart nginx"),
+    ] {
+        let call = ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": command }).to_string(),
+            provider_metadata: None,
+        };
+        assert!(session.execute_tool_external(&call).await.ok);
+    }
+
+    assert_eq!(
+        *seen.lock(),
+        vec![true, false],
+        "ordinary shell commands may be remembered; sudo commands must not"
     );
 }
 

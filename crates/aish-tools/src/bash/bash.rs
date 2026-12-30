@@ -335,6 +335,7 @@ fn build_security_context(
         message: format_security_message(decision),
         mode,
         decision: Some(decision.clone()),
+        rememberable: false,
     }
 }
 

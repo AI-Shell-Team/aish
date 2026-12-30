@@ -310,6 +310,7 @@ mod tests {
                 .to_string(),
             mode: SecurityPanelMode::Blocked,
             decision: Some(decision),
+            rememberable: false,
         }
     }
 
@@ -433,6 +434,7 @@ mod tests {
             message: "home path is protected (M-001; paths: /home/lixin/123)".to_string(),
             mode: SecurityPanelMode::Confirm,
             decision: Some(decision),
+            rememberable: false,
         }
     }
 
@@ -506,6 +508,7 @@ mod tests {
             message: aish_i18n::t("shell.security.fallback.privileged_preview_unavailable_confirm"),
             mode: SecurityPanelMode::Confirm,
             decision: Some(decision),
+            rememberable: false,
         };
 
         let rows = security_panel_rows(&context);
@@ -563,6 +566,7 @@ mod tests {
                 message: aish_i18n::t(key),
                 mode: SecurityPanelMode::Blocked,
                 decision: Some(decision),
+                rememberable: false,
             };
 
             let rows = security_panel_rows(&context);

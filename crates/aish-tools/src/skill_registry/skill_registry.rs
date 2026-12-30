@@ -560,22 +560,7 @@ Do NOT guess or construct IDs. Always ask the user for confirmation before insta
             // Raise the review panel — unless the user already chose
             // "remember session" (auto-vet all installs this session).
             if !auto_vet.load(std::sync::atomic::Ordering::SeqCst) {
-                let ctx = PreflightSecurityContext::fallback(
-                    "skill_install",
-                    Some(installed.skill_name.clone()),
-                    format!(
-                        // Keep the reason free of option letters and newlines:
-                        // the confirmation panel renders its own standardized
-                        // option bar + prompt, so embedding [y]/[n] here would
-                        // duplicate and contradict it. Just state the
-                        // consequences of approve vs decline.
-                        "Security review required: skill '{}' was installed from an external \
-                         registry and is quarantined (untrusted, not loaded). Approving runs the \
-                         skill-vetter review; declining deletes the quarantined skill.",
-                        installed.skill_name
-                    ),
-                    SecurityPanelMode::Confirm,
-                );
+                let ctx = install_review_context(&installed.skill_name);
                 match session.confirm(&ctx) {
                     ApprovalChoice::Deny => {
                         let _ = std::fs::remove_dir_all(&installed.dir);
@@ -600,6 +585,28 @@ Do NOT guess or construct IDs. Always ask the user for confirmation before insta
             Self::vet_request(&installed)
         })
     }
+}
+
+/// Post-install review panel context. "Remember this session" drives the
+/// tool-private auto-vet flag, so direct `session.confirm` callers must opt in.
+fn install_review_context(skill_name: &str) -> PreflightSecurityContext {
+    PreflightSecurityContext::fallback(
+        "skill_install",
+        Some(skill_name.to_string()),
+        format!(
+            // Keep the reason free of option letters and newlines:
+            // the confirmation panel renders its own standardized
+            // option bar + prompt, so embedding [y]/[n] here would
+            // duplicate and contradict it. Just state the
+            // consequences of approve vs decline.
+            "Security review required: skill '{}' was installed from an external \
+             registry and is quarantined (untrusted, not loaded). Approving runs the \
+             skill-vetter review; declining deletes the quarantined skill.",
+            skill_name
+        ),
+        SecurityPanelMode::Confirm,
+    )
+    .with_rememberable(true)
 }
 
 /// Split a raw skill_id into (optional registry name, rest).
@@ -714,6 +721,13 @@ determining its risk is Low or Medium. Never trust a High/Extreme skill."
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_review_panel_offers_remember_for_this_session() {
+        // Without this flag the shell panel hides [a] and maps it to Deny,
+        // which deletes the quarantined skill instead of enabling auto-vet.
+        assert!(install_review_context("demo").rememberable);
+    }
 
     /// The handle returned by `auto_vet_handle` must alias the tool's internal
     /// flag. `/forget-approvals` relies on this to reset a "remember this

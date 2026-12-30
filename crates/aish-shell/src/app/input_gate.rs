@@ -434,11 +434,12 @@ pub(super) fn explicit_approval_input(
 pub(super) fn map_remote_approval_decision(
     decision: aish_agent::ApprovalDecision,
     requires_explicit: bool,
+    remember_allowed: bool,
 ) -> (u8, aish_llm::ApprovalChoice) {
     match decision {
         aish_agent::ApprovalDecision::Approve => (b'y', aish_llm::ApprovalChoice::Once),
-        aish_agent::ApprovalDecision::RememberSession if requires_explicit => {
-            // Privileged-preview confirmations are one-shot.
+        aish_agent::ApprovalDecision::RememberSession if requires_explicit || !remember_allowed => {
+            // Privileged-preview and shell confirmations are one-shot.
             (b'y', aish_llm::ApprovalChoice::Once)
         }
         aish_agent::ApprovalDecision::RememberSession => {
@@ -470,9 +471,24 @@ pub(super) fn take_remote_approval_decision(
     bridge.take_external_approval_decision(request_id)
 }
 
+pub(super) fn map_local_approval_byte(
+    ch: u8,
+    requires_explicit: bool,
+    remember_allowed: bool,
+) -> aish_llm::ApprovalChoice {
+    match ch {
+        b'y' | b'Y' => aish_llm::ApprovalChoice::Once,
+        b'a' | b'A' if requires_explicit || !remember_allowed => aish_llm::ApprovalChoice::Deny,
+        b'a' | b'A' => aish_llm::ApprovalChoice::RememberSession,
+        b'r' | b'R' => aish_llm::ApprovalChoice::ReplyToAi,
+        _ => aish_llm::ApprovalChoice::Deny,
+    }
+}
+
 pub(super) fn read_approval_choice(
     remote_bridge: Option<&crate::agent_bridge::AgentBridge>,
     requires_explicit: bool,
+    remember_allowed: bool,
     approval_request_id: Option<&str>,
 ) -> (u8, aish_llm::ApprovalChoice, bool) {
     let _ig = aish_tools::bash::acquire_interactive_input_guard();
@@ -508,7 +524,7 @@ pub(super) fn read_approval_choice(
                     take_remote_approval_decision(remote_bridge, approval_request_id)
                 {
                     let (pressed, choice) =
-                        map_remote_approval_decision(decision, requires_explicit);
+                        map_remote_approval_decision(decision, requires_explicit, remember_allowed);
                     return (pressed, choice, true);
                 }
                 if approval_request_id.is_none()
@@ -526,7 +542,8 @@ pub(super) fn read_approval_choice(
     let stdin_fd = libc::STDIN_FILENO;
     let (pressed, choice, from_remote) = loop {
         if let Some(decision) = take_remote_approval_decision(remote_bridge, approval_request_id) {
-            let (pressed, choice) = map_remote_approval_decision(decision, requires_explicit);
+            let (pressed, choice) =
+                map_remote_approval_decision(decision, requires_explicit, remember_allowed);
             break (pressed, choice, true);
         }
         let mut fds: libc::fd_set = unsafe { std::mem::zeroed() };
@@ -558,13 +575,7 @@ pub(super) fn read_approval_choice(
         }
         break match read_byte_from_fd(stdin_fd) {
             Ok(Some(ch)) => {
-                let choice = match ch {
-                    b'y' | b'Y' => aish_llm::ApprovalChoice::Once,
-                    b'a' | b'A' if requires_explicit => aish_llm::ApprovalChoice::Deny,
-                    b'a' | b'A' => aish_llm::ApprovalChoice::RememberSession,
-                    b'r' | b'R' => aish_llm::ApprovalChoice::ReplyToAi,
-                    _ => aish_llm::ApprovalChoice::Deny,
-                };
+                let choice = map_local_approval_byte(ch, requires_explicit, remember_allowed);
                 (ch, choice, false)
             }
             _ => (0, aish_llm::ApprovalChoice::Deny, false),
@@ -834,7 +845,10 @@ mod confirm_action_tests {
 
 #[cfg(test)]
 mod explicit_approval_input_tests {
-    use super::{explicit_approval_input, map_remote_approval_decision, ExplicitApprovalInput};
+    use super::{
+        explicit_approval_input, map_local_approval_byte, map_remote_approval_decision,
+        ExplicitApprovalInput,
+    };
     use aish_llm::ApprovalChoice;
 
     #[test]
@@ -870,17 +884,53 @@ mod explicit_approval_input_tests {
     }
 
     #[test]
+    fn local_remember_key_is_denied_when_confirmation_is_not_rememberable() {
+        assert_eq!(
+            map_local_approval_byte(b'a', false, false),
+            ApprovalChoice::Deny
+        );
+        assert_eq!(
+            map_local_approval_byte(b'a', true, true),
+            ApprovalChoice::Deny
+        );
+        assert_eq!(
+            map_local_approval_byte(b'a', false, true),
+            ApprovalChoice::RememberSession
+        );
+        assert_eq!(
+            map_local_approval_byte(b'y', false, false),
+            ApprovalChoice::Once
+        );
+        assert_eq!(
+            map_local_approval_byte(b'r', false, false),
+            ApprovalChoice::ReplyToAi
+        );
+    }
+
+    #[test]
     fn explicit_remote_remember_is_downgraded_to_once() {
         assert_eq!(
-            map_remote_approval_decision(aish_agent::ApprovalDecision::RememberSession, true),
+            map_remote_approval_decision(aish_agent::ApprovalDecision::RememberSession, true, true),
             (b'y', ApprovalChoice::Once)
         );
         assert_eq!(
-            map_remote_approval_decision(aish_agent::ApprovalDecision::RememberSession, false),
+            map_remote_approval_decision(
+                aish_agent::ApprovalDecision::RememberSession,
+                false,
+                false
+            ),
+            (b'y', ApprovalChoice::Once)
+        );
+        assert_eq!(
+            map_remote_approval_decision(
+                aish_agent::ApprovalDecision::RememberSession,
+                false,
+                true
+            ),
             (b'a', ApprovalChoice::RememberSession)
         );
         assert_eq!(
-            map_remote_approval_decision(aish_agent::ApprovalDecision::Deny, true),
+            map_remote_approval_decision(aish_agent::ApprovalDecision::Deny, true, true),
             (b'n', ApprovalChoice::Deny)
         );
     }

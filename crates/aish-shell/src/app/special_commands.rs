@@ -370,7 +370,7 @@ impl AishShell {
         true
     }
 
-    /// Handle `/forget-approvals` — clear session-scoped command and Host key
+    /// Handle `/forget-approvals` — clear session-scoped command and tool
     /// approvals so previously remembered confirmations prompt again.
     pub(super) fn handle_forget_approvals(&mut self) {
         let count = {

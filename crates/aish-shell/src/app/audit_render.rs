@@ -287,10 +287,11 @@ pub(super) fn render_security_context_panel(
         return (aish_llm::ApprovalChoice::Deny, false);
     }
 
-    let options_text = if requires_explicit {
-        t("shell.confirm_dialog_options_explicit")
-    } else {
+    let remember_allowed = !requires_explicit && ctx.rememberable;
+    let options_text = if remember_allowed {
         t("shell.confirm_dialog_options")
+    } else {
+        t("shell.confirm_dialog_options_explicit")
     };
     let prompt_text = t("shell.confirm_dialog_question");
     let prompt_vis = ansi_display_width(&prompt_text);
@@ -317,8 +318,12 @@ pub(super) fn render_security_context_panel(
         crossterm::cursor::MoveToColumn(col),
     );
     let _ = std::io::stdout().flush();
-    let (pressed, choice, from_remote) =
-        read_approval_choice(remote_bridge, requires_explicit, approval_request_id);
+    let (pressed, choice, from_remote) = read_approval_choice(
+        remote_bridge,
+        requires_explicit,
+        remember_allowed,
+        approval_request_id,
+    );
     let echo_ch = match pressed {
         b'\r' | b'\n' => '↵',
         0 => '?',

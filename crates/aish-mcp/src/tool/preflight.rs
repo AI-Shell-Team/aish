@@ -58,6 +58,7 @@ pub(super) fn trust_preflight(
                     message,
                     mode: SecurityPanelMode::Blocked,
                     decision: Some(SecurityDecision::block(RiskLevel::High, analysis)),
+                    rememberable: false,
                 }),
             }
         }
@@ -106,6 +107,7 @@ pub(super) fn trust_preflight(
                     message,
                     mode: SecurityPanelMode::Confirm,
                     decision: Some(SecurityDecision::confirm(risk, analysis)),
+                    rememberable: false,
                 }),
             }
         }

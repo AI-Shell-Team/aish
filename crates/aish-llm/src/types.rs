@@ -512,6 +512,13 @@ pub struct PreflightSecurityContext {
     pub message: String,
     pub mode: SecurityPanelMode,
     pub decision: Option<SecurityDecision>,
+    /// Whether this confirmation may offer "remember for this session".
+    /// `run_tool_preflight` derives it from the live tool's stable
+    /// approval-memory target or a rememberable shell command, so the panel
+    /// never has to infer tool behavior from its name. Direct
+    /// `LlmSession::confirm` callers (which bypass the preflight) must opt in
+    /// explicitly with [`Self::with_rememberable`].
+    pub rememberable: bool,
 }
 
 impl PreflightSecurityContext {
@@ -527,7 +534,14 @@ impl PreflightSecurityContext {
             message: message.into(),
             mode,
             decision: None,
+            rememberable: false,
         }
+    }
+
+    /// Mark whether a direct confirmation may offer "remember this session".
+    pub fn with_rememberable(mut self, rememberable: bool) -> Self {
+        self.rememberable = rememberable;
+        self
     }
 }
 

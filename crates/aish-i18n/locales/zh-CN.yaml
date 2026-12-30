@@ -604,7 +604,7 @@ shell:
     live_sessions: "列出活跃 PTY 会话"
     kill_live_sessions: "按 ID 终止活跃 PTY 会话"
     audit: "查询审计日志或导出审计包（谁/何时/什么/AI建议/确认）"
-    forget-approvals: "清除本会话记住的命令审批"
+    forget-approvals: "清除本会话记住的命令和工具审批"
     skill: "浏览、安装、信任、验证技能；管理注册表"
     export: "导出当前会话为 Markdown（默认脱敏；--raw 跳过）"
     report: "把最近一次回答写成 HTML 页面，桌面会话下直接打开"
@@ -854,7 +854,7 @@ shell:
   confirm_choice_remember: "本会话记住"
   confirm_choice_reply: "回复 AI 换方案"
   confirm_choice_deny: "拒绝"
-  forget_approvals_cleared: "已清除本会话的命令审批记忆（{count} 项）"
+  forget_approvals_cleared: "已清除本会话记住的命令和工具审批（{count} 项）"
   instructions_toggled: "本会话的项目 AGENTS.md 指令加载：{state}"
 
   # 提示符
