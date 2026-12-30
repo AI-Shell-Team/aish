@@ -179,9 +179,8 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 #[test]
 fn second_client_gets_observer_role_and_input_is_gated() {
     let ws = TestWorkspace::new();
-    let (outer_child, mut _master) = spawn_outer(&ws);
+    let (mut outer_child, mut _master) = spawn_outer(&ws);
     let (socket_path, session_id) = wait_for_session(&ws);
-    let _ = outer_child;
 
     // Give the outer client time to complete its own attach (it becomes
     // Controller). Verify it is really attached: typed input must echo.
@@ -245,6 +244,7 @@ fn second_client_gets_observer_role_and_input_is_gated() {
             PtyEvent::Output(b) => format!("Output({})", b.len()),
             PtyEvent::Control(_) => "Control".to_string(),
             PtyEvent::RoleNotice(r, _) => format!("RoleNotice({:?})", r),
+            PtyEvent::TakeoverRequest(_) => "TakeoverRequest".to_string(),
         })
         .collect();
     assert!(
@@ -284,6 +284,45 @@ fn second_client_gets_observer_role_and_input_is_gated() {
     assert!(
         controller_named,
         "session JSON must name the controller after role changes"
+    );
+
+    // Controller disconnects: the surviving observer must be able to claim
+    // input explicitly and become the controller (the local `aish -c`
+    // reattach path relies on this).
+    let _ = outer_child.kill();
+    let _ = outer_child.wait();
+    std::thread::sleep(Duration::from_millis(800));
+    c2.claim_input().expect("claim input after controller exit");
+    let claimed = drain(&mut c2, 3);
+    let now_controller = claimed.iter().any(|e| {
+        matches!(
+            e,
+            PtyEvent::RoleNotice(role, _)
+                if *role == aish_pty::daemon_protocol::ClientRole::Controller
+        )
+    });
+    let claimed_kinds: Vec<String> = claimed
+        .iter()
+        .map(|e| match e {
+            PtyEvent::Output(b) => format!("Output({})", b.len()),
+            PtyEvent::Control(_) => "Control".to_string(),
+            PtyEvent::RoleNotice(r, _) => format!("RoleNotice({:?})", r),
+            PtyEvent::TakeoverRequest(_) => "TakeoverRequest".to_string(),
+        })
+        .collect();
+    assert!(
+        now_controller,
+        "observer must become controller after claim; events={:?}",
+        claimed_kinds
+    );
+
+    c2.write_input(b"echo CLAIMED_OK\r")
+        .expect("write after claim");
+    let ev_after = drain(&mut c2, 3);
+    let out_after = output_bytes(&ev_after);
+    assert!(
+        contains(&out_after, b"CLAIMED_OK"),
+        "input from a claimed controller must reach the PTY"
     );
 
     let _ = c2.detach();

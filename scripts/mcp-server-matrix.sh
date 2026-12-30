@@ -77,7 +77,8 @@ prepare_isolated_root() {
     local root
     root="$(root_of_run)"
     rm -rf "$root"
-    mkdir -p "$root"/{config,data,state,cache,servers}
+    mkdir -p "$root"/{config,data,state,cache,servers,runtime}
+    chmod 700 "$root/runtime"
     # Keep uv's cache and interpreters reachable so the offline runs stay
     # offline.
     mkdir -p "$root/cache"
@@ -379,6 +380,7 @@ cmd_shell() {
     env TERM=xterm-256color \
         XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data" \
         XDG_STATE_HOME="$root/state" XDG_CACHE_HOME="$root/cache" \
+        XDG_RUNTIME_DIR="$root/runtime" \
         MCP_FIXTURE_ROOT="$root/servers" \
         "$AISH_BIN"
 }
@@ -656,6 +658,7 @@ cmd_run() {
         "env TERM=xterm-256color \
              XDG_CONFIG_HOME=$root/config XDG_DATA_HOME=$root/data \
              XDG_STATE_HOME=$root/state XDG_CACHE_HOME=$root/cache \
+             XDG_RUNTIME_DIR=$root/runtime \
              MCP_FIXTURE_ROOT=$root/servers \
              $AISH_BIN"
     say "== waiting for the shell =="

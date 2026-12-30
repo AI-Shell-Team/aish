@@ -1,8 +1,8 @@
-use std::collections::BTreeSet;
-use std::path::{Component, Path};
-
 use crate::decision::RiskLevel;
 use crate::policy::{PolicyRule, SecurityPolicy};
+use crate::policy_match::{
+    match_rule, normalize_command_name, normalize_path, rule_accepts_command,
+};
 use crate::sudo::{shell_command_segments, strip_sudo_prefix};
 use crate::types::MatchedRuleSummary;
 
@@ -71,8 +71,11 @@ impl FallbackRuleEngine {
         let parsed = self.parse_policy_command(command)?;
 
         let mut hits = Vec::new();
+        let operation = operation_for_command(&parsed.command_name);
         for path in &parsed.paths {
-            if let Some(rule) = self.match_rule(&parsed.command_name, path) {
+            if let Some(rule) =
+                match_rule(&self.policy, Some(&parsed.command_name), path, operation)
+            {
                 hits.push((rule, path.clone()));
             }
         }
@@ -158,27 +161,6 @@ impl FallbackRuleEngine {
             .iter()
             .any(|rule| rule_accepts_command(Some(command_name), rule.command_list.as_ref()))
     }
-
-    fn match_rule(&self, command_name: &str, path: &str) -> Option<PolicyRule> {
-        for rule in &self.policy.rules {
-            if !command_in_rule(command_name, rule.command_list.as_ref()) {
-                continue;
-            }
-            if !path_matches(path, &rule.pattern) {
-                continue;
-            }
-            if rule
-                .exclude
-                .as_ref()
-                .is_some_and(|patterns| patterns.iter().any(|pattern| path_matches(path, pattern)))
-            {
-                continue;
-            }
-            return Some(rule.clone());
-        }
-
-        None
-    }
 }
 
 pub(crate) fn extract_policy_command_name(command: &str) -> Option<String> {
@@ -200,27 +182,6 @@ pub(crate) fn extract_policy_command_name(command: &str) -> Option<String> {
     }
 
     normalize_command_name(argv.first()?)
-}
-
-pub(crate) fn rule_accepts_command(
-    command_name: Option<&str>,
-    command_list: Option<&BTreeSet<String>>,
-) -> bool {
-    let Some(command_list) = command_list else {
-        return true;
-    };
-    if command_list.is_empty() {
-        return true;
-    }
-    let Some(command_name) = command_name else {
-        return false;
-    };
-
-    command_list.iter().any(|command| {
-        normalize_command_name(command)
-            .as_ref()
-            .is_some_and(|normalized| normalized == command_name)
-    })
 }
 
 fn risk_rank(level: RiskLevel) -> u8 {
@@ -384,84 +345,19 @@ fn extract_paths(argv: &[String]) -> Vec<String> {
     paths
 }
 
-fn command_in_rule(command_name: &str, command_list: Option<&BTreeSet<String>>) -> bool {
-    rule_accepts_command(Some(command_name), command_list)
-}
-
-fn normalize_command_name(value: &str) -> Option<String> {
-    let text = value.trim();
-    if text.is_empty() {
-        return None;
-    }
-
-    let name = Path::new(text)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or(text);
-
-    Some(name.to_ascii_lowercase())
-}
-
-fn normalize_path(value: &str) -> String {
-    let mut parts = Vec::new();
-    for component in Path::new(value).components() {
-        match component {
-            Component::RootDir => {}
-            Component::CurDir => {}
-            Component::ParentDir => parts.push("..".to_string()),
-            Component::Normal(segment) => parts.push(segment.to_string_lossy().into_owned()),
-            Component::Prefix(prefix) => {
-                parts.push(prefix.as_os_str().to_string_lossy().into_owned())
-            }
-        }
-    }
-
-    if parts.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", parts.join("/"))
-    }
-}
-
 fn is_explicit_absolute_path(token: &str) -> bool {
     token.starts_with('/') && !token.chars().any(|ch| META_CHARS.contains(&ch))
 }
 
-fn path_matches(path: &str, pattern: &str) -> bool {
-    if wildcard_match(pattern, path) {
-        return true;
+fn operation_for_command(command_name: &str) -> Option<&'static str> {
+    match command_name {
+        "rm" | "rmdir" | "unlink" | "shred" => Some("DELETE"),
+        // Static fallback cannot reliably know whether an arbitrary command
+        // modifies or deletes paths (e.g. `mv`, `find -delete`, wrappers).
+        // Skipping the operations filter for those commands keeps fallback
+        // fail-closed instead of guessing WRITE and missing DELETE rules.
+        _ => None,
     }
-
-    if let Some(prefix) = pattern.strip_suffix("/**") {
-        return path == prefix || path.starts_with(&format!("{}/", prefix));
-    }
-
-    false
-}
-
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let pattern_chars: Vec<char> = pattern.chars().collect();
-    let text_chars: Vec<char> = text.chars().collect();
-    let mut dp = vec![vec![false; text_chars.len() + 1]; pattern_chars.len() + 1];
-    dp[0][0] = true;
-
-    for i in 1..=pattern_chars.len() {
-        if pattern_chars[i - 1] == '*' {
-            dp[i][0] = dp[i - 1][0];
-        }
-    }
-
-    for i in 1..=pattern_chars.len() {
-        for j in 1..=text_chars.len() {
-            dp[i][j] = match pattern_chars[i - 1] {
-                '*' => dp[i - 1][j] || dp[i][j - 1],
-                '?' => dp[i - 1][j - 1],
-                ch => dp[i - 1][j - 1] && ch == text_chars[j - 1],
-            };
-        }
-    }
-
-    dp[pattern_chars.len()][text_chars.len()]
 }
 
 #[cfg(test)]
@@ -675,6 +571,65 @@ mod tests {
         assert!(engine
             .assess_disabled_command_deep("git commit -m 'fix sudo rm /etc/aish'")
             .is_none());
+    }
+
+    #[test]
+    fn normalizes_dot_segments_in_matched_paths() {
+        let engine = test_engine();
+
+        let assessment = engine
+            .assess_disabled_command("rm -rf /etc/./aish/../aish")
+            .expect("should match normalized path");
+
+        assert_eq!(assessment.level, RiskLevel::High);
+        assert_eq!(assessment.matched_paths, vec!["/etc/aish"]);
+    }
+
+    #[test]
+    fn respects_operations_restriction() {
+        let engine = FallbackRuleEngine::new(SecurityPolicy {
+            rules: vec![PolicyRule {
+                pattern: "/etc/**".to_string(),
+                risk: RiskLevel::High,
+                operations: Some(BTreeSet::from(["WRITE".to_string()])),
+                command_list: Some(BTreeSet::from(["rm".to_string()])),
+                exclude: None,
+                rule_id: Some("H-WRITE".to_string()),
+                name: None,
+                description: None,
+                reason: None,
+                confirm_message: None,
+                suggestion: None,
+            }],
+            ..SecurityPolicy::default()
+        });
+
+        assert!(engine.assess_disabled_command("rm -rf /etc").is_none());
+    }
+
+    #[test]
+    fn ambiguous_delete_commands_still_match_delete_rules() {
+        let engine = FallbackRuleEngine::new(SecurityPolicy {
+            rules: vec![PolicyRule {
+                pattern: "/etc/**".to_string(),
+                risk: RiskLevel::High,
+                operations: Some(BTreeSet::from(["DELETE".to_string()])),
+                command_list: Some(BTreeSet::from(["mv".to_string(), "find".to_string()])),
+                exclude: None,
+                rule_id: Some("H-DEL".to_string()),
+                name: None,
+                description: None,
+                reason: None,
+                confirm_message: None,
+                suggestion: None,
+            }],
+            ..SecurityPolicy::default()
+        });
+
+        assert!(engine.assess_disabled_command("mv /etc/a /tmp/a").is_some());
+        assert!(engine
+            .assess_disabled_command("find /etc -name x -delete")
+            .is_some());
     }
 
     fn test_engine() -> FallbackRuleEngine {

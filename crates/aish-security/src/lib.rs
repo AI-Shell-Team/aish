@@ -3,6 +3,7 @@ pub mod fallback;
 pub mod input_guard;
 pub mod manager;
 pub mod policy;
+mod policy_match;
 pub mod risk;
 mod sandbox;
 pub mod secret;

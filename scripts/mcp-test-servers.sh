@@ -91,7 +91,8 @@ sweep_isolated() {
 # network access could not start the Python servers at all.
 prepare_isolated_root() {
   local root="$1"
-  mkdir -p "$root/config/aish" "$root/data" "$root/state" "$root/cache"
+  mkdir -p "$root/config/aish" "$root/data" "$root/state" "$root/cache" "$root/runtime"
+  chmod 700 "$root/runtime"
   if [ -d "$HOME/.cache/uv" ] && [ ! -e "$root/cache/uv" ]; then
     ln -s "$HOME/.cache/uv" "$root/cache/uv"
   fi
@@ -300,7 +301,7 @@ cmd_selftest() {
   } > "$root/config/aish/config.yaml"
   local session="aish-mcp-selftest"
   local session_pid=""
-  local isolated_env="XDG_CONFIG_HOME=$root/config XDG_DATA_HOME=$root/data XDG_STATE_HOME=$root/state XDG_CACHE_HOME=$root/cache"
+  local isolated_env="XDG_CONFIG_HOME=$root/config XDG_DATA_HOME=$root/data XDG_STATE_HOME=$root/state XDG_CACHE_HOME=$root/cache XDG_RUNTIME_DIR=$root/runtime"
   tmux kill-session -t "$session" 2>/dev/null
   # aish must run with every XDG directory inside $root: with only
   # XDG_CONFIG_HOME redirected it still opened and wrote the user's real

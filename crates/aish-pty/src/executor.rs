@@ -1,6 +1,9 @@
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::fs::File;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 use nix::fcntl::{fcntl, FcntlArg, OFlag};
 use nix::pty::openpty;
@@ -140,6 +143,13 @@ impl PtyExecutor {
         // Try to sync window size from stdin to the PTY.
         let _ = sync_window_size(stdin_fd, master_fd.as_raw_fd());
 
+        // Resolve the interpreter before fork: the child must not touch
+        // filesystem/allocator locks inherited from parent threads.
+        let interpreter = resolve_interpreter(
+            env_vars.get("SHELL").map(String::as_str),
+            env_vars.get("PATH").map(String::as_str),
+        );
+
         // Fork the child process.
         // We need raw fds for the child (after fork we can't use OwnedFd).
         let slave_raw = slave_fd.as_raw_fd();
@@ -162,7 +172,7 @@ impl PtyExecutor {
                 ForkResult::Child => {
                     // --- Child process ---
                     // child_main returns `!` so it never comes back.
-                    child_main(slave_raw, stderr_write_raw, command, env_vars);
+                    child_main(slave_raw, stderr_write_raw, command, env_vars, &interpreter);
                 }
             };
 
@@ -232,6 +242,10 @@ impl PtyExecutor {
 
         let slave_raw = slave_fd.as_raw_fd();
         let stderr_write_raw = stderr_pipe_write.as_raw_fd();
+        let interpreter = resolve_interpreter(
+            env_vars.get("SHELL").map(String::as_str),
+            env_vars.get("PATH").map(String::as_str),
+        );
 
         let child_pid =
             match unsafe { fork() }.map_err(|e| AishError::Pty(format!("fork failed: {e}")))? {
@@ -241,7 +255,7 @@ impl PtyExecutor {
                     child
                 }
                 ForkResult::Child => {
-                    child_main(slave_raw, stderr_write_raw, command, env_vars);
+                    child_main(slave_raw, stderr_write_raw, command, env_vars, &interpreter);
                 }
             };
 
@@ -720,12 +734,70 @@ fn interpreter_from_shell(shell: Option<&str>) -> String {
         .to_string()
 }
 
+/// True when `path` is an existing regular file executable by this process.
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a NUL-terminated path; access() only checks
+    // permissions and never mutates the filesystem.
+    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+}
+
+fn fallback_interpreter() -> &'static str {
+    if is_executable_file(Path::new("/bin/bash")) {
+        "/bin/bash"
+    } else if is_executable_file(Path::new("/bin/sh")) {
+        "/bin/sh"
+    } else {
+        "/bin/bash"
+    }
+}
+
+/// Resolve the interpreter for one-shot `-c` execution.
+///
+/// `$SHELL` is preferred only when it resolves to an existing executable. A
+/// stale login-shell path (for example `/usr/local/bin/fish` after the package
+/// moved to `/usr/bin/fish`) used to be handed straight to `execvp`, which
+/// failed every tool call with `aish-pty: execvp failed` and exit 127.
+/// Missing/non-executable absolute paths fall back to `/bin/bash` (or
+/// `/bin/sh`); bare command names are looked up through `PATH`.
+fn resolve_interpreter(shell: Option<&str>, path_env: Option<&str>) -> String {
+    let candidate = interpreter_from_shell(shell);
+    let candidate_path = Path::new(&candidate);
+    if candidate.contains('/') {
+        if is_executable_file(candidate_path) {
+            return candidate;
+        }
+        return fallback_interpreter().to_string();
+    }
+    if let Some(path_env) = path_env {
+        for dir in std::env::split_paths(path_env) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let joined = dir.join(&candidate);
+            if is_executable_file(&joined) {
+                return joined.to_string_lossy().into_owned();
+            }
+        }
+    }
+    fallback_interpreter().to_string()
+}
+
 /// Code that runs in the child process after fork.
 fn child_main(
     slave_fd: RawFd,
     stderr_write_fd: RawFd,
     command: &str,
     env_vars: HashMap<String, String>,
+    interpreter: &str,
 ) -> ! {
     // Create a new session.
     // SAFETY: setsid() creates a new session and process group. This is safe to
@@ -774,17 +846,10 @@ fn child_main(
         }
     }
 
-    // Build argv for: <interpreter from $SHELL> -c "<command>"
-    // Resolve the interpreter from the just-applied `$SHELL` without going
-    // through `std::env::var` (same lock concern as `set_var` above): find it
-    // among the values this child was given, defaulting like the executor.
-    let shell = env_vars
-        .iter()
-        .find(|(k, _)| k.as_str() == "SHELL")
-        .map(|(_, v)| v.as_str())
-        .unwrap_or("");
-    let shell = interpreter_from_shell(Some(shell));
-    let c_shell = std::ffi::CString::new(shell)
+    // Build argv for: <resolved interpreter> -c "<command>". The interpreter
+    // was resolved in the parent before fork (see `resolve_interpreter`), so
+    // the child performs no filesystem/lock work after fork.
+    let c_shell = std::ffi::CString::new(interpreter)
         .unwrap_or_else(|_| std::ffi::CString::new("/bin/bash").unwrap());
     let c_arg1 = std::ffi::CString::new("-c").unwrap();
     let c_cmd =
@@ -797,17 +862,27 @@ fn child_main(
 
     let _ = execvp(&c_shell, &args);
 
-    // If execvp returns, it failed.
-    let msg = b"aish-pty: execvp failed\n";
-    // SAFETY: STDERR_FILENO is a valid open fd. msg is a static byte slice so
-    // its pointer is valid for the write. _exit(127) terminates the child
-    // process immediately without running destructors, which is correct in a
-    // post-fork child (to avoid flushing parent's buffers).
+    // If execvp returns, it failed. Report the attempted executable to make
+    // missing/non-executable shell paths diagnosable.
+    let prefix = b"aish-pty: execvp failed: ";
+    // SAFETY: STDERR_FILENO is a valid open fd; both slices are live for the
+    // duration of the call. _exit(127) terminates the child immediately
+    // without running destructors, which is correct in a post-fork child.
     unsafe {
         libc::write(
             libc::STDERR_FILENO,
-            msg.as_ptr() as *const libc::c_void,
-            msg.len(),
+            prefix.as_ptr() as *const libc::c_void,
+            prefix.len(),
+        );
+        libc::write(
+            libc::STDERR_FILENO,
+            c_shell.as_bytes().as_ptr() as *const libc::c_void,
+            c_shell.as_bytes().len(),
+        );
+        libc::write(
+            libc::STDERR_FILENO,
+            b"\n".as_ptr() as *const libc::c_void,
+            1,
         );
         libc::_exit(127);
     }
@@ -920,5 +995,62 @@ mod tests {
         assert_eq!(interpreter_from_shell(None), "/bin/bash");
         assert_eq!(interpreter_from_shell(Some("")), "/bin/bash");
         assert_eq!(interpreter_from_shell(Some("   ")), "/bin/bash");
+    }
+
+    #[test]
+    fn resolve_interpreter_rejects_missing_or_non_executable_paths() {
+        use super::{fallback_interpreter, resolve_interpreter};
+        use std::path::Path;
+
+        let resolved = resolve_interpreter(Some("/no/such/login/shell"), Some("/usr/bin:/bin"));
+        assert_eq!(resolved, fallback_interpreter());
+        assert!(Path::new(&resolved).is_file());
+    }
+
+    #[test]
+    fn resolve_interpreter_finds_bare_shell_names_in_path() {
+        use super::{is_executable_file, resolve_interpreter};
+        use std::path::Path;
+
+        let resolved = resolve_interpreter(Some("bash"), Some("/usr/bin:/bin"));
+        assert!(
+            is_executable_file(Path::new(&resolved)),
+            "resolved bare shell must be executable: {resolved}"
+        );
+        assert!(Path::new(&resolved)
+            .file_name()
+            .is_some_and(|n| n == "bash"));
+    }
+
+    #[test]
+    fn resolve_interpreter_keeps_an_existing_configured_shell() {
+        use super::resolve_interpreter;
+        // /bin/sh always exists on Unix; keep it instead of forcing bash.
+        assert_eq!(
+            resolve_interpreter(Some("/bin/sh"), Some("/usr/bin:/bin")),
+            "/bin/sh"
+        );
+    }
+
+    #[test]
+    fn pty_executor_falls_back_when_shell_env_path_is_missing() {
+        use super::PtyExecutor;
+        use crate::types::CancelToken;
+        use std::collections::HashMap;
+
+        let mut env_vars = HashMap::new();
+        env_vars.insert("SHELL".to_string(), "/no/such/login/shell".to_string());
+        env_vars.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+        let executor = PtyExecutor::new_silent(64 * 1024);
+        let result = executor
+            .execute_blocking("printf SHELL_FALLBACK_OK", env_vars, &CancelToken::new())
+            .expect("one-shot executor run");
+        assert_eq!(result.exit_code, 0, "stderr={:?}", result.stderr);
+        assert!(
+            result.stdout.contains("SHELL_FALLBACK_OK"),
+            "stdout={:?} stderr={:?}",
+            result.stdout,
+            result.stderr
+        );
     }
 }

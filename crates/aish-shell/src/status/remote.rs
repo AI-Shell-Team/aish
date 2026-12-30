@@ -17,7 +17,7 @@ pub struct RemoteStatus {
 pub fn collect_remote(exec: &mut dyn FnMut(&str) -> String) -> RemoteStatus {
     let hostname = parse_hostname(&exec("command hostname 2>/dev/null"));
     let os_info = parse_os_info(&exec("command cat /etc/os-release 2>/dev/null"));
-    let ip = parse_ip(&exec("command ip -4 addr show 2>/dev/null"));
+    let ip = super::parse_ip(&exec("command ip -4 addr show 2>/dev/null"));
     let uptime_secs = parse_uptime(&exec("command cat /proc/uptime 2>/dev/null"));
     let cpu_percent = collect_cpu(exec);
     let (mem_used, mem_total) = parse_memory(&exec("LC_ALL=C command free -b 2>/dev/null"));
@@ -73,23 +73,6 @@ fn parse_os_info(output: &str) -> Option<String> {
         (Some(n), None) => Some(n),
         _ => None,
     }
-}
-
-fn parse_ip(output: &str) -> Option<String> {
-    for line in output.lines() {
-        let line = line.trim();
-        if line.contains("inet ") && !line.contains("127.0.0.1") {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                let cidr = parts[1];
-                let ip = cidr.split('/').next()?;
-                if !ip.is_empty() {
-                    return Some(ip.to_string());
-                }
-            }
-        }
-    }
-    None
 }
 
 fn parse_uptime(output: &str) -> Option<u64> {

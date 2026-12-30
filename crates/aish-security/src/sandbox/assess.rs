@@ -1,6 +1,7 @@
 use crate::decision::{RiskLevel, SandboxStatus, SecurityAnalysis};
-use crate::fallback::{extract_policy_command_name, rule_accepts_command};
+use crate::fallback::extract_policy_command_name;
 use crate::policy::{PolicyRule, SecurityPolicy};
+use crate::policy_match::{match_rule, normalize_path};
 use crate::sandbox::types::{FsChange as SandboxFsChange, FsChangeKind, SandboxResult};
 use crate::types::{FsChange, MatchedRuleSummary};
 
@@ -60,7 +61,7 @@ pub(crate) fn assess_sandbox_result(
         let path = normalize_path(&change.path);
         let operation = operation_for_change(change.kind);
 
-        match match_rule(policy, command_name.as_deref(), &path, operation) {
+        match match_rule(policy, command_name.as_deref(), &path, Some(operation)) {
             Some(rule) if rule.risk == RiskLevel::High => high_hits.push((change, path, rule)),
             Some(rule) if rule.risk == RiskLevel::Medium => medium_hits.push((change, path, rule)),
             Some(rule) => low_hits.push((change, path, rule)),
@@ -203,85 +204,6 @@ fn operation_for_change(kind: FsChangeKind) -> &'static str {
         | FsChangeKind::Chmod
         | FsChangeKind::Chown
         | FsChangeKind::Unknown => "WRITE",
-    }
-}
-
-fn match_rule(
-    policy: &SecurityPolicy,
-    command_name: Option<&str>,
-    path: &str,
-    operation: &str,
-) -> Option<PolicyRule> {
-    for rule in &policy.rules {
-        if !rule_accepts_command(command_name, rule.command_list.as_ref()) {
-            continue;
-        }
-        if !path_matches(path, &rule.pattern) {
-            continue;
-        }
-        if rule
-            .exclude
-            .as_ref()
-            .is_some_and(|patterns| patterns.iter().any(|pattern| path_matches(path, pattern)))
-        {
-            continue;
-        }
-        if rule
-            .operations
-            .as_ref()
-            .is_some_and(|ops| !ops.contains(operation))
-        {
-            continue;
-        }
-        return Some(rule.clone());
-    }
-    None
-}
-
-fn path_matches(path: &str, pattern: &str) -> bool {
-    if wildcard_match(pattern, path) {
-        return true;
-    }
-
-    if let Some(prefix) = pattern.strip_suffix("/**") {
-        return path == prefix || path.starts_with(&format!("{}/", prefix));
-    }
-
-    false
-}
-
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let pattern_chars: Vec<char> = pattern.chars().collect();
-    let text_chars: Vec<char> = text.chars().collect();
-    let mut dp = vec![vec![false; text_chars.len() + 1]; pattern_chars.len() + 1];
-    dp[0][0] = true;
-
-    for row in 1..=pattern_chars.len() {
-        if pattern_chars[row - 1] == '*' {
-            dp[row][0] = dp[row - 1][0];
-        }
-    }
-
-    for row in 1..=pattern_chars.len() {
-        for col in 1..=text_chars.len() {
-            dp[row][col] = match pattern_chars[row - 1] {
-                '*' => dp[row - 1][col] || dp[row][col - 1],
-                '?' => dp[row - 1][col - 1],
-                ch => dp[row - 1][col - 1] && ch == text_chars[col - 1],
-            };
-        }
-    }
-
-    dp[pattern_chars.len()][text_chars.len()]
-}
-
-fn normalize_path(path: &str) -> String {
-    if path.is_empty() {
-        "/".to_string()
-    } else if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("/{}", path.trim_start_matches('/'))
     }
 }
 
@@ -576,6 +498,93 @@ mod tests {
             analysis.reasons,
             vec!["sandbox observed no filesystem changes; using default risk level LOW"]
         );
+    }
+
+    #[test]
+    fn assess_sandbox_result_normalizes_dot_segments() {
+        let policy = policy_with_rules(vec![PolicyRule {
+            pattern: "/etc/**".to_string(),
+            risk: RiskLevel::High,
+            description: None,
+            operations: Some(BTreeSet::from(["DELETE".to_string()])),
+            command_list: Some(BTreeSet::from(["rm".to_string()])),
+            exclude: None,
+            rule_id: Some("H-001".to_string()),
+            name: Some("protect etc".to_string()),
+            reason: None,
+            confirm_message: None,
+            suggestion: None,
+        }]);
+        let sandbox = SandboxResult {
+            exit_code: 0,
+            changes: vec![change(
+                "/etc/./aish/../aish/config.yaml",
+                FsChangeKind::Deleted,
+            )],
+            changes_truncated: false,
+        };
+
+        let analysis =
+            assess_sandbox_result(&policy, "rm -f /etc/./aish/../aish/config.yaml", &sandbox);
+
+        assert_eq!(analysis.risk_level, RiskLevel::High);
+        assert_eq!(analysis.matched_paths, vec!["/etc/aish/config.yaml"]);
+        assert_eq!(analysis.changes[0].path, "/etc/aish/config.yaml");
+    }
+
+    #[test]
+    fn fallback_and_sandbox_agree_on_operations_and_paths() {
+        use crate::fallback::FallbackRuleEngine;
+
+        let delete_rule = PolicyRule {
+            pattern: "/etc/**".to_string(),
+            risk: RiskLevel::High,
+            description: None,
+            operations: Some(BTreeSet::from(["DELETE".to_string()])),
+            command_list: Some(BTreeSet::from(["rm".to_string()])),
+            exclude: None,
+            rule_id: Some("H-001".to_string()),
+            name: Some("protect etc".to_string()),
+            reason: None,
+            confirm_message: None,
+            suggestion: None,
+        };
+        let policy = policy_with_rules(vec![delete_rule.clone()]);
+        let command = "rm -f /etc/./aish/../aish/config.yaml";
+        let sandbox = SandboxResult {
+            exit_code: 0,
+            changes: vec![change(
+                "/etc/./aish/../aish/config.yaml",
+                FsChangeKind::Deleted,
+            )],
+            changes_truncated: false,
+        };
+
+        let analysis = assess_sandbox_result(&policy, command, &sandbox);
+        let fallback = FallbackRuleEngine::new(policy)
+            .assess_disabled_command(command)
+            .expect("fallback should match");
+
+        assert_eq!(analysis.risk_level, fallback.level);
+        assert_eq!(analysis.matched_paths, fallback.matched_paths);
+        assert_eq!(
+            analysis
+                .matched_rule
+                .as_ref()
+                .and_then(|rule| rule.id.clone()),
+            fallback.matched_rule.id
+        );
+
+        let write_only_rule = PolicyRule {
+            operations: Some(BTreeSet::from(["WRITE".to_string()])),
+            ..delete_rule
+        };
+        let policy = policy_with_rules(vec![write_only_rule]);
+        let analysis = assess_sandbox_result(&policy, command, &sandbox);
+        let fallback = FallbackRuleEngine::new(policy).assess_disabled_command(command);
+
+        assert!(analysis.matched_rule.is_none());
+        assert!(fallback.is_none());
     }
 
     #[test]
