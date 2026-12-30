@@ -21485,39 +21485,55 @@ mod sanitize_for_display_tests {
     }
 }
 
-/// Read a single-byte confirmation from stdin in raw mode.
+/// Read one byte directly from `fd`, bypassing `std::io::stdin()`.
 ///
-/// Acquires the interactive input guard (pauses esc_watcher), reads one
-/// byte, and drains any trailing bytes (e.g. `\r` after `y`).  Returns
-/// `true` for 'y', 'Y', Enter.
-fn read_raw_confirmation() -> bool {
-    let _ig = aish_tools::bash::acquire_interactive_input_guard();
-
+/// `std::io::stdin()` wraps fd 0 in a process-global `BufReader`. Mixing it
+/// with `select(fd)` can hide trailing bytes (for example the `\r` after `y`)
+/// inside the buffer, where the readiness check cannot see them and a later
+/// prompt consumes them as its own input. Approval reads and their drain must
+/// observe the same kernel queue, so both operate on the raw fd.
+fn read_byte_from_fd(fd: libc::c_int) -> io::Result<Option<u8>> {
     let mut byte = [0u8; 1];
-    let approved = match io::stdin().read(&mut byte) {
-        Ok(1) => {
-            let ch = byte[0];
-            println!();
-            ch == b'y' || ch == b'Y' || ch == b'\r' || ch == b'\n'
+    loop {
+        // SAFETY: `fd` is a valid open descriptor and `byte` is a live
+        // 1-byte buffer for the duration of the call.
+        let n = unsafe { libc::read(fd, byte.as_mut_ptr().cast::<libc::c_void>(), byte.len()) };
+        if n == 1 {
+            return Ok(Some(byte[0]));
         }
-        _ => false,
-    };
-    // Drain trailing bytes with timeout (e.g. \r after 'y').
-    let mut drain_buf = [0u8; 64];
-    let stdin_fd = libc::STDIN_FILENO;
+        if n == 0 {
+            return Ok(None);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+/// Drain bytes already queued on `fd` within `timeout`.
+///
+/// The readiness check and the read use the same raw descriptor, matching
+/// [`read_byte_from_fd`]. A single quiet `timeout` ends the drain so a later
+/// keystroke is not captured.
+fn drain_fd_pending(fd: libc::c_int, timeout: Duration) {
+    let mut buf = [0u8; 64];
     loop {
         let mut fds: libc::fd_set = unsafe { std::mem::zeroed() };
+        // SAFETY: zeroed `fd_set` is valid; `fd` is below FD_SETSIZE.
         unsafe {
             libc::FD_ZERO(&mut fds);
-            libc::FD_SET(stdin_fd, &mut fds);
+            libc::FD_SET(fd, &mut fds);
         }
         let mut tv = libc::timeval {
-            tv_sec: 0,
-            tv_usec: 10_000,
+            tv_sec: timeout.as_secs() as libc::time_t,
+            tv_usec: timeout.subsec_micros() as libc::suseconds_t,
         };
+        // SAFETY: `fds` and `tv` are valid for the call; only stdin is polled.
         let sel = unsafe {
             libc::select(
-                stdin_fd + 1,
+                fd + 1,
                 &mut fds,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -21527,11 +21543,35 @@ fn read_raw_confirmation() -> bool {
         if sel <= 0 {
             break;
         }
-        match io::stdin().read(&mut drain_buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => continue,
+        // SAFETY: `fd` is valid and `buf` is a live mutable array.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+        if n > 0 {
+            continue;
         }
+        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break;
     }
+}
+
+/// Read a single-byte confirmation from stdin in raw mode.
+///
+/// Acquires the interactive input guard (pauses esc_watcher), reads one
+/// byte, and drains any trailing bytes (e.g. `\r` after `y`).  Returns
+/// `true` for 'y', 'Y', Enter.
+fn read_raw_confirmation() -> bool {
+    let _ig = aish_tools::bash::acquire_interactive_input_guard();
+
+    let approved = match read_byte_from_fd(libc::STDIN_FILENO) {
+        Ok(Some(ch)) => {
+            println!();
+            ch == b'y' || ch == b'Y' || ch == b'\r' || ch == b'\n'
+        }
+        _ => false,
+    };
+    // Drain trailing bytes with timeout (e.g. \r after 'y').
+    drain_fd_pending(libc::STDIN_FILENO, Duration::from_millis(10));
     approved
 }
 
@@ -21669,7 +21709,6 @@ fn read_approval_choice(
         ExplicitApprovalInput::LocalOrRemote => {}
     }
 
-    let mut byte = [0u8; 1];
     let stdin_fd = libc::STDIN_FILENO;
     let (pressed, choice, from_remote) = loop {
         if let Some(decision) = take_remote_approval_decision(remote_bridge, approval_request_id) {
@@ -21703,9 +21742,8 @@ fn read_approval_choice(
             }
             break (0, aish_llm::ApprovalChoice::Deny, false);
         }
-        break match io::stdin().read(&mut byte) {
-            Ok(1) => {
-                let ch = byte[0];
+        break match read_byte_from_fd(stdin_fd) {
+            Ok(Some(ch)) => {
                 let choice = match ch {
                     b'y' | b'Y' => aish_llm::ApprovalChoice::Once,
                     b'a' | b'A' if requires_explicit => aish_llm::ApprovalChoice::Deny,
@@ -21719,34 +21757,7 @@ fn read_approval_choice(
         };
     };
     // Drain trailing bytes with timeout (e.g. \r after 'y').
-    let mut drain_buf = [0u8; 64];
-    loop {
-        let mut fds: libc::fd_set = unsafe { std::mem::zeroed() };
-        unsafe {
-            libc::FD_ZERO(&mut fds);
-            libc::FD_SET(stdin_fd, &mut fds);
-        }
-        let mut tv = libc::timeval {
-            tv_sec: 0,
-            tv_usec: 10_000,
-        };
-        let sel = unsafe {
-            libc::select(
-                stdin_fd + 1,
-                &mut fds,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut tv,
-            )
-        };
-        if sel <= 0 {
-            break;
-        }
-        match io::stdin().read(&mut drain_buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => continue,
-        }
-    }
+    drain_fd_pending(stdin_fd, Duration::from_millis(10));
     (pressed, choice, from_remote)
 }
 
@@ -24810,5 +24821,42 @@ mod explicit_approval_input_tests {
             map_remote_approval_decision(aish_agent::ApprovalDecision::Deny, true),
             (b'n', ApprovalChoice::Deny)
         );
+    }
+}
+
+#[cfg(test)]
+mod approval_fd_read_tests {
+    use super::{drain_fd_pending, read_byte_from_fd};
+    use std::time::Duration;
+
+    #[test]
+    fn drain_consumes_trailing_bytes_kept_in_the_kernel_queue() {
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a live two-element array for pipe().
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let payload = b"y\r";
+        // SAFETY: writing the payload to the pipe's write end.
+        assert_eq!(
+            unsafe {
+                libc::write(
+                    fds[1],
+                    payload.as_ptr().cast::<libc::c_void>(),
+                    payload.len(),
+                )
+            },
+            payload.len() as isize
+        );
+        // Closing the write end makes a later read report EOF instead of blocking.
+        // SAFETY: `fds[1]` is the pipe write end.
+        assert_eq!(unsafe { libc::close(fds[1]) }, 0);
+
+        // One unbuffered read returns only the choice; the trailing \r stays in
+        // the kernel queue, where select/drain can still see and consume it.
+        assert_eq!(read_byte_from_fd(fds[0]).unwrap(), Some(b'y'));
+        drain_fd_pending(fds[0], Duration::from_millis(10));
+        assert_eq!(read_byte_from_fd(fds[0]).unwrap(), None);
+
+        // SAFETY: `fds[0]` is the pipe read end.
+        assert_eq!(unsafe { libc::close(fds[0]) }, 0);
     }
 }
