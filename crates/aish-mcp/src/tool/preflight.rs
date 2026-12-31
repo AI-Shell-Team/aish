@@ -101,6 +101,7 @@ pub(super) fn trust_preflight(
             );
             PreflightResult::Confirm {
                 message: message.clone(),
+                reason: message.clone(),
                 security: Some(PreflightSecurityContext {
                     tool_name: registry_name.to_string(),
                     target: Some(format!("{server}/{tool}")),

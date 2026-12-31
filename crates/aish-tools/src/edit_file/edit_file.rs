@@ -264,6 +264,7 @@ impl EditFileTool {
         args_map.insert("path".to_string(), path.to_string());
         PreflightResult::Confirm {
             message: aish_i18n::t_with_args("tools.fs.edit_file.not_undoable_confirm", &args_map),
+            reason: aish_i18n::t_with_args("tools.fs.edit_file.not_undoable_reason", &args_map),
             security: None,
         }
     }

@@ -14,8 +14,8 @@ use aish_pty::{
     BashOffloadResult, BashOffloadSettings, BashOutputOffload, CancelToken, PtyExecutor,
 };
 use aish_security::{
-    load_policy, secret::SecretVault, SecurityDecision, SecurityManager, SecurityPolicy,
-    SecurityRequest,
+    is_internal_security_reason, load_policy, secret::SecretVault, SecurityDecision,
+    SecurityManager, SecurityPolicy, SecurityRequest,
 };
 
 use super::prompt;
@@ -194,6 +194,7 @@ fn security_preflight_with_policy(
     if decision.require_confirmation {
         return PreflightResult::Confirm {
             message: format_security_message(&decision),
+            reason: decision.confirmation_reason(),
             security: Some(build_security_context(
                 command,
                 &decision,
@@ -337,23 +338,6 @@ fn build_security_context(
         decision: Some(decision.clone()),
         rememberable: false,
     }
-}
-
-fn is_internal_security_reason(reason: &str) -> bool {
-    [
-        "sandbox degraded because ",
-        "sandbox exit_code:",
-        "policy fallback rule matched for command ",
-        "matched paths: ",
-        "sandbox matched ",
-        "sandbox observed no filesystem changes;",
-        "sandbox changes matched no policy rule;",
-        "unmatched paths: ",
-        "sandbox change list was truncated;",
-        "sandbox execution returned non-zero exit code ",
-    ]
-    .iter()
-    .any(|prefix| reason.starts_with(prefix))
 }
 
 impl Default for BashTool {
@@ -1273,6 +1257,7 @@ mod tests {
         match result {
             PreflightResult::Confirm {
                 message,
+                reason: _,
                 security: Some(security),
             } => {
                 assert_eq!(
@@ -1646,6 +1631,7 @@ mod tests {
         match result {
             PreflightResult::Confirm {
                 message,
+                reason: _,
                 security: Some(security),
             } => {
                 assert_eq!(message, "test-home-rule (M-001; paths: /home/lixin/123)");
@@ -1711,6 +1697,7 @@ mod tests {
         match result {
             PreflightResult::Confirm {
                 message,
+                reason: _,
                 security: Some(security),
             } => {
                 assert!(message.contains("sudo"), "message={message}");
@@ -1784,6 +1771,7 @@ mod tests {
         match result {
             PreflightResult::Confirm {
                 message,
+                reason: _,
                 security: Some(security),
             } => {
                 assert!(message.contains("sudo"), "message={message}");

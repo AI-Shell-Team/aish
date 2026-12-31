@@ -168,6 +168,7 @@ impl Tool for PythonTool {
         };
         aish_llm::PreflightResult::Confirm {
             message: message.clone(),
+            reason: message.clone(),
             security: Some(aish_llm::PreflightSecurityContext {
                 tool_name: "python_exec".to_string(),
                 target: (!program.is_empty()).then(|| program.to_string()),

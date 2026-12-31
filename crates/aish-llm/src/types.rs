@@ -552,7 +552,11 @@ pub enum PreflightResult {
     Allow,
     /// User confirmation is required before execution.
     Confirm {
+        /// Human-facing question rendered in the confirmation panel.
         message: String,
+        /// Short declarative reason for the confirmation, safe to return to
+        /// the model in a denial result (never a question or stale prompt).
+        reason: String,
         security: Option<PreflightSecurityContext>,
     },
     /// Execution is blocked.
@@ -838,6 +842,7 @@ mod tests {
         fn preflight(&self, _args: &serde_json::Value) -> PreflightResult {
             PreflightResult::Confirm {
                 message: "please confirm".into(),
+                reason: "test confirmation required".into(),
                 security: None,
             }
         }
@@ -874,6 +879,7 @@ mod tests {
             result,
             PreflightResult::Confirm {
                 message: "please confirm".into(),
+                reason: "test confirmation required".into(),
                 security: None,
             }
         );

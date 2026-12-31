@@ -160,6 +160,68 @@ impl SecurityDecision {
             analysis,
         }
     }
+
+    /// Return a short declarative reason for why confirmation was requested.
+    ///
+    /// This is the model-facing counterpart of the panel question
+    /// (`analysis.confirm_message`), which may end with "Continue?" and is
+    /// meaningless once the user has already denied the call. The result is
+    /// never a question, so denial results can quote it safely.
+    pub fn confirmation_reason(&self) -> String {
+        let analysis = &self.analysis;
+        if analysis.sandbox.reason.as_deref() == Some("privileged_preview_unavailable") {
+            let note = aish_i18n::t("security.risk_reason.privileged_preview_unavailable");
+            if !note.trim().is_empty()
+                && note != "security.risk_reason.privileged_preview_unavailable"
+            {
+                return note;
+            }
+        }
+        let impact = analysis.impact_description.trim();
+        if !impact.is_empty() {
+            return impact.to_string();
+        }
+        if let Some(reason) = analysis
+            .reasons
+            .iter()
+            .find(|reason| !is_internal_security_reason(reason))
+        {
+            let reason = reason.trim();
+            if !reason.is_empty() {
+                return reason.to_string();
+            }
+        }
+        if let Some(name) = analysis
+            .matched_rule
+            .as_ref()
+            .and_then(|rule| rule.name.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            return name.to_string();
+        }
+        "This tool call requires confirmation before execution.".to_string()
+    }
+}
+
+/// Whether a security-analysis reason is internal sandbox bookkeeping
+/// rather than something a person or model should read as the reason for a
+/// confirmation.
+pub fn is_internal_security_reason(reason: &str) -> bool {
+    [
+        "sandbox degraded because ",
+        "sandbox exit_code:",
+        "policy fallback rule matched for command ",
+        "matched paths: ",
+        "sandbox matched ",
+        "sandbox observed no filesystem changes;",
+        "sandbox changes matched no policy rule;",
+        "unmatched paths: ",
+        "sandbox change list was truncated;",
+        "sandbox execution returned non-zero exit code ",
+    ]
+    .iter()
+    .any(|prefix| reason.starts_with(prefix))
 }
 
 #[cfg(test)]

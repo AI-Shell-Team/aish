@@ -173,6 +173,7 @@ fn secure_bash_preflight(
                 .unwrap_or_else(|| decision.analysis.impact_description.clone());
             return aish_llm::PreflightResult::Confirm {
                 message: reason,
+                reason: decision.confirmation_reason(),
                 security: None,
             };
         }

@@ -1583,6 +1583,7 @@ impl Tool for ConfirmCountingTool {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         PreflightResult::Confirm {
             message: "test confirmation".to_string(),
+            reason: "test confirmation required".to_string(),
             security: None,
         }
     }
@@ -1619,7 +1620,9 @@ impl Tool for ExplicitConfirmTool {
         let decision =
             aish_security::SecurityDecision::confirm(aish_security::RiskLevel::Medium, analysis);
         PreflightResult::Confirm {
-            message: "sudo confirmation".to_string(),
+            message: "sudo confirmation: Continue?".to_string(),
+            reason: "The command contains sudo and cannot be fully previewed in the sandbox."
+                .to_string(),
             security: Some(PreflightSecurityContext {
                 tool_name: "bash".to_string(),
                 target: Some("sudo echo hi".to_string()),
@@ -1685,6 +1688,29 @@ async fn explicit_confirmation_callback_deny_does_not_execute() {
     assert!(!result.ok);
     assert_eq!(preflight.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(executed.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(
+        result.output.contains("User denied this tool call"),
+        "{}",
+        result.output
+    );
+    assert!(result.output.contains("NOT executed"), "{}", result.output);
+    assert!(
+        result
+            .output
+            .contains("The command contains sudo and cannot be fully previewed in the sandbox."),
+        "{}",
+        result.output
+    );
+    assert!(
+        !result.output.contains("Continue?"),
+        "denial result must not echo the confirmation question: {}",
+        result.output
+    );
+    assert!(
+        !result.output.contains("Blocked by security policy"),
+        "a user denial must not claim a policy block: {}",
+        result.output
+    );
 }
 
 #[tokio::test]
@@ -1854,6 +1880,7 @@ impl Tool for PolicyReportingTool {
         } else {
             PreflightResult::Confirm {
                 message: "test confirmation".to_string(),
+                reason: "test confirmation required".to_string(),
                 security: None,
             }
         }
@@ -2106,6 +2133,7 @@ impl Tool for ConfirmCountingNamedTool {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         PreflightResult::Confirm {
             message: "test confirmation".to_string(),
+            reason: "test confirmation required".to_string(),
             security: None,
         }
     }
@@ -2264,8 +2292,65 @@ async fn approval_reply_to_ai_denies_execution() {
     let result = session.execute_tool_external(&tool_call).await;
     assert!(!result.ok);
     assert!(result.output.contains("different approach"));
+    assert!(result.output.contains("NOT executed"), "{}", result.output);
+    assert!(
+        result.output.contains("test confirmation required"),
+        "{}",
+        result.output
+    );
+    assert!(
+        !result.output.contains("Blocked by security policy"),
+        "{}",
+        result.output
+    );
     // Preflight still ran once (memory miss → confirm → reply).
     assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+struct BlockingTestTool;
+
+impl Tool for BlockingTestTool {
+    fn name(&self) -> &str {
+        "bash"
+    }
+    fn description(&self) -> &str {
+        "blocking test tool"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+    fn preflight(&self, _args: &serde_json::Value) -> PreflightResult {
+        PreflightResult::Block {
+            message: "protected system path".to_string(),
+            security: None,
+        }
+    }
+    fn execute(&self, _args: serde_json::Value) -> ToolResult {
+        ToolResult::success("should not run")
+    }
+}
+
+#[tokio::test]
+async fn security_policy_block_is_the_only_policy_wording() {
+    let mut session = LlmSession::new("http://localhost", "key", "model", None, None);
+    session.register_tool(Box::new(BlockingTestTool));
+    let result = session
+        .execute_tool_external(&ToolCall {
+            id: "call_block".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": "rm -rf /etc" }).to_string(),
+            provider_metadata: None,
+        })
+        .await;
+    assert!(!result.ok);
+    assert!(
+        result
+            .output
+            .starts_with("Blocked by security policy: protected system path"),
+        "{}",
+        result.output
+    );
+    assert!(!result.output.contains("User denied"), "{}", result.output);
 }
 // Issue #452 regression: a provider failure injected after N executed
 // tools must leave the completed tool call/result pairs retrievable via

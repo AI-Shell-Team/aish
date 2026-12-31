@@ -156,10 +156,15 @@ impl Tool for WebFetchTool {
         let host = super::preapproved::host_key(hostname);
         let message = aish_i18n::t_with_args(
             "tools.web_fetch.confirm_fetch",
+            &HashMap::from([("host".to_string(), host.clone())]),
+        );
+        let reason = aish_i18n::t_with_args(
+            "tools.web_fetch.confirm_reason",
             &HashMap::from([("host".to_string(), host)]),
         );
         PreflightResult::Confirm {
             message: message.clone(),
+            reason,
             security: Some(PreflightSecurityContext::fallback(
                 TOOL_NAME,
                 Some(url.to_string()),
@@ -513,8 +518,13 @@ mod tests {
         let url = "https://WWW.Example.COM/path?token=secret";
         let args = serde_json::json!({ "url": url, "prompt": "summarize" });
         match tool().preflight(&args) {
-            PreflightResult::Confirm { message, security } => {
+            PreflightResult::Confirm {
+                message,
+                reason,
+                security,
+            } => {
                 assert!(message.contains("example.com"), "{message}");
+                assert!(reason.contains("example.com"), "{reason}");
                 assert!(
                     !message.to_ascii_lowercase().contains("www.example.com"),
                     "{message}"
