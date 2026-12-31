@@ -272,6 +272,7 @@ impl Tool for MemoryTool {
 
                 PreflightResult::Confirm {
                     message: msg.clone(),
+                    reason: aish_i18n::t("tools.memory.confirm_store_reason"),
                     security: Some(PreflightSecurityContext::fallback(
                         "memory",
                         Some(content.to_string()),
@@ -321,6 +322,10 @@ impl Tool for MemoryTool {
 
                 PreflightResult::Confirm {
                     message: msg.clone(),
+                    reason: aish_i18n::t_with_args(
+                        "tools.memory.confirm_forget_reason",
+                        &std::collections::HashMap::from([("id".to_string(), id.to_string())]),
+                    ),
                     security: Some(PreflightSecurityContext {
                         tool_name: "memory".to_string(),
                         target: Some(id.to_string()),

@@ -10,7 +10,9 @@ pub mod secret;
 pub mod sudo;
 pub mod types;
 
-pub use decision::{RiskLevel, SandboxOffAction, SecurityAnalysis, SecurityDecision};
+pub use decision::{
+    is_internal_security_reason, RiskLevel, SandboxOffAction, SecurityAnalysis, SecurityDecision,
+};
 pub use fallback::{FallbackRuleAssessment, FallbackRuleEngine};
 pub use manager::{SecurityManager, SecurityRequest};
 pub use policy::{

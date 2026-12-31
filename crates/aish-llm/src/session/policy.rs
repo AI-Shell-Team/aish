@@ -435,7 +435,11 @@ impl LlmSession {
                 ));
                 None
             }
-            PreflightResult::Confirm { message, security } => {
+            PreflightResult::Confirm {
+                message,
+                reason,
+                security,
+            } => {
                 let mut security = security.unwrap_or_else(|| {
                     PreflightSecurityContext::fallback(
                         tool_name.to_string(),
@@ -444,6 +448,11 @@ impl LlmSession {
                         SecurityPanelMode::Confirm,
                     )
                 });
+                let reason = if reason.trim().is_empty() {
+                    "Confirmation was required before execution."
+                } else {
+                    reason.trim()
+                };
                 let requires_explicit = security
                     .decision
                     .as_ref()
@@ -510,12 +519,14 @@ impl LlmSession {
                 match choice {
                     ApprovalChoice::Once | ApprovalChoice::RememberSession => None,
                     ApprovalChoice::ReplyToAi => Some(ToolResult::error(format!(
-                        "User declined and asked for a different approach: {}",
-                        message
+                        "User declined this tool call and asked for a different approach; it was NOT executed. \
+                         Reason confirmation was requested: {reason}"
                     ))),
                     ApprovalChoice::Deny => Some(ToolResult::error(format!(
-                        "Tool execution denied: {}",
-                        message
+                        "User denied this tool call; it was NOT executed. This is a one-time user \
+                         confirmation decision, not a security policy block. Do not retry it \
+                         automatically and do not describe it as forbidden by policy or a sandbox \
+                         restriction. Reason confirmation was requested: {reason}"
                     ))),
                 }
             }
