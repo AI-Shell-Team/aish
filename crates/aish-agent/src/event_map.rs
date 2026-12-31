@@ -254,6 +254,7 @@ pub fn approval_request_payload(preflight: &PreflightSecurityContext, cwd: Optio
         "target": preflight.target,
         "message": preflight.message,
         "mode": preflight.mode,
+        "rememberable": preflight.rememberable,
         "cwd": cwd.map(|path| path.to_string_lossy().into_owned()),
     });
     if let Some(decision) = &preflight.decision {
@@ -325,6 +326,11 @@ mod tests {
         );
         let payload = approval_request_payload(&preflight, Some(Path::new("/work")));
         assert_eq!(payload["mode"], "confirm");
+        assert_eq!(payload["rememberable"], false);
         assert_eq!(payload["cwd"], "/work");
+
+        let rememberable = preflight.with_rememberable(true);
+        let payload = approval_request_payload(&rememberable, None);
+        assert_eq!(payload["rememberable"], true);
     }
 }

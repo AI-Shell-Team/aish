@@ -400,8 +400,9 @@ impl LlmSession {
     }
 
     /// Install session-scoped approval memory. When present, commands approved
-    /// with "remember" skip confirmation (and sandbox preflight) for the rest
-    /// of the session.
+    /// with "remember" (same host + normalized text, never sudo) skip
+    /// confirmation for the rest of the session, as do tools with a stable
+    /// target key (for example a WebFetch Host or an exact MCP call).
     pub fn set_approval_memory(&mut self, memory: Arc<parking_lot::Mutex<ApprovalMemory>>) {
         self.approval_memory = Some(memory);
     }

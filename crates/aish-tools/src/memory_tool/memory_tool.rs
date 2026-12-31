@@ -327,6 +327,7 @@ impl Tool for MemoryTool {
                         message: msg,
                         mode: SecurityPanelMode::Confirm,
                         decision: Some(SecurityDecision::confirm(RiskLevel::High, analysis)),
+                        rememberable: false,
                     }),
                 }
             }

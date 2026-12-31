@@ -604,7 +604,7 @@ shell:
     live_sessions: "List live PTY sessions"
     kill_live_sessions: "Kill live PTY session(s) by ID"
     audit: "Query audit log or export audit package (who/when/what/AI suggestion/confirm)"
-    forget-approvals: "Clear remembered command approvals (this session)"
+    forget-approvals: "Clear remembered command and tool approvals (this session)"
     skill: "Browse, install, trust, verify skills; manage registries"
     export: "Export the session to Markdown (secrets redacted by default; --raw skips)"
     report: "Write the latest answer to an HTML page and open it on a desktop session"

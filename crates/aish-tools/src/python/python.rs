@@ -177,6 +177,7 @@ impl Tool for PythonTool {
                     aish_security::RiskLevel::High,
                     aish_security::SecurityAnalysis::default(),
                 )),
+                rememberable: false,
             }),
         }
     }

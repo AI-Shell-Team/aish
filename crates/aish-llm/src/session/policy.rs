@@ -372,24 +372,28 @@ impl LlmSession {
         //   * `args["command"]` is a shell command only for the shell tool, so
         //     that shortcut is consulted for the shell tool alone. A tool whose
         //     arguments happen to carry an unrelated `command` key (an MCP
-        //     server's, for example) used to inherit a bash approval and skip
+        //     server's, for example) must not inherit a bash approval and skip
         //     its whole preflight — including a refusal.
-        //   * MCP tools decide their own remembered approvals inside their
-        //     preflight, in an arm ordered after the block arm, so a remembered
-        //     "yes" can relax a confirmation but never a `trust: block`. The
-        //     shortcut here is therefore skipped for them.
-        //   * Sub-agents never consult memory at all: a remembered "yes"
-        //     from the main chat must not bypass the sub-agent's read-only bash
+        //   * Shell commands are remembered by host + normalized command text
+        //     and never when `sudo` is present, so a non-root approval cannot
+        //     auto-authorize an elevated variant. MCP tools decide their own
+        //     remembered approvals inside their preflight, in an arm ordered
+        //     after the block arm, so a remembered "yes" can relax a
+        //     confirmation but never a `trust: block`; the shortcut here is
+        //     therefore skipped for them.
+        //   * Sub-agents never consult memory at all: a remembered "yes" from
+        //     the main chat must not bypass the sub-agent's read-only bash
         //     enforcement (issue #545 — the correction agent re-ran a
         //     user-approved sudo command with no prompt).
         let memory_command = args.get("command").and_then(|value| value.as_str());
         let memory_target = tool.approval_memory_key(args);
-        let is_sudo_shell_command = tool_name == SHELL_COMMAND_TOOL
+        let is_shell_command = tool_name == SHELL_COMMAND_TOOL;
+        let is_sudo_shell_command = is_shell_command
             && memory_command.is_some_and(aish_security::sudo::command_contains_sudo);
         let memory_allowed = !self.approval_memory_disabled()
             && !tool_name.starts_with(MCP_TOOL_PREFIX)
             && !is_sudo_shell_command
-            && ((tool_name == SHELL_COMMAND_TOOL
+            && ((is_shell_command
                 && memory_command.is_some_and(|command| {
                     self.approval_memory
                         .as_ref()
@@ -432,7 +436,7 @@ impl LlmSession {
                 None
             }
             PreflightResult::Confirm { message, security } => {
-                let security = security.unwrap_or_else(|| {
+                let mut security = security.unwrap_or_else(|| {
                     PreflightSecurityContext::fallback(
                         tool_name.to_string(),
                         None,
@@ -444,6 +448,16 @@ impl LlmSession {
                     .decision
                     .as_ref()
                     .is_some_and(|decision| decision.analysis.requires_explicit_confirmation);
+                let command_rememberable = is_shell_command
+                    && memory_command.is_some_and(|command| {
+                        !aish_security::sudo::command_contains_sudo(command)
+                            && !crate::approval_memory::normalize_command(command).is_empty()
+                    });
+                // Authoritative: derived from the live tool's stable target or a
+                // rememberable shell command, overriding any tool context value.
+                security.rememberable = !requires_explicit
+                    && !self.approval_memory_disabled()
+                    && (memory_target.is_some() || command_rememberable);
                 let mut choice = if let Some(ref cb) = self.confirmation_callback {
                     cb(&security)
                 } else if requires_explicit {
@@ -458,13 +472,13 @@ impl LlmSession {
                     // Privileged-preview confirmations are one-shot.
                     choice = ApprovalChoice::Once;
                 }
-                if matches!(choice, ApprovalChoice::RememberSession) {
+                if security.rememberable && matches!(choice, ApprovalChoice::RememberSession) {
                     if let Some(memory) = &self.approval_memory {
                         // Only the shell tool's confirmation speaks for a shell
                         // command: a panel raised for another tool (an MCP
                         // server's, say) must not teach the bash memory a
                         // command that was never run as a shell command.
-                        if tool_name == SHELL_COMMAND_TOOL {
+                        if is_shell_command {
                             if let Some(command) = memory_command {
                                 if !aish_security::sudo::command_contains_sudo(command) {
                                     memory.lock().remember(command);

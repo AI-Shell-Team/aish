@@ -789,7 +789,6 @@ async fn run_turn(
     let approval_sink = Arc::clone(&ctx.sink);
     let approval_handle = daemon_handle.clone();
     session.set_confirmation_callback(Arc::new(move |preflight| {
-        use aish_llm::ApprovalChoice;
         let request = ApprovalRequest {
             kind: "tool".to_string(),
             payload: approval_request_payload(preflight, Some(&cwd_for_approval)),
@@ -801,10 +800,8 @@ async fn run_turn(
             let _ = tx.send(decision);
         });
         match rx.recv_timeout(APPROVAL_TIMEOUT) {
-            Ok(Ok(ApprovalDecision::Approve)) => ApprovalChoice::Once,
-            Ok(Ok(ApprovalDecision::RememberSession)) => ApprovalChoice::RememberSession,
-            Ok(Ok(ApprovalDecision::ReplyToAi)) => ApprovalChoice::ReplyToAi,
-            _ => ApprovalChoice::Deny,
+            Ok(Ok(decision)) => map_daemon_approval_decision(decision, preflight.rememberable),
+            _ => aish_llm::ApprovalChoice::Deny,
         }
     }));
 
@@ -928,9 +925,51 @@ async fn run_turn(
     }
 }
 
+/// Map an external approval decision. `RememberSession` is only honored when
+/// the preflight confirmation is rememberable; plain shell confirmations fall
+/// back to a one-shot allow.
+fn map_daemon_approval_decision(
+    decision: ApprovalDecision,
+    rememberable: bool,
+) -> aish_llm::ApprovalChoice {
+    use aish_llm::ApprovalChoice;
+    match decision {
+        ApprovalDecision::Approve => ApprovalChoice::Once,
+        ApprovalDecision::RememberSession if rememberable => ApprovalChoice::RememberSession,
+        ApprovalDecision::RememberSession => ApprovalChoice::Once,
+        ApprovalDecision::ReplyToAi => ApprovalChoice::ReplyToAi,
+        _ => ApprovalChoice::Deny,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_remember_session_is_downgraded_for_non_rememberable_confirmations() {
+        use aish_llm::ApprovalChoice;
+        assert_eq!(
+            map_daemon_approval_decision(ApprovalDecision::RememberSession, true),
+            ApprovalChoice::RememberSession
+        );
+        assert_eq!(
+            map_daemon_approval_decision(ApprovalDecision::RememberSession, false),
+            ApprovalChoice::Once
+        );
+        assert_eq!(
+            map_daemon_approval_decision(ApprovalDecision::Approve, false),
+            ApprovalChoice::Once
+        );
+        assert_eq!(
+            map_daemon_approval_decision(ApprovalDecision::ReplyToAi, false),
+            ApprovalChoice::ReplyToAi
+        );
+        assert_eq!(
+            map_daemon_approval_decision(ApprovalDecision::Deny, true),
+            ApprovalChoice::Deny
+        );
+    }
 
     fn test_config() -> ConfigModel {
         ConfigModel {

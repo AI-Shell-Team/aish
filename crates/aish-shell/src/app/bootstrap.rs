@@ -1181,9 +1181,9 @@ impl AishShell {
         llm_session.set_confirmation_callback(confirmation_callback);
         llm_session.set_security_notice_callback(security_notice_callback);
 
-        // Session-scoped approval memory: when the user approves a command with
-        // "remember", equivalent commands (same host + normalized text) skip
-        // confirmation — and the sandbox preflight — for the rest of the session.
+        // Session-scoped approval memory: remembered shell commands (same host
+        // + normalized text, never sudo) and stable tool targets (WebFetch
+        // Host, exact MCP call) skip confirmation for the rest of the session.
         let approval_memory: Arc<parking_lot::Mutex<aish_llm::ApprovalMemory>> =
             Arc::new(parking_lot::Mutex::new(aish_llm::ApprovalMemory::new()));
         llm_session.set_approval_memory(approval_memory.clone());

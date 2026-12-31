@@ -565,6 +565,7 @@ fn a_worker_python_call_preserves_high_risk() {
             RiskLevel::High,
             SecurityAnalysis::default(),
         )),
+        rememberable: false,
     };
     assert_eq!(
         risk_tier(&ctx),
@@ -599,6 +600,7 @@ fn a_worker_python_call_requires_person_under_auto_autonomy() {
             aish_security::RiskLevel::High,
             aish_security::SecurityAnalysis::default(),
         )),
+        rememberable: false,
     };
     assert_eq!(session.confirm(&ctx), ApprovalChoice::Deny);
     let asked = sink.asked.lock();
@@ -619,6 +621,7 @@ fn risk_tiers_follow_the_security_decision() {
             level,
             SecurityAnalysis::default(),
         )),
+        rememberable: false,
     };
     assert_eq!(
         risk_tier(&ctx(RiskLevel::Low)),
@@ -735,6 +738,7 @@ fn a_high_risk_confirmation_is_asked_and_answered_by_the_sink() {
             aish_security::RiskLevel::High,
             aish_security::SecurityAnalysis::default(),
         )),
+        rememberable: false,
     };
     assert_eq!(session.confirm(&ctx), ApprovalChoice::Deny);
     let asked = sink.asked.lock();
@@ -784,6 +788,7 @@ fn medium_ctx(tool: &str, target: &str) -> aish_llm::PreflightSecurityContext {
             aish_security::RiskLevel::Medium,
             aish_security::SecurityAnalysis::default(),
         )),
+        rememberable: false,
     }
 }
 
@@ -802,6 +807,7 @@ fn explicit_ctx(tool: &str, target: &str) -> aish_llm::PreflightSecurityContext 
             aish_security::RiskLevel::Medium,
             analysis,
         )),
+        rememberable: false,
     }
 }
 
@@ -907,6 +913,7 @@ fn without_a_sink_every_tier_is_refused_not_only_high() {
                 level,
                 aish_security::SecurityAnalysis::default(),
             )),
+            rememberable: false,
         };
         assert_eq!(
             session.confirm(&ctx),
@@ -1010,6 +1017,7 @@ fn the_judge_is_consulted_with_the_mandate_and_its_denial_stands() {
             aish_security::RiskLevel::Medium,
             aish_security::SecurityAnalysis::default(),
         )),
+        rememberable: false,
     };
     // `auto` + MEDIUM is decided by the policy with the mandate: nothing in
     // "update the CHANGELOG for the parser refactor" shares a token with
@@ -1138,6 +1146,7 @@ fn a_low_risk_confirmation_is_auto_approved_and_journalled() {
             aish_security::RiskLevel::Low,
             aish_security::SecurityAnalysis::default(),
         )),
+        rememberable: false,
     };
     assert_eq!(session.confirm(&ctx), ApprovalChoice::Once);
     assert!(
@@ -1173,6 +1182,7 @@ fn without_a_sink_a_high_risk_confirmation_is_refused() {
             aish_security::RiskLevel::High,
             aish_security::SecurityAnalysis::default(),
         )),
+        rememberable: false,
     };
     assert_eq!(session.confirm(&ctx), ApprovalChoice::Deny);
 }
@@ -1224,6 +1234,7 @@ fn a_parked_approval_is_published_to_the_session_row_and_cleared() {
             aish_security::RiskLevel::High,
             aish_security::SecurityAnalysis::default(),
         )),
+        rememberable: false,
     };
     assert_eq!(session.confirm(&ctx), ApprovalChoice::Deny);
 

@@ -328,7 +328,7 @@ pub const SLASH_COMMANDS: &[SlashCommandMeta] = &[
     },
     SlashCommandMeta {
         name: "/forget-approvals",
-        desc: "Clear remembered command approvals (this session)",
+        desc: "Clear remembered command and tool approvals (this session)",
         group: SlashGroup::SecurityAudit,
         keywords: &["forget", "approvals", "reset"],
         enter: EnterPolicy::Fill,
